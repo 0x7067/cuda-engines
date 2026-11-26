@@ -1645,7 +1645,539 @@ void launch_deinterleave_3(
     deinterleave_3_kernel<<<grid, 256, 0, s>>>(src, dst0, dst1, dst2, dim0, dim1, dim2);
 }
 
+// ============================================================================
+// 10. Marlin SM86 Tensor Core W4A16 & W8A16 Kernels (mma.m16n8k16)
+// ============================================================================
+namespace {
+
+constexpr int64_t MARLIN_SPLIT_MAX_FLOATS = 5242880LL;  // 20 MiB persistent split-K workspace
+float* g_marlin_split_buf = nullptr;
+
+float* get_marlin_split_buf() {
+    if (g_marlin_split_buf == nullptr) {
+        cudaError_t err = cudaMalloc(&g_marlin_split_buf, MARLIN_SPLIT_MAX_FLOATS * sizeof(float));
+        if (err != cudaSuccess) {
+            std::fprintf(stderr, "Marlin split_buf alloc failed: %s\n", cudaGetErrorString(err));
+            g_marlin_split_buf = nullptr;
+        }
+    }
+    return g_marlin_split_buf;
+}
+
+__device__ __forceinline__ void mma_m16n8k16_bf16(
+    float c[4], const uint32_t a[4], const uint32_t b[2]) {
+    asm volatile(
+        "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+        "{%0, %1, %2, %3}, "
+        "{%4, %5, %6, %7}, "
+        "{%8, %9}, "
+        "{%0, %1, %2, %3};\n"
+        : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
+        : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]),
+          "r"(b[0]), "r"(b[1]));
+}
+
+__device__ __forceinline__ void unpack_w8_pair(uint32_t w, uint32_t& b0, uint32_t& b1) {
+    int32_t sw = static_cast<int32_t>(w);
+    int v0 = (sw << 24) >> 24;
+    int v1 = (sw << 16) >> 24;
+    int v2 = (sw << 8) >> 24;
+    int v3 = sw >> 24;
+    __nv_bfloat162 p0 = __floats2bfloat162_rn(static_cast<float>(v0), static_cast<float>(v1));
+    __nv_bfloat162 p1 = __floats2bfloat162_rn(static_cast<float>(v2), static_cast<float>(v3));
+    b0 = *reinterpret_cast<const uint32_t*>(&p0);
+    b1 = *reinterpret_cast<const uint32_t*>(&p1);
+}
+
+template <int BM>
+__device__ __forceinline__ void load_sA_and_sum(
+    const __nv_bfloat16* __restrict__ x, int M, int K, int m0, int k0_g, int tid,
+    __nv_bfloat16 s_A[BM][136], float s_Asum[BM]) {
+    if constexpr (BM == 16) {
+        int rm = tid >> 3;  // 0..15
+        int cp = tid & 7;   // 0..7
+        int gm = m0 + rm;
+        float rsum = 0.0f;
+        if (gm < M) {
+            const uint4* gx = reinterpret_cast<const uint4*>(x + static_cast<int64_t>(gm) * K + k0_g) + cp * 2;
+            uint4 v0 = gx[0];
+            uint4 v1 = gx[1];
+            *reinterpret_cast<uint4*>(&s_A[rm][cp * 16 + 0]) = v0;
+            *reinterpret_cast<uint4*>(&s_A[rm][cp * 16 + 8]) = v1;
+            if (s_Asum != nullptr) {
+                const __nv_bfloat162* b2_0 = reinterpret_cast<const __nv_bfloat162*>(&v0);
+                const __nv_bfloat162* b2_1 = reinterpret_cast<const __nv_bfloat162*>(&v1);
+#pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    float2 f0 = __bfloat1622float2(b2_0[j]);
+                    float2 f1 = __bfloat1622float2(b2_1[j]);
+                    rsum += f0.x + f0.y + f1.x + f1.y;
+                }
+            }
+        } else {
+            *reinterpret_cast<uint4*>(&s_A[rm][cp * 16 + 0]) = make_uint4(0, 0, 0, 0);
+            *reinterpret_cast<uint4*>(&s_A[rm][cp * 16 + 8]) = make_uint4(0, 0, 0, 0);
+        }
+        if (s_Asum != nullptr) {
+            rsum += __shfl_xor_sync(0xFFFFFFFFu, rsum, 4);
+            rsum += __shfl_xor_sync(0xFFFFFFFFu, rsum, 2);
+            rsum += __shfl_xor_sync(0xFFFFFFFFu, rsum, 1);
+            if (cp == 0) s_Asum[rm] = rsum;
+        }
+    } else {
+        int rm = tid >> 2;  // 0..31
+        int cq = tid & 3;   // 0..3
+        int gm = m0 + rm;
+        float rsum = 0.0f;
+        if (gm < M) {
+            const uint4* gx = reinterpret_cast<const uint4*>(x + static_cast<int64_t>(gm) * K + k0_g) + cq * 4;
+#pragma unroll
+            for (int u = 0; u < 4; ++u) {
+                uint4 v = gx[u];
+                *reinterpret_cast<uint4*>(&s_A[rm][cq * 32 + u * 8]) = v;
+                if (s_Asum != nullptr) {
+                    const __nv_bfloat162* b2 = reinterpret_cast<const __nv_bfloat162*>(&v);
+#pragma unroll
+                    for (int j = 0; j < 4; ++j) {
+                        float2 f = __bfloat1622float2(b2[j]);
+                        rsum += f.x + f.y;
+                    }
+                }
+            }
+        } else {
+#pragma unroll
+            for (int u = 0; u < 4; ++u) {
+                *reinterpret_cast<uint4*>(&s_A[rm][cq * 32 + u * 8]) = make_uint4(0, 0, 0, 0);
+            }
+        }
+        if (s_Asum != nullptr) {
+            rsum += __shfl_xor_sync(0xFFFFFFFFu, rsum, 2);
+            rsum += __shfl_xor_sync(0xFFFFFFFFu, rsum, 1);
+            if (cq == 0) s_Asum[rm] = rsum;
+        }
+    }
+}
+
+__global__ void split_k_reduce_bf16_kernel(
+    const float* __restrict__ split_buf,
+    __nv_bfloat16* __restrict__ out,
+    int M, int N, int split_k) {
+    int col2 = blockIdx.x * blockDim.x + threadIdx.x;
+    int m = blockIdx.y;
+    int half_N = N >> 1;
+    if (col2 >= half_N || m >= M) return;
+
+    float2 acc = make_float2(0.0f, 0.0f);
+    int64_t stride = static_cast<int64_t>(M) * half_N;
+    const float2* sb2 = reinterpret_cast<const float2*>(split_buf) + static_cast<int64_t>(m) * half_N + col2;
+    for (int sk = 0; sk < split_k; ++sk) {
+        float2 v = sb2[sk * stride];
+        acc.x += v.x;
+        acc.y += v.y;
+    }
+    reinterpret_cast<__nv_bfloat162*>(out + static_cast<int64_t>(m) * N)[col2] =
+        __floats2bfloat162_rn(acc.x, acc.y);
+}
+
+template <int BM, bool M_LE8, bool SPLIT_K>
+__global__ void w4a16_marlin_kernel(
+    const __nv_bfloat16* __restrict__ x,
+    const uint32_t* __restrict__ W_marlin,
+    const uint16_t* __restrict__ scales_marlin,
+    __nv_bfloat16* __restrict__ out,
+    float* __restrict__ split_buf,
+    int M, int N, int K, int split_k) {
+    constexpr int MTILES = (BM == 16) ? 1 : 2;
+    constexpr int ACC_REGS = M_LE8 ? 2 : 4;
+
+    __shared__ __nv_bfloat16 s_A[BM][136];
+    __shared__ float s_Asum[BM];
+
+    int tid = threadIdx.x;
+    int warp = tid >> 5;
+    int lane = tid & 31;
+    int groupID = lane >> 2;
+    int t = lane & 3;
+
+    int m0 = SPLIT_K ? 0 : (blockIdx.y * BM);
+    int sk = SPLIT_K ? blockIdx.y : 0;
+    int n_tile = blockIdx.x * 4 + warp;
+
+    int n_groups = K >> 7;
+    int k_stages = n_groups << 1;
+    int g_start = SPLIT_K ? ((sk * n_groups) / split_k) : 0;
+    int g_end   = SPLIT_K ? (((sk + 1) * n_groups) / split_k) : n_groups;
+
+    float acc[MTILES][2][ACC_REGS];
+#pragma unroll
+    for (int mt = 0; mt < MTILES; ++mt) {
+#pragma unroll
+        for (int st = 0; st < 2; ++st) {
+#pragma unroll
+            for (int r = 0; r < ACC_REGS; ++r) acc[mt][st][r] = 0.0f;
+        }
+    }
+
+    const uint4* W_u4 = reinterpret_cast<const uint4*>(W_marlin) +
+                        static_cast<int64_t>(n_tile) * k_stages * 32 + lane;
+    const __half2* S_h2 = reinterpret_cast<const __half2*>(scales_marlin) +
+                          static_cast<int64_t>(n_tile) * n_groups * 8 + t;
+
+    for (int g = g_start; g < g_end; ++g) {
+        load_sA_and_sum<BM>(x, M, K, m0, g << 7, tid, s_A, s_Asum);
+        __syncthreads();
+
+        if (n_tile * 16 < N) {
+            uint4 w4_0 = W_u4[(static_cast<int64_t>(g) * 2 + 0) * 32];
+            uint4 w4_1 = W_u4[(static_cast<int64_t>(g) * 2 + 1) * 32];
+
+            uint32_t ws[2][4] = {
+                {w4_0.x, w4_0.y, w4_1.x, w4_1.y},
+                {w4_0.z, w4_0.w, w4_1.z, w4_1.w},
+            };
+
+            float ga[MTILES][2][4] = {};
+#pragma unroll
+            for (int wi = 0; wi < 4; ++wi) {
+#pragma unroll
+                for (int ks = 0; ks < 2; ++ks) {
+                    int shift = ks * 8;
+                    int k_off = wi * 32 + ks * 16;
+
+                    uint32_t b0[2] = {
+                        ((ws[0][wi] >> shift) & 0x000F000Fu) | 0x43004300u,
+                        ((ws[0][wi] >> (shift + 4)) & 0x000F000Fu) | 0x43004300u,
+                    };
+                    uint32_t b1[2] = {
+                        ((ws[1][wi] >> shift) & 0x000F000Fu) | 0x43004300u,
+                        ((ws[1][wi] >> (shift + 4)) & 0x000F000Fu) | 0x43004300u,
+                    };
+
+#pragma unroll
+                    for (int mt = 0; mt < MTILES; ++mt) {
+                        uint32_t a[4];
+                        a[0] = *reinterpret_cast<const uint32_t*>(&s_A[mt * 16 + groupID][k_off + t * 2]);
+                        a[2] = *reinterpret_cast<const uint32_t*>(&s_A[mt * 16 + groupID][k_off + 8 + t * 2]);
+                        if constexpr (M_LE8) {
+                            a[1] = 0u;
+                            a[3] = 0u;
+                        } else {
+                            a[1] = *reinterpret_cast<const uint32_t*>(&s_A[mt * 16 + groupID + 8][k_off + t * 2]);
+                            a[3] = *reinterpret_cast<const uint32_t*>(&s_A[mt * 16 + groupID + 8][k_off + 8 + t * 2]);
+                        }
+                        mma_m16n8k16_bf16(ga[mt][0], a, b0);
+                        mma_m16n8k16_bf16(ga[mt][1], a, b1);
+                    }
+                }
+            }
+
+            float2 sf0 = __half22float2(S_h2[static_cast<int64_t>(g) * 8]);
+            float2 sf1 = __half22float2(S_h2[static_cast<int64_t>(g) * 8 + 4]);
+
+#pragma unroll
+            for (int mt = 0; mt < MTILES; ++mt) {
+                float asum0 = s_Asum[mt * 16 + groupID] * 136.0f;
+                acc[mt][0][0] = fmaf(ga[mt][0][0] - asum0, sf0.x, acc[mt][0][0]);
+                acc[mt][0][1] = fmaf(ga[mt][0][1] - asum0, sf0.y, acc[mt][0][1]);
+                acc[mt][1][0] = fmaf(ga[mt][1][0] - asum0, sf1.x, acc[mt][1][0]);
+                acc[mt][1][1] = fmaf(ga[mt][1][1] - asum0, sf1.y, acc[mt][1][1]);
+                if constexpr (!M_LE8) {
+                    float asum1 = s_Asum[mt * 16 + groupID + 8] * 136.0f;
+                    acc[mt][0][2] = fmaf(ga[mt][0][2] - asum1, sf0.x, acc[mt][0][2]);
+                    acc[mt][0][3] = fmaf(ga[mt][0][3] - asum1, sf0.y, acc[mt][0][3]);
+                    acc[mt][1][2] = fmaf(ga[mt][1][2] - asum1, sf1.x, acc[mt][1][2]);
+                    acc[mt][1][3] = fmaf(ga[mt][1][3] - asum1, sf1.y, acc[mt][1][3]);
+                }
+            }
+        }
+        __syncthreads();
+    }
+
+    if (n_tile * 16 >= N) return;
+    int col0 = n_tile * 16 + t * 2;
+    int col1 = col0 + 8;
+
+#pragma unroll
+    for (int mt = 0; mt < MTILES; ++mt) {
+        int r0 = m0 + mt * 16 + groupID;
+        if (r0 < M) {
+            if constexpr (SPLIT_K) {
+                int64_t base0 = (static_cast<int64_t>(sk) * M + r0) * N + col0;
+                int64_t base1 = (static_cast<int64_t>(sk) * M + r0) * N + col1;
+                *reinterpret_cast<float2*>(split_buf + base0) = make_float2(acc[mt][0][0], acc[mt][0][1]);
+                *reinterpret_cast<float2*>(split_buf + base1) = make_float2(acc[mt][1][0], acc[mt][1][1]);
+            } else {
+                *reinterpret_cast<__nv_bfloat162*>(out + static_cast<int64_t>(r0) * N + col0) =
+                    __floats2bfloat162_rn(acc[mt][0][0], acc[mt][0][1]);
+                *reinterpret_cast<__nv_bfloat162*>(out + static_cast<int64_t>(r0) * N + col1) =
+                    __floats2bfloat162_rn(acc[mt][1][0], acc[mt][1][1]);
+            }
+        }
+        if constexpr (!M_LE8) {
+            int r1 = m0 + mt * 16 + groupID + 8;
+            if (r1 < M) {
+                if constexpr (SPLIT_K) {
+                    int64_t base0 = (static_cast<int64_t>(sk) * M + r1) * N + col0;
+                    int64_t base1 = (static_cast<int64_t>(sk) * M + r1) * N + col1;
+                    *reinterpret_cast<float2*>(split_buf + base0) = make_float2(acc[mt][0][2], acc[mt][0][3]);
+                    *reinterpret_cast<float2*>(split_buf + base1) = make_float2(acc[mt][1][2], acc[mt][1][3]);
+                } else {
+                    *reinterpret_cast<__nv_bfloat162*>(out + static_cast<int64_t>(r1) * N + col0) =
+                        __floats2bfloat162_rn(acc[mt][0][2], acc[mt][0][3]);
+                    *reinterpret_cast<__nv_bfloat162*>(out + static_cast<int64_t>(r1) * N + col1) =
+                        __floats2bfloat162_rn(acc[mt][1][2], acc[mt][1][3]);
+                }
+            }
+        }
+    }
+}
+
+template <int BM, bool M_LE8, bool SPLIT_K>
+__global__ void w8a16_marlin_kernel(
+    const __nv_bfloat16* __restrict__ x,
+    const uint32_t* __restrict__ W_marlin,
+    const uint16_t* __restrict__ scales_marlin,
+    __nv_bfloat16* __restrict__ out,
+    float* __restrict__ split_buf,
+    int M, int N, int K, int split_k) {
+    constexpr int MTILES = (BM == 16) ? 1 : 2;
+    constexpr int ACC_REGS = M_LE8 ? 2 : 4;
+
+    __shared__ __nv_bfloat16 s_A[BM][136];
+
+    int tid = threadIdx.x;
+    int warp = tid >> 5;
+    int lane = tid & 31;
+    int groupID = lane >> 2;
+    int t = lane & 3;
+
+    int m0 = SPLIT_K ? 0 : (blockIdx.y * BM);
+    int sk = SPLIT_K ? blockIdx.y : 0;
+    int n_tile = blockIdx.x * 4 + warp;
+
+    int n_groups = K >> 7;
+    int k_stages = n_groups << 1;
+    int g_start = SPLIT_K ? ((sk * n_groups) / split_k) : 0;
+    int g_end   = SPLIT_K ? (((sk + 1) * n_groups) / split_k) : n_groups;
+
+    float acc[MTILES][2][ACC_REGS];
+#pragma unroll
+    for (int mt = 0; mt < MTILES; ++mt) {
+#pragma unroll
+        for (int st = 0; st < 2; ++st) {
+#pragma unroll
+            for (int r = 0; r < ACC_REGS; ++r) acc[mt][st][r] = 0.0f;
+        }
+    }
+
+    const uint4* W_u4 = reinterpret_cast<const uint4*>(W_marlin) +
+                        static_cast<int64_t>(n_tile) * k_stages * 64;
+    const __half2* S_h2 = reinterpret_cast<const __half2*>(scales_marlin) +
+                          static_cast<int64_t>(n_tile) * n_groups * 8 + t;
+
+    for (int g = g_start; g < g_end; ++g) {
+        load_sA_and_sum<BM>(x, M, K, m0, g << 7, tid, s_A, nullptr);
+        __syncthreads();
+
+        if (n_tile * 16 < N) {
+            float ga[MTILES][2][4] = {};
+#pragma unroll
+            for (int ks_half = 0; ks_half < 2; ++ks_half) {
+                int64_t st_base = static_cast<int64_t>(g * 2 + ks_half) * 64;
+                uint4 w_sub0 = W_u4[st_base + lane];
+                uint4 w_sub1 = W_u4[st_base + 32 + lane];
+                uint32_t ws0[4] = {w_sub0.x, w_sub0.y, w_sub0.z, w_sub0.w};
+                uint32_t ws1[4] = {w_sub1.x, w_sub1.y, w_sub1.z, w_sub1.w};
+
+#pragma unroll
+                for (int q = 0; q < 4; ++q) {
+                    int k_off = ks_half * 64 + q * 16;
+                    uint32_t b0[2], b1[2];
+                    unpack_w8_pair(ws0[q], b0[0], b0[1]);
+                    unpack_w8_pair(ws1[q], b1[0], b1[1]);
+
+#pragma unroll
+                    for (int mt = 0; mt < MTILES; ++mt) {
+                        uint32_t a[4];
+                        a[0] = *reinterpret_cast<const uint32_t*>(&s_A[mt * 16 + groupID][k_off + t * 2]);
+                        a[2] = *reinterpret_cast<const uint32_t*>(&s_A[mt * 16 + groupID][k_off + 8 + t * 2]);
+                        if constexpr (M_LE8) {
+                            a[1] = 0u;
+                            a[3] = 0u;
+                        } else {
+                            a[1] = *reinterpret_cast<const uint32_t*>(&s_A[mt * 16 + groupID + 8][k_off + t * 2]);
+                            a[3] = *reinterpret_cast<const uint32_t*>(&s_A[mt * 16 + groupID + 8][k_off + 8 + t * 2]);
+                        }
+                        mma_m16n8k16_bf16(ga[mt][0], a, b0);
+                        mma_m16n8k16_bf16(ga[mt][1], a, b1);
+                    }
+                }
+            }
+
+            float2 sf0 = __half22float2(S_h2[static_cast<int64_t>(g) * 8]);
+            float2 sf1 = __half22float2(S_h2[static_cast<int64_t>(g) * 8 + 4]);
+
+#pragma unroll
+            for (int mt = 0; mt < MTILES; ++mt) {
+                acc[mt][0][0] = fmaf(ga[mt][0][0], sf0.x, acc[mt][0][0]);
+                acc[mt][0][1] = fmaf(ga[mt][0][1], sf0.y, acc[mt][0][1]);
+                acc[mt][1][0] = fmaf(ga[mt][1][0], sf1.x, acc[mt][1][0]);
+                acc[mt][1][1] = fmaf(ga[mt][1][1], sf1.y, acc[mt][1][1]);
+                if constexpr (!M_LE8) {
+                    acc[mt][0][2] = fmaf(ga[mt][0][2], sf0.x, acc[mt][0][2]);
+                    acc[mt][0][3] = fmaf(ga[mt][0][3], sf0.y, acc[mt][0][3]);
+                    acc[mt][1][2] = fmaf(ga[mt][1][2], sf1.x, acc[mt][1][2]);
+                    acc[mt][1][3] = fmaf(ga[mt][1][3], sf1.y, acc[mt][1][3]);
+                }
+            }
+        }
+        __syncthreads();
+    }
+
+    if (n_tile * 16 >= N) return;
+    int col0 = n_tile * 16 + t * 2;
+    int col1 = col0 + 8;
+
+#pragma unroll
+    for (int mt = 0; mt < MTILES; ++mt) {
+        int r0 = m0 + mt * 16 + groupID;
+        if (r0 < M) {
+            if constexpr (SPLIT_K) {
+                int64_t base0 = (static_cast<int64_t>(sk) * M + r0) * N + col0;
+                int64_t base1 = (static_cast<int64_t>(sk) * M + r0) * N + col1;
+                *reinterpret_cast<float2*>(split_buf + base0) = make_float2(acc[mt][0][0], acc[mt][0][1]);
+                *reinterpret_cast<float2*>(split_buf + base1) = make_float2(acc[mt][1][0], acc[mt][1][1]);
+            } else {
+                *reinterpret_cast<__nv_bfloat162*>(out + static_cast<int64_t>(r0) * N + col0) =
+                    __floats2bfloat162_rn(acc[mt][0][0], acc[mt][0][1]);
+                *reinterpret_cast<__nv_bfloat162*>(out + static_cast<int64_t>(r0) * N + col1) =
+                    __floats2bfloat162_rn(acc[mt][1][0], acc[mt][1][1]);
+            }
+        }
+        if constexpr (!M_LE8) {
+            int r1 = m0 + mt * 16 + groupID + 8;
+            if (r1 < M) {
+                if constexpr (SPLIT_K) {
+                    int64_t base0 = (static_cast<int64_t>(sk) * M + r1) * N + col0;
+                    int64_t base1 = (static_cast<int64_t>(sk) * M + r1) * N + col1;
+                    *reinterpret_cast<float2*>(split_buf + base0) = make_float2(acc[mt][0][2], acc[mt][0][3]);
+                    *reinterpret_cast<float2*>(split_buf + base1) = make_float2(acc[mt][1][2], acc[mt][1][3]);
+                } else {
+                    *reinterpret_cast<__nv_bfloat162*>(out + static_cast<int64_t>(r1) * N + col0) =
+                        __floats2bfloat162_rn(acc[mt][0][2], acc[mt][0][3]);
+                    *reinterpret_cast<__nv_bfloat162*>(out + static_cast<int64_t>(r1) * N + col1) =
+                        __floats2bfloat162_rn(acc[mt][1][2], acc[mt][1][3]);
+                }
+            }
+        }
+    }
+}
+
+int compute_marlin_split_k(int M, int N, int K) {
+    if (M > 16) return 1;
+    int n_blocks = (N + 63) / 64;
+    int n_groups = K >> 7;
+    int split_k = 1;
+    if (n_blocks <= 96 && n_groups >= 128) split_k = 8;
+    else if (n_blocks <= 32 && n_groups >= 32) split_k = 8;
+    else if (n_blocks <= 96 && n_groups >= 32) split_k = 6;
+    else if (n_blocks <= 300 && n_groups >= 16) split_k = 2;
+    while (split_k > 1 &&
+           (split_k > n_groups ||
+            static_cast<int64_t>(split_k) * M * N > MARLIN_SPLIT_MAX_FLOATS)) {
+        split_k = (split_k == 8) ? 6 : (split_k == 6 ? 4 : split_k / 2);
+    }
+    return (split_k < 1) ? 1 : split_k;
+}
+
+}  // namespace
+
+void launch_w4a16_marlin(
+    const __nv_bfloat16* x, const uint32_t* W_marlin, const uint16_t* scales_marlin,
+    __nv_bfloat16* out, int M, int N, int K, cudaStream_t s) {
+    if (M <= 0) return;
+    int n_blocks = (N + 63) / 64;
+    int split_k = compute_marlin_split_k(M, N, K);
+    float* sb = (split_k > 1) ? get_marlin_split_buf() : nullptr;
+    if (split_k > 1 && sb == nullptr) split_k = 1;
+
+    if (M <= 8) {
+        if (split_k > 1) {
+            dim3 grid(n_blocks, split_k);
+            w4a16_marlin_kernel<16, true, true><<<grid, 128, 0, s>>>(
+                x, W_marlin, scales_marlin, out, sb, M, N, K, split_k);
+            dim3 rgrid((N / 2 + 255) / 256, M);
+            split_k_reduce_bf16_kernel<<<rgrid, 256, 0, s>>>(sb, out, M, N, split_k);
+        } else {
+            dim3 grid(n_blocks, 1);
+            w4a16_marlin_kernel<16, true, false><<<grid, 128, 0, s>>>(
+                x, W_marlin, scales_marlin, out, nullptr, M, N, K, 1);
+        }
+        return;
+    }
+    if (M <= 16) {
+        if (split_k > 1) {
+            dim3 grid(n_blocks, split_k);
+            w4a16_marlin_kernel<16, false, true><<<grid, 128, 0, s>>>(
+                x, W_marlin, scales_marlin, out, sb, M, N, K, split_k);
+            dim3 rgrid((N / 2 + 255) / 256, M);
+            split_k_reduce_bf16_kernel<<<rgrid, 256, 0, s>>>(sb, out, M, N, split_k);
+        } else {
+            dim3 grid(n_blocks, 1);
+            w4a16_marlin_kernel<16, false, false><<<grid, 128, 0, s>>>(
+                x, W_marlin, scales_marlin, out, nullptr, M, N, K, 1);
+        }
+        return;
+    }
+    dim3 grid(n_blocks, (M + 31) / 32);
+    w4a16_marlin_kernel<32, false, false><<<grid, 128, 0, s>>>(
+        x, W_marlin, scales_marlin, out, nullptr, M, N, K, 1);
+}
+
+void launch_w8a16_marlin(
+    const __nv_bfloat16* x, const uint32_t* W_marlin, const uint16_t* scales_marlin,
+    __nv_bfloat16* out, int M, int N, int K, cudaStream_t s) {
+    if (M <= 0) return;
+    int n_blocks = (N + 63) / 64;
+    int split_k = compute_marlin_split_k(M, N, K);
+    float* sb = (split_k > 1) ? get_marlin_split_buf() : nullptr;
+    if (split_k > 1 && sb == nullptr) split_k = 1;
+
+    if (M <= 8) {
+        if (split_k > 1) {
+            dim3 grid(n_blocks, split_k);
+            w8a16_marlin_kernel<16, true, true><<<grid, 128, 0, s>>>(
+                x, W_marlin, scales_marlin, out, sb, M, N, K, split_k);
+            dim3 rgrid((N / 2 + 255) / 256, M);
+            split_k_reduce_bf16_kernel<<<rgrid, 256, 0, s>>>(sb, out, M, N, split_k);
+        } else {
+            dim3 grid(n_blocks, 1);
+            w8a16_marlin_kernel<16, true, false><<<grid, 128, 0, s>>>(
+                x, W_marlin, scales_marlin, out, nullptr, M, N, K, 1);
+        }
+        return;
+    }
+    if (M <= 16) {
+        if (split_k > 1) {
+            dim3 grid(n_blocks, split_k);
+            w8a16_marlin_kernel<16, false, true><<<grid, 128, 0, s>>>(
+                x, W_marlin, scales_marlin, out, sb, M, N, K, split_k);
+            dim3 rgrid((N / 2 + 255) / 256, M);
+            split_k_reduce_bf16_kernel<<<rgrid, 256, 0, s>>>(sb, out, M, N, split_k);
+        } else {
+            dim3 grid(n_blocks, 1);
+            w8a16_marlin_kernel<16, false, false><<<grid, 128, 0, s>>>(
+                x, W_marlin, scales_marlin, out, nullptr, M, N, K, 1);
+        }
+        return;
+    }
+    dim3 grid(n_blocks, (M + 31) / 32);
+    w8a16_marlin_kernel<32, false, false><<<grid, 128, 0, s>>>(
+        x, W_marlin, scales_marlin, out, nullptr, M, N, K, 1);
+}
+
 void init_kernel_attributes() {
+    get_marlin_split_buf();
     cudaFuncSetAttribute(w4a16_gemv_m1_kernel<8>,
                          cudaFuncAttributePreferredSharedMemoryCarveout,
                          cudaSharedmemCarveoutMaxShared);

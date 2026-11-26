@@ -13,7 +13,7 @@ LDFLAGS   := -ldl -lpthread -lrt
 
 all: $(BUILD_DIR)/qwen-cuda
 
-tests: $(BUILD_DIR)/test_tokenizer $(BUILD_DIR)/test_loader
+tests: $(BUILD_DIR)/test_tokenizer $(BUILD_DIR)/test_loader $(BUILD_DIR)/test_gemm
 
 $(BUILD_DIR):
 	mkdir -p $(BUILD_DIR)
@@ -47,6 +47,9 @@ $(BUILD_DIR)/test_tokenizer: tests/test_tokenizer.cpp $(BUILD_DIR)/tokenizer.o |
 
 $(BUILD_DIR)/test_loader: tests/test_loader.cpp $(BUILD_DIR)/safetensors.o $(BUILD_DIR)/tokenizer.o | $(BUILD_DIR)
 	$(CXX) $(CXXFLAGS) -Isrc $^ -o $@
+
+$(BUILD_DIR)/test_gemm: tests/test_gemm.cu $(BUILD_DIR)/kernels.o $(BUILD_DIR)/weights.o $(BUILD_DIR)/safetensors.o | $(BUILD_DIR)
+	$(NVCC) $(NVCCFLAGS) -Isrc $^ -o $@ $(LDFLAGS)
 
 clean:
 	rm -rf $(BUILD_DIR)

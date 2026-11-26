@@ -138,6 +138,7 @@ public:
 
     bool embed_is_uva = false;
     bool has_fused_qkv = false;     // true when loaded from .qbin
+    bool is_marlin = false;         // true when loaded from v2 Marlin-packed .qbin
     size_t vram_bytes = 0;
     size_t host_uva_bytes = 0;
 
@@ -148,5 +149,11 @@ private:
     void* alloc_device(size_t bytes);
     void* alloc_uva_pinned(size_t bytes, void** out_dev_ptr);
 };
+
+// CPU Marlin repacking helpers for W4 [N, K/8], W8 [N, K/4], and FP16 scales [N, K/128]
+// Requires N % 64 == 0 and K % 128 == 0.
+std::vector<uint8_t> repack_w4_to_marlin(const uint8_t* src_bytes, int N, int K);
+std::vector<uint8_t> repack_w8_to_marlin(const uint8_t* src_bytes, int N, int K);
+std::vector<uint8_t> repack_scales_to_marlin(const uint8_t* src_bytes, int N, int K);
 
 }  // namespace qwen

@@ -30,9 +30,17 @@ void launch_w4a16_linear(
     const __nv_bfloat16* x, const uint32_t* W_packed, const uint16_t* scales_f16,
     __nv_bfloat16* out, int M, int N, int K, cudaStream_t s);
 
+void launch_w4a16_marlin(
+    const __nv_bfloat16* x, const uint32_t* W_marlin, const uint16_t* scales_marlin,
+    __nv_bfloat16* out, int M, int N, int K, cudaStream_t s);
+
 // W8A16 (INT8 packed 4/u32, offset 128, group_size 128, F16 scales)
 void launch_w8a16_linear(
     const __nv_bfloat16* x, const uint32_t* W_packed, const uint16_t* scales_f16,
+    __nv_bfloat16* out, int M, int N, int K, cudaStream_t s);
+
+void launch_w8a16_marlin(
+    const __nv_bfloat16* x, const uint32_t* W_marlin, const uint16_t* scales_marlin,
     __nv_bfloat16* out, int M, int N, int K, cudaStream_t s);
 
 // BF16 linear (for small projections like in_proj_a, in_proj_b: [48, 5120])

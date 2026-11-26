@@ -36,6 +36,26 @@ inline double rand_uniform01(uint64_t& state) {
     return static_cast<double>(xorshift64(state) >> 11) * (1.0 / 9007199254740992.0);
 }
 
+inline void dispatch_w4a16(const ModelWeights& w, const QuantLinear& ql,
+                           const __nv_bfloat16* x, __nv_bfloat16* out,
+                           int M, cudaStream_t s) {
+    if (w.is_marlin) {
+        launch_w4a16_marlin(x, ql.packed, ql.scale, out, M, ql.N, ql.K, s);
+    } else {
+        launch_w4a16_linear(x, ql.packed, ql.scale, out, M, ql.N, ql.K, s);
+    }
+}
+
+inline void dispatch_w8a16(const ModelWeights& w, const QuantLinear& ql,
+                           const __nv_bfloat16* x, __nv_bfloat16* out,
+                           int M, cudaStream_t s) {
+    if (w.is_marlin) {
+        launch_w8a16_marlin(x, ql.packed, ql.scale, out, M, ql.N, ql.K, s);
+    } else {
+        launch_w8a16_linear(x, ql.packed, ql.scale, out, M, ql.N, ql.K, s);
+    }
+}
+
 }  // namespace
 
 QwenEngine::~QwenEngine() {
@@ -208,8 +228,7 @@ void QwenEngine::run_target_layers(int T, int pos_start, bool use_d_pos, bool re
             const auto& lin = lw.lin;
             if (w_.has_fused_qkv && T == 1) {
                 // Output [1, 16384] -> [qkv(10240), z(6144)] directly contiguous!
-                launch_w4a16_linear(d_norm_, lin.in_proj_qkvz.packed, lin.in_proj_qkvz.scale,
-                                    d_lin_qkvz_, 1, 16384, 5120, stream_);
+                dispatch_w4a16(w_, lin.in_proj_qkvz, d_norm_, d_lin_qkvz_, 1, stream_);
                 // Copy/alias: d_lin_qkvz_[0..10239] is qkv, [10240..16383] is z
                 // Since causal_conv1d_silu modifies qkv in-place, run on d_lin_qkvz_ directly and pass d_lin_qkvz_+10240 as z!
                 launch_bf16_linear(d_norm_, lin.in_proj_a, d_lin_a_, 1, 48, 5120, stream_);
@@ -225,15 +244,12 @@ void QwenEngine::run_target_layers(int T, int pos_start, bool use_d_pos, bool re
                 launch_rmsnorm_gated_silu(d_lin_core_, d_lin_qkvz_ + 10240, lin.norm_w, d_attn_out_,
                                           1, 48, 128, ModelConfig::RMS_EPS, stream_);
             } else {
-                if (w_.has_fused_qkv && T <= 8) {
-                    launch_w4a16_linear(d_norm_, lin.in_proj_qkvz.packed, lin.in_proj_qkvz.scale,
-                                        d_lin_qkvz_, T, 16384, 5120, stream_);
+                if (w_.has_fused_qkv) {
+                    dispatch_w4a16(w_, lin.in_proj_qkvz, d_norm_, d_lin_qkvz_, T, stream_);
                     launch_deinterleave_2(d_lin_qkvz_, d_lin_qkv_, d_lin_z_, T, 10240, 6144, stream_);
                 } else {
-                    launch_w4a16_linear(d_norm_, lin.in_proj_qkv.packed, lin.in_proj_qkv.scale,
-                                        d_lin_qkv_, T, 10240, 5120, stream_);
-                    launch_w4a16_linear(d_norm_, lin.in_proj_z.packed, lin.in_proj_z.scale,
-                                        d_lin_z_, T, 6144, 5120, stream_);
+                    dispatch_w4a16(w_, lin.in_proj_qkv, d_norm_, d_lin_qkv_, T, stream_);
+                    dispatch_w4a16(w_, lin.in_proj_z, d_norm_, d_lin_z_, T, stream_);
                 }
                 launch_bf16_linear(d_norm_, lin.in_proj_a, d_lin_a_, T, 48, 5120, stream_);
                 launch_bf16_linear(d_norm_, lin.in_proj_b, d_lin_b_, T, 48, 5120, stream_);
@@ -248,32 +264,26 @@ void QwenEngine::run_target_layers(int T, int pos_start, bool use_d_pos, bool re
                 launch_rmsnorm_gated_silu(d_lin_core_, d_lin_z_, lin.norm_w, d_attn_out_,
                                           T, 48, 128, ModelConfig::RMS_EPS, stream_);
             }
-            launch_w4a16_linear(d_attn_out_, lin.out_proj.packed, lin.out_proj.scale,
-                                d_proj_out_, T, 5120, 6144, stream_);
+            dispatch_w4a16(w_, lin.out_proj, d_attn_out_, d_proj_out_, T, stream_);
             ++lin_idx;
         } else {
             const auto& fa = lw.full;
             if (w_.has_fused_qkv && T == 1) {
-                launch_w4a16_linear(d_norm_, fa.qkv_proj.packed, fa.qkv_proj.scale,
-                                    d_full_qkv_, 1, 14336, 5120, stream_);
+                dispatch_w4a16(w_, fa.qkv_proj, d_norm_, d_full_qkv_, 1, stream_);
                 launch_qk_norm_rope_split_gate(
                     d_full_qkv_, d_full_qkv_ + 12288, d_full_qkv_ + 13312,
                     fa.q_norm_w, fa.k_norm_w, d_pos_arg, pos_start, 1,
                     d_q_rot_, d_gate_rot_, k_cache_[full_idx], v_cache_[full_idx],
                     ModelConfig::ROPE_THETA, ModelConfig::RMS_EPS, stream_);
             } else {
-                if (w_.has_fused_qkv && T <= 8) {
-                    launch_w4a16_linear(d_norm_, fa.qkv_proj.packed, fa.qkv_proj.scale,
-                                        d_full_qkv_, T, 14336, 5120, stream_);
+                if (w_.has_fused_qkv) {
+                    dispatch_w4a16(w_, fa.qkv_proj, d_norm_, d_full_qkv_, T, stream_);
                     launch_deinterleave_3(d_full_qkv_, d_q_gate_, d_k_in_, d_v_in_,
                                           T, 12288, 1024, 1024, stream_);
                 } else {
-                    launch_w4a16_linear(d_norm_, fa.q_proj.packed, fa.q_proj.scale,
-                                        d_q_gate_, T, 12288, 5120, stream_);
-                    launch_w4a16_linear(d_norm_, fa.k_proj.packed, fa.k_proj.scale,
-                                        d_k_in_, T, 1024, 5120, stream_);
-                    launch_w4a16_linear(d_norm_, fa.v_proj.packed, fa.v_proj.scale,
-                                        d_v_in_, T, 1024, 5120, stream_);
+                    dispatch_w4a16(w_, fa.q_proj, d_norm_, d_q_gate_, T, stream_);
+                    dispatch_w4a16(w_, fa.k_proj, d_norm_, d_k_in_, T, stream_);
+                    dispatch_w4a16(w_, fa.v_proj, d_norm_, d_v_in_, T, stream_);
                 }
                 launch_qk_norm_rope_split_gate(
                     d_q_gate_, d_k_in_, d_v_in_,
@@ -284,8 +294,7 @@ void QwenEngine::run_target_layers(int T, int pos_start, bool use_d_pos, bool re
             launch_gqa_attention_gated(
                 d_q_rot_, d_gate_rot_, k_cache_[full_idx], v_cache_[full_idx],
                 d_pos_arg, pos_start, T, kv_hint, d_gqa_split_, d_attn_out_, stream_);
-            launch_w4a16_linear(d_attn_out_, fa.o_proj.packed, fa.o_proj.scale,
-                                d_proj_out_, T, 5120, 6144, stream_);
+            dispatch_w4a16(w_, fa.o_proj, d_attn_out_, d_proj_out_, T, stream_);
             ++full_idx;
         }
 
@@ -295,18 +304,14 @@ void QwenEngine::run_target_layers(int T, int pos_start, bool use_d_pos, bool re
 
         // MLP
         if (w_.has_fused_qkv) {
-            launch_w4a16_linear(d_norm_, lw.gate_up_proj.packed, lw.gate_up_proj.scale,
-                                d_mlp_gate_up_, T, 34816, 5120, stream_);
+            dispatch_w4a16(w_, lw.gate_up_proj, d_norm_, d_mlp_gate_up_, T, stream_);
             launch_swiglu_split(d_mlp_gate_up_, d_mlp_act_, T, 17408, stream_);
         } else {
-            launch_w4a16_linear(d_norm_, lw.gate_proj.packed, lw.gate_proj.scale,
-                                d_mlp_gate_, T, 17408, 5120, stream_);
-            launch_w4a16_linear(d_norm_, lw.up_proj.packed, lw.up_proj.scale,
-                                d_mlp_up_, T, 17408, 5120, stream_);
+            dispatch_w4a16(w_, lw.gate_proj, d_norm_, d_mlp_gate_, T, stream_);
+            dispatch_w4a16(w_, lw.up_proj, d_norm_, d_mlp_up_, T, stream_);
             launch_swiglu(d_mlp_gate_, d_mlp_up_, d_mlp_act_, T * 17408, stream_);
         }
-        launch_w4a16_linear(d_mlp_act_, lw.down_proj.packed, lw.down_proj.scale,
-                            d_proj_out_, T, 5120, 17408, stream_);
+        dispatch_w4a16(w_, lw.down_proj, d_mlp_act_, d_proj_out_, T, stream_);
     }
 
     // Final layer residual add + final norm -> d_last_hid_
@@ -320,8 +325,7 @@ void QwenEngine::run_target_t1_graph() {
         launch_embed_lookup_w8(d_tok_ids_, 1, w_.embed_tokens.packed, w_.embed_tokens.scale,
                                d_x_, stream_);
         run_target_layers(1, 0, /*use_d_pos=*/true, /*record_hist=*/false);
-        launch_w8a16_linear(d_last_hid_, w_.lm_head.packed, w_.lm_head.scale,
-                            d_logits_, 1, ModelConfig::VOCAB_SIZE, 5120, stream_);
+        dispatch_w8a16(w_, w_.lm_head, d_last_hid_, d_logits_, 1, stream_);
         launch_argmax_bf16(d_logits_, 1, ModelConfig::VOCAB_SIZE, d_argmax_out_,
                            d_argmax_vals_, d_argmax_idxs_, stream_);
         cudaGraph_t graph = nullptr;
@@ -339,8 +343,7 @@ void QwenEngine::run_target_t5_graph() {
         launch_embed_lookup_w8(d_tok_ids_, 5, w_.embed_tokens.packed, w_.embed_tokens.scale,
                                d_x_, stream_);
         run_target_layers(5, 0, /*use_d_pos=*/true, /*record_hist=*/true);
-        launch_w8a16_linear(d_last_hid_, w_.lm_head.packed, w_.lm_head.scale,
-                            d_logits_, 5, ModelConfig::VOCAB_SIZE, 5120, stream_);
+        dispatch_w8a16(w_, w_.lm_head, d_last_hid_, d_logits_, 5, stream_);
         launch_argmax_bf16(d_logits_, 5, ModelConfig::VOCAB_SIZE, d_argmax_out_,
                            d_argmax_vals_, d_argmax_idxs_, stream_);
         cudaGraph_t graph = nullptr;
@@ -372,12 +375,10 @@ void QwenEngine::forward_tokens(const int32_t* h_tokens, int T, bool compute_las
 
         if (is_last_chunk && compute_last_logits) {
             if (all_logits && c <= 6) {
-                launch_w8a16_linear(d_last_hid_, w_.lm_head.packed, w_.lm_head.scale,
-                                    d_logits_, c, ModelConfig::VOCAB_SIZE, 5120, stream_);
+                dispatch_w8a16(w_, w_.lm_head, d_last_hid_, d_logits_, c, stream_);
             } else {
                 const __nv_bfloat16* last_row = d_last_hid_ + static_cast<int64_t>(c - 1) * 5120;
-                launch_w8a16_linear(last_row, w_.lm_head.packed, w_.lm_head.scale,
-                                    d_logits_, 1, ModelConfig::VOCAB_SIZE, 5120, stream_);
+                dispatch_w8a16(w_, w_.lm_head, last_row, d_logits_, 1, stream_);
             }
         }
         offset += c;
@@ -485,12 +486,12 @@ void QwenEngine::run_mtp_forward_and_draft(
                            d_mtp_emb_, stream_);
     launch_concat_normed_mtp(d_mtp_emb_, m.pre_fc_norm_emb, d_prev_hids, m.pre_fc_norm_hid,
                              d_mtp_cat_, T, 5120, ModelConfig::RMS_EPS, stream_);
-    launch_w8a16_linear(d_mtp_cat_, m.fc.packed, m.fc.scale, d_mtp_hid_, T, 5120, 10240, stream_);
+    dispatch_w8a16(w_, m.fc, d_mtp_cat_, d_mtp_hid_, T, stream_);
 
     launch_gemma_rmsnorm(d_mtp_hid_, m.input_norm, d_norm_, T, 5120, ModelConfig::RMS_EPS, stream_);
-    launch_w8a16_linear(d_norm_, m.q_proj.packed, m.q_proj.scale, d_q_gate_, T, 12288, 5120, stream_);
-    launch_w8a16_linear(d_norm_, m.k_proj.packed, m.k_proj.scale, d_k_in_, T, 1024, 5120, stream_);
-    launch_w8a16_linear(d_norm_, m.v_proj.packed, m.v_proj.scale, d_v_in_, T, 1024, 5120, stream_);
+    dispatch_w8a16(w_, m.q_proj, d_norm_, d_q_gate_, T, stream_);
+    dispatch_w8a16(w_, m.k_proj, d_norm_, d_k_in_, T, stream_);
+    dispatch_w8a16(w_, m.v_proj, d_norm_, d_v_in_, T, stream_);
     launch_qk_norm_rope_split_gate(
         d_q_gate_, d_k_in_, d_v_in_, m.q_norm_w, m.k_norm_w, nullptr, pos_start, T,
         d_q_rot_, d_gate_rot_, mtp_k_cache_, mtp_v_cache_,
@@ -498,21 +499,20 @@ void QwenEngine::run_mtp_forward_and_draft(
     launch_gqa_attention_gated(
         d_q_rot_, d_gate_rot_, mtp_k_cache_, mtp_v_cache_,
         nullptr, pos_start, T, pos_start + T, d_gqa_split_, d_attn_out_, stream_);
-    launch_w8a16_linear(d_attn_out_, m.o_proj.packed, m.o_proj.scale, d_proj_out_, T, 5120, 6144, stream_);
+    dispatch_w8a16(w_, m.o_proj, d_attn_out_, d_proj_out_, T, stream_);
 
     launch_fused_add_gemma_rmsnorm(d_proj_out_, d_mtp_hid_, m.post_norm, d_norm_,
                                    T, 5120, ModelConfig::RMS_EPS, stream_);
-    launch_w8a16_linear(d_norm_, m.gate_proj.packed, m.gate_proj.scale, d_mlp_gate_, T, 17408, 5120, stream_);
-    launch_w8a16_linear(d_norm_, m.up_proj.packed, m.up_proj.scale, d_mlp_up_, T, 17408, 5120, stream_);
+    dispatch_w8a16(w_, m.gate_proj, d_norm_, d_mlp_gate_, T, stream_);
+    dispatch_w8a16(w_, m.up_proj, d_norm_, d_mlp_up_, T, stream_);
     launch_swiglu(d_mlp_gate_, d_mlp_up_, d_mlp_act_, T * 17408, stream_);
-    launch_w8a16_linear(d_mlp_act_, m.down_proj.packed, m.down_proj.scale, d_proj_out_, T, 5120, 17408, stream_);
+    dispatch_w8a16(w_, m.down_proj, d_mlp_act_, d_proj_out_, T, stream_);
 
     launch_fused_add_gemma_rmsnorm(d_proj_out_, d_mtp_hid_, m.norm_w, d_mtp_out_,
                                    T, 5120, ModelConfig::RMS_EPS, stream_);
 
     const __nv_bfloat16* last_out = d_mtp_out_ + static_cast<int64_t>(T - 1) * 5120;
-    launch_w8a16_linear(last_out, m.draft_lm_head.packed, m.draft_lm_head.scale,
-                        d_mtp_logits_, 1, ModelConfig::MTP_DRAFT_VOCAB, 5120, stream_);
+    dispatch_w8a16(w_, m.draft_lm_head, last_out, d_mtp_logits_, 1, stream_);
     launch_argmax_bf16(d_mtp_logits_, 1, ModelConfig::MTP_DRAFT_VOCAB, d_argmax_out_,
                        d_argmax_vals_, d_argmax_idxs_, stream_);
 
@@ -569,8 +569,7 @@ GenStats QwenEngine::generate(
                                           c, chunk_pos, first_draft_tok);
             } else {
                 const __nv_bfloat16* last_row = d_last_hid_ + static_cast<int64_t>(c - 1) * 5120;
-                launch_w8a16_linear(last_row, w_.lm_head.packed, w_.lm_head.scale,
-                                    d_logits_, 1, ModelConfig::VOCAB_SIZE, 5120, stream_);
+                dispatch_w8a16(w_, w_.lm_head, last_row, d_logits_, 1, stream_);
                 launch_argmax_bf16(d_logits_, 1, ModelConfig::VOCAB_SIZE, d_argmax_out_,
                                    d_argmax_vals_, d_argmax_idxs_, stream_);
                 CUDA_CHECK(cudaMemcpyAsync(&next_tok, d_argmax_out_, sizeof(int32_t),
@@ -678,8 +677,7 @@ GenStats QwenEngine::generate(
                 launch_embed_lookup_w8(d_tok_ids_, T_ver, w_.embed_tokens.packed, w_.embed_tokens.scale,
                                        d_x_, stream_);
                 run_target_layers(T_ver, cur_pos_, /*use_d_pos=*/false, /*record_hist=*/true);
-                launch_w8a16_linear(d_last_hid_, w_.lm_head.packed, w_.lm_head.scale,
-                                    d_logits_, T_ver, ModelConfig::VOCAB_SIZE, 5120, stream_);
+                dispatch_w8a16(w_, w_.lm_head, d_last_hid_, d_logits_, T_ver, stream_);
                 launch_argmax_bf16(d_logits_, T_ver, ModelConfig::VOCAB_SIZE, d_argmax_out_,
                                    d_argmax_vals_, d_argmax_idxs_, stream_);
             }
