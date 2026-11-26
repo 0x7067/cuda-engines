@@ -1,0 +1,138 @@
+#pragma once
+
+#include <cstdint>
+#include <cuda_bf16.h>
+#include <cuda_fp16.h>
+#include <cuda_runtime.h>
+
+namespace qwen {
+
+void init_kernel_attributes();
+
+// All kernels operate on stream `s` with BF16 activations unless noted.
+
+void launch_embed_lookup_w8(
+    const int32_t* d_tok_ids, int T,
+    const uint32_t* packed, const uint16_t* scale_bf16,
+    __nv_bfloat16* out, cudaStream_t s);
+
+void launch_gemma_rmsnorm(
+    const __nv_bfloat16* x, const uint16_t* weight_bf16,
+    __nv_bfloat16* out, int T, int hidden, float eps, cudaStream_t s);
+
+void launch_fused_add_gemma_rmsnorm(
+    const __nv_bfloat16* x, __nv_bfloat16* residual,
+    const uint16_t* weight_bf16, __nv_bfloat16* out,
+    int T, int hidden, float eps, cudaStream_t s);
+
+// W4A16 (INT4 packed 8/u32, offset 8, group_size 128, F16 scales)
+void launch_w4a16_linear(
+    const __nv_bfloat16* x, const uint32_t* W_packed, const uint16_t* scales_f16,
+    __nv_bfloat16* out, int M, int N, int K, cudaStream_t s);
+
+// W8A16 (INT8 packed 4/u32, offset 128, group_size 128, F16 scales)
+void launch_w8a16_linear(
+    const __nv_bfloat16* x, const uint32_t* W_packed, const uint16_t* scales_f16,
+    __nv_bfloat16* out, int M, int N, int K, cudaStream_t s);
+
+// BF16 linear (for small projections like in_proj_a, in_proj_b: [48, 5120])
+void launch_bf16_linear(
+    const __nv_bfloat16* x, const uint16_t* W_bf16,
+    __nv_bfloat16* out, int M, int N, int K, cudaStream_t s);
+
+// Linear attention kernels
+void launch_causal_conv1d_silu(
+    __nv_bfloat16* qkv,          // [T, 10240], updated in-place
+    __nv_bfloat16* conv_state,   // [10240, 3]
+    const uint16_t* conv_w,      // [10240, 4] BF16
+    int T,
+    __nv_bfloat16* conv_hist,    // Optional [T, 10240, 3] state snapshot after each step t
+    cudaStream_t s);
+
+void launch_gated_deltanet_recurrent(
+    const __nv_bfloat16* qkv_conv,  // [T, 10240]
+    const __nv_bfloat16* a,         // [T, 48]
+    const __nv_bfloat16* b,         // [T, 48]
+    const float* A_log,             // [48] FP32
+    const float* dt_bias,           // [48] FP32
+    float* ssm_state,               // [48, 128, 128] FP32
+    __nv_bfloat16* core_out,        // [T, 48, 128]
+    int T,
+    float* ssm_hist,                // Optional [T, 48, 128, 128] state snapshot after each step t
+    cudaStream_t s);
+
+void launch_rmsnorm_gated_silu(
+    const __nv_bfloat16* x,         // [T, 48, 128]
+    const __nv_bfloat16* z,         // [T, 48, 128]
+    const uint16_t* weight_bf16,    // [128] (NO +1!)
+    __nv_bfloat16* out,             // [T, 6144]
+    int T, int n_heads, int head_dim, float eps, cudaStream_t s);
+
+// Full attention kernels
+// Splits interleaved q_gate [T, 24*512], applies GemmaRMSNorm(+1) to q & k,
+// partial NeoX RoPE (dims 0..63), writes k & v into KV cache at [pos..pos+T-1].
+void launch_qk_norm_rope_split_gate(
+    const __nv_bfloat16* q_gate_in, // [T, 12288]
+    const __nv_bfloat16* k_in,      // [T, 1024]
+    const __nv_bfloat16* v_in,      // [T, 1024]
+    const uint16_t* q_norm_w,       // [256] (+1)
+    const uint16_t* k_norm_w,       // [256] (+1)
+    const int32_t* d_pos_arr,       // [1] starting position (for CUDA graph!) or host pos if null
+    int host_pos_start,
+    int T,
+    __nv_bfloat16* q_out,           // [T, 24, 256]
+    __nv_bfloat16* gate_out,        // [T, 24, 256]
+    __nv_bfloat16* k_cache,         // [max_seq, 4, 256]
+    __nv_bfloat16* v_cache,         // [max_seq, 4, 256]
+    float rope_theta, float eps, cudaStream_t s);
+
+// Causal GQA attention (24 Q heads, 4 KV heads, head_dim=256) fused with * sigmoid(gate)
+void launch_gqa_attention_gated(
+    const __nv_bfloat16* q,         // [T, 24, 256]
+    const __nv_bfloat16* gate,      // [T, 24, 256]
+    const __nv_bfloat16* k_cache,   // [max_seq, 4, 256]
+    const __nv_bfloat16* v_cache,   // [max_seq, 4, 256]
+    const int32_t* d_pos_arr,       // [1] starting position (nullable -> host_pos_start)
+    int host_pos_start,
+    int T,
+    int kv_len_hint,                // Upper bound on KV length for split-K selection
+    float* split_scratch,           // [T, 24, 16, 258] float buffer for split-K
+    __nv_bfloat16* out,             // [T, 6144]
+    cudaStream_t s);
+
+void launch_swiglu(
+    const __nv_bfloat16* gate, const __nv_bfloat16* up,
+    __nv_bfloat16* out, int numel, cudaStream_t s);
+
+// Fused gate_up layout where gate_up is [N_2, ...] = row-concatenated [gate(17408), up(17408)]
+void launch_swiglu_split(
+    const __nv_bfloat16* gate_up, __nv_bfloat16* out,
+    int T, int interm_size, cudaStream_t s);
+
+void launch_add_residual(
+    __nv_bfloat16* residual, const __nv_bfloat16* x, int numel, cudaStream_t s);
+
+void launch_concat_normed_mtp(
+    const __nv_bfloat16* emb, const uint16_t* emb_norm_w,
+    const __nv_bfloat16* hid, const uint16_t* hid_norm_w,
+    __nv_bfloat16* out_concat, int T, int hidden, float eps, cudaStream_t s);
+
+// Argmax over logits [M, V] -> d_out_idx [M]
+void launch_argmax_bf16(
+    const __nv_bfloat16* logits, int M, int V, int32_t* d_out_idx,
+    float* scratch_vals, int32_t* scratch_idxs, cudaStream_t s);
+
+// Copy logits [M, V] converted to FP32 for CPU sampling/top-logprobs (only used when needed)
+void launch_bf16_to_f32(
+    const __nv_bfloat16* in, float* out, int numel, cudaStream_t s);
+
+// Row deinterleave for fused qkv/qkvz when M > 1
+void launch_deinterleave_2(
+    const __nv_bfloat16* src, __nv_bfloat16* dst0, __nv_bfloat16* dst1,
+    int M, int dim0, int dim1, cudaStream_t s);
+
+void launch_deinterleave_3(
+    const __nv_bfloat16* src, __nv_bfloat16* dst0, __nv_bfloat16* dst1, __nv_bfloat16* dst2,
+    int M, int dim0, int dim1, int dim2, cudaStream_t s);
+
+}  // namespace qwen

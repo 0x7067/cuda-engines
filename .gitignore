@@ -1,0 +1,8 @@
+build/
+appliance/build/
+*.qbin
+*.cpio
+*.cpio.zst
+*.img
+*.o
+*.d
