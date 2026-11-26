@@ -50,15 +50,16 @@ void launch_bf16_linear(
 
 // Linear attention kernels
 void launch_causal_conv1d_silu(
-    __nv_bfloat16* qkv,          // [T, 10240], updated in-place
+    __nv_bfloat16* qkv,          // [T, qkv_stride], updates first 10240 cols in-place
     __nv_bfloat16* conv_state,   // [10240, 3]
     const uint16_t* conv_w,      // [10240, 4] BF16
     int T,
     __nv_bfloat16* conv_hist,    // Optional [T, 10240, 3] state snapshot after each step t
-    cudaStream_t s);
+    cudaStream_t s,
+    int qkv_stride = 10240);
 
 void launch_gated_deltanet_recurrent(
-    const __nv_bfloat16* qkv_conv,  // [T, 10240]
+    const __nv_bfloat16* qkv_conv,  // [T, qkv_stride]
     const __nv_bfloat16* a,         // [T, 48]
     const __nv_bfloat16* b,         // [T, 48]
     const float* A_log,             // [48] FP32
@@ -67,22 +68,36 @@ void launch_gated_deltanet_recurrent(
     __nv_bfloat16* core_out,        // [T, 48, 128]
     int T,
     float* ssm_hist,                // Optional [T, 48, 128, 128] state snapshot after each step t
+    cudaStream_t s,
+    int qkv_stride = 10240);
+
+// Chunkwise Tensor-Core Gated DeltaNet prefill (chunk=64, workspace >= 28 MiB for T<=512)
+void launch_gated_deltanet_chunkwise(
+    const __nv_bfloat16* qkv_conv,  // [T, qkv_stride]
+    const __nv_bfloat16* a,         // [T, 48]
+    const __nv_bfloat16* b,         // [T, 48]
+    const float* A_log,             // [48] FP32
+    const float* dt_bias,           // [48] FP32
+    float* ssm_state,               // [48, 128, 128] FP32
+    __nv_bfloat16* core_out,        // [T, 48, 128]
+    int T,
+    int qkv_stride,
+    void* workspace,
     cudaStream_t s);
 
 void launch_rmsnorm_gated_silu(
     const __nv_bfloat16* x,         // [T, 48, 128]
-    const __nv_bfloat16* z,         // [T, 48, 128]
+    const __nv_bfloat16* z,         // [T, z_stride] (first 6144 cols = [48, 128])
     const uint16_t* weight_bf16,    // [128] (NO +1!)
     __nv_bfloat16* out,             // [T, 6144]
-    int T, int n_heads, int head_dim, float eps, cudaStream_t s);
+    int T, int n_heads, int head_dim, float eps, cudaStream_t s,
+    int z_stride = 6144);
 
-// Full attention kernels
-// Splits interleaved q_gate [T, 24*512], applies GemmaRMSNorm(+1) to q & k,
-// partial NeoX RoPE (dims 0..63), writes k & v into KV cache at [pos..pos+T-1].
+// Full attention kernels (optional block_table maps logical block pos>>4 -> physical block, KV_BLOCK_SIZE=16)
 void launch_qk_norm_rope_split_gate(
-    const __nv_bfloat16* q_gate_in, // [T, 12288]
-    const __nv_bfloat16* k_in,      // [T, 1024]
-    const __nv_bfloat16* v_in,      // [T, 1024]
+    const __nv_bfloat16* q_gate_in, // [T, qg_stride]
+    const __nv_bfloat16* k_in,      // [T, kv_stride]
+    const __nv_bfloat16* v_in,      // [T, kv_stride]
     const uint16_t* q_norm_w,       // [256] (+1)
     const uint16_t* k_norm_w,       // [256] (+1)
     const int32_t* d_pos_arr,       // [1] starting position (for CUDA graph!) or host pos if null
@@ -92,12 +107,14 @@ void launch_qk_norm_rope_split_gate(
     __nv_bfloat16* gate_out,        // [T, 24, 256]
     __nv_bfloat16* k_cache,         // [max_seq, 4, 256]
     __nv_bfloat16* v_cache,         // [max_seq, 4, 256]
-    float rope_theta, float eps, cudaStream_t s);
+    float rope_theta, float eps, cudaStream_t s,
+    int qg_stride = 12288, int kv_stride = 1024,
+    const int32_t* block_table = nullptr);
 
 void launch_qk_norm_rope_split_gate_kv8(
-    const __nv_bfloat16* q_gate_in, // [T, 12288]
-    const __nv_bfloat16* k_in,      // [T, 1024]
-    const __nv_bfloat16* v_in,      // [T, 1024]
+    const __nv_bfloat16* q_gate_in, // [T, qg_stride]
+    const __nv_bfloat16* k_in,      // [T, kv_stride]
+    const __nv_bfloat16* v_in,      // [T, kv_stride]
     const uint16_t* q_norm_w,       // [256] (+1)
     const uint16_t* k_norm_w,       // [256] (+1)
     const int32_t* d_pos_arr,       // [1] starting position or null
@@ -109,7 +126,9 @@ void launch_qk_norm_rope_split_gate_kv8(
     int8_t* v_cache_i8,             // [max_seq, 4, 256]
     uint16_t* k_scale,              // [max_seq, 4] FP16
     uint16_t* v_scale,              // [max_seq, 4] FP16
-    float rope_theta, float eps, cudaStream_t s);
+    float rope_theta, float eps, cudaStream_t s,
+    int qg_stride = 12288, int kv_stride = 1024,
+    const int32_t* block_table = nullptr);
 
 // Causal GQA attention (24 Q heads, 4 KV heads, head_dim=256) fused with * sigmoid(gate)
 void launch_gqa_attention_gated(
@@ -121,9 +140,10 @@ void launch_gqa_attention_gated(
     int host_pos_start,
     int T,
     int kv_len_hint,                // Upper bound on KV length for split-K selection
-    float* split_scratch,           // [T, 24, 16, 258] float buffer for split-K
+    float* split_scratch,           // [T, 24, 32, 258] float buffer for split-K
     __nv_bfloat16* out,             // [T, 6144]
-    cudaStream_t s);
+    cudaStream_t s,
+    const int32_t* block_table = nullptr);
 
 void launch_gqa_attention_gated_kv8(
     const __nv_bfloat16* q,         // [T, 24, 256]
@@ -138,7 +158,8 @@ void launch_gqa_attention_gated_kv8(
     int kv_len_hint,
     float* split_scratch,
     __nv_bfloat16* out,
-    cudaStream_t s);
+    cudaStream_t s,
+    const int32_t* block_table = nullptr);
 
 void launch_swiglu(
     const __nv_bfloat16* gate, const __nv_bfloat16* up,
@@ -173,16 +194,23 @@ void launch_softmax_probs_bf16(
     const __nv_bfloat16* logits, float* probs_out, int M, int V,
     float inv_temp, float min_p, float* d_scratch, cudaStream_t s);
 
-// Filters probs row [V] in-place for top_k and/or top_p, re-normalizing to sum=1.
-// d_scratch requires >= 16384 floats.
+// Filters M rows [M, V] in-place for top_k and/or top_p, re-normalizing each row to sum=1.
+// d_scratch requires >= M * 16384 floats.
 void launch_topk_topp_filter_probs(
-    float* probs_row, int V, int top_k, float top_p, float* d_scratch, cudaStream_t s);
+    float* probs_rows, int M, int V, int top_k, float top_p, float* d_scratch, cudaStream_t s);
 
 // Samples 1 token from probs_row [V] (or fallback_row if sum<=1e-8) in GPU.
-// d_chunk_sums requires >= 256 floats.
+// d_chunk_sums requires >= 256 floats. If d_u_rand != nullptr, reads *d_u_rand instead of u_rand.
 void launch_sample_from_probs(
     const float* probs_row, const float* fallback_row, int V, float u_rand,
-    int32_t* d_out_tok, float* d_out_prob, float* d_chunk_sums, cudaStream_t s);
+    const float* d_u_rand, int32_t* d_out_tok, float* d_out_prob,
+    float* d_chunk_sums, cudaStream_t s);
+
+void launch_map_draft_id(
+    const int32_t* d_sub_id, const int64_t* draft_vocab_ids,
+    int32_t* d_out_full_id, cudaStream_t s);
+
+void launch_inc_int32(int32_t* d_val, int delta, cudaStream_t s);
 
 void launch_gather_draft_probs(
     const float* target_probs, const int32_t* d_draft_toks,

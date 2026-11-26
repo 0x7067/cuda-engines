@@ -2,6 +2,7 @@
 #include "safetensors.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cstdio>
 #include <cstring>
@@ -657,60 +658,111 @@ bool ModelWeights::load_from_qbin(const std::string& qbin_path, bool embed_uva, 
         return false;
     }
 
-    // Load embed_tokens (UVA or VRAM)
+    ::posix_fadvise(fd, 0, 0, POSIX_FADV_SEQUENTIAL);
+    ::posix_fadvise(fd, static_cast<off_t>(hdr.embed_offset),
+                    static_cast<off_t>(hdr.embed_packed_size + hdr.embed_scale_size),
+                    POSIX_FADV_WILLNEED);
+    ::posix_fadvise(fd, static_cast<off_t>(hdr.vram_offset),
+                    static_cast<off_t>(hdr.vram_arena_size),
+                    POSIX_FADV_WILLNEED);
+
+    // Pre-allocate embed_tokens and VRAM arena on main thread, then overlap parallel pread + async H2D DMA
     embed_tokens.N = ModelConfig::VOCAB_SIZE;
     embed_tokens.K = ModelConfig::HIDDEN_SIZE;
+    void* emb_dst_p = nullptr;
+    void* emb_dst_s = nullptr;
     if (embed_uva) {
         void* dev_p = nullptr;
-        void* hp_p = alloc_uva_pinned(hdr.embed_packed_size, &dev_p);
         void* dev_s = nullptr;
-        void* hp_s = alloc_uva_pinned(hdr.embed_scale_size, &dev_s);
-        if (!pread_all(fd, hp_p, hdr.embed_packed_size, hdr.embed_offset) ||
-            !pread_all(fd, hp_s, hdr.embed_scale_size, hdr.embed_offset + hdr.embed_packed_size)) {
-            ::close(fd);
-            return false;
-        }
+        emb_dst_p = alloc_uva_pinned(hdr.embed_packed_size, &dev_p);
+        emb_dst_s = alloc_uva_pinned(hdr.embed_scale_size, &dev_s);
         embed_tokens.packed = static_cast<const uint32_t*>(dev_p);
         embed_tokens.scale = static_cast<const uint16_t*>(dev_s);
     } else {
-        std::vector<uint8_t> tmp(hdr.embed_packed_size + hdr.embed_scale_size);
-        if (!pread_all(fd, tmp.data(), tmp.size(), hdr.embed_offset)) {
-            ::close(fd);
-            return false;
-        }
-        void* d_p = alloc_device(hdr.embed_packed_size);
-        void* d_s = alloc_device(hdr.embed_scale_size);
-        CUDA_CHECK(cudaMemcpy(d_p, tmp.data(), hdr.embed_packed_size, cudaMemcpyHostToDevice));
-        CUDA_CHECK(cudaMemcpy(d_s, tmp.data() + hdr.embed_packed_size, hdr.embed_scale_size, cudaMemcpyHostToDevice));
-        embed_tokens.packed = static_cast<const uint32_t*>(d_p);
-        embed_tokens.scale = static_cast<const uint16_t*>(d_s);
+        emb_dst_p = alloc_device(hdr.embed_packed_size);
+        emb_dst_s = alloc_device(hdr.embed_scale_size);
+        embed_tokens.packed = static_cast<const uint32_t*>(emb_dst_p);
+        embed_tokens.scale = static_cast<const uint16_t*>(emb_dst_s);
     }
 
-    // Stream VRAM arena in 64 MiB double-buffered pinned chunks
     uint8_t* arena = static_cast<uint8_t*>(alloc_device(hdr.vram_arena_size));
-    constexpr size_t CHUNK = 64ULL * 1024 * 1024;
-    PinnedStaging stg0(CHUNK), stg1(CHUNK);
-    cudaStream_t s;
-    CUDA_CHECK(cudaStreamCreate(&s));
+    constexpr size_t CHUNK = 32ULL * 1024 * 1024;
+    constexpr int N_WORKERS = 4;
+    std::atomic<size_t> next_off{0};
+    std::atomic<bool> io_err{false};
 
-    size_t off = 0;
-    int idx = 0;
-    while (off < hdr.vram_arena_size) {
-        size_t n = std::min(CHUNK, static_cast<size_t>(hdr.vram_arena_size - off));
-        uint8_t* buf = (idx & 1) ? stg1.ptr : stg0.ptr;
-        if (!pread_all(fd, buf, n, hdr.vram_offset + off)) {
-            CUDA_CHECK(cudaStreamDestroy(s));
-            ::close(fd);
-            return false;
+    std::thread embed_thr([&]() {
+        try {
+            if (embed_uva) {
+                if (!pread_all(fd, emb_dst_p, hdr.embed_packed_size, hdr.embed_offset) ||
+                    !pread_all(fd, emb_dst_s, hdr.embed_scale_size,
+                               hdr.embed_offset + hdr.embed_packed_size)) {
+                    io_err.store(true);
+                }
+            } else {
+                PinnedStaging estg(CHUNK);
+                cudaStream_t es = nullptr;
+                CUDA_CHECK(cudaStreamCreate(&es));
+                auto stream_upload = [&](uint64_t foff, size_t total, void* dst_dev) -> bool {
+                    size_t done = 0;
+                    while (done < total) {
+                        size_t n = std::min(CHUNK, total - done);
+                        if (!pread_all(fd, estg.ptr, n, foff + done)) return false;
+                        CUDA_CHECK(cudaMemcpyAsync(static_cast<uint8_t*>(dst_dev) + done,
+                                                   estg.ptr, n, cudaMemcpyHostToDevice, es));
+                        CUDA_CHECK(cudaStreamSynchronize(es));
+                        done += n;
+                    }
+                    return true;
+                };
+                if (!stream_upload(hdr.embed_offset, hdr.embed_packed_size, emb_dst_p) ||
+                    !stream_upload(hdr.embed_offset + hdr.embed_packed_size,
+                                   hdr.embed_scale_size, emb_dst_s)) {
+                    io_err.store(true);
+                }
+                CUDA_CHECK(cudaStreamDestroy(es));
+            }
+        } catch (...) {
+            io_err.store(true);
         }
-        if (idx > 0) CUDA_CHECK(cudaStreamSynchronize(s));
-        CUDA_CHECK(cudaMemcpyAsync(arena + off, buf, n, cudaMemcpyHostToDevice, s));
-        off += n;
-        ++idx;
+    });
+
+    std::vector<std::thread> workers;
+    workers.reserve(N_WORKERS);
+    for (int w = 0; w < N_WORKERS; ++w) {
+        workers.emplace_back([&]() {
+            try {
+                PinnedStaging stg0(CHUNK), stg1(CHUNK);
+                cudaStream_t ws = nullptr;
+                CUDA_CHECK(cudaStreamCreate(&ws));
+                int iter = 0;
+                while (!io_err.load()) {
+                    size_t off = next_off.fetch_add(CHUNK);
+                    if (off >= hdr.vram_arena_size) break;
+                    size_t n = std::min(CHUNK, static_cast<size_t>(hdr.vram_arena_size - off));
+                    uint8_t* buf = (iter & 1) ? stg1.ptr : stg0.ptr;
+                    if (!pread_all(fd, buf, n, hdr.vram_offset + off)) {
+                        io_err.store(true);
+                        break;
+                    }
+                    if (iter > 0) CUDA_CHECK(cudaStreamSynchronize(ws));
+                    CUDA_CHECK(cudaMemcpyAsync(arena + off, buf, n, cudaMemcpyHostToDevice, ws));
+                    ++iter;
+                }
+                CUDA_CHECK(cudaStreamSynchronize(ws));
+                CUDA_CHECK(cudaStreamDestroy(ws));
+            } catch (...) {
+                io_err.store(true);
+            }
+        });
     }
-    CUDA_CHECK(cudaStreamSynchronize(s));
-    CUDA_CHECK(cudaStreamDestroy(s));
+
+    embed_thr.join();
+    for (auto& th : workers) th.join();
     ::close(fd);
+    if (io_err.load()) {
+        return false;
+    }
 
     std::unordered_map<std::string, const QbinTensorEntry*> emap;
     emap.reserve(entries.size() * 2);
