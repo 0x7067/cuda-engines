@@ -608,39 +608,183 @@ std::string Tokenizer::decode(const std::vector<int32_t>& ids, bool skip_special
     return out;
 }
 
+namespace {
+
+std::string trim_ws(std::string_view s) {
+    size_t b = 0;
+    while (b < s.size() && std::isspace(static_cast<unsigned char>(s[b]))) ++b;
+    size_t e = s.size();
+    while (e > b && std::isspace(static_cast<unsigned char>(s[e - 1]))) --e;
+    return std::string(s.substr(b, e - b));
+}
+
+bool starts_with_sv(std::string_view s, std::string_view p) {
+    return s.size() >= p.size() && s.compare(0, p.size(), p) == 0;
+}
+
+bool ends_with_sv(std::string_view s, std::string_view p) {
+    return s.size() >= p.size() && s.compare(s.size() - p.size(), p.size(), p) == 0;
+}
+
+}  // namespace
+
 std::string Tokenizer::format_chat(const std::vector<ChatMessage>& messages,
                                    bool enable_thinking,
                                    bool add_generation_prompt) const {
+    ChatFormatOptions opts;
+    opts.enable_thinking = enable_thinking;
+    opts.add_generation_prompt = add_generation_prompt;
+    opts.preserve_thinking = enable_thinking;
+    return format_chat_ex(messages, opts);
+}
+
+std::string Tokenizer::format_chat_ex(const std::vector<ChatMessage>& messages,
+                                      const ChatFormatOptions& opts) const {
     std::string out;
-    size_t idx = 0;
-    if (!messages.empty() && messages[0].role == "system") {
+    if (messages.empty()) return out;
+
+    // 1. Reasoning instructions (matches chat_template.jinja lines 45-59)
+    std::string reasoning_instr;
+    if (opts.enable_thinking) {
+        std::string eff = opts.reasoning_effort.empty() ? "xhigh" : opts.reasoning_effort;
+        if (eff == "minimal") eff = "low";
+        else if (eff == "high" || eff == "max") eff = "xhigh";
+        if (eff == "xhigh") {
+            reasoning_instr = "Reasoning effort is set to xhigh. Please think carefully through the task, validate key assumptions, consider plausible alternatives, and prioritize correctness, consistency, and clarity in the final answer.";
+        } else if (eff == "low") {
+            reasoning_instr = "Reasoning effort is set to low. Keep your thinking brief and focused, moving directly to the conclusion without unnecessary elaboration.";
+        }
+    }
+
+    auto role_of = [](const ChatMessage& m) -> std::string {
+        return (m.role == "developer") ? std::string("system") : m.role;
+    };
+
+    // 2. System + <tools> preamble (matches chat_template.jinja lines 60-90)
+    bool has_sys0 = (role_of(messages[0]) == "system");
+    std::string sys0 = has_sys0 ? trim_ws(messages[0].content) : std::string{};
+
+    if (!opts.tools_json.empty()) {
         out += "<|im_start|>system\n";
-        out += messages[0].content;
+        if (!reasoning_instr.empty()) {
+            out += reasoning_instr;
+            out += "\n\n";
+        }
+        out += "# Tools\n\nYou have access to the following functions:\n\n<tools>";
+        for (const auto& tj : opts.tools_json) {
+            out += "\n";
+            out += tj;
+        }
+        out += "\n</tools>";
+        out += "\n\nIf you choose to call a function ONLY reply in the following format with NO suffix:\n\n<tool_call>\n<function=example_function_name>\n<parameter=example_parameter_1>\nvalue_1\n</parameter>\n<parameter=example_parameter_2>\nThis is the value for the second parameter\nthat can span\nmultiple lines\n</parameter>\n</function>\n</tool_call>\n\n<IMPORTANT>\nReminder:\n- Function calls MUST follow the specified format: an inner <function=...></function> block must be nested within <tool_call></tool_call> XML tags\n- Required parameters MUST be specified\n- You may provide optional reasoning for your function call in natural language BEFORE the function call, but NOT after\n- If there is no function call available, answer the question like normal with your current knowledge and do not tell the user about function calls\n</IMPORTANT>";
+        if (has_sys0 && !sys0.empty()) {
+            out += "\n\n";
+            out += sys0;
+        }
         out += "<|im_end|>\n";
-        idx = 1;
+    } else if (has_sys0 && !sys0.empty()) {
+        out += "<|im_start|>system\n";
+        if (!reasoning_instr.empty()) {
+            out += reasoning_instr;
+            out += "\n\n";
+        }
+        out += sys0;
+        out += "<|im_end|>\n";
+    } else if (!reasoning_instr.empty()) {
+        out += "<|im_start|>system\n";
+        out += reasoning_instr;
+        out += "<|im_end|>\n";
     }
-    for (; idx < messages.size(); ++idx) {
-        const auto& m = messages[idx];
-        out += "<|im_start|>";
-        out += m.role;
-        out += "\n";
-        if (m.role == "assistant") {
-            if (enable_thinking) {
-                out += "<think>\n\n</think>\n\n";
+
+    // 3. Find last non-tool user query index (matches lines 91-101)
+    size_t last_query_index = messages.size() - 1;
+    bool multi_step_tool = true;
+    for (size_t rev = 0; rev < messages.size(); ++rev) {
+        size_t idx = messages.size() - 1 - rev;
+        if (multi_step_tool && role_of(messages[idx]) == "user") {
+            std::string c = trim_ws(messages[idx].content);
+            if (!(starts_with_sv(c, "<tool_response>") && ends_with_sv(c, "</tool_response>"))) {
+                multi_step_tool = false;
+                last_query_index = idx;
             }
-            out += m.content;
-        } else {
-            out += m.content;
         }
-        out += "<|im_end|>\n";
     }
-    if (add_generation_prompt) {
-        out += "<|im_start|>assistant\n";
-        if (enable_thinking) {
-            out += "<think>\n";
+
+    // 4. Conversation messages
+    for (size_t i = 0; i < messages.size(); ++i) {
+        std::string r = role_of(messages[i]);
+        std::string c = trim_ws(messages[i].content);
+        if (r == "system") {
+            continue;
+        } else if (r == "user") {
+            out += "<|im_start|>user\n";
+            out += c;
+            out += "<|im_end|>\n";
+        } else if (r == "assistant") {
+            out += "<|im_start|>assistant\n";
+            std::string rc = trim_ws(messages[i].reasoning_content);
+            if (opts.preserve_thinking || i > last_query_index || !rc.empty()) {
+                out += "<think>\n";
+                out += rc;
+                out += "\n</think>\n\n";
+            }
+            out += c;
+            if (!messages[i].tool_calls.empty()) {
+                for (size_t ti = 0; ti < messages[i].tool_calls.size(); ++ti) {
+                    const auto& tc = messages[i].tool_calls[ti];
+                    if (ti == 0 && !c.empty()) out += "\n\n";
+                    else if (ti > 0) out += "\n";
+                    out += "<tool_call>\n<function=";
+                    out += tc.name;
+                    out += ">\n";
+                    if (!tc.arguments_json.empty()) {
+                        try {
+                            JsonValue args = parse_json(tc.arguments_json);
+                            if (args.is_object()) {
+                                for (const auto& kv : args.obj_val) {
+                                    out += "<parameter=";
+                                    out += kv.first;
+                                    out += ">\n";
+                                    if (kv.second.is_string()) out += kv.second.str_val;
+                                    else out += json_serialize(kv.second);
+                                    out += "\n</parameter>\n";
+                                }
+                            } else {
+                                out += "<parameter=arguments>\n";
+                                out += tc.arguments_json;
+                                out += "\n</parameter>\n";
+                            }
+                        } catch (...) {
+                            out += "<parameter=arguments>\n";
+                            out += tc.arguments_json;
+                            out += "\n</parameter>\n";
+                        }
+                    }
+                    out += "</function>\n</tool_call>";
+                }
+            }
+            out += "<|im_end|>\n";
+        } else if (r == "tool") {
+            bool prev_is_tool = (i > 0 && role_of(messages[i - 1]) == "tool");
+            bool next_is_tool = (i + 1 < messages.size() && role_of(messages[i + 1]) == "tool");
+            if (!prev_is_tool) out += "<|im_start|>user";
+            out += "\n<tool_response>\n";
+            out += c;
+            out += "\n</tool_response>";
+            if (!next_is_tool) out += "<|im_end|>\n";
         } else {
-            out += "<think>\n\n</think>\n\n";
+            out += "<|im_start|>";
+            out += r;
+            out += "\n";
+            out += c;
+            out += "<|im_end|>\n";
         }
+    }
+
+    if (opts.add_generation_prompt) {
+        out += "<|im_start|>assistant\n";
+        if (opts.enable_thinking) out += "<think>\n";
+        else out += "<think>\n\n</think>\n\n";
     }
     return out;
 }

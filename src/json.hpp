@@ -335,4 +335,39 @@ inline std::string json_escape(std::string_view s) {
     return out;
 }
 
+inline std::string json_serialize(const JsonValue& v) {
+    switch (v.type) {
+        case JsonType::Null: return "null";
+        case JsonType::Bool: return v.bool_val ? "true" : "false";
+        case JsonType::Int: return std::to_string(v.int_val);
+        case JsonType::Double: {
+            char buf[64];
+            std::snprintf(buf, sizeof(buf), "%.15g", v.double_val);
+            return std::string(buf);
+        }
+        case JsonType::String: return json_escape(v.str_val);
+        case JsonType::Array: {
+            std::string out = "[";
+            for (size_t i = 0; i < v.arr_val.size(); ++i) {
+                if (i > 0) out.push_back(',');
+                out += json_serialize(v.arr_val[i]);
+            }
+            out.push_back(']');
+            return out;
+        }
+        case JsonType::Object: {
+            std::string out = "{";
+            for (size_t i = 0; i < v.obj_val.size(); ++i) {
+                if (i > 0) out.push_back(',');
+                out += json_escape(v.obj_val[i].first);
+                out.push_back(':');
+                out += json_serialize(v.obj_val[i].second);
+            }
+            out.push_back('}');
+            return out;
+        }
+    }
+    return "null";
+}
+
 }  // namespace qwen

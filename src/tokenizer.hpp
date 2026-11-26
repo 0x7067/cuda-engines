@@ -8,9 +8,35 @@
 
 namespace qwen {
 
+struct ToolCall {
+    std::string id;
+    std::string name;
+    std::string arguments_json;
+};
+
 struct ChatMessage {
     std::string role;
     std::string content;
+    std::string reasoning_content;
+    std::vector<ToolCall> tool_calls;
+    std::string tool_call_id;
+
+    ChatMessage() = default;
+    ChatMessage(std::string r, std::string c, std::string rc = {},
+                std::vector<ToolCall> tcs = {}, std::string tcid = {})
+        : role(std::move(r)),
+          content(std::move(c)),
+          reasoning_content(std::move(rc)),
+          tool_calls(std::move(tcs)),
+          tool_call_id(std::move(tcid)) {}
+};
+
+struct ChatFormatOptions {
+    bool enable_thinking = false;
+    bool add_generation_prompt = true;
+    std::string reasoning_effort;   // "", "low", "medium", "high", "xhigh", "minimal", "max"
+    bool preserve_thinking = true;
+    std::vector<std::string> tools_json;
 };
 
 class Tokenizer {
@@ -40,6 +66,9 @@ public:
     std::string format_chat(const std::vector<ChatMessage>& messages,
                             bool enable_thinking = false,
                             bool add_generation_prompt = true) const;
+
+    std::string format_chat_ex(const std::vector<ChatMessage>& messages,
+                               const ChatFormatOptions& opts) const;
 
     size_t vocab_size() const { return id_to_piece_.size(); }
 

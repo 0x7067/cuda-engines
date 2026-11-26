@@ -13,24 +13,36 @@
 
 namespace qwen {
 
+enum class KvCacheType : uint8_t {
+    BF16 = 0,
+    INT8 = 1,
+};
+
 struct GenParams {
     int max_tokens = 256;
     float temperature = 0.0f;
     float top_p = 1.0f;
     int top_k = -1;
+    float min_p = 0.0f;
+    float repetition_penalty = 1.0f;
+    float presence_penalty = 0.0f;
     uint64_t seed = 42;
     int mtp_steps = 0;         // 0 = disabled, 4 = MTP-4 speculative decoding
     bool stop_on_eos = true;
+    std::vector<std::string> stop_sequences;
+    bool enable_prefix_cache = true;
 };
 
 struct GenStats {
     int prompt_tokens = 0;
+    int cached_tokens = 0;
     int gen_tokens = 0;
     double prefill_ms = 0.0;
     double decode_ms = 0.0;
     double first_token_ms = 0.0;
     int draft_proposed = 0;
     int draft_accepted = 0;
+    bool stopped_by_stop_seq = false;
 };
 
 class QwenEngine {
@@ -38,11 +50,16 @@ public:
     ~QwenEngine();
 
     bool init_from_safetensors(const std::string& model_dir, int max_ctx,
-                               bool embed_uva, bool load_mtp);
+                               bool embed_uva, bool load_mtp,
+                               KvCacheType kv_type = KvCacheType::BF16,
+                               int prefix_cache_slots = 12);
     bool init_from_qbin(const std::string& qbin_path, int max_ctx,
-                        bool embed_uva, bool load_mtp);
+                        bool embed_uva, bool load_mtp,
+                        KvCacheType kv_type = KvCacheType::BF16,
+                        int prefix_cache_slots = 12);
 
     void reset_state();
+    void clear_prefix_cache();
 
     // Forward `tokens` starting at `cur_pos_`, advancing `cur_pos_` by tokens.size().
     // If `compute_logits` is true, computes logits for the LAST token (or all tokens if all_logits=true).
@@ -61,15 +78,32 @@ public:
     const ModelWeights& weights() const { return w_; }
     int max_ctx() const { return max_ctx_; }
     int cur_pos() const { return cur_pos_; }
+    KvCacheType kv_type() const { return kv_type_; }
     size_t runtime_vram_bytes() const { return runtime_vram_bytes_; }
+    int prefix_cache_count() const { return static_cast<int>(prefix_checkpoints_.size()); }
 
 private:
+    struct PrefixCheckpoint {
+        std::vector<int32_t> tokens;
+        int64_t lru_tick = 0;
+        bool has_mtp_kv = false;
+        __nv_bfloat16* conv_host = nullptr;     // [48, 10240, 3] pinned host
+        float* ssm_host = nullptr;              // [48, 48, 128, 128] pinned host
+        __nv_bfloat16* last_hid_host = nullptr; // [5120] pinned host
+    };
+
     Tokenizer tok_;
     ModelWeights w_;
     int max_ctx_ = 32768;
     int cur_pos_ = 0;
     int mtp_pos_ = 0;
+    int mtp_kv_valid_len_ = 0;
+    KvCacheType kv_type_ = KvCacheType::BF16;
+    int prefix_cache_slots_ = 12;
+    int64_t lru_clock_ = 0;
     size_t runtime_vram_bytes_ = 0;
+    std::vector<int32_t> kv_tokens_;
+    std::vector<PrefixCheckpoint> prefix_checkpoints_;
 
     cudaStream_t stream_ = nullptr;
     bool graph_t1_captured_ = false;
@@ -77,11 +111,20 @@ private:
     bool graph_t5_captured_ = false;
     cudaGraphExec_t graph_t5_ = nullptr;
 
-    // KV Cache (16 full-attn layers, BF16 [max_ctx, 4, 256]) + 1 MTP layer KV Cache
+    // KV Cache (16 full-attn layers + 1 MTP layer): BF16 or INT8+FP16 scale
     std::vector<__nv_bfloat16*> k_cache_;
     std::vector<__nv_bfloat16*> v_cache_;
     __nv_bfloat16* mtp_k_cache_ = nullptr;
     __nv_bfloat16* mtp_v_cache_ = nullptr;
+
+    std::vector<int8_t*> k_cache_i8_;
+    std::vector<int8_t*> v_cache_i8_;
+    std::vector<uint16_t*> k_scale_;
+    std::vector<uint16_t*> v_scale_;
+    int8_t* mtp_k_cache_i8_ = nullptr;
+    int8_t* mtp_v_cache_i8_ = nullptr;
+    uint16_t* mtp_k_scale_ = nullptr;
+    uint16_t* mtp_v_scale_ = nullptr;
 
     // GDN States (48 linear layers): conv_state [10240, 3] BF16, ssm_state [48, 128, 128] FP32
     std::vector<__nv_bfloat16*> conv_state_;
@@ -99,7 +142,8 @@ private:
     int32_t* d_pos_ = nullptr;          // [1]
     __nv_bfloat16* d_x_ = nullptr;      // [MAX_CHUNK, 5120] (residual)
     __nv_bfloat16* d_norm_ = nullptr;   // [MAX_CHUNK, 5120]
-    __nv_bfloat16* d_last_hid_ = nullptr; // [MAX_CHUNK, 5120] saved post-norm hidden states
+    __nv_bfloat16* d_last_hid_ = nullptr;     // [MAX_CHUNK, 5120] saved post-norm hidden states
+    __nv_bfloat16* d_cur_last_hid_ = nullptr; // [5120] hidden state at cur_pos_ - 1
 
     // Linear attn scratch
     __nv_bfloat16* d_lin_qkvz_ = nullptr; // [MAX_CHUNK, 16384]
@@ -126,12 +170,24 @@ private:
     __nv_bfloat16* d_mlp_up_ = nullptr;      // [MAX_CHUNK, 17408]
     __nv_bfloat16* d_mlp_act_ = nullptr;     // [MAX_CHUNK, 17408]
 
-    // Logits + argmax scratch (supports up to M=6 rows for verify)
+    // Logits + argmax + GPU sampling scratch (supports up to M=6 rows)
     __nv_bfloat16* d_logits_ = nullptr;      // [6, VOCAB_SIZE]
     float* d_logits_f32_ = nullptr;          // [VOCAB_SIZE]
     int32_t* d_argmax_out_ = nullptr;        // [6]
     float* d_argmax_vals_ = nullptr;         // [6 * 256]
     int32_t* d_argmax_idxs_ = nullptr;       // [6 * 256]
+    float* d_probs_f32_ = nullptr;           // [5 * VOCAB_SIZE]
+    float* d_mtp_probs_f32_ = nullptr;       // [4 * MTP_DRAFT_VOCAB]
+    float* d_residual_row_ = nullptr;        // [VOCAB_SIZE]
+    float* d_sample_scratch_ = nullptr;      // [20480]
+    int32_t* d_sample_tok_ = nullptr;        // [1]
+    float* d_sample_prob_ = nullptr;         // [1]
+    float* d_ver_p_ = nullptr;               // [4]
+    int32_t* d_seen_toks_ = nullptr;         // [MAX_SEEN_CAP]
+    static constexpr int MAX_SEEN_CAP = 32768;
+    std::vector<uint8_t> seen_mask_;         // [VOCAB_SIZE]
+    std::vector<int32_t> unique_seen_toks_;
+    int32_t mtp_last_synced_tok_ = -1;
 
     // MTP scratch
     __nv_bfloat16* d_mtp_emb_ = nullptr;     // [MAX_CHUNK, 5120]
@@ -145,14 +201,25 @@ private:
     bool alloc_runtime_buffers(bool need_mtp_buffers);
     void free_runtime_buffers();
 
+    // Prefix checkpoint management
+    void save_prefix_checkpoint(const std::vector<int32_t>& tokens_prefix, bool has_mtp_kv);
+    void restore_prefix_checkpoint(const PrefixCheckpoint& ckpt);
+    void prune_invalid_checkpoints();
+    void mark_seen_token(int32_t tok);
+    void upload_new_seen_tokens(int& uploaded_count);
+    void sync_seen_tokens_from_prefix(const std::vector<int32_t>& prefix);
+
     // Internal forward helpers (T <= MAX_CHUNK, or T==1/5 with d_pos_ for CUDA graph)
     void run_target_layers(int T, int pos_start, bool use_d_pos, bool record_hist);
     void run_target_t1_graph();
     void run_target_t5_graph();
     void run_mtp_forward_and_draft(const int32_t* h_toks, const __nv_bfloat16* d_prev_hids,
-                                   int T, int pos_start, int32_t& out_draft_tok);
-    int32_t sample_from_logits_row(int row_idx, float temp, float top_p, int top_k,
-                                   uint64_t& rng_state);
+                                   int T, int pos_start, const GenParams* samp,
+                                   uint64_t* rng_state, int draft_slot,
+                                   int32_t& out_draft_tok, float& out_draft_prob);
+    void sample_target_probs_row(int row_idx, const GenParams& params, uint64_t& rng_state,
+                                 const float* override_probs, const float* fallback_probs,
+                                 int32_t& out_tok, float& out_prob);
 };
 
 }  // namespace qwen

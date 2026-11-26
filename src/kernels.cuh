@@ -94,6 +94,23 @@ void launch_qk_norm_rope_split_gate(
     __nv_bfloat16* v_cache,         // [max_seq, 4, 256]
     float rope_theta, float eps, cudaStream_t s);
 
+void launch_qk_norm_rope_split_gate_kv8(
+    const __nv_bfloat16* q_gate_in, // [T, 12288]
+    const __nv_bfloat16* k_in,      // [T, 1024]
+    const __nv_bfloat16* v_in,      // [T, 1024]
+    const uint16_t* q_norm_w,       // [256] (+1)
+    const uint16_t* k_norm_w,       // [256] (+1)
+    const int32_t* d_pos_arr,       // [1] starting position or null
+    int host_pos_start,
+    int T,
+    __nv_bfloat16* q_out,           // [T, 24, 256]
+    __nv_bfloat16* gate_out,        // [T, 24, 256]
+    int8_t* k_cache_i8,             // [max_seq, 4, 256]
+    int8_t* v_cache_i8,             // [max_seq, 4, 256]
+    uint16_t* k_scale,              // [max_seq, 4] FP16
+    uint16_t* v_scale,              // [max_seq, 4] FP16
+    float rope_theta, float eps, cudaStream_t s);
+
 // Causal GQA attention (24 Q heads, 4 KV heads, head_dim=256) fused with * sigmoid(gate)
 void launch_gqa_attention_gated(
     const __nv_bfloat16* q,         // [T, 24, 256]
@@ -106,6 +123,21 @@ void launch_gqa_attention_gated(
     int kv_len_hint,                // Upper bound on KV length for split-K selection
     float* split_scratch,           // [T, 24, 16, 258] float buffer for split-K
     __nv_bfloat16* out,             // [T, 6144]
+    cudaStream_t s);
+
+void launch_gqa_attention_gated_kv8(
+    const __nv_bfloat16* q,         // [T, 24, 256]
+    const __nv_bfloat16* gate,      // [T, 24, 256]
+    const int8_t* k_cache_i8,       // [max_seq, 4, 256]
+    const int8_t* v_cache_i8,       // [max_seq, 4, 256]
+    const uint16_t* k_scale,        // [max_seq, 4] FP16
+    const uint16_t* v_scale,        // [max_seq, 4] FP16
+    const int32_t* d_pos_arr,
+    int host_pos_start,
+    int T,
+    int kv_len_hint,
+    float* split_scratch,
+    __nv_bfloat16* out,
     cudaStream_t s);
 
 void launch_swiglu(
@@ -129,6 +161,37 @@ void launch_concat_normed_mtp(
 void launch_argmax_bf16(
     const __nv_bfloat16* logits, int M, int V, int32_t* d_out_idx,
     float* scratch_vals, int32_t* scratch_idxs, cudaStream_t s);
+
+// GPU Sampling & Lossless Speculative Rejection Sampling
+void launch_apply_penalties_bf16(
+    __nv_bfloat16* logits, int M, int V,
+    const int32_t* d_seen_tokens, int num_seen,
+    float rep_penalty, float pres_penalty, cudaStream_t s);
+
+// d_scratch requires >= M * 516 floats
+void launch_softmax_probs_bf16(
+    const __nv_bfloat16* logits, float* probs_out, int M, int V,
+    float inv_temp, float min_p, float* d_scratch, cudaStream_t s);
+
+// Filters probs row [V] in-place for top_k and/or top_p, re-normalizing to sum=1.
+// d_scratch requires >= 16384 floats.
+void launch_topk_topp_filter_probs(
+    float* probs_row, int V, int top_k, float top_p, float* d_scratch, cudaStream_t s);
+
+// Samples 1 token from probs_row [V] (or fallback_row if sum<=1e-8) in GPU.
+// d_chunk_sums requires >= 256 floats.
+void launch_sample_from_probs(
+    const float* probs_row, const float* fallback_row, int V, float u_rand,
+    int32_t* d_out_tok, float* d_out_prob, float* d_chunk_sums, cudaStream_t s);
+
+void launch_gather_draft_probs(
+    const float* target_probs, const int32_t* d_draft_toks,
+    float* d_out_p, int K, int V, cudaStream_t s);
+
+void launch_residual_probs(
+    const float* target_prob_row, const float* draft_prob_row,
+    const int64_t* draft_vocab_ids, int V, int draft_V,
+    float* out_residual_row, cudaStream_t s);
 
 // Copy logits [M, V] converted to FP32 for CPU sampling/top-logprobs (only used when needed)
 void launch_bf16_to_f32(

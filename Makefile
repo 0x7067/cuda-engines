@@ -13,7 +13,7 @@ LDFLAGS   := -ldl -lpthread -lrt
 
 all: $(BUILD_DIR)/qwen-cuda
 
-tests: $(BUILD_DIR)/test_tokenizer $(BUILD_DIR)/test_loader $(BUILD_DIR)/test_gemm
+tests: $(BUILD_DIR)/test_tokenizer $(BUILD_DIR)/test_loader $(BUILD_DIR)/test_gemm $(BUILD_DIR)/test_parsers
 
 $(BUILD_DIR):
 	mkdir -p $(BUILD_DIR)
@@ -24,7 +24,7 @@ $(BUILD_DIR)/tokenizer.o: src/tokenizer.cpp src/tokenizer.hpp src/json.hpp | $(B
 $(BUILD_DIR)/safetensors.o: src/safetensors.cpp src/safetensors.hpp src/json.hpp | $(BUILD_DIR)
 	$(CXX) $(CXXFLAGS) -c $< -o $@
 
-$(BUILD_DIR)/http_server.o: src/http_server.cpp src/http_server.hpp src/json.hpp src/model.hpp src/tokenizer.hpp | $(BUILD_DIR)
+$(BUILD_DIR)/http_server.o: src/http_server.cpp src/http_server.hpp src/json.hpp src/parsers.hpp src/model.hpp src/tokenizer.hpp | $(BUILD_DIR)
 	$(CXX) $(CXXFLAGS) -I$(CUDA_ROOT)/targets/x86_64-linux/include -c $< -o $@
 
 $(BUILD_DIR)/kernels.o: src/kernels.cu src/kernels.cuh | $(BUILD_DIR)
@@ -50,6 +50,9 @@ $(BUILD_DIR)/test_loader: tests/test_loader.cpp $(BUILD_DIR)/safetensors.o $(BUI
 
 $(BUILD_DIR)/test_gemm: tests/test_gemm.cu $(BUILD_DIR)/kernels.o $(BUILD_DIR)/weights.o $(BUILD_DIR)/safetensors.o | $(BUILD_DIR)
 	$(NVCC) $(NVCCFLAGS) -Isrc $^ -o $@ $(LDFLAGS)
+
+$(BUILD_DIR)/test_parsers: tests/test_parsers.cpp $(BUILD_DIR)/tokenizer.o | $(BUILD_DIR)
+	$(CXX) $(CXXFLAGS) -Isrc $^ -o $@
 
 clean:
 	rm -rf $(BUILD_DIR)
