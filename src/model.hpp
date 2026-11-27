@@ -147,9 +147,11 @@ private:
     static constexpr int MAX_T_VER = 8;
     static constexpr int MAX_SPILL_BATCH = 32;
     static constexpr int MAX_BATCH_SLOTS = 4;
-    static constexpr int BATCH_SPEC_K = 3;
-    static constexpr int BATCH_T_VER = BATCH_SPEC_K + 1;
-    static constexpr int MAX_BATCH_SPEC_ROWS = MAX_BATCH_SLOTS * BATCH_T_VER;
+    static constexpr int MAX_BATCH_SPEC_K = 5;
+    static constexpr int MAX_BATCH_SPEC_ROWS = 16; // B=2->K=5(M=12), B=3->K=4(M=15), B=4->K=3(M=16)
+    static constexpr int batch_spec_k_for_b(int B) {
+        return (B == 2) ? 5 : ((B == 3) ? 4 : 3);
+    }
 
     struct KvBlock {
         uint64_t epoch = 1;
@@ -462,12 +464,12 @@ private:
     int32_t* d_mtp_batch_toks_ = nullptr;    // [MAX_BATCH_SLOTS]
     int32_t* d_mtp_batch_pos_ = nullptr;     // [MAX_BATCH_SLOTS]
     __nv_bfloat16* d_mtp_batch_hids_ = nullptr; // [MAX_BATCH_SLOTS, 5120]
-    float* d_mtp_batch_probs_ = nullptr;     // [MAX_BATCH_SLOTS * BATCH_SPEC_K * MTP_DRAFT_VOCAB]
-    float* d_mtp_batch_dprobs_ = nullptr;    // [MAX_BATCH_SLOTS * BATCH_SPEC_K]
+    float* d_mtp_batch_probs_ = nullptr;     // [MAX_BATCH_SLOTS * MAX_BATCH_SPEC_K * MTP_DRAFT_VOCAB]
+    float* d_mtp_batch_dprobs_ = nullptr;    // [MAX_BATCH_SLOTS * MAX_BATCH_SPEC_K]
     int32_t* d_batch_accepted_ = nullptr;    // [MAX_BATCH_SLOTS]
     int32_t* d_batch_bonus_tok_ = nullptr;   // [MAX_BATCH_SLOTS]
-    float* d_batch_draft_u_ = nullptr;       // [MAX_BATCH_SLOTS * BATCH_SPEC_K]
-    float* d_batch_spec_u_ = nullptr;        // [MAX_BATCH_SLOTS * (BATCH_SPEC_K + 1)]
+    float* d_batch_draft_u_ = nullptr;       // [MAX_BATCH_SLOTS * MAX_BATCH_SPEC_K]
+    float* d_batch_spec_u_ = nullptr;        // [MAX_BATCH_SLOTS * (MAX_BATCH_SPEC_K + 1)]
     cudaGraphExec_t graph_batch_exec_[1 << MAX_BATCH_SLOTS] = {};
     cudaGraphExec_t graph_batch_spec_exec_[2][1 << MAX_BATCH_SLOTS] = {};
     cudaGraphExec_t graph_batch_spec_greedy_[2][1 << MAX_BATCH_SLOTS] = {};
