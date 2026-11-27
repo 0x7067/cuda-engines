@@ -709,6 +709,9 @@ int run_http_server(QwenEngine& engine, const ServerConfig& cfg) {
                     }
                 };
 
+                bool saw_content_out = false;
+                std::string streamed_reasoning;
+
                 auto process_safe_text = [&](std::string_view safe_piece) {
                     if (safe_piece.empty() || !client_ok) return;
                     if (!is_chat) {
@@ -718,10 +721,13 @@ int run_http_server(QwenEngine& engine, const ServerConfig& cfg) {
                     std::string rdelta, cdelta;
                     reason_parser.push(safe_piece, rdelta, cdelta);
                     if (!rdelta.empty()) {
+                        if (!saw_content_out) streamed_reasoning.append(rdelta);
                         ensure_role();
                         send_sse_delta("{\"reasoning_content\":" + json_escape(rdelta) + "}", nullptr);
                     }
                     if (!cdelta.empty()) {
+                        saw_content_out = true;
+                        streamed_reasoning.clear();
                         if (parse_tools) {
                             emit_tool_delta(tool_parser.push(cdelta));
                         } else {
@@ -748,18 +754,35 @@ int run_http_server(QwenEngine& engine, const ServerConfig& cfg) {
 
                 if (client_ok) {
                     process_safe_text(stop_filter.flush());
+                    const bool stopped_eos =
+                        st.stopped_by_stop_seq || stop_filter.matched() ||
+                        (!out_toks.empty() && engine.tokenizer().is_eos(out_toks.back()));
                     if (is_chat) {
                         std::string rtail, ctail;
                         reason_parser.flush(rtail, ctail);
                         if (!rtail.empty()) {
+                            if (!saw_content_out) streamed_reasoning.append(rtail);
                             ensure_role();
                             send_sse_delta("{\"reasoning_content\":" + json_escape(rtail) + "}", nullptr);
                         }
                         if (!ctail.empty()) {
+                            saw_content_out = true;
+                            streamed_reasoning.clear();
                             if (parse_tools) emit_tool_delta(tool_parser.push(ctail));
                             else {
                                 ensure_role();
                                 send_sse_delta("{\"content\":" + json_escape(ctail) + "}", nullptr);
+                            }
+                        }
+                        // If the model finished cleanly with EOS without ever closing </think>
+                        // (e.g. a direct answer under --think), promote reasoning to content so
+                        // clients never receive an empty message.
+                        if (stopped_eos && !saw_content_out && reason_parser.in_thinking() &&
+                            !streamed_reasoning.empty()) {
+                            if (parse_tools) emit_tool_delta(tool_parser.push(streamed_reasoning));
+                            else {
+                                ensure_role();
+                                send_sse_delta("{\"content\":" + json_escape(streamed_reasoning) + "}", nullptr);
                             }
                         }
                         if (parse_tools) emit_tool_delta(tool_parser.finish());
@@ -767,8 +790,7 @@ int run_http_server(QwenEngine& engine, const ServerConfig& cfg) {
 
                     const char* fr = "length";
                     if (parse_tools && tool_parser.has_tool_calls()) fr = "tool_calls";
-                    else if (st.stopped_by_stop_seq || stop_filter.matched() ||
-                             (!out_toks.empty() && engine.tokenizer().is_eos(out_toks.back()))) {
+                    else if (stopped_eos) {
                         fr = "stop";
                     }
                     send_sse_delta(is_chat ? "{}" : "\"\"", fr);
@@ -807,6 +829,10 @@ int run_http_server(QwenEngine& engine, const ServerConfig& cfg) {
                     });
                 full_safe += stop_filter.flush();
 
+                const bool stopped_eos =
+                    st.stopped_by_stop_seq || stop_filter.matched() ||
+                    (!out_toks.empty() && engine.tokenizer().is_eos(out_toks.back()));
+
                 std::string reasoning_out;
                 std::string content_out;
                 if (is_chat) {
@@ -815,6 +841,10 @@ int run_http_server(QwenEngine& engine, const ServerConfig& cfg) {
                     reason_parser.flush(rtail, ctail);
                     reasoning_out += rtail;
                     cbuf += ctail;
+                    if (stopped_eos && cbuf.empty() && reason_parser.in_thinking() && !reasoning_out.empty()) {
+                        cbuf = std::move(reasoning_out);
+                        reasoning_out.clear();
+                    }
                     if (parse_tools) {
                         auto td1 = tool_parser.push(cbuf);
                         auto td2 = tool_parser.finish();
@@ -828,8 +858,7 @@ int run_http_server(QwenEngine& engine, const ServerConfig& cfg) {
 
                 const char* fr = "length";
                 if (parse_tools && tool_parser.has_tool_calls()) fr = "tool_calls";
-                else if (st.stopped_by_stop_seq || stop_filter.matched() ||
-                         (!out_toks.empty() && engine.tokenizer().is_eos(out_toks.back()))) {
+                else if (stopped_eos) {
                     fr = "stop";
                 }
 

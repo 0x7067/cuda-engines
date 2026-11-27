@@ -152,6 +152,8 @@ public:
         }
     }
 
+    bool in_thinking() const { return in_thinking_; }
+
 private:
     bool in_thinking_ = false;
     bool strip_leading_nl_ = false;
