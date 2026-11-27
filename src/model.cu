@@ -53,11 +53,13 @@ void InklingModel::free_all() {
     if (d_token_ids_) { cudaFree(d_token_ids_); d_token_ids_ = nullptr; }
     if (d_step_pos_) { cudaFree(d_step_pos_); d_step_pos_ = nullptr; }
     if (d_argmax_) { cudaFree(d_argmax_); d_argmax_ = nullptr; }
+    if (d_spec_probs_) { cudaFree(d_spec_probs_); d_spec_probs_ = nullptr; }
     if (scratch_arena_) { cudaFree(scratch_arena_); scratch_arena_ = nullptr; }
     if (h_logits_) { cudaFreeHost(h_logits_); h_logits_ = nullptr; }
     if (h_tokens_pinned_) { cudaFreeHost(h_tokens_pinned_); h_tokens_pinned_ = nullptr; }
     if (h_step_pos_pinned_) { cudaFreeHost(h_step_pos_pinned_); h_step_pos_pinned_ = nullptr; }
     if (h_argmax_pinned_) { cudaFreeHost(h_argmax_pinned_); h_argmax_pinned_ = nullptr; }
+    if (h_spec_probs_pinned_) { cudaFreeHost(h_spec_probs_pinned_); h_spec_probs_pinned_ = nullptr; }
 }
 
 bool InklingModel::init(const std::string& ibin_path,
@@ -305,10 +307,12 @@ bool InklingModel::allocate_kv_and_workspace() {
     if (cudaMalloc(&d_token_ids_, MAX_T * sizeof(int32_t)) != cudaSuccess) return false;
     if (cudaMalloc(&d_step_pos_, sizeof(int32_t)) != cudaSuccess) return false;
     if (cudaMalloc(&d_argmax_, 8 * sizeof(int32_t)) != cudaSuccess) return false;
+    if (cudaMalloc(&d_spec_probs_, 7 * sizeof(float)) != cudaSuccess) return false;
     if (cudaHostAlloc(&h_logits_, 8ull * V * sizeof(float), cudaHostAllocDefault) != cudaSuccess) return false;
     if (cudaHostAlloc(&h_tokens_pinned_, MAX_T * sizeof(int32_t), cudaHostAllocDefault) != cudaSuccess) return false;
     if (cudaHostAlloc(&h_step_pos_pinned_, sizeof(int32_t), cudaHostAllocDefault) != cudaSuccess) return false;
     if (cudaHostAlloc(&h_argmax_pinned_, 8 * sizeof(int32_t), cudaHostAllocDefault) != cudaSuccess) return false;
+    if (cudaHostAlloc(&h_spec_probs_pinned_, 7 * sizeof(float), cudaHostAllocDefault) != cudaSuccess) return false;
     prealloc_markov_scratch();
 
     stats_.kv_pages_total.store(total_pages_);
@@ -1271,6 +1275,34 @@ GenerateResult InklingModel::generate(const std::vector<int32_t>& prompt_ids,
                 cudaStreamSynchronize(stream_);
                 while (accepted < 7 && h_argmax_pinned_[accepted] == spec[accepted]) ++accepted;
                 bonus = h_argmax_pinned_[accepted];
+            } else if (params.top_p >= 0.9999f && params.top_k <= 0 && params.min_p <= 0.0f) {
+                // Fast GPU exact speculative rejection sampling (Gumbel-Max residual):
+                // Copies only 60 bytes D2H instead of 6.4 MB and avoids 7x CPU 200K-vocab scans!
+                uint64_t step_seed = xorshift64(rng_state);
+                launch_spec_verify_sample_f32(
+                    ws_logits_, d_token_ids_ + 1, params.temperature, step_seed,
+                    d_spec_probs_, d_argmax_,
+                    InklingConfig::UNPADDED_VOCAB_SIZE, InklingConfig::VOCAB_SIZE, stream_);
+                cudaMemcpyAsync(h_spec_probs_pinned_, d_spec_probs_, 7 * sizeof(float),
+                                cudaMemcpyDeviceToHost, stream_);
+                cudaMemcpyAsync(h_argmax_pinned_, d_argmax_, 8 * sizeof(int32_t),
+                                cudaMemcpyDeviceToHost, stream_);
+                cudaStreamSynchronize(stream_);
+
+                bool rejected = false;
+                for (int s = 0; s < 7; ++s) {
+                    double r = static_cast<double>(xorshift64(rng_state) >> 11) * (1.0 / 9007199254740992.0);
+                    if (r < static_cast<double>(h_spec_probs_pinned_[s])) {
+                        ++accepted;
+                    } else {
+                        bonus = h_argmax_pinned_[s];
+                        rejected = true;
+                        break;
+                    }
+                }
+                if (!rejected) {
+                    bonus = h_argmax_pinned_[7];
+                }
             } else {
                 // Exact lossless speculative rejection sampling for deterministic (delta) draft proposal:
                 //   Accept spec[s] with probability p_s(spec[s]);

@@ -329,4 +329,19 @@ void launch_markov_logits_argmax(const float* base_logits,   // [V]
 void launch_argmax_f32(const float* logits, int32_t* out_ids, int T, int V, int ld,
                        cudaStream_t stream);
 
+// GPU exact speculative rejection sampling (for top_p=1, top_k=0, min_p=0):
+// For each row r in 0..7:
+//   - computes exact target softmax prob p_r(spec_ids[r]) for r < 7 -> out_spec_probs[r]
+//   - samples exact residual token argmax_{i != spec_ids[r]} (lg[i]/T + Gumbel_i) (or full p_7 for r==7)
+//     -> out_bonus_ids[r]
+// Eliminates the 6.4 MB D2H logits copy and CPU 200K-vocab scan!
+void launch_spec_verify_sample_f32(const float* logits,        // [8, ld]
+                                   const int32_t* spec_ids,    // [7] (device)
+                                   float temperature,
+                                   uint64_t rng_seed,
+                                   float* out_spec_probs,      // [7] (device)
+                                   int32_t* out_bonus_ids,     // [8] (device)
+                                   int V, int ld,
+                                   cudaStream_t stream);
+
 }  // namespace inkling

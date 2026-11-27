@@ -198,6 +198,7 @@ private:
     int32_t* d_token_ids_ = nullptr;
     int32_t* d_step_pos_ = nullptr;
     int32_t* d_argmax_ = nullptr;
+    float* d_spec_probs_ = nullptr;              // [7]
     cudaGraphExec_t graph_t1_exec_ = nullptr;
     cudaGraphExec_t graph_t8_exec_ = nullptr;
     cudaGraphExec_t graph_draft_exec_ = nullptr;
@@ -258,6 +259,7 @@ private:
     int32_t* h_tokens_pinned_ = nullptr;         // [MAX_PREFILL_CHUNK]
     int32_t* h_step_pos_pinned_ = nullptr;       // [1]
     int32_t* h_argmax_pinned_ = nullptr;         // [8]
+    float* h_spec_probs_pinned_ = nullptr;       // [7]
 
     SequenceState seq_;
     std::vector<SavedSession> saved_sessions_;

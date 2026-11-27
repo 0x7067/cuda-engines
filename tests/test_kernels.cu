@@ -289,12 +289,121 @@ bool test_moe_mma_grouped() {
     return true;
 }
 
+bool test_int8_linear_mma() {
+    constexpr int M = 7, N = 130, K = 256;
+    std::mt19937 rng(73);
+    std::uniform_real_distribution<float> dist(-0.3f, 0.3f);
+    std::uniform_int_distribution<int> i8d(-127, 127);
+
+    std::vector<__nv_bfloat16> hX(M * K);
+    std::vector<int8_t> hW(N * K);
+    std::vector<float> hScale(N), hBias(N);
+    for (auto& v : hX) v = to_bf16(dist(rng));
+    for (auto& v : hW) v = static_cast<int8_t>(i8d(rng));
+    for (auto& v : hScale) v = 0.005f + std::fabs(dist(rng)) * 0.02f;
+    for (auto& v : hBias) v = dist(rng);
+
+    __nv_bfloat16 *dX, *dYbf;
+    int8_t* dW;
+    float *dScale, *dBias, *dYf;
+    cudaMalloc(&dX, hX.size() * 2);
+    cudaMalloc(&dW, hW.size());
+    cudaMalloc(&dScale, N * 4);
+    cudaMalloc(&dBias, N * 4);
+    cudaMalloc(&dYbf, M * N * 2);
+    cudaMalloc(&dYf, M * N * 4);
+    cudaMemcpy(dX, hX.data(), hX.size() * 2, cudaMemcpyHostToDevice);
+    cudaMemcpy(dW, hW.data(), hW.size(), cudaMemcpyHostToDevice);
+    cudaMemcpy(dScale, hScale.data(), N * 4, cudaMemcpyHostToDevice);
+    cudaMemcpy(dBias, hBias.data(), N * 4, cudaMemcpyHostToDevice);
+
+    inkling::launch_int8_linear(dX, dW, dScale, dBias, dYbf, dYf, M, N, K, 30.0f, 0);
+    cudaDeviceSynchronize();
+
+    std::vector<float> hYf(M * N);
+    cudaMemcpy(hYf.data(), dYf, M * N * 4, cudaMemcpyDeviceToHost);
+
+    float max_err = 0.0f;
+    for (int m = 0; m < M; ++m) {
+        for (int n = 0; n < N; ++n) {
+            float acc = 0.0f;
+            for (int k = 0; k < K; ++k) {
+                acc += to_f32(hX[m * K + k]) * static_cast<float>(hW[n * K + k]);
+            }
+            float ref = acc * hScale[n] + hBias[n];
+            ref = 30.0f * std::tanh(ref / 30.0f);
+            max_err = std::max(max_err, std::fabs(ref - hYf[m * N + n]));
+        }
+    }
+    cudaFree(dX); cudaFree(dW); cudaFree(dScale); cudaFree(dBias); cudaFree(dYbf); cudaFree(dYf);
+    if (max_err > 1e-4f) {
+        std::fprintf(stderr, "INT8 MMA FAIL max_err=%g\n", max_err);
+        return false;
+    }
+    std::printf("test_int8_linear_mma PASS (max_err=%g)\n", max_err);
+    return true;
+}
+
+bool test_spec_verify_sample() {
+    constexpr int V = 2048;
+    std::mt19937 rng(99);
+    std::uniform_real_distribution<float> dist(-2.0f, 2.0f);
+
+    std::vector<float> hLogits(8 * V);
+    for (auto& v : hLogits) v = dist(rng);
+    std::vector<int32_t> hSpec = {5, 17, 100, 512, 999, 1500, 2000};
+    float temp = 0.6f;
+
+    float *dLogits, *dProbs;
+    int32_t *dSpec, *dSamples;
+    cudaMalloc(&dLogits, hLogits.size() * 4);
+    cudaMalloc(&dSpec, 7 * 4);
+    cudaMalloc(&dProbs, 7 * 4);
+    cudaMalloc(&dSamples, 8 * 4);
+    cudaMemcpy(dLogits, hLogits.data(), hLogits.size() * 4, cudaMemcpyHostToDevice);
+    cudaMemcpy(dSpec, hSpec.data(), 7 * 4, cudaMemcpyHostToDevice);
+
+    inkling::launch_spec_verify_sample_f32(dLogits, dSpec, temp, 0x123456789ABCDEF0ULL,
+                                           dProbs, dSamples, V, V, 0);
+    cudaDeviceSynchronize();
+
+    std::vector<float> hProbs(7);
+    std::vector<int32_t> hSamples(8);
+    cudaMemcpy(hProbs.data(), dProbs, 7 * 4, cudaMemcpyDeviceToHost);
+    cudaMemcpy(hSamples.data(), dSamples, 8 * 4, cudaMemcpyDeviceToHost);
+
+    float max_err = 0.0f;
+    for (int s = 0; s < 7; ++s) {
+        const float* row = hLogits.data() + s * V;
+        float mx = row[0];
+        for (int i = 1; i < V; ++i) mx = std::max(mx, row[i]);
+        double sum = 0.0;
+        for (int i = 0; i < V; ++i) sum += std::exp((row[i] - mx) / temp);
+        float p_ref = static_cast<float>(std::exp((row[hSpec[s]] - mx) / temp) / sum);
+        max_err = std::max(max_err, std::fabs(p_ref - hProbs[s]));
+        if (hSamples[s] == hSpec[s] || hSamples[s] < 0 || hSamples[s] >= V) {
+            std::fprintf(stderr, "SPEC VERIFY FAIL row %d sample=%d spec=%d\n", s, hSamples[s], hSpec[s]);
+            return false;
+        }
+    }
+    if (hSamples[7] < 0 || hSamples[7] >= V) return false;
+    cudaFree(dLogits); cudaFree(dSpec); cudaFree(dProbs); cudaFree(dSamples);
+    if (max_err > 1e-5f) {
+        std::fprintf(stderr, "SPEC VERIFY PROB FAIL max_err=%g\n", max_err);
+        return false;
+    }
+    std::printf("test_spec_verify_sample PASS (max_err=%g)\n", max_err);
+    return true;
+}
+
 }  // namespace
 
 int main() {
     if (!test_bf16_gemm()) return 1;
     if (!test_nvfp4_moe()) return 1;
     if (!test_moe_mma_grouped()) return 1;
+    if (!test_int8_linear_mma()) return 1;
+    if (!test_spec_verify_sample()) return 1;
     std::printf("ALL GPU KERNEL TESTS PASS\n");
     return 0;
 }

@@ -410,6 +410,147 @@ __global__ void int8_linear_small_m_kernel(
     }
 }
 
+// SM86 Tensor Core INT8 linear for M >= 5 (BM=16, BN=64, BK=32, 4 warps = 128 threads).
+// Every int8_t in [-128, 127] is bit-exact in BF16; hits DRAM bandwidth ceiling on lm_head & draft layers.
+__global__ void int8_linear_mma_m16_kernel(
+    const __nv_bfloat16* __restrict__ X,
+    const int8_t* __restrict__ W_i8,
+    const float* __restrict__ W_scale,
+    const float* __restrict__ bias_f32,
+    __nv_bfloat16* __restrict__ Y_bf16,
+    float* __restrict__ Y_f32,
+    int M, int N, int K, float softcap) {
+    constexpr int BM = 16;
+    constexpr int BN = 64;
+    constexpr int BK = 32;
+    constexpr int S_STRIDE = BK + 8;
+
+    __shared__ __nv_bfloat16 smA[BM * S_STRIDE];
+    __shared__ __nv_bfloat16 smB[BN * S_STRIDE];
+
+    int bn = blockIdx.x * BN;
+    int bm = blockIdx.y * BM;
+    int tid = threadIdx.x;
+    int warp = tid >> 5;
+    int lane = tid & 31;
+    int warp_n = warp * 16;
+
+    float c[2][4];
+    #pragma unroll
+    for (int nj = 0; nj < 2; ++nj)
+        #pragma unroll
+        for (int r = 0; r < 4; ++r)
+            c[nj][r] = 0.0f;
+
+    // Precompute load indices
+    int a_r = tid >> 2;         // 0..15 for tid < 64
+    int a_c8 = (tid & 3) << 3;  // 0, 8, 16, 24
+    int b_r = tid >> 1;         // 0..63
+    int b_c16 = (tid & 1) << 4; // 0 or 16
+
+    for (int k0 = 0; k0 < K; k0 += BK) {
+        if (tid < 64) {
+            uint4 va = make_uint4(0, 0, 0, 0);
+            if (bm + a_r < M) {
+                va = *reinterpret_cast<const uint4*>(
+                    X + static_cast<size_t>(bm + a_r) * K + k0 + a_c8);
+            }
+            *reinterpret_cast<uint4*>(smA + a_r * S_STRIDE + a_c8) = va;
+        }
+
+        int4 wv = make_int4(0, 0, 0, 0);
+        if (bn + b_r < N) {
+            wv = *reinterpret_cast<const int4*>(
+                W_i8 + static_cast<size_t>(bn + b_r) * K + k0 + b_c16);
+        }
+        const int8_t* wb = reinterpret_cast<const int8_t*>(&wv);
+        __nv_bfloat162 bv[8];
+        #pragma unroll
+        for (int u = 0; u < 8; ++u) {
+            bv[u] = __floats2bfloat162_rn(
+                static_cast<float>(wb[2 * u]), static_cast<float>(wb[2 * u + 1]));
+        }
+        *reinterpret_cast<uint4*>(smB + b_r * S_STRIDE + b_c16) =
+            *reinterpret_cast<const uint4*>(&bv[0]);
+        *reinterpret_cast<uint4*>(smB + b_r * S_STRIDE + b_c16 + 8) =
+            *reinterpret_cast<const uint4*>(&bv[4]);
+
+        __syncthreads();
+
+        #pragma unroll
+        for (int kk = 0; kk < BK; kk += 16) {
+            int r0 = lane >> 2;
+            int r1 = r0 + 8;
+            int c0 = kk + (lane & 3) * 2;
+            int c1 = c0 + 8;
+            uint32_t a0 = *reinterpret_cast<const uint32_t*>(smA + r0 * S_STRIDE + c0);
+            uint32_t a1 = *reinterpret_cast<const uint32_t*>(smA + r1 * S_STRIDE + c0);
+            uint32_t a2 = *reinterpret_cast<const uint32_t*>(smA + r0 * S_STRIDE + c1);
+            uint32_t a3 = *reinterpret_cast<const uint32_t*>(smA + r1 * S_STRIDE + c1);
+
+            #pragma unroll
+            for (int nj = 0; nj < 2; ++nj) {
+                int br = warp_n + nj * 8 + (lane >> 2);
+                uint32_t b0 = *reinterpret_cast<const uint32_t*>(smB + br * S_STRIDE + c0);
+                uint32_t b1 = *reinterpret_cast<const uint32_t*>(smB + br * S_STRIDE + c1);
+                asm volatile(
+                    "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+                    "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};"
+                    : "+f"(c[nj][0]), "+f"(c[nj][1]), "+f"(c[nj][2]), "+f"(c[nj][3])
+                    : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+            }
+        }
+        __syncthreads();
+    }
+
+    int row0 = bm + (lane >> 2);
+    int row1 = row0 + 8;
+    #pragma unroll
+    for (int nj = 0; nj < 2; ++nj) {
+        int col0 = bn + warp_n + nj * 8 + (lane & 3) * 2;
+        int col1 = col0 + 1;
+        float sc0 = (col0 < N) ? W_scale[col0] : 0.0f;
+        float sc1 = (col1 < N) ? W_scale[col1] : 0.0f;
+        float b0 = (bias_f32 && col0 < N) ? bias_f32[col0] : 0.0f;
+        float b1 = (bias_f32 && col1 < N) ? bias_f32[col1] : 0.0f;
+
+        auto finish = [softcap](float v, float sc, float b) -> float {
+            v = v * sc + b;
+            if (softcap > 0.0f) v = softcap * tanhf(v / softcap);
+            return v;
+        };
+
+        if (row0 < M) {
+            if (col0 < N) {
+                float v = finish(c[nj][0], sc0, b0);
+                size_t idx = static_cast<size_t>(row0) * N + col0;
+                if (Y_bf16) Y_bf16[idx] = __float2bfloat16_rn(v);
+                if (Y_f32)  Y_f32[idx] = v;
+            }
+            if (col1 < N) {
+                float v = finish(c[nj][1], sc1, b1);
+                size_t idx = static_cast<size_t>(row0) * N + col1;
+                if (Y_bf16) Y_bf16[idx] = __float2bfloat16_rn(v);
+                if (Y_f32)  Y_f32[idx] = v;
+            }
+        }
+        if (row1 < M) {
+            if (col0 < N) {
+                float v = finish(c[nj][2], sc0, b0);
+                size_t idx = static_cast<size_t>(row1) * N + col0;
+                if (Y_bf16) Y_bf16[idx] = __float2bfloat16_rn(v);
+                if (Y_f32)  Y_f32[idx] = v;
+            }
+            if (col1 < N) {
+                float v = finish(c[nj][3], sc1, b1);
+                size_t idx = static_cast<size_t>(row1) * N + col1;
+                if (Y_bf16) Y_bf16[idx] = __float2bfloat16_rn(v);
+                if (Y_f32)  Y_f32[idx] = v;
+            }
+        }
+    }
+}
+
 // General M > 8 INT8 linear (processes 8 rows per tile across grid.y)
 __global__ void int8_linear_tiled_kernel(
     const __nv_bfloat16* __restrict__ X,
@@ -1006,6 +1147,143 @@ __global__ void rel_attention_warp_kernel(
         for (int i = 0; i < 4; ++i) {
             float gv = sigmoid_f32(__bfloat162float(g_ptr[lane * 4 + i]));
             o_ptr[lane * 4 + i] = __float2bfloat16_rn((acc[g][i] * inv_l) * gv * sink_gate);
+        }
+    }
+}
+
+// Shared-memory KV-tiled FlashAttention prefill (T >= 16):
+// 8 warps (256 threads) = BQ=8 query tokens sharing one KV head cooperatively load
+// BKV=32 FP8 K/V vectors (8 KB smem) once per tile -> 8x less global VRAM traffic!
+__global__ void rel_attention_prefill_tiled_kernel(
+    const __nv_bfloat16* __restrict__ q,
+    const uint8_t* __restrict__ k_cache_fp8,
+    const uint8_t* __restrict__ v_cache_fp8,
+    const __nv_bfloat16* __restrict__ rel_bias,  // [T, 24, 1024]
+    const __nv_bfloat16* __restrict__ gate, int ld_gate,
+    const __nv_bfloat16* __restrict__ sink, int ld_sink,
+    const int32_t* __restrict__ page_table,
+    int page_size, int swa_cap, bool is_local,
+    int T, int start_pos,
+    __nv_bfloat16* __restrict__ out) {
+    constexpr int G = InklingConfig::GQA_GROUP;  // 3
+    constexpr int BQ = 8;
+    constexpr int BKV = 32;
+
+    __shared__ uint32_t smK[BKV][32];  // 32 x 128 bytes FP8 = 4 KB
+    __shared__ uint32_t smV[BKV][32];  // 32 x 128 bytes FP8 = 4 KB
+
+    int q_tile = blockIdx.x;
+    int kv_h = blockIdx.y;
+    int h0 = kv_h * G;
+    int tid = threadIdx.x;
+    int warp = tid >> 5;   // 0..7 -> query index within tile
+    int lane = tid & 31;
+
+    int t0 = q_tile * BQ;
+    int t = t0 + warp;
+    int pos = start_pos + t;
+    bool active = (t < T);
+
+    int pos_lo = start_pos + t0;
+    int pos_hi = start_pos + min(T - 1, t0 + BQ - 1);
+    int k_lo = is_local ? max(0, pos_lo - (InklingConfig::SLIDING_WINDOW - 1)) : 0;
+    int k_hi = pos_hi;
+
+    const float qk_scale = rsqrt_approx(128.0f);
+    float qv[G][4];
+    const __nv_bfloat16* rb_ptr[G];
+    if (active) {
+        #pragma unroll
+        for (int g = 0; g < G; ++g) {
+            const __nv_bfloat16* qp = q + (static_cast<size_t>(t) * InklingConfig::NUM_HEADS + h0 + g) * 128;
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) qv[g][i] = __bfloat162float(qp[lane * 4 + i]);
+            rb_ptr[g] = rel_bias + (static_cast<size_t>(t) * InklingConfig::NUM_HEADS + h0 + g) * 1024;
+        }
+    }
+
+    float m_i[G] = {-INFINITY, -INFINITY, -INFINITY};
+    float l_i[G] = {0.0f, 0.0f, 0.0f};
+    float acc[G][4] = {};
+
+    // Cooperative loader mapping: 256 threads = 32 KV rows x 8 uint4s (16 bytes each = 128 bytes/row)
+    int ld_row = tid >> 3;        // 0..31
+    int ld_vec = tid & 7;         // 0..7 (each uint4 = 4 uint32 = 16 bytes)
+
+    for (int kp_base = k_lo; kp_base <= k_hi; kp_base += BKV) {
+        int tile_len = min(BKV, k_hi - kp_base + 1);
+        if (ld_row < tile_len) {
+            int kp = kp_base + ld_row;
+            size_t kv_base;
+            if (is_local) {
+                kv_base = (static_cast<size_t>(kp % swa_cap) * 8 + kv_h) * 128;
+            } else {
+                int pg = page_table[kp / page_size];
+                kv_base = ((static_cast<size_t>(pg) * page_size + (kp % page_size)) * 8 + kv_h) * 128;
+            }
+            *reinterpret_cast<uint4*>(&smK[ld_row][ld_vec * 4]) =
+                *reinterpret_cast<const uint4*>(k_cache_fp8 + kv_base + ld_vec * 16);
+            *reinterpret_cast<uint4*>(&smV[ld_row][ld_vec * 4]) =
+                *reinterpret_cast<const uint4*>(v_cache_fp8 + kv_base + ld_vec * 16);
+        }
+        __syncthreads();
+
+        if (active) {
+            int my_lo = is_local ? max(0, pos - (InklingConfig::SLIDING_WINDOW - 1)) : 0;
+            for (int j = 0; j < tile_len; ++j) {
+                int kp = kp_base + j;
+                if (kp < my_lo || kp > pos) continue;
+
+                uint32_t k4 = smK[j][lane];
+                float kf0 = e4m3_to_f32(k4 & 0xFFu);
+                float kf1 = e4m3_to_f32((k4 >> 8) & 0xFFu);
+                float kf2 = e4m3_to_f32((k4 >> 16) & 0xFFu);
+                float kf3 = e4m3_to_f32((k4 >> 24) & 0xFFu);
+
+                uint32_t v4 = smV[j][lane];
+                float vf0 = e4m3_to_f32(v4 & 0xFFu);
+                float vf1 = e4m3_to_f32((v4 >> 8) & 0xFFu);
+                float vf2 = e4m3_to_f32((v4 >> 16) & 0xFFu);
+                float vf3 = e4m3_to_f32((v4 >> 24) & 0xFFu);
+
+                int dist = pos - kp;
+                #pragma unroll
+                for (int g = 0; g < G; ++g) {
+                    float dot = qv[g][0] * kf0 + qv[g][1] * kf1 + qv[g][2] * kf2 + qv[g][3] * kf3;
+                    dot = warp_reduce_sum(dot) * qk_scale;
+                    if (dist < InklingConfig::REL_EXTENT) {
+                        dot += __bfloat162float(rb_ptr[g][dist]);
+                    }
+                    float m_new = fmaxf(m_i[g], dot);
+                    float alpha = (m_i[g] == -INFINITY) ? 0.0f : expf(m_i[g] - m_new);
+                    float p = expf(dot - m_new);
+                    l_i[g] = l_i[g] * alpha + p;
+                    m_i[g] = m_new;
+                    acc[g][0] = acc[g][0] * alpha + p * vf0;
+                    acc[g][1] = acc[g][1] * alpha + p * vf1;
+                    acc[g][2] = acc[g][2] * alpha + p * vf2;
+                    acc[g][3] = acc[g][3] * alpha + p * vf3;
+                }
+            }
+        }
+        __syncthreads();
+    }
+
+    if (active) {
+        #pragma unroll
+        for (int g = 0; g < G; ++g) {
+            int h = h0 + g;
+            float inv_l = (l_i[g] > 0.0f) ? (1.0f / l_i[g]) : 0.0f;
+            float lse = (l_i[g] > 0.0f) ? (m_i[g] + logf(l_i[g])) : -INFINITY;
+            float sink_val = __bfloat162float(sink[static_cast<size_t>(t) * ld_sink + h]);
+            float sink_gate = sigmoid_f32(lse - sink_val);
+            const __nv_bfloat16* g_ptr = gate + static_cast<size_t>(t) * ld_gate + h * 128;
+            __nv_bfloat16* o_ptr = out + static_cast<size_t>(t) * InklingConfig::Q_DIM + h * 128;
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                float gv = sigmoid_f32(__bfloat162float(g_ptr[lane * 4 + i]));
+                o_ptr[lane * 4 + i] = __float2bfloat16_rn((acc[g][i] * inv_l) * gv * sink_gate);
+            }
         }
     }
 }
@@ -2734,6 +3012,10 @@ void launch_int8_linear(const __nv_bfloat16* X,
     } else if (M <= 8) {
         int8_linear_small_m_kernel<8><<<gx, 128, 0, stream>>>(
             X, W_i8, W_scale, bias_f32, Y_bf16, Y_f32, M, N, K, softcap);
+    } else if ((K & 31) == 0) {
+        dim3 grid((N + 63) / 64, (M + 15) / 16);
+        int8_linear_mma_m16_kernel<<<grid, 128, 0, stream>>>(
+            X, W_i8, W_scale, bias_f32, Y_bf16, Y_f32, M, N, K, softcap);
     } else {
         dim3 grid(gx, (M + 7) / 8);
         int8_linear_tiled_kernel<<<grid, 128, 0, stream>>>(
@@ -2904,6 +3186,11 @@ void launch_rel_attention(const __nv_bfloat16* q,
             num_splits, T, start_pos, d_start_pos, split_out_buf, split_lse_buf);
         rel_attention_splitk_reduce_kernel<<<th, 128, 0, stream>>>(
             split_out_buf, split_lse_buf, gate, ld_gate, sink, ld_sink, num_splits, out);
+    } else if (T >= 16 && d_start_pos == nullptr) {
+        dim3 grid((T + 7) / 8, InklingConfig::NUM_KV_HEADS);
+        rel_attention_prefill_tiled_kernel<<<grid, 256, 0, stream>>>(
+            q, k_cache_fp8, v_cache_fp8, rel_bias, gate, ld_gate, sink, ld_sink,
+            page_table, page_size, swa_cap, is_local, T, start_pos, out);
     } else {
         int total_warps = T * InklingConfig::NUM_KV_HEADS;
         int blocks = (total_warps + 3) / 4;
@@ -3188,10 +3475,138 @@ void launch_markov_logits_argmax(const float* base_logits,
     argmax_reduce_stage2_kernel<<<1, 1, 0, stream>>>(g_markov_bval, g_markov_bidx, MARKOV_NBLOCKS, argmax_out);
 }
 
+__device__ __forceinline__ float warp_reduce_max(float v) {
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        v = fmaxf(v, __shfl_down_sync(0xFFFFFFFFu, v, off));
+    }
+    return v;
+}
+
+__device__ __forceinline__ float hash_uniform_open01(uint64_t seed, uint32_t row, uint32_t idx) {
+    uint64_t x = seed ^ (static_cast<uint64_t>(row) * 0x9E3779B97F4A7C15ull) ^
+                 (static_cast<uint64_t>(idx) * 0xBF58476D1CE4E5B9ull);
+    x ^= x >> 30;
+    x *= 0xBF58476D1CE4E5B9ull;
+    x ^= x >> 27;
+    x *= 0x94D049BB133111EBull;
+    x ^= x >> 31;
+    // Uniform in (0, 1) strictly away from 0 and 1 for safe -log(-log(u))
+    uint32_t r24 = static_cast<uint32_t>(x >> 40);
+    return (static_cast<float>(r24) + 0.5f) * (1.0f / 16777216.0f);
+}
+
+// GPU exact speculative rejection sampling (8 blocks x 256 threads):
+//   - Row r < 7: computes exact p_r(spec_ids[r]) and Gumbel-Max sample over i != spec_ids[r]
+//   - Row r == 7: computes Gumbel-Max sample over all i in [0..V)
+__global__ void spec_verify_sample_f32_kernel(
+    const float* __restrict__ logits,
+    const int32_t* __restrict__ spec_ids,
+    float inv_temp,
+    uint64_t rng_seed,
+    float* __restrict__ out_spec_probs,
+    int32_t* __restrict__ out_bonus_ids,
+    int V, int ld) {
+    int r = blockIdx.x;
+    int tid = threadIdx.x;
+    const float* row = logits + static_cast<size_t>(r) * ld;
+    int32_t excl = (r < 7) ? spec_ids[r] : -1;
+
+    // Pass 1: row max
+    float mx = -INFINITY;
+    for (int i = tid; i < V; i += blockDim.x) {
+        float v = row[i];
+        if (v > mx) mx = v;
+    }
+    __shared__ float sm_val[8];
+    __shared__ int32_t sm_idx[8];
+    mx = warp_reduce_max(mx);
+    if ((tid & 31) == 0) sm_val[tid >> 5] = mx;
+    __syncthreads();
+    if (tid == 0) {
+        float m = sm_val[0];
+        for (int w = 1; w < 8; ++w) if (sm_val[w] > m) m = sm_val[w];
+        sm_val[0] = m;
+    }
+    __syncthreads();
+    float row_max = sm_val[0];
+
+    // Pass 2: sum_exp + exact Gumbel-Max residual argmax
+    float sum_e = 0.0f;
+    float best_g = -INFINITY;
+    int32_t best_id = 0;
+    for (int i = tid; i < V; i += blockDim.x) {
+        float scaled = (row[i] - row_max) * inv_temp;
+        if (scaled > -30.0f) {
+            sum_e += __expf(scaled);
+        }
+        if (i != excl) {
+            float u = hash_uniform_open01(rng_seed, static_cast<uint32_t>(r), static_cast<uint32_t>(i));
+            float gumbel = -__logf(-__logf(u));
+            float score = scaled + gumbel;
+            if (score > best_g) {
+                best_g = score;
+                best_id = i;
+            }
+        }
+    }
+
+    // Reduce sum_e across block
+    sum_e = warp_reduce_sum(sum_e);
+    if ((tid & 31) == 0) sm_val[tid >> 5] = sum_e;
+    __syncthreads();
+    if (tid == 0) {
+        float tot = 0.0f;
+        for (int w = 0; w < 8; ++w) tot += sm_val[w];
+        if (r < 7) {
+            float p_tok = 0.0f;
+            if (excl >= 0 && excl < V && tot > 0.0f) {
+                float sc = (row[excl] - row_max) * inv_temp;
+                p_tok = (sc > -40.0f) ? (__expf(sc) / tot) : 0.0f;
+            }
+            out_spec_probs[r] = p_tok;
+        }
+    }
+    __syncthreads();
+
+    // Reduce (best_g, best_id) across block
+    for (int off = 16; off > 0; off >>= 1) {
+        float og = __shfl_down_sync(0xFFFFFFFFu, best_g, off);
+        int32_t oi = __shfl_down_sync(0xFFFFFFFFu, best_id, off);
+        if (og > best_g) { best_g = og; best_id = oi; }
+    }
+    if ((tid & 31) == 0) {
+        sm_val[tid >> 5] = best_g;
+        sm_idx[tid >> 5] = best_id;
+    }
+    __syncthreads();
+    if (tid == 0) {
+        float bg = sm_val[0];
+        int32_t bi = sm_idx[0];
+        for (int w = 1; w < 8; ++w) {
+            if (sm_val[w] > bg) { bg = sm_val[w]; bi = sm_idx[w]; }
+        }
+        out_bonus_ids[r] = bi;
+    }
+}
+
 void launch_argmax_f32(const float* logits, int32_t* out_ids, int T, int V, int ld,
                        cudaStream_t stream) {
     if (T <= 0) return;
     argmax_f32_kernel<<<T, 256, 0, stream>>>(logits, out_ids, V, ld);
+}
+
+void launch_spec_verify_sample_f32(const float* logits,
+                                   const int32_t* spec_ids,
+                                   float temperature,
+                                   uint64_t rng_seed,
+                                   float* out_spec_probs,
+                                   int32_t* out_bonus_ids,
+                                   int V, int ld,
+                                   cudaStream_t stream) {
+    float inv_temp = 1.0f / fmaxf(temperature, 1e-6f);
+    spec_verify_sample_f32_kernel<<<8, 256, 0, stream>>>(
+        logits, spec_ids, inv_temp, rng_seed, out_spec_probs, out_bonus_ids, V, ld);
 }
 
 }  // namespace inkling

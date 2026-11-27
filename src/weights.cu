@@ -642,7 +642,38 @@ bool InklingWeights::load_ibin(const std::string& ibin_path) {
         return false;
     }
 
-    // Double-buffered async H2D streaming: overlaps NVMe pread with PCIe DMA!
+    // Hint kernel readahead for the full contiguous payload
+    ::posix_fadvise(fd, static_cast<off_t>(hdr.data_offset),
+                    static_cast<off_t>(gpu_arena_bytes + host_uva_bytes),
+                    POSIX_FADV_WILLNEED | POSIX_FADV_SEQUENTIAL);
+
+    // Parallel 4-worker pread helper (pread is thread-safe on a shared fd)
+    auto pread_parallel = [&](void* dst, size_t nbytes, uint64_t file_off) -> bool {
+        constexpr int NWORKERS = 4;
+        if (nbytes < 8ull * 1024 * 1024) {
+            return read_all_at(fd, dst, nbytes, file_off);
+        }
+        size_t slice = (nbytes + NWORKERS - 1) / NWORKERS;
+        slice = (slice + 4095) & ~size_t(4095);
+        std::thread workers[NWORKERS];
+        bool ok[NWORKERS] = {true, true, true, true};
+        for (int w = 0; w < NWORKERS; ++w) {
+            size_t s0 = static_cast<size_t>(w) * slice;
+            if (s0 >= nbytes) continue;
+            size_t len = std::min(slice, nbytes - s0);
+            workers[w] = std::thread([&, w, s0, len]() {
+                ok[w] = read_all_at(fd, static_cast<uint8_t*>(dst) + s0, len, file_off + s0);
+            });
+        }
+        bool all_ok = true;
+        for (int w = 0; w < NWORKERS; ++w) {
+            if (workers[w].joinable()) workers[w].join();
+            all_ok = all_ok && ok[w];
+        }
+        return all_ok;
+    };
+
+    // Double-buffered async H2D streaming: overlaps 4-thread NVMe pread with PCIe DMA!
     constexpr size_t CHUNK = 64ull * 1024 * 1024;
     void* stage[2] = {nullptr, nullptr};
     cudaStream_t copy_stream = nullptr;
@@ -662,7 +693,7 @@ bool InklingWeights::load_ibin(const std::string& ibin_path) {
     for (uint64_t off = 0; off < gpu_arena_bytes; off += CHUNK) {
         size_t n = static_cast<size_t>(std::min<uint64_t>(CHUNK, gpu_arena_bytes - off));
         if (buf_busy[buf_idx]) cudaEventSynchronize(done_ev[buf_idx]);
-        if (!read_all_at(fd, stage[buf_idx], n, hdr.data_offset + off)) {
+        if (!pread_parallel(stage[buf_idx], n, hdr.data_offset + off)) {
             cudaStreamSynchronize(copy_stream);
             cudaEventDestroy(done_ev[0]); cudaEventDestroy(done_ev[1]);
             cudaStreamDestroy(copy_stream);
@@ -683,8 +714,8 @@ bool InklingWeights::load_ibin(const std::string& ibin_path) {
     cudaFreeHost(stage[0]);
     cudaFreeHost(stage[1]);
 
-    // Load UVA host arena directly into pinned memory
-    if (!read_all_at(fd, host_uva_arena, host_uva_bytes, hdr.data_offset + gpu_arena_bytes)) {
+    // Load UVA host arena directly into pinned memory in parallel
+    if (!pread_parallel(host_uva_arena, host_uva_bytes, hdr.data_offset + gpu_arena_bytes)) {
         ::close(fd);
         return false;
     }
