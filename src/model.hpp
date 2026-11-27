@@ -147,6 +147,9 @@ private:
     static constexpr int MAX_T_VER = 8;
     static constexpr int MAX_SPILL_BATCH = 32;
     static constexpr int MAX_BATCH_SLOTS = 4;
+    static constexpr int BATCH_SPEC_K = 3;
+    static constexpr int BATCH_T_VER = BATCH_SPEC_K + 1;
+    static constexpr int MAX_BATCH_SPEC_ROWS = MAX_BATCH_SLOTS * BATCH_T_VER;
 
     struct KvBlock {
         uint64_t epoch = 1;
@@ -157,9 +160,14 @@ private:
     };
 
     struct BatchSlotArena {
-        __nv_bfloat16* conv_buf = nullptr;   // [48, 10240, 3] BF16
-        float* ssm_buf = nullptr;            // [48, 48, 128, 128] FP32
-        int32_t* d_block_table = nullptr;    // [num_kv_blocks_]
+        __nv_bfloat16* conv_buf = nullptr;       // [48, 10240, 3] BF16
+        float* ssm_buf = nullptr;                // [48, 48, 128, 128] FP32
+        int32_t* d_block_table = nullptr;        // [num_kv_blocks_]
+        __nv_bfloat16* d_last_hid = nullptr;     // [5120] BF16 (last accepted hidden state)
+        __nv_bfloat16* d_conv_raw_in = nullptr;  // [48, 8, 10240] BF16
+        float* d_gdn_decay = nullptr;            // [48, 8, 48] FP32
+        float* d_gdn_knorm = nullptr;            // [48, 8, 16, 128] FP32
+        float* d_gdn_delta = nullptr;            // [48, 8, 48, 128] FP32
         std::vector<__nv_bfloat16*> conv_state;
         std::vector<float*> ssm_state;
     };
@@ -451,7 +459,12 @@ private:
     int num_batch_slots_ = 1;
     std::vector<BatchSlotArena> batch_slots_;
     int32_t* d_pos_batch_ = nullptr; // [MAX_BATCH_SLOTS]
+    int32_t* d_mtp_batch_toks_ = nullptr;    // [MAX_BATCH_SLOTS]
+    __nv_bfloat16* d_mtp_batch_hids_ = nullptr; // [MAX_BATCH_SLOTS, 5120]
+    float* d_mtp_batch_probs_ = nullptr;     // [MAX_BATCH_SLOTS * BATCH_SPEC_K * MTP_DRAFT_VOCAB]
+    float* d_mtp_batch_dprobs_ = nullptr;    // [MAX_BATCH_SLOTS * BATCH_SPEC_K]
     cudaGraphExec_t graph_batch_exec_[1 << MAX_BATCH_SLOTS] = {};
+    cudaGraphExec_t graph_batch_spec_exec_[1 << MAX_BATCH_SLOTS] = {};
     std::mutex sched_mu_;
     std::condition_variable sched_cv_;
     std::deque<ConcurrentReq*> pending_reqs_;
@@ -473,6 +486,11 @@ private:
     void run_target_layers_slot(int slot, int T, int pos_start);
     void run_target_layers_batch(const int* slot_ids, const int* positions, int B, bool use_d_pos = false);
     void run_target_batch_graph(const int* slot_ids, const int* positions, int B);
+    void run_target_layers_batch_spec(const int* slot_ids, int B, int T_ver);
+    void run_target_batch_spec_graph(const int* slot_ids, const int* positions, int B);
+    void emit_mtp_forward_ops_slot(int slot, int T, const int32_t* d_toks, const __nv_bfloat16* d_prev_hids,
+                                   int host_pos_start);
+    void emit_mtp_batch_ops(const int* slot_ids, const int* positions, int B);
     GenStats generate_internal(const std::vector<int32_t>& prompt_tokens,
                                const GenParams& params,
                                std::vector<int32_t>& out_tokens,
