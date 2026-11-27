@@ -20,11 +20,14 @@ void print_usage(const char* prog) {
         "  --model <dir>               Load safetensors model directory\n"
         "  --qbin <file>               Load pre-packed .qbin engine file\n"
         "  --pack <out.qbin>           Pack --model safetensors into .qbin v2 and exit\n"
+        "  --draft-vocab <file>        Optional mtp_draft_vocab_ids.pt when packing Cyber/custom models\n"
         "  --ctx <N>                   Max context tokens (default: 32768; e.g. 172032)\n"
         "  --kv-cache <bf16|int8>      KV cache precision (default: int8 if ctx>98304 else bf16)\n"
-        "  --prefix-cache-slots <N>    Max prefix GDN checkpoints in pinned RAM (default: 12)\n"
+        "  --prefix-cache-slots <N>    Max prefix GDN checkpoints in pinned RAM (default: 16)\n"
+        "  --host-kv-gb <F>            Pinned host-RAM KV spill budget in GiB (default: 0)\n"
         "  --embed-uva <0|1>           Keep embed_tokens in UVA host RAM (default: 1)\n"
-        "  --mtp <0|4>                 Speculative decoding MTP steps (default: 0)\n"
+        "  --mtp <0..7>                Speculative decoding MTP steps (default: 0)\n"
+        "  --spec-suffix               Enable lossless hybrid suffix/n-gram speculation\n"
         "  --prompt <text>             Run single prompt\n"
         "  --max-tokens <N>            Max generated tokens (default: 256)\n"
         "  --temp <F>                  Sampling temperature (default: 0.0)\n"
@@ -32,6 +35,7 @@ void print_usage(const char* prog) {
         "  --top-k <N>                 Top-k filter (default: -1)\n"
         "  --min-p <F>                 Min-p relative threshold (default: 0.0)\n"
         "  --think                     Enable <think> reasoning by default\n"
+        "  --reasoning-budget <N>      Force close </think> after N thinking tokens (default: -1)\n"
         "  --chat                      Interactive REPL (multi-turn prefix cached)\n"
         "  --serve                     Start OpenAI-compatible HTTP server\n"
         "  --host <ip>                 HTTP bind IP (default: 127.0.0.1)\n"
@@ -157,15 +161,15 @@ int run_verify_golden(qwen::QwenEngine& engine, int mtp_steps) {
     return failures == 0 ? 0 : 1;
 }
 
-int run_bench(qwen::QwenEngine& engine, int mtp_steps, float temp) {
-    std::printf("=== Benchmark (ctx=%d, kv=%s, mtp=%d, temp=%.2f, fused=%s, uva=%s) ===\n",
+int run_bench(qwen::QwenEngine& engine, int mtp_steps, float temp, bool spec_suffix) {
+    std::printf("=== Benchmark (ctx=%d, kv=%s, mtp=%d, suffix=%s, temp=%.2f, fused=%s, uva=%s) ===\n",
                 engine.max_ctx(),
                 engine.kv_type() == qwen::KvCacheType::INT8 ? "int8" : "bf16",
-                mtp_steps, temp,
+                mtp_steps, spec_suffix ? "on" : "off", temp,
                 engine.weights().has_fused_qkv ? "yes" : "no",
                 engine.weights().embed_is_uva ? "yes" : "no");
 
-    for (int pp_len : {128, 512, 2048}) {
+    for (int pp_len : {128, 512, 1024, 2048}) {
         engine.reset_state();
         std::vector<int32_t> prompt(pp_len, 220);
         prompt[0] = 248045;
@@ -173,25 +177,36 @@ int run_bench(qwen::QwenEngine& engine, int mtp_steps, float temp) {
         gp.max_tokens = 128;
         gp.temperature = temp;
         gp.mtp_steps = mtp_steps;
+        gp.spec_suffix = spec_suffix;
         gp.stop_on_eos = false;
         gp.enable_prefix_cache = false;
         std::vector<int32_t> out;
         auto st = engine.generate(prompt, gp, out, nullptr);
         double pp_tps = pp_len * 1000.0 / st.prefill_ms;
         double tg_tps = (st.gen_tokens - 1) * 1000.0 / st.decode_ms;
-        std::printf("pp=%4d tg=%3d | prefill=%.1f ms (%.1f tok/s) | decode=%.1f ms (%.1f tok/s) | draft=%d/%d\n",
+        std::printf("pp=%4d tg=%3d | prefill=%.1f ms (%.1f tok/s) | decode=%.1f ms (%.1f tok/s) | draft=%d/%d",
                     pp_len, st.gen_tokens, st.prefill_ms, pp_tps, st.decode_ms, tg_tps,
                     st.draft_accepted, st.draft_proposed);
+        if (mtp_steps > 0) {
+            std::printf(" pos=[");
+            for (int d = 0; d < mtp_steps && d < 7; ++d) {
+                if (d > 0) std::printf(" ");
+                std::printf("%d/%d", st.draft_accepted_per_pos[d], st.draft_proposed_per_pos[d]);
+            }
+            std::printf("]");
+        }
+        std::printf("\n");
     }
     return 0;
 }
 
-int run_repl(qwen::QwenEngine& engine, int mtp_steps, float temp, float top_p, int top_k, float min_p, bool think) {
-    std::printf("qwen-cuda REPL (ctx=%d, kv=%s, mtp=%d, temp=%.2f, think=%s)\n"
+int run_repl(qwen::QwenEngine& engine, int mtp_steps, bool spec_suffix, int reasoning_budget,
+             float temp, float top_p, int top_k, float min_p, bool think) {
+    std::printf("qwen-cuda REPL (ctx=%d, kv=%s, mtp=%d, suffix=%s, temp=%.2f, think=%s, budget=%d)\n"
                 "Commands: /clear, /think, /nothink, /temp <v>, /stats, /quit\n",
                 engine.max_ctx(),
                 engine.kv_type() == qwen::KvCacheType::INT8 ? "int8" : "bf16",
-                mtp_steps, temp, think ? "on" : "off");
+                mtp_steps, spec_suffix ? "on" : "off", temp, think ? "on" : "off", reasoning_budget);
     std::vector<qwen::ChatMessage> history;
     qwen::GenStats last_st{};
 
@@ -240,6 +255,9 @@ int run_repl(qwen::QwenEngine& engine, int mtp_steps, float temp, float top_p, i
         gp.top_k = top_k;
         gp.min_p = min_p;
         gp.mtp_steps = mtp_steps;
+        gp.spec_suffix = spec_suffix;
+        gp.reasoning_budget = reasoning_budget;
+        gp.start_in_thinking = think;
         gp.seed = static_cast<uint64_t>(std::chrono::steady_clock::now().time_since_epoch().count());
         std::vector<int32_t> out_toks;
         std::string reply;
@@ -262,13 +280,17 @@ int main(int argc, char** argv) {
     std::string model_dir;
     std::string qbin_path;
     std::string pack_out;
+    std::string draft_vocab_path;
     std::string prompt_text;
     qwen::ServerConfig srv_cfg;
     std::string kv_cache_arg;
-    int prefix_cache_slots = 12;
+    int prefix_cache_slots = 16;
+    double host_kv_gb = 0.0;
     int ctx = 32768;
     int embed_uva = 1;
     int mtp_steps = 0;
+    bool spec_suffix = false;
+    int reasoning_budget = -1;
     int max_tokens = 256;
     float temp = 0.0f;
     float top_p = 1.0f;
@@ -294,11 +316,14 @@ int main(int argc, char** argv) {
         else if (a == "--model") model_dir = next_val("--model");
         else if (a == "--qbin") qbin_path = next_val("--qbin");
         else if (a == "--pack") pack_out = next_val("--pack");
+        else if (a == "--draft-vocab") draft_vocab_path = next_val("--draft-vocab");
         else if (a == "--ctx") ctx = std::atoi(next_val("--ctx").c_str());
         else if (a == "--kv-cache") kv_cache_arg = next_val("--kv-cache");
         else if (a == "--prefix-cache-slots") prefix_cache_slots = std::atoi(next_val("--prefix-cache-slots").c_str());
+        else if (a == "--host-kv-gb") host_kv_gb = std::strtod(next_val("--host-kv-gb").c_str(), nullptr);
         else if (a == "--embed-uva") embed_uva = std::atoi(next_val("--embed-uva").c_str());
         else if (a == "--mtp") mtp_steps = std::atoi(next_val("--mtp").c_str());
+        else if (a == "--spec-suffix") { spec_suffix = true; srv_cfg.default_spec_suffix = true; }
         else if (a == "--prompt") prompt_text = next_val("--prompt");
         else if (a == "--max-tokens") max_tokens = std::atoi(next_val("--max-tokens").c_str());
         else if (a == "--temp") temp = std::strtof(next_val("--temp").c_str(), nullptr);
@@ -306,6 +331,10 @@ int main(int argc, char** argv) {
         else if (a == "--top-k") top_k = std::atoi(next_val("--top-k").c_str());
         else if (a == "--min-p") min_p = std::strtof(next_val("--min-p").c_str(), nullptr);
         else if (a == "--think") { think = true; srv_cfg.default_think = true; }
+        else if (a == "--reasoning-budget") {
+            reasoning_budget = std::atoi(next_val("--reasoning-budget").c_str());
+            srv_cfg.default_reasoning_budget = reasoning_budget;
+        }
         else if (a == "--chat") do_chat = true;
         else if (a == "--serve") do_serve = true;
         else if (a == "--host") srv_cfg.host = next_val("--host");
@@ -335,7 +364,7 @@ int main(int argc, char** argv) {
         if (!tok.load_from_json_file(model_dir + "/tokenizer.json")) return 1;
         auto tblob = tok.serialize_binary();
         qwen::ModelWeights w;
-        return w.pack_to_qbin(model_dir, pack_out, tblob) ? 0 : 1;
+        return w.pack_to_qbin(model_dir, pack_out, tblob, draft_vocab_path) ? 0 : 1;
     }
 
     qwen::KvCacheType kv_type = (ctx > 98304) ? qwen::KvCacheType::INT8 : qwen::KvCacheType::BF16;
@@ -353,9 +382,11 @@ int main(int argc, char** argv) {
     auto t0 = std::chrono::steady_clock::now();
     bool ok = false;
     if (!qbin_path.empty()) {
-        ok = engine.init_from_qbin(qbin_path, ctx, embed_uva != 0, load_mtp, kv_type, prefix_cache_slots);
+        ok = engine.init_from_qbin(qbin_path, ctx, embed_uva != 0, load_mtp, kv_type,
+                                   prefix_cache_slots, host_kv_gb);
     } else if (!model_dir.empty()) {
-        ok = engine.init_from_safetensors(model_dir, ctx, embed_uva != 0, load_mtp, kv_type, prefix_cache_slots);
+        ok = engine.init_from_safetensors(model_dir, ctx, embed_uva != 0, load_mtp, kv_type,
+                                          prefix_cache_slots, host_kv_gb);
     } else {
         print_usage(argv[0]);
         return 1;
@@ -366,12 +397,12 @@ int main(int argc, char** argv) {
     std::fprintf(stderr, "Engine ready in %.2f s\n", init_s);
 
     if (do_verify) return run_verify_golden(engine, mtp_steps);
-    if (do_bench) return run_bench(engine, mtp_steps, temp);
+    if (do_bench) return run_bench(engine, mtp_steps, temp, spec_suffix);
     if (do_serve) {
         srv_cfg.default_mtp_steps = mtp_steps;
         return qwen::run_http_server(engine, srv_cfg);
     }
-    if (do_chat) return run_repl(engine, mtp_steps, temp, top_p, top_k, min_p, think);
+    if (do_chat) return run_repl(engine, mtp_steps, spec_suffix, reasoning_budget, temp, top_p, top_k, min_p, think);
 
     if (!prompt_text.empty()) {
         std::string formatted = engine.tokenizer().format_chat({{"user", prompt_text}}, think, true);
@@ -383,6 +414,9 @@ int main(int argc, char** argv) {
         gp.top_k = top_k;
         gp.min_p = min_p;
         gp.mtp_steps = mtp_steps;
+        gp.spec_suffix = spec_suffix;
+        gp.reasoning_budget = reasoning_budget;
+        gp.start_in_thinking = think;
         std::vector<int32_t> out;
         auto st = engine.generate(ptoks, gp, out,
             [](int32_t, const std::string& piece) -> bool {

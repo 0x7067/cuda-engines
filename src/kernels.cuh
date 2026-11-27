@@ -54,9 +54,15 @@ void launch_causal_conv1d_silu(
     __nv_bfloat16* conv_state,   // [10240, 3]
     const uint16_t* conv_w,      // [10240, 4] BF16
     int T,
-    __nv_bfloat16* conv_hist,    // Optional [T, 10240, 3] state snapshot after each step t
+    __nv_bfloat16* conv_raw_in,  // Optional [T, 10240] raw inputs; if non-null, conv_state is NOT mutated
     cudaStream_t s,
     int qkv_stride = 10240);
+
+void launch_conv_commit_compact(
+    __nv_bfloat16* conv_state_buf,     // [48, 10240, 3]
+    const __nv_bfloat16* conv_raw_in,  // [48, 8, 10240]
+    int keep_steps,
+    cudaStream_t s);
 
 void launch_gated_deltanet_recurrent(
     const __nv_bfloat16* qkv_conv,  // [T, qkv_stride]
@@ -67,9 +73,19 @@ void launch_gated_deltanet_recurrent(
     float* ssm_state,               // [48, 128, 128] FP32
     __nv_bfloat16* core_out,        // [T, 48, 128]
     int T,
-    float* ssm_hist,                // Optional [T, 48, 128, 128] state snapshot after each step t
+    float* compact_decay,           // Optional [T, 48]; if non-null, ssm_state is NOT mutated
+    float* compact_knorm,           // Optional [T, 16, 128]
+    float* compact_delta,           // Optional [T, 48, 128]
     cudaStream_t s,
     int qkv_stride = 10240);
+
+void launch_gdn_commit_compact(
+    float* ssm_state_buf,          // [48, 48, 128, 128]
+    const float* compact_decay,    // [48, 8, 48]
+    const float* compact_knorm,    // [48, 8, 16, 128]
+    const float* compact_delta,    // [48, 8, 48, 128]
+    int keep_steps,
+    cudaStream_t s);
 
 // Chunkwise Tensor-Core Gated DeltaNet prefill (chunk=64, workspace >= 28 MiB for T<=512)
 void launch_gated_deltanet_chunkwise(
@@ -220,6 +236,29 @@ void launch_residual_probs(
     const float* target_prob_row, const float* draft_prob_row,
     const int64_t* draft_vocab_ids, int V, int draft_V,
     float* out_residual_row, cudaStream_t s);
+
+// Lossless residual for point-mass draft distribution q(x) = 1[x == draft_tok]
+void launch_residual_point_mass(
+    const float* target_prob_row, int32_t draft_tok, int V,
+    float* out_residual_row, cudaStream_t s);
+
+// Batched KV page pack/unpack for host-RAM spill (block size = 16, 4 KV heads, dim = 256)
+struct KvLayerDevPtrs {
+    void* k;
+    void* v;
+    void* ks;
+    void* vs;
+};
+
+void launch_transfer_kv_pages_kv8(
+    const KvLayerDevPtrs* d_layers, int n_layers,
+    const int32_t* d_page_ids, int n_pages,
+    uint8_t* d_staging, bool gather_to_staging, cudaStream_t s);
+
+void launch_transfer_kv_pages_bf16(
+    const KvLayerDevPtrs* d_layers, int n_layers,
+    const int32_t* d_page_ids, int n_pages,
+    uint8_t* d_staging, bool gather_to_staging, cudaStream_t s);
 
 // Copy logits [M, V] converted to FP32 for CPU sampling/top-logprobs (only used when needed)
 void launch_bf16_to_f32(

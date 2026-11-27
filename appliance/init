@@ -17,20 +17,30 @@ MODE="serve"
 MODEL_DEV=""
 QBIN_PATH="/models/qwen3.8-pi.qbin"
 PORT="8000"
-CTX="32768"
-MTP="4"
+CTX="172032"
+KV_CACHE="int8"
+MTP="5"
+SPEC_SUFFIX="1"
+HOST_KV_GB=""
+THINK="0"
+REASONING_BUDGET=""
 STATIC_IP=""
 
 for arg in $(/bin/busybox cat /proc/cmdline); do
     case "$arg" in
-        qwen.dryrun=1)   DRYRUN=1 ;;
-        qwen.mode=*)     MODE="${arg#qwen.mode=}" ;;
-        qwen.model_dev=*) MODEL_DEV="${arg#qwen.model_dev=}" ;;
-        qwen.qbin=*)     QBIN_PATH="${arg#qwen.qbin=}" ;;
-        qwen.port=*)     PORT="${arg#qwen.port=}" ;;
-        qwen.ctx=*)      CTX="${arg#qwen.ctx=}" ;;
-        qwen.mtp=*)      MTP="${arg#qwen.mtp=}" ;;
-        qwen.ip=*)       STATIC_IP="${arg#qwen.ip=}" ;;
+        qwen.dryrun=1)            DRYRUN=1 ;;
+        qwen.mode=*)              MODE="${arg#qwen.mode=}" ;;
+        qwen.model_dev=*)         MODEL_DEV="${arg#qwen.model_dev=}" ;;
+        qwen.qbin=*)              QBIN_PATH="${arg#qwen.qbin=}" ;;
+        qwen.port=*)              PORT="${arg#qwen.port=}" ;;
+        qwen.ctx=*)               CTX="${arg#qwen.ctx=}" ;;
+        qwen.kv_cache=*)          KV_CACHE="${arg#qwen.kv_cache=}" ;;
+        qwen.mtp=*)               MTP="${arg#qwen.mtp=}" ;;
+        qwen.spec_suffix=*)       SPEC_SUFFIX="${arg#qwen.spec_suffix=}" ;;
+        qwen.host_kv_gb=*)        HOST_KV_GB="${arg#qwen.host_kv_gb=}" ;;
+        qwen.think=*)             THINK="${arg#qwen.think=}" ;;
+        qwen.reasoning_budget=*)  REASONING_BUDGET="${arg#qwen.reasoning_budget=}" ;;
+        qwen.ip=*)                STATIC_IP="${arg#qwen.ip=}" ;;
     esac
 done
 
@@ -103,8 +113,14 @@ if [ ! -f "$QBIN_PATH" ]; then
     exec /bin/busybox sh
 fi
 
+EXTRA_ARGS=""
+[ "$SPEC_SUFFIX" = "1" ] && EXTRA_ARGS="$EXTRA_ARGS --spec-suffix"
+[ -n "$HOST_KV_GB" ] && EXTRA_ARGS="$EXTRA_ARGS --host-kv-gb $HOST_KV_GB"
+[ "$THINK" = "1" ] && EXTRA_ARGS="$EXTRA_ARGS --think"
+[ -n "$REASONING_BUDGET" ] && EXTRA_ARGS="$EXTRA_ARGS --reasoning-budget $REASONING_BUDGET"
+
 if [ "$MODE" = "chat" ]; then
-    exec /bin/qwen-cuda --qbin "$QBIN_PATH" --ctx "$CTX" --mtp "$MTP" --chat
+    exec /bin/qwen-cuda --qbin "$QBIN_PATH" --ctx "$CTX" --kv-cache "$KV_CACHE" --mtp "$MTP" $EXTRA_ARGS --chat
 else
-    exec /bin/qwen-cuda --qbin "$QBIN_PATH" --ctx "$CTX" --mtp "$MTP" --serve --host 0.0.0.0 --port "$PORT"
+    exec /bin/qwen-cuda --qbin "$QBIN_PATH" --ctx "$CTX" --kv-cache "$KV_CACHE" --mtp "$MTP" $EXTRA_ARGS --serve --host 0.0.0.0 --port "$PORT"
 fi

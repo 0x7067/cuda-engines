@@ -122,11 +122,11 @@ int main() {
     int failures = 0;
 
     // ------------------------------------------------------------------------
-    // 1. Chunkwise Gated DeltaNet vs Recurrent Gated DeltaNet
+    // 1. Chunkwise Gated DeltaNet vs Recurrent Gated DeltaNet (up to T=1024)
     // ------------------------------------------------------------------------
     std::printf("=== Test 1: Chunkwise vs Recurrent Gated DeltaNet ===\n");
     {
-        const int MAX_T = 512;
+        const int MAX_T = 1024;
         const int QKV_STRIDE = 16384;
         std::vector<__nv_bfloat16> h_qkv(MAX_T * QKV_STRIDE);
         std::vector<__nv_bfloat16> h_a(MAX_T * 48);
@@ -151,7 +151,7 @@ int main() {
         CUDA_CHECK(cudaMalloc(&d_out_chk, MAX_T * 6144 * 2));
         CUDA_CHECK(cudaMalloc(&d_ssm_ref, h_ssm0.size() * 4));
         CUDA_CHECK(cudaMalloc(&d_ssm_chk, h_ssm0.size() * 4));
-        CUDA_CHECK(cudaMalloc(&d_ws, 32ULL << 20));
+        CUDA_CHECK(cudaMalloc(&d_ws, 64ULL << 20));
 
         CUDA_CHECK(cudaMemcpy(d_qkv, h_qkv.data(), h_qkv.size() * 2, cudaMemcpyHostToDevice));
         CUDA_CHECK(cudaMemcpy(d_a, h_a.data(), h_a.size() * 2, cudaMemcpyHostToDevice));
@@ -159,12 +159,12 @@ int main() {
         CUDA_CHECK(cudaMemcpy(d_Alog, h_Alog.data(), 48 * 4, cudaMemcpyHostToDevice));
         CUDA_CHECK(cudaMemcpy(d_dt, h_dt.data(), 48 * 4, cudaMemcpyHostToDevice));
 
-        for (int T : {64, 128, 257, 512}) {
+        for (int T : {64, 128, 257, 512, 1024}) {
             CUDA_CHECK(cudaMemcpy(d_ssm_ref, h_ssm0.data(), h_ssm0.size() * 4, cudaMemcpyHostToDevice));
             CUDA_CHECK(cudaMemcpy(d_ssm_chk, h_ssm0.data(), h_ssm0.size() * 4, cudaMemcpyHostToDevice));
 
             qwen::launch_gated_deltanet_recurrent(
-                d_qkv, d_a, d_b, d_Alog, d_dt, d_ssm_ref, d_out_ref, T, nullptr, stream, QKV_STRIDE);
+                d_qkv, d_a, d_b, d_Alog, d_dt, d_ssm_ref, d_out_ref, T, nullptr, nullptr, nullptr, stream, QKV_STRIDE);
             qwen::launch_gated_deltanet_chunkwise(
                 d_qkv, d_a, d_b, d_Alog, d_dt, d_ssm_chk, d_out_chk, T, QKV_STRIDE, d_ws, stream);
             CUDA_CHECK(cudaStreamSynchronize(stream));
@@ -180,7 +180,7 @@ int main() {
             auto st_s = compare_vecs(sr, sc);
             bool ok = (st_o.cos_sim > 0.9998 && st_s.cos_sim > 0.9998);
             if (!ok) ++failures;
-            std::printf("  T=%3d out_cos=%.6f out_max=%.4f | ssm_cos=%.6f ssm_max=%.4f %s\n",
+            std::printf("  T=%4d out_cos=%.6f out_max=%.4f | ssm_cos=%.6f ssm_max=%.4f %s\n",
                         T, st_o.cos_sim, st_o.max_abs, st_s.cos_sim, st_s.max_abs,
                         ok ? "PASS" : "FAIL");
         }
@@ -191,14 +191,14 @@ int main() {
         CUDA_CHECK(cudaEventCreate(&e1));
         for (int w = 0; w < 3; ++w) {
             qwen::launch_gated_deltanet_recurrent(
-                d_qkv, d_a, d_b, d_Alog, d_dt, d_ssm_ref, d_out_ref, 512, nullptr, stream, QKV_STRIDE);
+                d_qkv, d_a, d_b, d_Alog, d_dt, d_ssm_ref, d_out_ref, 512, nullptr, nullptr, nullptr, stream, QKV_STRIDE);
             qwen::launch_gated_deltanet_chunkwise(
                 d_qkv, d_a, d_b, d_Alog, d_dt, d_ssm_chk, d_out_chk, 512, QKV_STRIDE, d_ws, stream);
         }
         CUDA_CHECK(cudaEventRecord(e0, stream));
         for (int i = 0; i < 10; ++i)
             qwen::launch_gated_deltanet_recurrent(
-                d_qkv, d_a, d_b, d_Alog, d_dt, d_ssm_ref, d_out_ref, 512, nullptr, stream, QKV_STRIDE);
+                d_qkv, d_a, d_b, d_Alog, d_dt, d_ssm_ref, d_out_ref, 512, nullptr, nullptr, nullptr, stream, QKV_STRIDE);
         CUDA_CHECK(cudaEventRecord(e1, stream));
         CUDA_CHECK(cudaEventSynchronize(e1));
         float ms_rec = 0;
@@ -222,7 +222,7 @@ int main() {
     }
 
     // ------------------------------------------------------------------------
-    // 2. Paged GQA-6 Decode (T<=8) + FlashAttention Paged Prefill (T>8)
+    // 2. Paged GQA-6 Decode (T<=8) + GQA-6 FlashAttention Paged Prefill (T>8)
     // ------------------------------------------------------------------------
     std::printf("\n=== Test 2: Paged GQA-6 Decode & FlashAttention Prefill (BF16 & INT8) ===\n");
     {
@@ -230,7 +230,6 @@ int main() {
         const int NUM_BLK = MAX_SEQ / 16;
         std::vector<int32_t> h_bt(NUM_BLK);
         std::iota(h_bt.begin(), h_bt.end(), 0);
-        // Deterministic Fisher-Yates shuffle of KV blocks
         for (int i = NUM_BLK - 1; i > 0; --i) {
             int j = static_cast<int>(xorshift32(rng) % (i + 1));
             std::swap(h_bt[i], h_bt[j]);
@@ -250,13 +249,13 @@ int main() {
         uint16_t *d_ks_c, *d_vs_c, *d_ks_p, *d_vs_p;
         int32_t* d_bt;
         float* d_gqa_split;
-        CUDA_CHECK(cudaMalloc(&d_fqkv, 512ULL * QG_STRIDE * 2));
+        CUDA_CHECK(cudaMalloc(&d_fqkv, 1024ULL * QG_STRIDE * 2));
         CUDA_CHECK(cudaMalloc(&d_qnw, 512));
         CUDA_CHECK(cudaMalloc(&d_knw, 512));
-        CUDA_CHECK(cudaMalloc(&d_q_c, 512ULL * 6144 * 2));
-        CUDA_CHECK(cudaMalloc(&d_g_c, 512ULL * 6144 * 2));
-        CUDA_CHECK(cudaMalloc(&d_q_p, 512ULL * 6144 * 2));
-        CUDA_CHECK(cudaMalloc(&d_g_p, 512ULL * 6144 * 2));
+        CUDA_CHECK(cudaMalloc(&d_q_c, 1024ULL * 6144 * 2));
+        CUDA_CHECK(cudaMalloc(&d_g_c, 1024ULL * 6144 * 2));
+        CUDA_CHECK(cudaMalloc(&d_q_p, 1024ULL * 6144 * 2));
+        CUDA_CHECK(cudaMalloc(&d_g_p, 1024ULL * 6144 * 2));
         CUDA_CHECK(cudaMalloc(&d_kc_c, MAX_SEQ * 4ULL * 256 * 2));
         CUDA_CHECK(cudaMalloc(&d_vc_c, MAX_SEQ * 4ULL * 256 * 2));
         CUDA_CHECK(cudaMalloc(&d_kc_p, MAX_SEQ * 4ULL * 256 * 2));
@@ -269,8 +268,8 @@ int main() {
         CUDA_CHECK(cudaMalloc(&d_vs_c, MAX_SEQ * 4ULL * 2));
         CUDA_CHECK(cudaMalloc(&d_ks_p, MAX_SEQ * 4ULL * 2));
         CUDA_CHECK(cudaMalloc(&d_vs_p, MAX_SEQ * 4ULL * 2));
-        CUDA_CHECK(cudaMalloc(&d_out_ref, 512ULL * 6144 * 2));
-        CUDA_CHECK(cudaMalloc(&d_out_p, 512ULL * 6144 * 2));
+        CUDA_CHECK(cudaMalloc(&d_out_ref, 1024ULL * 6144 * 2));
+        CUDA_CHECK(cudaMalloc(&d_out_p, 1024ULL * 6144 * 2));
         CUDA_CHECK(cudaMalloc(&d_bt, NUM_BLK * 4));
         CUDA_CHECK(cudaMalloc(&d_gqa_split, 8ULL * 24 * 32 * 258 * 4));
 
@@ -278,7 +277,6 @@ int main() {
         CUDA_CHECK(cudaMemcpy(d_knw, h_knw.data(), 512, cudaMemcpyHostToDevice));
         CUDA_CHECK(cudaMemcpy(d_bt, h_bt.data(), NUM_BLK * 4, cudaMemcpyHostToDevice));
 
-        // Populate all MAX_SEQ positions in 512-token chunks (contiguous and paged in parallel!)
         for (int pos = 0; pos < MAX_SEQ; pos += 512) {
             CUDA_CHECK(cudaMemcpy(d_fqkv, &h_full_qkv[static_cast<size_t>(pos) * QG_STRIDE],
                                   512ULL * QG_STRIDE * 2, cudaMemcpyHostToDevice));
@@ -302,19 +300,19 @@ int main() {
             {36, 1, 37},
             {511, 1, 512},
             {4090, 5, 4096},
+            {4080, 8, 4088},
             {0, 64, 64},
             {1024, 64, 1088},
             {1024, 512, 1536},
+            {1024, 1024, 2048},
         };
         for (const auto& ac : cases) {
             CUDA_CHECK(cudaMemcpy(d_fqkv, &h_full_qkv[static_cast<size_t>(ac.pos_start) * QG_STRIDE],
                                   static_cast<size_t>(ac.T) * QG_STRIDE * 2, cudaMemcpyHostToDevice));
-            // Compute Q & gate using unpaged ref
             qwen::launch_qk_norm_rope_split_gate(
                 d_fqkv, d_fqkv + 12288, d_fqkv + 13312, d_qnw, d_knw, nullptr, ac.pos_start, ac.T,
                 d_q_c, d_g_c, d_kc_c, d_vc_c, 1e7f, 1e-6f, stream, QG_STRIDE, QG_STRIDE, nullptr);
 
-            // CPU exact reference
             std::vector<__nv_bfloat16> hq(ac.T * 6144), hg(ac.T * 6144);
             int kv_need = ac.pos_start + ac.T;
             std::vector<__nv_bfloat16> hkc(kv_need * 1024), hvc(kv_need * 1024);
@@ -324,11 +322,9 @@ int main() {
             CUDA_CHECK(cudaMemcpy(hvc.data(), d_vc_c, hvc.size() * 2, cudaMemcpyDeviceToHost));
             auto cpu_out = cpu_ref_gqa(hq, hg, hkc, hvc, ac.pos_start, ac.T);
 
-            // GPU Paged BF16
             qwen::launch_gqa_attention_gated(
                 d_q_c, d_g_c, d_kc_p, d_vc_p, nullptr, ac.pos_start, ac.T, ac.hint,
                 d_gqa_split, d_out_p, stream, d_bt);
-            // GPU Paged INT8
             qwen::launch_gqa_attention_gated_kv8(
                 d_q_c, d_g_c, d_ki8_p, d_vi8_p, d_ks_p, d_vs_p, nullptr, ac.pos_start, ac.T, ac.hint,
                 d_gqa_split, d_out_ref, stream, d_bt);
@@ -342,7 +338,7 @@ int main() {
             auto si8 = compare_vecs(cpu_out, go_i8);
             bool ok = (sbf.cos_sim > 0.9999 && si8.cos_sim > 0.999);
             if (!ok) ++failures;
-            std::printf("  pos=%4d T=%3d | paged_bf16 cos=%.6f max=%.4f | paged_kv8 cos=%.6f max=%.4f %s\n",
+            std::printf("  pos=%4d T=%4d | paged_bf16 cos=%.6f max=%.4f | paged_kv8 cos=%.6f max=%.4f %s\n",
                         ac.pos_start, ac.T, sbf.cos_sim, sbf.max_abs, si8.cos_sim, si8.max_abs,
                         ok ? "PASS" : "FAIL");
         }
@@ -425,6 +421,197 @@ int main() {
 
         cudaFree(d_l); cudaFree(d_p); cudaFree(d_sc);
         cudaFree(d_sub); cudaFree(d_full); cudaFree(d_pos); cudaFree(d_tab);
+    }
+
+    // ------------------------------------------------------------------------
+    // 4. Bit-exact Compact GDN & Conv1D Rollback vs Reference + Point-Mass Residual
+    // ------------------------------------------------------------------------
+    std::printf("\n=== Test 4: Bit-Exact Compact GDN & Conv1D Commit + Point-Mass Residual ===\n");
+    {
+        const int L = 48, T_MAX = 8;
+        std::vector<__nv_bfloat16> h_conv0(L * 10240ULL * 3), h_convw(L * 10240ULL * 4);
+        std::vector<__nv_bfloat16> h_qkv(L * 8ULL * 16384), h_a(L * 8ULL * 48), h_b(L * 8ULL * 48);
+        std::vector<float> h_Alog(L * 48), h_dt(L * 48), h_ssm0(L * 48ULL * 128 * 128);
+        for (auto& x : h_conv0) x = __float2bfloat16(rand_sym(rng, 1.0f));
+        for (auto& x : h_convw) x = __float2bfloat16(rand_sym(rng, 0.5f));
+        for (auto& x : h_qkv) x = __float2bfloat16(rand_sym(rng, 1.0f));
+        for (auto& x : h_a) x = __float2bfloat16(rand_sym(rng, 2.0f) - 1.0f);
+        for (auto& x : h_b) x = __float2bfloat16(rand_sym(rng, 2.0f));
+        for (auto& x : h_Alog) x = rand_sym(rng, 0.5f) - 1.5f;
+        for (auto& x : h_dt) x = rand_sym(rng, 0.5f);
+        for (auto& x : h_ssm0) x = rand_sym(rng, 0.25f);
+
+        __nv_bfloat16 *d_conv_ref, *d_conv_chk, *d_convw, *d_qkv, *d_qkv_copy, *d_a, *d_b, *d_out;
+        __nv_bfloat16 *d_craw;
+        float *d_Alog, *d_dt, *d_ssm_ref, *d_ssm_chk, *d_cdec, *d_ckn, *d_cdt;
+        CUDA_CHECK(cudaMalloc(&d_conv_ref, h_conv0.size() * 2));
+        CUDA_CHECK(cudaMalloc(&d_conv_chk, h_conv0.size() * 2));
+        CUDA_CHECK(cudaMalloc(&d_convw, h_convw.size() * 2));
+        CUDA_CHECK(cudaMalloc(&d_qkv, 8ULL * 16384 * 2));
+        CUDA_CHECK(cudaMalloc(&d_qkv_copy, h_qkv.size() * 2));
+        CUDA_CHECK(cudaMalloc(&d_a, h_a.size() * 2));
+        CUDA_CHECK(cudaMalloc(&d_b, h_b.size() * 2));
+        CUDA_CHECK(cudaMalloc(&d_Alog, h_Alog.size() * 4));
+        CUDA_CHECK(cudaMalloc(&d_dt, h_dt.size() * 4));
+        CUDA_CHECK(cudaMalloc(&d_out, 8ULL * 6144 * 2));
+        CUDA_CHECK(cudaMalloc(&d_ssm_ref, h_ssm0.size() * 4));
+        CUDA_CHECK(cudaMalloc(&d_ssm_chk, h_ssm0.size() * 4));
+        CUDA_CHECK(cudaMalloc(&d_craw, L * 8ULL * 10240 * 2));
+        CUDA_CHECK(cudaMalloc(&d_cdec, L * 8ULL * 48 * 4));
+        CUDA_CHECK(cudaMalloc(&d_ckn, L * 8ULL * 16 * 128 * 4));
+        CUDA_CHECK(cudaMalloc(&d_cdt, L * 8ULL * 48 * 128 * 4));
+
+        CUDA_CHECK(cudaMemcpy(d_convw, h_convw.data(), h_convw.size() * 2, cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_qkv_copy, h_qkv.data(), h_qkv.size() * 2, cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_a, h_a.data(), h_a.size() * 2, cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_b, h_b.data(), h_b.size() * 2, cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_Alog, h_Alog.data(), h_Alog.size() * 4, cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_dt, h_dt.data(), h_dt.size() * 4, cudaMemcpyHostToDevice));
+
+        for (int keep : {1, 2, 3, 5, 8}) {
+            CUDA_CHECK(cudaMemcpy(d_conv_ref, h_conv0.data(), h_conv0.size() * 2, cudaMemcpyHostToDevice));
+            CUDA_CHECK(cudaMemcpy(d_conv_chk, h_conv0.data(), h_conv0.size() * 2, cudaMemcpyHostToDevice));
+            CUDA_CHECK(cudaMemcpy(d_ssm_ref, h_ssm0.data(), h_ssm0.size() * 4, cudaMemcpyHostToDevice));
+            CUDA_CHECK(cudaMemcpy(d_ssm_chk, h_ssm0.data(), h_ssm0.size() * 4, cudaMemcpyHostToDevice));
+
+            // 1. Reference direct advance by `keep` across all 48 layers
+            for (int l = 0; l < L; ++l) {
+                CUDA_CHECK(cudaMemcpyAsync(d_qkv, d_qkv_copy + l * 8ULL * 16384, 8ULL * 16384 * 2, cudaMemcpyDeviceToDevice, stream));
+                qwen::launch_causal_conv1d_silu(
+                    d_qkv, d_conv_ref + l * 10240ULL * 3,
+                    reinterpret_cast<const uint16_t*>(d_convw) + l * 10240ULL * 4,
+                    keep, nullptr, stream, 16384);
+                qwen::launch_gated_deltanet_recurrent(
+                    d_qkv, d_a + l * 8ULL * 48, d_b + l * 8ULL * 48,
+                    d_Alog + l * 48, d_dt + l * 48,
+                    d_ssm_ref + l * 48ULL * 128 * 128, d_out, keep,
+                    nullptr, nullptr, nullptr, stream, 16384);
+            }
+            // 2. Speculative T_MAX=8 (must leave ssm_chk/conv_chk unmutated), then compact commit by `keep`
+            for (int l = 0; l < L; ++l) {
+                CUDA_CHECK(cudaMemcpyAsync(d_qkv, d_qkv_copy + l * 8ULL * 16384, 8ULL * 16384 * 2, cudaMemcpyDeviceToDevice, stream));
+                qwen::launch_causal_conv1d_silu(
+                    d_qkv, d_conv_chk + l * 10240ULL * 3,
+                    reinterpret_cast<const uint16_t*>(d_convw) + l * 10240ULL * 4,
+                    T_MAX, d_craw + l * 8ULL * 10240, stream, 16384);
+                qwen::launch_gated_deltanet_recurrent(
+                    d_qkv, d_a + l * 8ULL * 48, d_b + l * 8ULL * 48,
+                    d_Alog + l * 48, d_dt + l * 48,
+                    d_ssm_chk + l * 48ULL * 128 * 128, d_out, T_MAX,
+                    d_cdec + l * 8ULL * 48, d_ckn + l * 8ULL * 16 * 128, d_cdt + l * 8ULL * 48 * 128,
+                    stream, 16384);
+            }
+            qwen::launch_conv_commit_compact(d_conv_chk, d_craw, keep, stream);
+            qwen::launch_gdn_commit_compact(d_ssm_chk, d_cdec, d_ckn, d_cdt, keep, stream);
+            CUDA_CHECK(cudaStreamSynchronize(stream));
+
+            std::vector<__nv_bfloat16> cr(h_conv0.size()), cc(h_conv0.size());
+            std::vector<float> sr(h_ssm0.size()), sc(h_ssm0.size());
+            CUDA_CHECK(cudaMemcpy(cr.data(), d_conv_ref, cr.size() * 2, cudaMemcpyDeviceToHost));
+            CUDA_CHECK(cudaMemcpy(cc.data(), d_conv_chk, cc.size() * 2, cudaMemcpyDeviceToHost));
+            CUDA_CHECK(cudaMemcpy(sr.data(), d_ssm_ref, sr.size() * 4, cudaMemcpyDeviceToHost));
+            CUDA_CHECK(cudaMemcpy(sc.data(), d_ssm_chk, sc.size() * 4, cudaMemcpyDeviceToHost));
+
+            auto scv = compare_vecs(cr, cc);
+            auto ssm = compare_vecs(sr, sc);
+            bool ok = (scv.max_abs == 0.0 && ssm.max_abs == 0.0);
+            if (!ok) ++failures;
+            std::printf("  keep=%d | conv max_abs=%.6g | ssm max_abs=%.6g %s\n",
+                        keep, scv.max_abs, ssm.max_abs, ok ? "PASS" : "FAIL");
+        }
+
+        // Point-mass residual check
+        float hp[8] = {0.1f, 0.4f, 0.25f, 0.05f, 0.0f, 0.1f, 0.05f, 0.05f}, hres[8] = {};
+        float *dp, *dres;
+        CUDA_CHECK(cudaMalloc(&dp, 32));
+        CUDA_CHECK(cudaMalloc(&dres, 32));
+        CUDA_CHECK(cudaMemcpy(dp, hp, 32, cudaMemcpyHostToDevice));
+        qwen::launch_residual_point_mass(dp, 1, 8, dres, stream);
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+        CUDA_CHECK(cudaMemcpy(hres, dres, 32, cudaMemcpyDeviceToHost));
+        bool ok_pm = (hres[1] == 0.0f && std::fabs(hres[0] - 0.1f) < 1e-6f && std::fabs(hres[2] - 0.25f) < 1e-6f);
+        if (!ok_pm) ++failures;
+        std::printf("  residual_point_mass: %s\n", ok_pm ? "PASS" : "FAIL");
+        cudaFree(dp); cudaFree(dres);
+
+        cudaFree(d_conv_ref); cudaFree(d_conv_chk); cudaFree(d_convw); cudaFree(d_qkv); cudaFree(d_qkv_copy);
+        cudaFree(d_a); cudaFree(d_b); cudaFree(d_Alog); cudaFree(d_dt); cudaFree(d_out);
+        cudaFree(d_ssm_ref); cudaFree(d_ssm_chk); cudaFree(d_craw); cudaFree(d_cdec); cudaFree(d_ckn); cudaFree(d_cdt);
+    }
+
+    // ------------------------------------------------------------------------
+    // 5. Batched KV Page Gather/Scatter (BF16 & INT8)
+    // ------------------------------------------------------------------------
+    std::printf("\n=== Test 5: Batched KV Page Gather/Scatter Round-Trip ===\n");
+    {
+        const int NL = 17, NB = 64, NP = 12;
+        std::vector<qwen::KvLayerDevPtrs> lp_i8(NL), lp_bf(NL);
+        std::vector<void*> to_free;
+        std::vector<int32_t> h_pids = {3, 19, 0, 42, 7, 55, 11, 28, 61, 2, 33, 47};
+        for (int l = 0; l < NL; ++l) {
+            void *k8, *v8, *ks, *vs, *kb, *vb;
+            CUDA_CHECK(cudaMalloc(&k8, NB * 16384ULL));
+            CUDA_CHECK(cudaMalloc(&v8, NB * 16384ULL));
+            CUDA_CHECK(cudaMalloc(&ks, NB * 128ULL));
+            CUDA_CHECK(cudaMalloc(&vs, NB * 128ULL));
+            CUDA_CHECK(cudaMalloc(&kb, NB * 32768ULL));
+            CUDA_CHECK(cudaMalloc(&vb, NB * 32768ULL));
+            CUDA_CHECK(cudaMemset(k8, (l + 11) & 0x7F, NB * 16384ULL));
+            CUDA_CHECK(cudaMemset(v8, (l + 37) & 0x7F, NB * 16384ULL));
+            CUDA_CHECK(cudaMemset(ks, (l + 5) & 0x7F, NB * 128ULL));
+            CUDA_CHECK(cudaMemset(vs, (l + 9) & 0x7F, NB * 128ULL));
+            CUDA_CHECK(cudaMemset(kb, (l + 21) & 0x7F, NB * 32768ULL));
+            CUDA_CHECK(cudaMemset(vb, (l + 43) & 0x7F, NB * 32768ULL));
+            lp_i8[l] = {k8, v8, ks, vs};
+            lp_bf[l] = {kb, vb, nullptr, nullptr};
+            to_free.insert(to_free.end(), {k8, v8, ks, vs, kb, vb});
+        }
+        qwen::KvLayerDevPtrs *d_li8, *d_lbf;
+        int32_t* d_pids;
+        uint8_t* d_stg;
+        CUDA_CHECK(cudaMalloc(&d_li8, NL * sizeof(qwen::KvLayerDevPtrs)));
+        CUDA_CHECK(cudaMalloc(&d_lbf, NL * sizeof(qwen::KvLayerDevPtrs)));
+        CUDA_CHECK(cudaMalloc(&d_pids, NP * 4));
+        CUDA_CHECK(cudaMalloc(&d_stg, NP * NL * 65536ULL));
+        CUDA_CHECK(cudaMemcpy(d_li8, lp_i8.data(), NL * sizeof(qwen::KvLayerDevPtrs), cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_lbf, lp_bf.data(), NL * sizeof(qwen::KvLayerDevPtrs), cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_pids, h_pids.data(), NP * 4, cudaMemcpyHostToDevice));
+
+        std::vector<uint8_t> stg0_i8(NP * NL * 33024ULL), stg1_i8(NP * NL * 33024ULL);
+        qwen::launch_transfer_kv_pages_kv8(d_li8, NL, d_pids, NP, d_stg, true, stream);
+        CUDA_CHECK(cudaMemcpyAsync(stg0_i8.data(), d_stg, stg0_i8.size(), cudaMemcpyDeviceToHost, stream));
+        for (int l = 0; l < NL; ++l) {
+            CUDA_CHECK(cudaMemsetAsync(lp_i8[l].k, 0, NB * 16384ULL, stream));
+            CUDA_CHECK(cudaMemsetAsync(lp_i8[l].v, 0, NB * 16384ULL, stream));
+            CUDA_CHECK(cudaMemsetAsync(lp_i8[l].ks, 0, NB * 128ULL, stream));
+            CUDA_CHECK(cudaMemsetAsync(lp_i8[l].vs, 0, NB * 128ULL, stream));
+        }
+        qwen::launch_transfer_kv_pages_kv8(d_li8, NL, d_pids, NP, d_stg, false, stream);
+        CUDA_CHECK(cudaMemsetAsync(d_stg, 0xA5, stg0_i8.size(), stream));
+        qwen::launch_transfer_kv_pages_kv8(d_li8, NL, d_pids, NP, d_stg, true, stream);
+        CUDA_CHECK(cudaMemcpyAsync(stg1_i8.data(), d_stg, stg1_i8.size(), cudaMemcpyDeviceToHost, stream));
+
+        std::vector<uint8_t> stg0_bf(NP * NL * 65536ULL), stg1_bf(NP * NL * 65536ULL);
+        qwen::launch_transfer_kv_pages_bf16(d_lbf, NL, d_pids, NP, d_stg, true, stream);
+        CUDA_CHECK(cudaMemcpyAsync(stg0_bf.data(), d_stg, stg0_bf.size(), cudaMemcpyDeviceToHost, stream));
+        for (int l = 0; l < NL; ++l) {
+            CUDA_CHECK(cudaMemsetAsync(lp_bf[l].k, 0, NB * 32768ULL, stream));
+            CUDA_CHECK(cudaMemsetAsync(lp_bf[l].v, 0, NB * 32768ULL, stream));
+        }
+        qwen::launch_transfer_kv_pages_bf16(d_lbf, NL, d_pids, NP, d_stg, false, stream);
+        CUDA_CHECK(cudaMemsetAsync(d_stg, 0x5A, stg0_bf.size(), stream));
+        qwen::launch_transfer_kv_pages_bf16(d_lbf, NL, d_pids, NP, d_stg, true, stream);
+        CUDA_CHECK(cudaMemcpyAsync(stg1_bf.data(), d_stg, stg1_bf.size(), cudaMemcpyDeviceToHost, stream));
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+
+        bool ok_kv8 = (stg0_i8 == stg1_i8);
+        bool ok_bf = (stg0_bf == stg1_bf);
+        if (!ok_kv8 || !ok_bf) ++failures;
+        std::printf("  kv8 gather/scatter: %s | bf16 gather/scatter: %s\n",
+                    ok_kv8 ? "PASS" : "FAIL", ok_bf ? "PASS" : "FAIL");
+
+        for (void* p : to_free) cudaFree(p);
+        cudaFree(d_li8); cudaFree(d_lbf); cudaFree(d_pids); cudaFree(d_stg);
     }
 
     cudaStreamDestroy(stream);

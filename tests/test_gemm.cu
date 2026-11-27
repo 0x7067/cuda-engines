@@ -106,7 +106,7 @@ int main() {
     CUDA_CHECK(cudaStreamCreate(&stream));
 
     uint32_t rng = 0x12345678u;
-    const int Ms[] = {1, 2, 5, 8, 13, 16, 17, 32, 128, 512};
+    const int Ms[] = {1, 5, 6, 7, 8, 16, 32, 64, 128, 512, 1024};
 
     struct Shape {
         const char* name;
@@ -133,9 +133,9 @@ int main() {
     std::printf("=== GEMM Correctness Tests ===\n");
     for (int si : correctness_idx) {
         const Shape& sh = shapes[si];
-        // For lm_head correctness use M up to 32 to keep host validation fast; benchmark tests full M
+        // For lm_head correctness use M up to 64 to keep host validation fast; benchmark tests full M
         std::vector<__nv_bfloat16> h_x;
-        make_test_inputs(512, sh.K, rng, h_x);
+        make_test_inputs(1024, sh.K, rng, h_x);
 
         std::vector<uint8_t> raw_w, raw_s;
         if (sh.is_w8) make_w8_weights(sh.N, sh.K, rng, raw_w, raw_s);
@@ -150,9 +150,9 @@ int main() {
         uint32_t *d_rw = nullptr, *d_mw = nullptr;
         uint16_t *d_rs = nullptr, *d_ms = nullptr;
 
-        CUDA_CHECK(cudaMalloc(&d_x, static_cast<size_t>(512) * sh.K * 2));
-        CUDA_CHECK(cudaMalloc(&d_ref, static_cast<size_t>(512) * sh.N * 2));
-        CUDA_CHECK(cudaMalloc(&d_got, static_cast<size_t>(512) * sh.N * 2));
+        CUDA_CHECK(cudaMalloc(&d_x, static_cast<size_t>(1024) * sh.K * 2));
+        CUDA_CHECK(cudaMalloc(&d_ref, static_cast<size_t>(1024) * sh.N * 2));
+        CUDA_CHECK(cudaMalloc(&d_got, static_cast<size_t>(1024) * sh.N * 2));
         CUDA_CHECK(cudaMalloc(&d_rw, raw_w.size()));
         CUDA_CHECK(cudaMalloc(&d_mw, marlin_w.size()));
         CUDA_CHECK(cudaMalloc(&d_rs, raw_s.size()));
@@ -165,7 +165,7 @@ int main() {
         CUDA_CHECK(cudaMemcpy(d_ms, marlin_s.data(), marlin_s.size(), cudaMemcpyHostToDevice));
 
         for (int M : Ms) {
-            if (sh.N > 50000 && M > 32) continue;
+            if (sh.N > 50000 && M > 64) continue;
             if (sh.is_w8) {
                 qwen::launch_w8a16_linear(d_x, d_rw, d_rs, d_ref, M, sh.N, sh.K, stream);
                 qwen::launch_w8a16_marlin(d_x, d_mw, d_ms, d_got, M, sh.N, sh.K, stream);
@@ -183,7 +183,7 @@ int main() {
             ErrStats st = compare_bf16(h_ref, h_got);
             bool ok = (st.cos_sim > 0.99995) && (st.mean_abs < 0.02);
             if (!ok) ++failures;
-            std::printf("%-4s %-13s [%6d,%5d] M=%3d: max_abs=%.4f mean_abs=%.5f cos=%.6f %s\n",
+            std::printf("%-4s %-13s [%6d,%5d] M=%4d: max_abs=%.4f mean_abs=%.5f cos=%.6f %s\n",
                         sh.is_w8 ? "W8" : "W4", sh.name, sh.N, sh.K, M,
                         st.max_abs, st.mean_abs, st.cos_sim, ok ? "PASS" : "FAIL");
         }
@@ -192,14 +192,68 @@ int main() {
         cudaFree(d_rw); cudaFree(d_mw); cudaFree(d_rs); cudaFree(d_ms);
     }
 
+    // Also verify BF16 tiled linear [48, 5120] correctness & speed across M
+    {
+        const int N = 48, K = 5120;
+        std::vector<__nv_bfloat16> h_x;
+        make_test_inputs(1024, K, rng, h_x);
+        std::vector<uint16_t> h_w(static_cast<size_t>(N) * K);
+        for (auto& v : h_w) {
+            __nv_bfloat16 b = __float2bfloat16(rand_sym(rng, 0.25f));
+            std::memcpy(&v, &b, 2);
+        }
+        __nv_bfloat16 *d_x = nullptr, *d_out = nullptr;
+        uint16_t* d_w = nullptr;
+        CUDA_CHECK(cudaMalloc(&d_x, static_cast<size_t>(1024) * K * 2));
+        CUDA_CHECK(cudaMalloc(&d_out, static_cast<size_t>(1024) * N * 2));
+        CUDA_CHECK(cudaMalloc(&d_w, h_w.size() * 2));
+        CUDA_CHECK(cudaMemcpy(d_x, h_x.data(), h_x.size() * 2, cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_w, h_w.data(), h_w.size() * 2, cudaMemcpyHostToDevice));
+
+        cudaEvent_t be0, be1;
+        CUDA_CHECK(cudaEventCreate(&be0));
+        CUDA_CHECK(cudaEventCreate(&be1));
+        for (int M : Ms) {
+            qwen::launch_bf16_linear(d_x, d_w, d_out, M, N, K, stream);
+            CUDA_CHECK(cudaStreamSynchronize(stream));
+            std::vector<__nv_bfloat16> got(static_cast<size_t>(M) * N), ref(static_cast<size_t>(M) * N);
+            CUDA_CHECK(cudaMemcpy(got.data(), d_out, got.size() * 2, cudaMemcpyDeviceToHost));
+            for (int m = 0; m < M; ++m) {
+                for (int n = 0; n < N; ++n) {
+                    double acc = 0.0;
+                    for (int k = 0; k < K; ++k) {
+                        __nv_bfloat16 wb = __ushort_as_bfloat16(h_w[static_cast<size_t>(n) * K + k]);
+                        acc += static_cast<double>(__bfloat162float(h_x[static_cast<size_t>(m) * K + k])) *
+                               __bfloat162float(wb);
+                    }
+                    ref[static_cast<size_t>(m) * N + n] = __float2bfloat16(static_cast<float>(acc));
+                }
+            }
+            ErrStats st = compare_bf16(ref, got);
+            bool ok = (st.cos_sim > 0.99995);
+            if (!ok) ++failures;
+            for (int w = 0; w < 5; ++w) qwen::launch_bf16_linear(d_x, d_w, d_out, M, N, K, stream);
+            CUDA_CHECK(cudaEventRecord(be0, stream));
+            for (int it = 0; it < 20; ++it) qwen::launch_bf16_linear(d_x, d_w, d_out, M, N, K, stream);
+            CUDA_CHECK(cudaEventRecord(be1, stream));
+            CUDA_CHECK(cudaEventSynchronize(be1));
+            float ms = 0.0f;
+            CUDA_CHECK(cudaEventElapsedTime(&ms, be0, be1));
+            std::printf("BF16 in_proj_ab   [    48, 5120] M=%4d: cos=%.6f (%6.3f ms) %s\n",
+                        M, st.cos_sim, ms / 20.0f, ok ? "PASS" : "FAIL");
+        }
+        cudaEventDestroy(be0); cudaEventDestroy(be1);
+        cudaFree(d_x); cudaFree(d_out); cudaFree(d_w);
+    }
+
     if (failures > 0) {
         std::fprintf(stderr, "GEMM correctness FAILED (%d cases)\n", failures);
         return 1;
     }
 
     std::printf("\n=== GEMM Microbenchmark (qwen3.8-pi shapes, RTX 3090) ===\n");
-    const int bench_Ms[] = {1, 5, 128, 512};
-    double model_ms[4] = {0.0, 0.0, 0.0, 0.0};
+    const int bench_Ms[] = {1, 5, 7, 8, 128, 512, 1024};
+    double model_ms[7] = {};
 
     cudaEvent_t ev0, ev1;
     CUDA_CHECK(cudaEventCreate(&ev0));
@@ -207,7 +261,7 @@ int main() {
 
     for (const Shape& sh : shapes) {
         std::vector<__nv_bfloat16> h_x;
-        make_test_inputs(512, sh.K, rng, h_x);
+        make_test_inputs(1024, sh.K, rng, h_x);
         std::vector<uint8_t> raw_w, raw_s;
         if (sh.is_w8) make_w8_weights(sh.N, sh.K, rng, raw_w, raw_s);
         else          make_w4_weights(sh.N, sh.K, rng, raw_w, raw_s);
@@ -220,8 +274,8 @@ int main() {
         __nv_bfloat16 *d_x = nullptr, *d_out = nullptr;
         uint32_t *d_mw = nullptr;
         uint16_t *d_ms = nullptr;
-        CUDA_CHECK(cudaMalloc(&d_x, static_cast<size_t>(512) * sh.K * 2));
-        CUDA_CHECK(cudaMalloc(&d_out, static_cast<size_t>(512) * sh.N * 2));
+        CUDA_CHECK(cudaMalloc(&d_x, static_cast<size_t>(1024) * sh.K * 2));
+        CUDA_CHECK(cudaMalloc(&d_out, static_cast<size_t>(1024) * sh.N * 2));
         CUDA_CHECK(cudaMalloc(&d_mw, marlin_w.size()));
         CUDA_CHECK(cudaMalloc(&d_ms, marlin_s.size()));
         CUDA_CHECK(cudaMemcpy(d_x, h_x.data(), h_x.size() * 2, cudaMemcpyHostToDevice));
@@ -230,7 +284,7 @@ int main() {
 
         double weight_bytes = static_cast<double>(marlin_w.size() + marlin_s.size());
 
-        for (int mi = 0; mi < 4; ++mi) {
+        for (int mi = 0; mi < 7; ++mi) {
             int M = bench_Ms[mi];
             int warmup = (M <= 16) ? 10 : 5;
             int iters = (M <= 16) ? 50 : 20;
@@ -250,7 +304,7 @@ int main() {
             double ms = total_ms / iters;
             double gbps = weight_bytes / (ms * 1e6);
             double tflops = (2.0 * M * sh.N * sh.K) / (ms * 1e9);
-            std::printf("%-4s %-13s [%6d,%5d] M=%3d: %6.3f ms | %6.1f GB/s | %5.2f TFLOP/s\n",
+            std::printf("%-4s %-13s [%6d,%5d] M=%4d: %6.3f ms | %6.1f GB/s | %5.2f TFLOP/s\n",
                         sh.is_w8 ? "W8" : "W4", sh.name, sh.N, sh.K, M, ms, gbps, tflops);
             model_ms[mi] += ms * sh.count_per_step;
         }
@@ -259,8 +313,8 @@ int main() {
     }
 
     std::printf("\nProjected total model linear GEMM time:\n");
-    for (int mi = 0; mi < 4; ++mi) {
-        std::printf("  M=%3d: %.2f ms\n", bench_Ms[mi], model_ms[mi]);
+    for (int mi = 0; mi < 7; ++mi) {
+        std::printf("  M=%4d: %.2f ms\n", bench_Ms[mi], model_ms[mi]);
     }
 
     CUDA_CHECK(cudaEventDestroy(ev0));

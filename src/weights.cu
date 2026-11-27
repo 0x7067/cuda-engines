@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <cuda_runtime.h>
@@ -33,6 +34,77 @@ inline float bf16_bits_to_f32(uint16_t b) {
     float out;
     std::memcpy(&out, &u, 4);
     return out;
+}
+
+inline uint16_t f32_to_bf16_bits(float f) {
+    uint32_t u;
+    std::memcpy(&u, &f, 4);
+    if ((u & 0x7FFFFFFFu) > 0x7F800000u) return static_cast<uint16_t>((u >> 16) | 0x0040u);
+    uint32_t lsb = (u >> 16) & 1u;
+    u += 0x7FFFu + lsb;
+    return static_cast<uint16_t>(u >> 16);
+}
+
+inline float f16_bits_to_f32(uint16_t h) {
+    uint32_t sign = (static_cast<uint32_t>(h & 0x8000u)) << 16;
+    uint32_t exp = (h >> 10) & 0x1Fu;
+    uint32_t mant = h & 0x03FFu;
+    uint32_t u = 0;
+    if (exp == 0) {
+        if (mant == 0) {
+            u = sign;
+        } else {
+            exp = 1;
+            while ((mant & 0x0400u) == 0) {
+                mant <<= 1;
+                --exp;
+            }
+            mant &= 0x03FFu;
+            u = sign | ((exp + 112u) << 23) | (mant << 13);
+        }
+    } else if (exp == 31) {
+        u = sign | 0x7F800000u | (mant << 13);
+    } else {
+        u = sign | ((exp + 112u) << 23) | (mant << 13);
+    }
+    float out;
+    std::memcpy(&out, &u, 4);
+    return out;
+}
+
+inline uint16_t f32_to_f16_bits(float f) {
+    uint32_t u;
+    std::memcpy(&u, &f, 4);
+    uint16_t sign = static_cast<uint16_t>((u >> 16) & 0x8000u);
+    uint32_t abs_u = u & 0x7FFFFFFFu;
+    if (abs_u >= 0x47800000u) {
+        if (abs_u > 0x7F800000u) return static_cast<uint16_t>(sign | 0x7E00u);  // NaN
+        return static_cast<uint16_t>(sign | 0x7C00u);  // Inf
+    }
+    if (abs_u < 0x38800000u) {
+        if (abs_u < 0x33000000u) return sign;
+        uint32_t shift = 126u - (abs_u >> 23);
+        uint32_t mant = (0x00800000u | (u & 0x007FFFFFu));
+        uint32_t half_m = mant >> shift;
+        uint32_t rem = mant & ((1u << shift) - 1u);
+        uint32_t half_bit = 1u << (shift - 1u);
+        if (rem > half_bit || (rem == half_bit && (half_m & 1u))) ++half_m;
+        return static_cast<uint16_t>(sign | half_m);
+    }
+    uint32_t exp = ((abs_u >> 23) - 112u) << 10;
+    uint32_t mant = (u & 0x007FFFFFu);
+    uint32_t r = mant & 0x1FFFu;
+    uint32_t h = exp | (mant >> 13);
+    if (r > 0x1000u || (r == 0x1000u && (h & 1u))) ++h;
+    return static_cast<uint16_t>(sign | h);
+}
+
+void convert_f16_bytes_to_bf16_inplace(std::vector<uint8_t>& buf) {
+    size_t n = buf.size() / 2;
+    uint16_t* p = reinterpret_cast<uint16_t*>(buf.data());
+    for (size_t i = 0; i < n; ++i) {
+        p[i] = f32_to_bf16_bits(f16_bits_to_f32(p[i]));
+    }
 }
 
 // Single contiguous device arena or per-tensor allocations:
@@ -195,25 +267,35 @@ bool ModelWeights::load_from_safetensors(const std::string& model_dir, bool embe
     };
 
     auto upload_bf16_as_f32 = [&](const std::string& name) -> const float* {
+        const TensorMeta& tm = st.require(name);
         auto raw = st.read_tensor_vec(name);
-        size_t n = raw.size() / 2;
-        std::vector<float> fp32(n);
-        for (size_t i = 0; i < n; ++i) {
-            uint16_t b;
-            std::memcpy(&b, raw.data() + i * 2, 2);
-            fp32[i] = bf16_bits_to_f32(b);
+        std::vector<float> fp32;
+        if (tm.dtype == DType::F32) {
+            size_t n = raw.size() / 4;
+            fp32.resize(n);
+            std::memcpy(fp32.data(), raw.data(), raw.size());
+        } else {
+            size_t n = raw.size() / 2;
+            fp32.resize(n);
+            for (size_t i = 0; i < n; ++i) {
+                uint16_t b;
+                std::memcpy(&b, raw.data() + i * 2, 2);
+                fp32[i] = (tm.dtype == DType::F16) ? f16_bits_to_f32(b) : bf16_bits_to_f32(b);
+            }
         }
-        float* dev = static_cast<float*>(alloc_device(n * sizeof(float)));
-        CUDA_CHECK(cudaMemcpy(dev, fp32.data(), n * sizeof(float), cudaMemcpyHostToDevice));
+        float* dev = static_cast<float*>(alloc_device(fp32.size() * sizeof(float)));
+        CUDA_CHECK(cudaMemcpy(dev, fp32.data(), fp32.size() * sizeof(float), cudaMemcpyHostToDevice));
         return dev;
     };
 
-    auto load_quant = [&](const std::string& prefix, int N, int K, bool uva = false) -> QuantLinear {
+    auto load_quant = [&](const std::string& prefix, int N, int K, bool uva = false,
+                          bool convert_scale_f16_to_bf16 = false) -> QuantLinear {
         QuantLinear q;
         q.N = N;
         q.K = K;
         const TensorMeta& mp = st.require(prefix + ".weight_packed");
         const TensorMeta& ms = st.require(prefix + ".weight_scale");
+        bool need_f16_to_bf16 = convert_scale_f16_to_bf16 && (ms.dtype == DType::F16);
         if (uva) {
             void* dev_p = nullptr;
             void* hp_p = alloc_uva_pinned(mp.byte_size, &dev_p);
@@ -223,16 +305,30 @@ bool ModelWeights::load_from_safetensors(const std::string& model_dir, bool embe
             void* dev_s = nullptr;
             void* hp_s = alloc_uva_pinned(ms.byte_size, &dev_s);
             if (!st.read_tensor_bytes(ms, hp_s)) throw std::runtime_error("Read failed: " + ms.name);
+            if (need_f16_to_bf16) {
+                uint16_t* sp = static_cast<uint16_t*>(hp_s);
+                for (size_t i = 0; i < ms.byte_size / 2; ++i) {
+                    sp[i] = f32_to_bf16_bits(f16_bits_to_f32(sp[i]));
+                }
+            }
             q.scale = static_cast<const uint16_t*>(dev_s);
         } else {
             q.packed = static_cast<const uint32_t*>(upload_raw(prefix + ".weight_packed"));
-            q.scale = static_cast<const uint16_t*>(upload_raw(prefix + ".weight_scale"));
+            if (need_f16_to_bf16) {
+                auto sc_raw = st.read_tensor_vec(ms.name);
+                convert_f16_bytes_to_bf16_inplace(sc_raw);
+                void* dev_s = alloc_device(sc_raw.size());
+                CUDA_CHECK(cudaMemcpy(dev_s, sc_raw.data(), sc_raw.size(), cudaMemcpyHostToDevice));
+                q.scale = static_cast<const uint16_t*>(dev_s);
+            } else {
+                q.scale = static_cast<const uint16_t*>(upload_raw(prefix + ".weight_scale"));
+            }
         }
         return q;
     };
 
     embed_tokens = load_quant("model.language_model.embed_tokens",
-                              ModelConfig::VOCAB_SIZE, ModelConfig::HIDDEN_SIZE, embed_uva);
+                              ModelConfig::VOCAB_SIZE, ModelConfig::HIDDEN_SIZE, embed_uva, true);
     final_norm = static_cast<const uint16_t*>(upload_raw("model.language_model.norm.weight"));
     lm_head = load_quant("lm_head", ModelConfig::VOCAB_SIZE, ModelConfig::HIDDEN_SIZE, false);
 
@@ -447,8 +543,66 @@ std::vector<uint8_t> repack_scales_to_marlin(const uint8_t* src_bytes, int N, in
 // ============================================================================
 // Phase 2 Fast .qbin Packer & Single-Arena DMA Loader
 // ============================================================================
+namespace {
+
+void quantize_bf16_to_w8_g128(
+    const uint16_t* src_bf16, int N, int K,
+    std::vector<uint8_t>& out_packed_u8, std::vector<uint8_t>& out_scale_f16) {
+    if (K % 128 != 0) throw std::runtime_error("Invalid W8 quant shape");
+    int n_groups = K / 128;
+    out_packed_u8.resize(static_cast<size_t>(N) * K);
+    out_scale_f16.resize(static_cast<size_t>(N) * n_groups * sizeof(uint16_t));
+    uint16_t* dst_s = reinterpret_cast<uint16_t*>(out_scale_f16.data());
+
+    unsigned hw = std::thread::hardware_concurrency();
+    int nth = hw ? static_cast<int>(std::min<unsigned>(hw, static_cast<unsigned>(N))) : 8;
+    if (nth <= 1 || N < 16) nth = 1;
+
+    auto worker = [&](int rb, int re) {
+        for (int r = rb; r < re; ++r) {
+            const uint16_t* row_src = src_bf16 + static_cast<size_t>(r) * K;
+            uint8_t* row_dst = out_packed_u8.data() + static_cast<size_t>(r) * K;
+            uint16_t* row_s = dst_s + static_cast<size_t>(r) * n_groups;
+            for (int g = 0; g < n_groups; ++g) {
+                const uint16_t* grp = row_src + static_cast<size_t>(g) * 128;
+                float amax = 0.0f;
+                for (int k = 0; k < 128; ++k) {
+                    float v = std::fabs(bf16_bits_to_f32(grp[k]));
+                    if (v > amax) amax = v;
+                }
+                uint16_t sh = (amax > 0.0f) ? f32_to_f16_bits(amax / 127.0f) : 0u;
+                float s = f16_bits_to_f32(sh);
+                float inv_s = (s > 0.0f) ? (1.0f / s) : 0.0f;
+                row_s[g] = sh;
+                for (int k = 0; k < 128; ++k) {
+                    float v = bf16_bits_to_f32(grp[k]);
+                    int q = static_cast<int>(std::lrintf(v * inv_s));
+                    q = std::max(-127, std::min(127, q)) + 128;
+                    row_dst[static_cast<size_t>(g) * 128 + k] = static_cast<uint8_t>(q);
+                }
+            }
+        }
+    };
+
+    if (nth == 1) {
+        worker(0, N);
+        return;
+    }
+    std::vector<std::thread> ths;
+    ths.reserve(nth);
+    for (int t = 0; t < nth; ++t) {
+        int rb = (N * t) / nth;
+        int re = (N * (t + 1)) / nth;
+        ths.emplace_back([&, rb, re]() { worker(rb, re); });
+    }
+    for (auto& th : ths) th.join();
+}
+
+}  // namespace
+
 bool ModelWeights::pack_to_qbin(const std::string& model_dir, const std::string& out_qbin_path,
-                                const std::vector<uint8_t>& tokenizer_blob) {
+                                const std::vector<uint8_t>& tokenizer_blob,
+                                const std::string& draft_vocab_path) {
     SafetensorsLoader st;
     if (!st.open_model_dir(model_dir, true)) return false;
 
@@ -474,13 +628,18 @@ bool ModelWeights::pack_to_qbin(const std::string& model_dir, const std::string&
     };
 
     auto add_bf16_as_f32 = [&](const std::string& name, const std::string& st_name) {
+        const TensorMeta& tm = st.require(st_name);
         auto raw = st.read_tensor_vec(st_name);
+        if (tm.dtype == DType::F32) {
+            add_blob(name, std::move(raw), static_cast<int>(tm.byte_size / 4), 1, 0);
+            return;
+        }
         size_t n = raw.size() / 2;
         std::vector<uint8_t> out(n * 4);
         for (size_t i = 0; i < n; ++i) {
             uint16_t b;
             std::memcpy(&b, raw.data() + i * 2, 2);
-            float f = bf16_bits_to_f32(b);
+            float f = (tm.dtype == DType::F16) ? f16_bits_to_f32(b) : bf16_bits_to_f32(b);
             std::memcpy(out.data() + i * 4, &f, 4);
         }
         add_blob(name, std::move(out), static_cast<int>(n), 1, 0);
@@ -507,12 +666,50 @@ bool ModelWeights::pack_to_qbin(const std::string& model_dir, const std::string&
         add_blob(out_name + ".scale", std::move(scale_all), total_N, K, s_kind);
     };
 
+    auto add_fused_bf16_as_w8 = [&](const std::string& out_name,
+                                    const std::vector<std::string>& st_names,
+                                    int total_N, int K) {
+        std::vector<uint8_t> raw_all;
+        for (const auto& tn : st_names) {
+            auto r = st.read_tensor_vec(tn);
+            raw_all.insert(raw_all.end(), r.begin(), r.end());
+        }
+        if (raw_all.size() != static_cast<size_t>(total_N) * K * sizeof(uint16_t)) {
+            throw std::runtime_error("Unexpected BF16 MTP tensor byte size for " + out_name);
+        }
+        std::vector<uint8_t> packed_u8, scale_f16;
+        quantize_bf16_to_w8_g128(reinterpret_cast<const uint16_t*>(raw_all.data()),
+                                 total_N, K, packed_u8, scale_f16);
+        packed_u8 = repack_w8_to_marlin(packed_u8.data(), total_N, K);
+        scale_f16 = repack_scales_to_marlin(scale_f16.data(), total_N, K);
+        add_blob(out_name + ".packed", std::move(packed_u8), total_N, K, 3);
+        add_blob(out_name + ".scale", std::move(scale_f16), total_N, K, 4);
+    };
+
     // Embed tokens kept separate for optional UVA mapping
     auto embed_packed = st.read_tensor_vec("model.language_model.embed_tokens.weight_packed");
+    const TensorMeta& emb_sc_meta = st.require("model.language_model.embed_tokens.weight_scale");
     auto embed_scale = st.read_tensor_vec("model.language_model.embed_tokens.weight_scale");
+    if (emb_sc_meta.dtype == DType::F16) {
+        std::fprintf(stderr, "Converting model.language_model.embed_tokens.weight_scale F16 -> BF16\n");
+        convert_f16_bytes_to_bf16_inplace(embed_scale);
+    }
 
     add_raw("final_norm", "model.language_model.norm.weight", 5120, 1, 0);
-    add_fused_quant("lm_head", {"lm_head"}, ModelConfig::VOCAB_SIZE, ModelConfig::HIDDEN_SIZE, 3, 4);
+
+    bool has_mtp_quant = (st.find("mtp.fc.weight_packed") != nullptr);
+    bool has_mtp_bf16 = (!has_mtp_quant && st.find("mtp.fc.weight") != nullptr);
+    bool has_mtp = has_mtp_quant || has_mtp_bf16;
+
+    // Read raw lm_head once so we can also synthesize mtp.draft_lm_head if missing (e.g. Cyber v2)
+    auto lm_head_raw_p = st.read_tensor_vec("lm_head.weight_packed");
+    auto lm_head_raw_s = st.read_tensor_vec("lm_head.weight_scale");
+    {
+        auto m_p = repack_w8_to_marlin(lm_head_raw_p.data(), ModelConfig::VOCAB_SIZE, ModelConfig::HIDDEN_SIZE);
+        auto m_s = repack_scales_to_marlin(lm_head_raw_s.data(), ModelConfig::VOCAB_SIZE, ModelConfig::HIDDEN_SIZE);
+        add_blob("lm_head.packed", std::move(m_p), ModelConfig::VOCAB_SIZE, ModelConfig::HIDDEN_SIZE, 3);
+        add_blob("lm_head.scale", std::move(m_s), ModelConfig::VOCAB_SIZE, ModelConfig::HIDDEN_SIZE, 4);
+    }
 
     for (int l = 0; l < ModelConfig::NUM_LAYERS; ++l) {
         std::string p = "model.language_model.layers." + std::to_string(l);
@@ -542,29 +739,77 @@ bool ModelWeights::pack_to_qbin(const std::string& model_dir, const std::string&
         add_fused_quant(qp + ".down", {p + ".mlp.down_proj"}, 5120, 17408, 1, 2);
     }
 
-    bool has_mtp = (st.find("mtp.fc.weight_packed") != nullptr);
     if (has_mtp) {
         add_raw("mtp.pre_fc_norm_emb", "mtp.pre_fc_norm_embedding.weight", 5120, 1, 0);
         add_raw("mtp.pre_fc_norm_hid", "mtp.pre_fc_norm_hidden.weight", 5120, 1, 0);
-        add_fused_quant("mtp.fc", {"mtp.fc"}, 5120, 10240, 3, 4);
         add_raw("mtp.input_norm", "mtp.layers.0.input_layernorm.weight", 5120, 1, 0);
         add_raw("mtp.post_norm", "mtp.layers.0.post_attention_layernorm.weight", 5120, 1, 0);
         add_raw("mtp.q_norm", "mtp.layers.0.self_attn.q_norm.weight", 256, 1, 0);
         add_raw("mtp.k_norm", "mtp.layers.0.self_attn.k_norm.weight", 256, 1, 0);
-        add_fused_quant("mtp.q_proj", {"mtp.layers.0.self_attn.q_proj"}, 12288, 5120, 3, 4);
-        add_fused_quant("mtp.k_proj", {"mtp.layers.0.self_attn.k_proj"}, 1024, 5120, 3, 4);
-        add_fused_quant("mtp.v_proj", {"mtp.layers.0.self_attn.v_proj"}, 1024, 5120, 3, 4);
-        add_fused_quant("mtp.o_proj", {"mtp.layers.0.self_attn.o_proj"}, 5120, 6144, 3, 4);
-        add_fused_quant("mtp.gate_proj", {"mtp.layers.0.mlp.gate_proj"}, 17408, 5120, 3, 4);
-        add_fused_quant("mtp.up_proj", {"mtp.layers.0.mlp.up_proj"}, 17408, 5120, 3, 4);
-        add_fused_quant("mtp.down_proj", {"mtp.layers.0.mlp.down_proj"}, 5120, 17408, 3, 4);
         add_raw("mtp.norm", "mtp.norm.weight", 5120, 1, 0);
-        add_fused_quant("mtp.draft_lm_head", {"mtp.draft_lm_head"}, 40960, 5120, 3, 4);
 
+        if (has_mtp_quant) {
+            add_fused_quant("mtp.fc", {"mtp.fc"}, 5120, 10240, 3, 4);
+            add_fused_quant("mtp.qkv",
+                            {"mtp.layers.0.self_attn.q_proj", "mtp.layers.0.self_attn.k_proj",
+                             "mtp.layers.0.self_attn.v_proj"},
+                            14336, 5120, 3, 4);
+            add_fused_quant("mtp.o_proj", {"mtp.layers.0.self_attn.o_proj"}, 5120, 6144, 3, 4);
+            add_fused_quant("mtp.gate_up",
+                            {"mtp.layers.0.mlp.gate_proj", "mtp.layers.0.mlp.up_proj"},
+                            34816, 5120, 3, 4);
+            add_fused_quant("mtp.down_proj", {"mtp.layers.0.mlp.down_proj"}, 5120, 17408, 3, 4);
+        } else {
+            std::fprintf(stderr, "Quantizing BF16 mtp.* tensors to symmetric W8 g128 + Marlin fused layout...\n");
+            add_fused_bf16_as_w8("mtp.fc", {"mtp.fc.weight"}, 5120, 10240);
+            add_fused_bf16_as_w8("mtp.qkv",
+                                 {"mtp.layers.0.self_attn.q_proj.weight",
+                                  "mtp.layers.0.self_attn.k_proj.weight",
+                                  "mtp.layers.0.self_attn.v_proj.weight"},
+                                 14336, 5120);
+            add_fused_bf16_as_w8("mtp.o_proj", {"mtp.layers.0.self_attn.o_proj.weight"}, 5120, 6144);
+            add_fused_bf16_as_w8("mtp.gate_up",
+                                 {"mtp.layers.0.mlp.gate_proj.weight",
+                                  "mtp.layers.0.mlp.up_proj.weight"},
+                                 34816, 5120);
+            add_fused_bf16_as_w8("mtp.down_proj", {"mtp.layers.0.mlp.down_proj.weight"}, 5120, 17408);
+        }
+
+        std::string dv_path = !draft_vocab_path.empty()
+            ? draft_vocab_path
+            : (model_dir + "/mtp_draft_vocab_ids.pt");
         std::vector<int64_t> draft_ids;
-        if (!SafetensorsLoader::load_pt_int64_zip(model_dir + "/mtp_draft_vocab_ids.pt", draft_ids)) {
+        if (!SafetensorsLoader::load_pt_int64_zip(dv_path, draft_ids) ||
+            draft_ids.size() != ModelConfig::MTP_DRAFT_VOCAB) {
+            std::fprintf(stderr, "Failed to load 40960-entry mtp_draft_vocab_ids from %s\n", dv_path.c_str());
             return false;
         }
+
+        if (st.find("mtp.draft_lm_head.weight_packed") != nullptr) {
+            add_fused_quant("mtp.draft_lm_head", {"mtp.draft_lm_head"}, 40960, 5120, 3, 4);
+        } else {
+            std::fprintf(stderr, "Synthesizing mtp.draft_lm_head [40960, 5120] from lm_head via %s...\n",
+                         dv_path.c_str());
+            constexpr size_t P_ROW = ModelConfig::HIDDEN_SIZE;            // 5120 B
+            constexpr size_t S_ROW = (ModelConfig::HIDDEN_SIZE / 128) * 2;  // 80 B
+            std::vector<uint8_t> sub_p(ModelConfig::MTP_DRAFT_VOCAB * P_ROW);
+            std::vector<uint8_t> sub_s(ModelConfig::MTP_DRAFT_VOCAB * S_ROW);
+            for (int r = 0; r < ModelConfig::MTP_DRAFT_VOCAB; ++r) {
+                int64_t src_id = draft_ids[r];
+                if (src_id < 0 || src_id >= ModelConfig::VOCAB_SIZE) {
+                    throw std::runtime_error("Draft vocab ID out of range");
+                }
+                std::memcpy(sub_p.data() + static_cast<size_t>(r) * P_ROW,
+                            lm_head_raw_p.data() + static_cast<size_t>(src_id) * P_ROW, P_ROW);
+                std::memcpy(sub_s.data() + static_cast<size_t>(r) * S_ROW,
+                            lm_head_raw_s.data() + static_cast<size_t>(src_id) * S_ROW, S_ROW);
+            }
+            auto mp = repack_w8_to_marlin(sub_p.data(), ModelConfig::MTP_DRAFT_VOCAB, ModelConfig::HIDDEN_SIZE);
+            auto ms = repack_scales_to_marlin(sub_s.data(), ModelConfig::MTP_DRAFT_VOCAB, ModelConfig::HIDDEN_SIZE);
+            add_blob("mtp.draft_lm_head.packed", std::move(mp), ModelConfig::MTP_DRAFT_VOCAB, ModelConfig::HIDDEN_SIZE, 3);
+            add_blob("mtp.draft_lm_head.scale", std::move(ms), ModelConfig::MTP_DRAFT_VOCAB, ModelConfig::HIDDEN_SIZE, 4);
+        }
+
         std::vector<uint8_t> d_bytes(draft_ids.size() * sizeof(int64_t));
         std::memcpy(d_bytes.data(), draft_ids.data(), d_bytes.size());
         add_blob("mtp.draft_vocab_ids", std::move(d_bytes), static_cast<int>(draft_ids.size()), 1, 0);
@@ -820,6 +1065,7 @@ bool ModelWeights::load_from_qbin(const std::string& qbin_path, bool embed_uva, 
 
     if (load_mtp && (hdr.flags & 1u) != 0) {
         mtp.loaded = true;
+        mtp.has_fused = (emap.find("mtp.qkv.packed") != emap.end());
         mtp.pre_fc_norm_emb = static_cast<const uint16_t*>(ptr("mtp.pre_fc_norm_emb"));
         mtp.pre_fc_norm_hid = static_cast<const uint16_t*>(ptr("mtp.pre_fc_norm_hid"));
         mtp.fc = qlin("mtp.fc", 5120, 10240);
@@ -827,12 +1073,22 @@ bool ModelWeights::load_from_qbin(const std::string& qbin_path, bool embed_uva, 
         mtp.post_norm = static_cast<const uint16_t*>(ptr("mtp.post_norm"));
         mtp.q_norm_w = static_cast<const uint16_t*>(ptr("mtp.q_norm"));
         mtp.k_norm_w = static_cast<const uint16_t*>(ptr("mtp.k_norm"));
-        mtp.q_proj = qlin("mtp.q_proj", 12288, 5120);
-        mtp.k_proj = qlin("mtp.k_proj", 1024, 5120);
-        mtp.v_proj = qlin("mtp.v_proj", 1024, 5120);
+        if (mtp.has_fused) {
+            mtp.qkv_proj = qlin("mtp.qkv", 14336, 5120);
+            mtp.q_proj = {mtp.qkv_proj.packed, mtp.qkv_proj.scale, 12288, 5120};
+            mtp.k_proj = {mtp.qkv_proj.packed + 12288LL * 1280, mtp.qkv_proj.scale + 12288LL * 40, 1024, 5120};
+            mtp.v_proj = {mtp.qkv_proj.packed + (12288LL + 1024LL) * 1280, mtp.qkv_proj.scale + (12288LL + 1024LL) * 40, 1024, 5120};
+            mtp.gate_up_proj = qlin("mtp.gate_up", 34816, 5120);
+            mtp.gate_proj = {mtp.gate_up_proj.packed, mtp.gate_up_proj.scale, 17408, 5120};
+            mtp.up_proj = {mtp.gate_up_proj.packed + 17408LL * 1280, mtp.gate_up_proj.scale + 17408LL * 40, 17408, 5120};
+        } else {
+            mtp.q_proj = qlin("mtp.q_proj", 12288, 5120);
+            mtp.k_proj = qlin("mtp.k_proj", 1024, 5120);
+            mtp.v_proj = qlin("mtp.v_proj", 1024, 5120);
+            mtp.gate_proj = qlin("mtp.gate_proj", 17408, 5120);
+            mtp.up_proj = qlin("mtp.up_proj", 17408, 5120);
+        }
         mtp.o_proj = qlin("mtp.o_proj", 5120, 6144);
-        mtp.gate_proj = qlin("mtp.gate_proj", 17408, 5120);
-        mtp.up_proj = qlin("mtp.up_proj", 17408, 5120);
         mtp.down_proj = qlin("mtp.down_proj", 5120, 17408);
         mtp.norm_w = static_cast<const uint16_t*>(ptr("mtp.norm"));
         mtp.draft_lm_head = qlin("mtp.draft_lm_head", 40960, 5120);

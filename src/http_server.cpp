@@ -245,9 +245,45 @@ struct ServerMetrics {
     std::atomic<uint64_t> prompt_tokens_total{0};
     std::atomic<uint64_t> cached_tokens_total{0};
     std::atomic<uint64_t> generated_tokens_total{0};
+    std::atomic<uint64_t> prefill_us_total{0};
+    std::atomic<uint64_t> decode_us_total{0};
     std::atomic<int> active_requests{0};
+    std::atomic<int> requests_running{0};
+    std::atomic<int> requests_waiting{0};
     std::atomic<int> prefix_checkpoints{0};
 };
+
+std::string to_lower_ascii(std::string s) {
+    for (char& c : s) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    return s;
+}
+
+std::string serialize_token_logprob_item(const Tokenizer& tok, const TokenLogprob& tl) {
+    std::string tok_str = tok.decode_token_bytes(tl.token, false);
+    std::ostringstream oss;
+    oss << "{\"token\":" << json_escape(tok_str)
+        << ",\"logprob\":" << tl.logprob
+        << ",\"bytes\":[";
+    for (size_t i = 0; i < tok_str.size(); ++i) {
+        if (i > 0) oss << ",";
+        oss << static_cast<int>(static_cast<unsigned char>(tok_str[i]));
+    }
+    oss << "],\"top_logprobs\":[";
+    for (size_t i = 0; i < tl.top.size(); ++i) {
+        if (i > 0) oss << ",";
+        std::string ts = tok.decode_token_bytes(tl.top[i].first, false);
+        oss << "{\"token\":" << json_escape(ts)
+            << ",\"logprob\":" << tl.top[i].second
+            << ",\"bytes\":[";
+        for (size_t b = 0; b < ts.size(); ++b) {
+            if (b > 0) oss << ",";
+            oss << static_cast<int>(static_cast<unsigned char>(ts[b]));
+        }
+        oss << "]}";
+    }
+    oss << "]}";
+    return oss.str();
+}
 
 }  // namespace
 
@@ -320,6 +356,12 @@ int run_http_server(QwenEngine& engine, const ServerConfig& cfg) {
         }
 
         if (req.method == "GET" && req.path == "/metrics") {
+            auto snap = engine.metrics_snapshot();
+            double kv_perc = (snap.kv_blocks_total > 0)
+                ? static_cast<double>(snap.kv_blocks_used) / static_cast<double>(snap.kv_blocks_total)
+                : 0.0;
+            std::string lbl = "engine=\"0\",model_name=" + json_escape(cfg.served_model_name);
+            uint64_t gen_live = std::max(metrics.generated_tokens_total.load(), snap.gen_tokens_live);
             std::ostringstream oss;
             oss << "# TYPE qwen_cuda_requests_total counter\n"
                 << "qwen_cuda_requests_total " << metrics.requests_total.load() << "\n"
@@ -330,11 +372,59 @@ int run_http_server(QwenEngine& engine, const ServerConfig& cfg) {
                 << "# TYPE qwen_cuda_cached_tokens_total counter\n"
                 << "qwen_cuda_cached_tokens_total " << metrics.cached_tokens_total.load() << "\n"
                 << "# TYPE qwen_cuda_generated_tokens_total counter\n"
-                << "qwen_cuda_generated_tokens_total " << metrics.generated_tokens_total.load() << "\n"
+                << "qwen_cuda_generated_tokens_total " << gen_live << "\n"
+                << "# TYPE qwen_cuda_prefill_seconds_total counter\n"
+                << "qwen_cuda_prefill_seconds_total " << (metrics.prefill_us_total.load() / 1e6) << "\n"
+                << "# TYPE qwen_cuda_decode_seconds_total counter\n"
+                << "qwen_cuda_decode_seconds_total " << (metrics.decode_us_total.load() / 1e6) << "\n"
                 << "# TYPE qwen_cuda_active_requests gauge\n"
                 << "qwen_cuda_active_requests " << metrics.active_requests.load() << "\n"
                 << "# TYPE qwen_cuda_prefix_cache_checkpoints gauge\n"
-                << "qwen_cuda_prefix_cache_checkpoints " << metrics.prefix_checkpoints.load() << "\n";
+                << "qwen_cuda_prefix_cache_checkpoints " << metrics.prefix_checkpoints.load() << "\n"
+                << "# TYPE qwen_cuda_kv_blocks_used gauge\n"
+                << "qwen_cuda_kv_blocks_used " << snap.kv_blocks_used << "\n"
+                << "# TYPE qwen_cuda_kv_blocks_total gauge\n"
+                << "qwen_cuda_kv_blocks_total " << snap.kv_blocks_total << "\n"
+                << "# TYPE qwen_cuda_host_kv_blocks_used gauge\n"
+                << "qwen_cuda_host_kv_blocks_used " << snap.host_kv_blocks_used << "\n"
+                << "# TYPE qwen_cuda_host_kv_blocks_total gauge\n"
+                << "qwen_cuda_host_kv_blocks_total " << snap.host_kv_blocks_total << "\n"
+                << "# TYPE qwen_cuda_host_kv_spills_total counter\n"
+                << "qwen_cuda_host_kv_spills_total " << snap.host_kv_spills_total << "\n"
+                << "# TYPE qwen_cuda_host_kv_restores_total counter\n"
+                << "qwen_cuda_host_kv_restores_total " << snap.host_kv_restores_total << "\n"
+                << "# TYPE qwen_cuda_reasoning_budget_hits_total counter\n"
+                << "qwen_cuda_reasoning_budget_hits_total " << snap.reasoning_budget_hits_total << "\n"
+                << "# TYPE qwen_cuda_spec_suffix_steps_total counter\n"
+                << "qwen_cuda_spec_suffix_steps_total " << snap.spec_suffix_steps_total << "\n"
+                << "# TYPE qwen_cuda_spec_suffix_accepted_total counter\n"
+                << "qwen_cuda_spec_suffix_accepted_total " << snap.spec_suffix_accepted_total << "\n"
+                // Compatible vLLM Prometheus series for vllm-metrics-proxy.py + llm-health.yaml
+                << "# TYPE vllm:num_requests_running gauge\n"
+                << "vllm:num_requests_running{" << lbl << "} " << metrics.requests_running.load() << "\n"
+                << "# TYPE vllm:num_requests_waiting gauge\n"
+                << "vllm:num_requests_waiting{" << lbl << "} " << metrics.requests_waiting.load() << "\n"
+                << "# TYPE vllm:num_preemptions_total counter\n"
+                << "vllm:num_preemptions_total{" << lbl << "} " << snap.host_kv_spills_total << "\n"
+                << "# TYPE vllm:generation_tokens_total counter\n"
+                << "vllm:generation_tokens_total{" << lbl << "} " << gen_live << "\n"
+                << "# TYPE vllm:prompt_tokens_total counter\n"
+                << "vllm:prompt_tokens_total{" << lbl << "} " << metrics.prompt_tokens_total.load() << "\n"
+                << "# TYPE vllm:prefix_cache_queries_total counter\n"
+                << "vllm:prefix_cache_queries_total{" << lbl << "} " << snap.prefix_queries_total << "\n"
+                << "# TYPE vllm:prefix_cache_hits_total counter\n"
+                << "vllm:prefix_cache_hits_total{" << lbl << "} " << snap.prefix_hits_total << "\n"
+                << "# TYPE vllm:kv_cache_usage_perc gauge\n"
+                << "vllm:kv_cache_usage_perc{" << lbl << "} " << kv_perc << "\n"
+                << "# TYPE vllm:spec_decode_num_draft_tokens_total counter\n"
+                << "vllm:spec_decode_num_draft_tokens_total{" << lbl << "} " << snap.draft_proposed_total << "\n"
+                << "# TYPE vllm:spec_decode_num_accepted_tokens_total counter\n"
+                << "vllm:spec_decode_num_accepted_tokens_total{" << lbl << "} " << snap.draft_accepted_total << "\n"
+                << "# TYPE vllm:spec_decode_num_accepted_tokens_per_pos counter\n";
+            for (int p = 0; p < 7; ++p) {
+                oss << "vllm:spec_decode_num_accepted_tokens_per_pos{" << lbl << ",position=\"" << p << "\"} "
+                    << snap.draft_accepted_pos[p] << "\n";
+            }
             send_response(cfd, 200, "text/plain; version=0.0.4", oss.str());
             guard_dec();
             return;
@@ -394,6 +484,23 @@ int run_http_server(QwenEngine& engine, const ServerConfig& cfg) {
                 ? static_cast<uint64_t>(body.get("seed")->as_int(42))
                 : static_cast<uint64_t>(std::chrono::steady_clock::now().time_since_epoch().count());
             gp.mtp_steps = cfg.default_mtp_steps;
+            gp.spec_suffix = cfg.default_spec_suffix;
+            if (const auto* ss = body.get("spec_suffix")) gp.spec_suffix = ss->as_bool(cfg.default_spec_suffix);
+            gp.reasoning_budget = cfg.default_reasoning_budget;
+            if (const auto* rb = body.get("reasoning_budget")) {
+                gp.reasoning_budget = static_cast<int>(rb->as_int(cfg.default_reasoning_budget));
+            }
+            if (const auto* lp = body.get("logprobs")) {
+                if (lp->is_bool()) gp.return_logprobs = lp->as_bool(false);
+                else if (lp->is_number()) {
+                    gp.return_logprobs = true;
+                    gp.top_logprobs = static_cast<int>(lp->as_int(0));
+                }
+            }
+            if (const auto* tlp = body.get("top_logprobs")) {
+                gp.top_logprobs = static_cast<int>(tlp->as_int(gp.top_logprobs));
+                if (gp.top_logprobs > 0) gp.return_logprobs = true;
+            }
 
             if (const auto* stv = body.get("stop")) {
                 if (stv->is_string() && !stv->str_val.empty()) {
@@ -415,13 +522,50 @@ int run_http_server(QwenEngine& engine, const ServerConfig& cfg) {
             cf_opts.enable_thinking = cfg.default_think;
             cf_opts.add_generation_prompt = true;
             cf_opts.preserve_thinking = true;
-            if (const auto* et = body.get("enable_thinking")) cf_opts.enable_thinking = et->as_bool(cf_opts.enable_thinking);
+            bool explicit_enable_thinking = false;
+            if (const auto* et = body.get("enable_thinking")) {
+                cf_opts.enable_thinking = et->as_bool(cf_opts.enable_thinking);
+                explicit_enable_thinking = true;
+            }
             if (const auto* re = body.get("reasoning_effort"); re && re->is_string()) {
                 cf_opts.reasoning_effort = re->str_val;
             }
             if (const auto* ctk = body.get("chat_template_kwargs"); ctk && ctk->is_object()) {
-                if (const auto* et = ctk->get("enable_thinking")) cf_opts.enable_thinking = et->as_bool(cf_opts.enable_thinking);
+                if (const auto* et = ctk->get("enable_thinking")) {
+                    cf_opts.enable_thinking = et->as_bool(cf_opts.enable_thinking);
+                    explicit_enable_thinking = true;
+                }
                 if (const auto* pt = ctk->get("preserve_thinking")) cf_opts.preserve_thinking = pt->as_bool(true);
+                if (const auto* re = ctk->get("reasoning_effort"); re && re->is_string()) {
+                    cf_opts.reasoning_effort = re->str_val;
+                }
+                if (const auto* rb = ctk->get("reasoning_budget")) {
+                    gp.reasoning_budget = static_cast<int>(rb->as_int(gp.reasoning_budget));
+                }
+            }
+            std::string re_low = to_lower_ascii(cf_opts.reasoning_effort);
+            if (re_low == "none" || re_low == "off") {
+                if (!explicit_enable_thinking) cf_opts.enable_thinking = false;
+                cf_opts.reasoning_effort.clear();
+            }
+            gp.start_in_thinking = is_chat && cf_opts.enable_thinking;
+
+            std::string response_format_instr;
+            if (const auto* rf = body.get("response_format"); rf && rf->is_object()) {
+                if (const auto* rft = rf->get("type"); rft && rft->is_string()) {
+                    if (rft->str_val == "json_object") {
+                        response_format_instr = "Respond ONLY with a valid JSON object (no markdown fences or extra prose).";
+                    } else if (rft->str_val == "json_schema") {
+                        response_format_instr = "Respond ONLY with valid JSON conforming strictly to this JSON Schema:\n";
+                        if (const auto* js = rf->get("json_schema"); js && js->is_object()) {
+                            if (const auto* sch = js->get("schema")) {
+                                response_format_instr += json_serialize(*sch);
+                            } else {
+                                response_format_instr += json_serialize(*js);
+                            }
+                        }
+                    }
+                }
             }
 
             ToolSchemaMap tool_schemas;
@@ -462,6 +606,14 @@ int run_http_server(QwenEngine& engine, const ServerConfig& cfg) {
                     }
                     msgs.push_back(std::move(m));
                 }
+                if (!response_format_instr.empty()) {
+                    if (!msgs.empty() && (msgs[0].role == "system" || msgs[0].role == "developer")) {
+                        if (!msgs[0].content.empty()) msgs[0].content += "\n\n";
+                        msgs[0].content += response_format_instr;
+                    } else {
+                        msgs.insert(msgs.begin(), ChatMessage{"system", response_format_instr});
+                    }
+                }
                 prompt_str = engine.tokenizer().format_chat_ex(msgs, cf_opts);
             } else {
                 prompt_str = body.at("prompt").as_string();
@@ -484,7 +636,20 @@ int run_http_server(QwenEngine& engine, const ServerConfig& cfg) {
             ReasoningStreamParser reason_parser(is_chat && cf_opts.enable_thinking);
             QwenXmlToolParser tool_parser(std::move(tool_schemas), "call_" + std::to_string(rid));
 
+            metrics.requests_waiting.fetch_add(1);
+            struct WaitGuard {
+                std::atomic<int>& w;
+                std::atomic<int>& r;
+                bool acquired = false;
+                ~WaitGuard() {
+                    if (acquired) r.fetch_sub(1);
+                    else w.fetch_sub(1);
+                }
+            } wr_guard{metrics.requests_waiting, metrics.requests_running, false};
             std::lock_guard<std::mutex> lk(engine_mu);
+            metrics.requests_waiting.fetch_sub(1);
+            metrics.requests_running.fetch_add(1);
+            wr_guard.acquired = true;
 
             if (stream) {
                 const char* sse_hdr =
@@ -624,6 +789,8 @@ int run_http_server(QwenEngine& engine, const ServerConfig& cfg) {
                 metrics.prompt_tokens_total.fetch_add(st.prompt_tokens);
                 metrics.cached_tokens_total.fetch_add(st.cached_tokens);
                 metrics.generated_tokens_total.fetch_add(st.gen_tokens);
+                metrics.prefill_us_total.fetch_add(static_cast<uint64_t>(std::max(0.0, st.prefill_ms * 1000.0)));
+                metrics.decode_us_total.fetch_add(static_cast<uint64_t>(std::max(0.0, st.decode_ms * 1000.0)));
                 metrics.prefix_checkpoints.store(engine.prefix_cache_count());
             } else {
                 std::vector<int32_t> out_toks;
@@ -689,6 +856,14 @@ int run_http_server(QwenEngine& engine, const ServerConfig& cfg) {
                         oss << "]";
                     }
                     oss << "}";
+                    if (gp.return_logprobs && !st.logprobs.empty()) {
+                        oss << ",\"logprobs\":{\"content\":[";
+                        for (size_t i = 0; i < st.logprobs.size(); ++i) {
+                            if (i > 0) oss << ",";
+                            oss << serialize_token_logprob_item(engine.tokenizer(), st.logprobs[i]);
+                        }
+                        oss << "]}";
+                    }
                 } else {
                     oss << "\"text\":" << json_escape(content_out);
                 }
@@ -702,6 +877,8 @@ int run_http_server(QwenEngine& engine, const ServerConfig& cfg) {
                 metrics.prompt_tokens_total.fetch_add(st.prompt_tokens);
                 metrics.cached_tokens_total.fetch_add(st.cached_tokens);
                 metrics.generated_tokens_total.fetch_add(st.gen_tokens);
+                metrics.prefill_us_total.fetch_add(static_cast<uint64_t>(std::max(0.0, st.prefill_ms * 1000.0)));
+                metrics.decode_us_total.fetch_add(static_cast<uint64_t>(std::max(0.0, st.decode_ms * 1000.0)));
                 metrics.prefix_checkpoints.store(engine.prefix_cache_count());
             }
         } catch (const std::exception& e) {

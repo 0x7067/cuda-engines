@@ -127,6 +127,18 @@ int test_format_chat_ex() {
         std::fprintf(stderr, "FAIL format_chat_ex:\n%s\n", out.c_str());
         return 1;
     }
+
+    // Also test forced \n</think>\n\n boundary parsing in ReasoningStreamParser (reasoning_budget)
+    qwen::ReasoningStreamParser rp(/*start_in_thinking=*/true);
+    std::string r_tot, c_tot, rd, cd;
+    rp.push("Thought token 1", rd, cd); r_tot += rd; c_tot += cd;
+    rp.push("\n</think>\n\n", rd, cd); r_tot += rd; c_tot += cd;
+    rp.push("Final concise answer.", rd, cd); r_tot += rd; c_tot += cd;
+    rp.flush(rd, cd); r_tot += rd; c_tot += cd;
+    if (r_tot != "Thought token 1\n" || c_tot != "Final concise answer.") {
+        std::fprintf(stderr, "FAIL budget boundary parser: r='%s' c='%s'\n", r_tot.c_str(), c_tot.c_str());
+        return 1;
+    }
     std::printf("PASS [format_chat_ex_tools]\n");
     return 0;
 }

@@ -10,6 +10,8 @@ struct ServerConfig {
     std::string host = "127.0.0.1";
     int port = 8000;
     int default_mtp_steps = 4;
+    bool default_spec_suffix = false;
+    int default_reasoning_budget = -1;
     float default_temp = 0.0f;
     float default_top_p = 1.0f;
     int default_max_tokens = 16384;

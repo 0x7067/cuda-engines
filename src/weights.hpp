@@ -99,6 +99,7 @@ struct LayerWeights {
 
 struct MtpWeights {
     bool loaded = false;
+    bool has_fused = false;
     const uint16_t* pre_fc_norm_emb = nullptr;  // BF16 [5120] (+1)
     const uint16_t* pre_fc_norm_hid = nullptr;  // BF16 [5120] (+1)
     QuantLinear fc;                             // W8 [5120, 10240]
@@ -109,9 +110,11 @@ struct MtpWeights {
     QuantLinear q_proj;                         // W8 [12288, 5120]
     QuantLinear k_proj;                         // W8 [1024, 5120]
     QuantLinear v_proj;                         // W8 [1024, 5120]
+    QuantLinear qkv_proj;                       // Optional fused [14336, 5120]
     QuantLinear o_proj;                         // W8 [5120, 6144]
     QuantLinear gate_proj;                      // W8 [17408, 5120]
     QuantLinear up_proj;                        // W8 [17408, 5120]
+    QuantLinear gate_up_proj;                   // Optional fused [34816, 5120]
     QuantLinear down_proj;                      // W8 [5120, 17408]
     const uint16_t* norm_w = nullptr;           // BF16 [5120] (+1)
     QuantLinear draft_lm_head;                  // W8 [40960, 5120]
@@ -126,7 +129,8 @@ public:
     bool load_from_qbin(const std::string& qbin_path, bool embed_uva, bool load_mtp,
                         std::vector<uint8_t>& out_tokenizer_blob);
     bool pack_to_qbin(const std::string& model_dir, const std::string& out_qbin_path,
-                      const std::vector<uint8_t>& tokenizer_blob);
+                      const std::vector<uint8_t>& tokenizer_blob,
+                      const std::string& draft_vocab_path = "");
 
     void free_all();
 
