@@ -460,11 +460,17 @@ private:
     std::vector<BatchSlotArena> batch_slots_;
     int32_t* d_pos_batch_ = nullptr; // [MAX_BATCH_SLOTS]
     int32_t* d_mtp_batch_toks_ = nullptr;    // [MAX_BATCH_SLOTS]
+    int32_t* d_mtp_batch_pos_ = nullptr;     // [MAX_BATCH_SLOTS]
     __nv_bfloat16* d_mtp_batch_hids_ = nullptr; // [MAX_BATCH_SLOTS, 5120]
     float* d_mtp_batch_probs_ = nullptr;     // [MAX_BATCH_SLOTS * BATCH_SPEC_K * MTP_DRAFT_VOCAB]
     float* d_mtp_batch_dprobs_ = nullptr;    // [MAX_BATCH_SLOTS * BATCH_SPEC_K]
+    int32_t* d_batch_accepted_ = nullptr;    // [MAX_BATCH_SLOTS]
+    int32_t* d_batch_bonus_tok_ = nullptr;   // [MAX_BATCH_SLOTS]
+    float* d_batch_draft_u_ = nullptr;       // [MAX_BATCH_SLOTS * BATCH_SPEC_K]
+    float* d_batch_spec_u_ = nullptr;        // [MAX_BATCH_SLOTS * (BATCH_SPEC_K + 1)]
     cudaGraphExec_t graph_batch_exec_[1 << MAX_BATCH_SLOTS] = {};
-    cudaGraphExec_t graph_batch_spec_exec_[1 << MAX_BATCH_SLOTS] = {};
+    cudaGraphExec_t graph_batch_spec_exec_[2][1 << MAX_BATCH_SLOTS] = {};
+    cudaGraphExec_t graph_batch_spec_greedy_[2][1 << MAX_BATCH_SLOTS] = {};
     std::mutex sched_mu_;
     std::condition_variable sched_cv_;
     std::deque<ConcurrentReq*> pending_reqs_;
@@ -486,11 +492,13 @@ private:
     void run_target_layers_slot(int slot, int T, int pos_start);
     void run_target_layers_batch(const int* slot_ids, const int* positions, int B, bool use_d_pos = false);
     void run_target_batch_graph(const int* slot_ids, const int* positions, int B);
-    void run_target_layers_batch_spec(const int* slot_ids, int B, int T_ver);
-    void run_target_batch_spec_graph(const int* slot_ids, const int* positions, int B);
+    void run_target_layers_batch_spec(const int* slot_ids, int B, int T_ver, int kv_hint);
+    void run_target_batch_spec_graph(const int* slot_ids, const int* positions, int B, bool long_ctx);
+    void run_batch_spec_greedy_full_graph(const int* slot_ids, const int* positions, int B, bool long_ctx);
     void emit_mtp_forward_ops_slot(int slot, int T, const int32_t* d_toks, const __nv_bfloat16* d_prev_hids,
                                    int host_pos_start);
-    void emit_mtp_batch_ops(const int* slot_ids, const int* positions, int B);
+    void emit_mtp_batch_ops(const int* slot_ids, const int* positions, int B,
+                            bool use_d_pos = false, int kv_hint = 0);
     GenStats generate_internal(const std::vector<int32_t>& prompt_tokens,
                                const GenParams& params,
                                std::vector<int32_t>& out_tokens,
