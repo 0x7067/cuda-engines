@@ -1145,17 +1145,16 @@ __global__ void moe_route_kernel(const float* __restrict__ logits,
     __syncthreads();
 
     if (e == 0) {
-        bool used[128] = {};
         for (int k = 0; k < 8; ++k) {
-            int best_e = -1;
+            int best_e = 0;
             float best_s = -INFINITY;
             for (int j = 0; j < 128; ++j) {
-                if (!used[j] && s_score[j] > best_s) {
+                if (s_score[j] > best_s) {
                     best_s = s_score[j];
                     best_e = j;
                 }
             }
-            used[best_e] = true;
+            s_score[best_e] = -INFINITY;
             s_ids[k] = best_e;
             float sel = s_logit[best_e];
             // log_sigmoid(sel) = min(sel, 0) - log1p(exp(-|sel|))
@@ -2175,10 +2174,12 @@ __global__ void markov_step_kernel(const __nv_bfloat16* __restrict__ state_in,
     __syncthreads();
 
     float raw[3];
+    #pragma unroll 1
     for (int k = 0; k < 3; ++k) {
         int row = k * R + c;
         const __nv_bfloat16* wrow = rnn_proj_step + static_cast<size_t>(row) * (2 * R);
         float acc = ctx_step[row];
+        #pragma unroll 4
         for (int j = 0; j < 2 * R; ++j) {
             acc = fmaf(s_in[j], __bfloat162float(wrow[j]), acc);
         }
@@ -2223,11 +2224,11 @@ __global__ void markov_logits_stage1_kernel(
     for (int v = blockIdx.x * blockDim.x + tid; v < V; v += stride) {
         const int4* wv = reinterpret_cast<const int4*>(fold_w_i8 + static_cast<size_t>(v) * R);
         float dot = 0.0f;
-        #pragma unroll
+        #pragma unroll 1
         for (int g = 0; g < R / 16; ++g) {
             int4 q16 = wv[g];
             const int8_t* qb = reinterpret_cast<const int8_t*>(&q16);
-            #pragma unroll
+            #pragma unroll 4
             for (int u = 0; u < 16; ++u) {
                 dot = fmaf(s_lat[g * 16 + u], static_cast<float>(qb[u]), dot);
             }
