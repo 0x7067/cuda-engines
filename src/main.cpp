@@ -2,6 +2,7 @@
 #include "model.hpp"
 #include "parsers.hpp"
 #include "tokenizer.hpp"
+#include "vision.hpp"
 #include "weights.hpp"
 
 #include <cstdio>
@@ -42,8 +43,9 @@ int main(int argc, char** argv) {
     }
 
     std::string pack_hf, pack_out;
+    std::string pack_vis_hf, pack_vis_out;
     std::string model_path, tok_path;
-    std::string prompt;
+    std::string prompt, image_path;
     inkling::ServerConfig scfg;
     int max_model_len = 262144;
     size_t host_kv_mb = 12288;
@@ -70,6 +72,15 @@ int main(int argc, char** argv) {
             }
             pack_hf = argv[++i];
             pack_out = argv[++i];
+        } else if (a == "--pack-vision") {
+            if (i + 2 >= argc) {
+                std::fprintf(stderr, "--pack-vision requires <hf_dir> <out.vbin>\n");
+                return 1;
+            }
+            pack_vis_hf = argv[++i];
+            pack_vis_out = argv[++i];
+        } else if (a == "--image") {
+            image_path = need("--image");
         } else if (a == "--model") {
             model_path = need("--model");
         } else if (a == "--tokenizer") {
@@ -119,6 +130,9 @@ int main(int argc, char** argv) {
     if (!pack_hf.empty()) {
         return inkling::InklingWeights::pack_from_hf(pack_hf, pack_out) ? 0 : 1;
     }
+    if (!pack_vis_hf.empty()) {
+        return inkling::VisionEncoder::pack_from_hf(pack_vis_hf, pack_vis_out) ? 0 : 1;
+    }
 
     if (model_path.empty() || tok_path.empty()) {
         std::fprintf(stderr, "Must specify --model and --tokenizer\n");
@@ -138,9 +152,22 @@ int main(int argc, char** argv) {
 
     if (!prompt.empty()) {
         std::vector<inkling::ChatMessage> msgs;
+        std::vector<inkling::PreprocessedImage> images;
         inkling::ChatMessage u;
         u.role = "user";
-        u.content = prompt;
+        if (!image_path.empty()) {
+            inkling::PreprocessedImage img;
+            std::string ierr;
+            if (!inkling::decode_and_preprocess_image_url(image_path, img, ierr)) {
+                std::fprintf(stderr, "Image error: %s\n", ierr.c_str());
+                return 1;
+            }
+            u.parts.push_back({true, "", img.num_tokens()});
+            u.parts.push_back({false, prompt, 0});
+            images.push_back(std::move(img));
+        } else {
+            u.content = prompt;
+        }
         msgs.push_back(u);
         inkling::RenderOptions ropts;
         ropts.reasoning_effort = cli_effort;
@@ -152,7 +179,7 @@ int main(int argc, char** argv) {
         gp.reasoning_budget = scfg.default_reasoning_budget;
         gp.use_dspark = enable_dspark;
 
-        auto res = model.generate(pids, gp);
+        auto res = model.generate(pids, gp, nullptr, images.empty() ? nullptr : &images);
         inkling::InklingStreamParser parser(model.tokenizer(), false, "cli");
         for (int32_t id : res.token_ids) parser.feed_token(id);
         parser.finish();

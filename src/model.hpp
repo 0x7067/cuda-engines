@@ -1,6 +1,7 @@
 #pragma once
 
 #include "tokenizer.hpp"
+#include "vision.hpp"
 #include "weights.hpp"
 
 #include <atomic>
@@ -68,7 +69,10 @@ public:
     // Callback returns false to abort generation early (e.g., client disconnect)
     GenerateResult generate(const std::vector<int32_t>& prompt_ids,
                             const GenerateParams& params,
-                            const std::function<bool(int32_t)>& on_token = nullptr);
+                            const std::function<bool(int32_t)>& on_token = nullptr,
+                            const std::vector<PreprocessedImage>* images = nullptr);
+
+    bool has_vision() const { return vision_.loaded(); }
 
     // Run kernel/phase benchmark (T=1, T=8, draft_propose, pp=512, pp=2048)
     void run_profile_bench();
@@ -128,10 +132,20 @@ private:
     // Core target forward pass for tokens[0..T-1] starting at `start_pos`
     // Computes logits_f32 [T, VOCAB_SIZE] (softcapped) on GPU and captures 4 DFlare taps [4, T, H]
     // When `record_verify_hist` is true (T <= 8), records conv histories for zero-cost rollback!
+    struct ImgSpan {
+        int chunk_offset;   // token index within current chunk [0..T-1]
+        int img_offset;     // token index within d_img_embeds
+        int count;
+    };
+
     void forward_target(const int32_t* h_tokens, int T, int start_pos,
-                        bool compute_all_logits, bool record_verify_hist = false);
+                        bool compute_all_logits, bool record_verify_hist = false,
+                        const __nv_bfloat16* d_img_embeds = nullptr,
+                        const std::vector<ImgSpan>* img_spans = nullptr);
     void forward_target_body(int T, int start_pos, const int32_t* d_start_pos,
-                             bool compute_all_logits, bool record_verify_hist);
+                             bool compute_all_logits, bool record_verify_hist,
+                             const __nv_bfloat16* d_img_embeds = nullptr,
+                             const std::vector<ImgSpan>* img_spans = nullptr);
 
     // Store DFlare context K/V for positions [start_pos, start_pos + T) into draft caches
     void draft_store_context(int T, int start_pos);
@@ -148,6 +162,7 @@ private:
                          const std::vector<int32_t>& history, uint64_t& rng_state);
 
     InklingWeights weights_;
+    VisionEncoder vision_;
     Tokenizer tokenizer_;
     EngineStats stats_;
     std::mutex gpu_mu_;

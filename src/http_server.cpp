@@ -222,6 +222,7 @@ void handle_chat_completions(int fd, InklingModel& model, const ServerConfig& cf
     }
 
     std::vector<ChatMessage> msgs;
+    std::vector<PreprocessedImage> images;
     msgs.reserve(msgs_v->arr_val.size());
     for (const auto& mv : msgs_v->arr_val) {
         if (!mv.is_object()) continue;
@@ -236,11 +237,52 @@ void handle_chat_completions(int fd, InklingModel& model, const ServerConfig& cf
             if (c->is_string()) {
                 cm.content = c->str_val;
             } else if (c->is_array()) {
+                bool has_img_part = false;
                 for (const auto& part : c->arr_val) {
-                    if (part.is_string()) cm.content += part.str_val;
-                    else if (part.is_object()) {
-                        if (const auto* txt = part.get("text"); txt && txt->is_string()) {
-                            cm.content += txt->str_val;
+                    if (part.is_object()) {
+                        const auto* tv = part.get("type");
+                        std::string ptype = (tv && tv->is_string()) ? tv->str_val : "";
+                        if (ptype == "image_url" || ptype == "image" || ptype == "input_image") {
+                            has_img_part = true;
+                            break;
+                        }
+                    }
+                }
+                for (const auto& part : c->arr_val) {
+                    if (part.is_string()) {
+                        if (has_img_part) cm.parts.push_back({false, part.str_val, 0});
+                        else cm.content += part.str_val;
+                    } else if (part.is_object()) {
+                        const auto* tv = part.get("type");
+                        std::string ptype = (tv && tv->is_string()) ? tv->str_val : "";
+                        if (ptype == "image_url" || ptype == "image" || ptype == "input_image") {
+                            if (!model.has_vision()) {
+                                send_json_error(fd, 400, "Bad Request", "Vision encoder (.vbin) is not loaded");
+                                return;
+                            }
+                            std::string url;
+                            if (const auto* iu = part.get("image_url")) {
+                                if (iu->is_string()) url = iu->str_val;
+                                else if (iu->is_object()) {
+                                    if (const auto* u = iu->get("url"); u && u->is_string()) url = u->str_val;
+                                }
+                            } else if (const auto* im = part.get("image"); im && im->is_string()) {
+                                url = im->str_val;
+                            } else if (const auto* u = part.get("url"); u && u->is_string()) {
+                                url = u->str_val;
+                            }
+                            PreprocessedImage img;
+                            std::string ierr;
+                            if (!decode_and_preprocess_image_url(url, img, ierr)) {
+                                send_json_error(fd, 400, "Bad Request", "Image decode failed: " + ierr);
+                                return;
+                            }
+                            int ntoks = img.num_tokens();
+                            images.push_back(std::move(img));
+                            cm.parts.push_back({true, "", ntoks});
+                        } else if (const auto* txt = part.get("text"); txt && txt->is_string()) {
+                            if (has_img_part) cm.parts.push_back({false, txt->str_val, 0});
+                            else cm.content += txt->str_val;
                         }
                     }
                 }
@@ -383,7 +425,7 @@ void handle_chat_completions(int fd, InklingModel& model, const ServerConfig& cf
 
         auto res = model.generate(prompt_ids, gp, [&](int32_t tok) -> bool {
             return send_delta(parser.feed_token(tok));
-        });
+        }, images.empty() ? nullptr : &images);
         send_delta(parser.finish());
 
         std::string fin_reason = !parser.tool_calls().empty() ? "tool_calls" : res.finish_reason;
@@ -407,7 +449,7 @@ void handle_chat_completions(int fd, InklingModel& model, const ServerConfig& cf
     }
 
     // Non-streaming
-    auto res = model.generate(prompt_ids, gp);
+    auto res = model.generate(prompt_ids, gp, nullptr, images.empty() ? nullptr : &images);
     for (int32_t tok : res.token_ids) parser.feed_token(tok);
     parser.finish();
 

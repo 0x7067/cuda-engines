@@ -948,7 +948,23 @@ std::vector<int32_t> Tokenizer::render_chat_messages(
         }
 
         // system / developer / user
-        append_block(m.role, id_content_text_, m.content, m.name);
+        if (!m.parts.empty()) {
+            int32_t rtok = role_token_id(m.role);
+            for (const auto& pt : m.parts) {
+                if (pt.is_image) {
+                    ids.push_back(rtok);
+                    ids.push_back(id_content_image_);
+                    for (int k = 0; k < pt.image_tokens; ++k) {
+                        ids.push_back(id_image_placeholder_);
+                    }
+                    ids.push_back(id_end_message_);
+                } else {
+                    append_block(m.role, id_content_text_, pt.text, m.name);
+                }
+            }
+        } else {
+            append_block(m.role, id_content_text_, m.content, m.name);
+        }
     }
 
     if (!effort_emitted) {

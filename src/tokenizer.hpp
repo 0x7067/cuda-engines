@@ -21,7 +21,13 @@ struct ChatMessage {
         std::string name;
         std::string arguments_json;
     };
+    struct ContentPart {
+        bool is_image = false;
+        std::string text;
+        int image_tokens = 0;  // rows * cols for image parts
+    };
     std::vector<ToolCall> tool_calls;
+    std::vector<ContentPart> parts;  // non-empty for multimodal user/tool messages
 };
 
 struct RenderOptions {

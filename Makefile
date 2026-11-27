@@ -26,22 +26,25 @@ $(BUILD_DIR)/tokenizer.o: src/tokenizer.cpp src/tokenizer.hpp src/json.hpp | $(B
 $(BUILD_DIR)/safetensors.o: src/safetensors.cpp src/safetensors.hpp src/json.hpp | $(BUILD_DIR)
 	$(CXX) $(CXXFLAGS) -c $< -o $@
 
-$(BUILD_DIR)/http_server.o: src/http_server.cpp src/http_server.hpp src/json.hpp src/parsers.hpp src/model.hpp src/tokenizer.hpp | $(BUILD_DIR)
+$(BUILD_DIR)/http_server.o: src/http_server.cpp src/http_server.hpp src/json.hpp src/parsers.hpp src/model.hpp src/tokenizer.hpp src/vision.hpp | $(BUILD_DIR)
 	$(CXX) $(CXXFLAGS) -I$(CUDA_ROOT)/targets/x86_64-linux/include -c $< -o $@
 
 $(BUILD_DIR)/kernels.o: src/kernels.cu src/kernels.cuh | $(BUILD_DIR)
 	$(NVCC) $(NVCCFLAGS) -c $< -o $@
 
+$(BUILD_DIR)/vision.o: src/vision.cu src/vision.hpp src/kernels.cuh src/safetensors.hpp | $(BUILD_DIR)
+	$(NVCC) $(NVCCFLAGS) -c $< -o $@
+
 $(BUILD_DIR)/weights.o: src/weights.cu src/weights.hpp src/safetensors.hpp src/json.hpp | $(BUILD_DIR)
 	$(NVCC) $(NVCCFLAGS) -c $< -o $@
 
-$(BUILD_DIR)/model.o: src/model.cu src/model.hpp src/weights.hpp src/kernels.cuh src/tokenizer.hpp | $(BUILD_DIR)
+$(BUILD_DIR)/model.o: src/model.cu src/model.hpp src/weights.hpp src/kernels.cuh src/tokenizer.hpp src/vision.hpp | $(BUILD_DIR)
 	$(NVCC) $(NVCCFLAGS) -c $< -o $@
 
-$(BUILD_DIR)/main.o: src/main.cpp src/model.hpp src/http_server.hpp src/tokenizer.hpp src/json.hpp | $(BUILD_DIR)
+$(BUILD_DIR)/main.o: src/main.cpp src/model.hpp src/http_server.hpp src/tokenizer.hpp src/json.hpp src/vision.hpp | $(BUILD_DIR)
 	$(CXX) $(CXXFLAGS) -I$(CUDA_ROOT)/targets/x86_64-linux/include -c $< -o $@
 
-$(BUILD_DIR)/inkling-cuda: $(BUILD_DIR)/main.o $(BUILD_DIR)/model.o $(BUILD_DIR)/weights.o $(BUILD_DIR)/kernels.o $(BUILD_DIR)/safetensors.o $(BUILD_DIR)/tokenizer.o $(BUILD_DIR)/http_server.o | $(BUILD_DIR)
+$(BUILD_DIR)/inkling-cuda: $(BUILD_DIR)/main.o $(BUILD_DIR)/model.o $(BUILD_DIR)/weights.o $(BUILD_DIR)/kernels.o $(BUILD_DIR)/vision.o $(BUILD_DIR)/safetensors.o $(BUILD_DIR)/tokenizer.o $(BUILD_DIR)/http_server.o | $(BUILD_DIR)
 	$(NVCC) -arch=sm_86 -cudart static $^ -o $@ $(LDFLAGS)
 
 $(BUILD_DIR)/test_tokenizer: tests/test_tokenizer.cpp $(BUILD_DIR)/tokenizer.o | $(BUILD_DIR)

@@ -93,6 +93,19 @@ bool InklingModel::init(const std::string& ibin_path,
 
     dspark_enabled_ = enable_dspark && weights_.draft.present;
 
+    // Auto-load companion .vbin vision encoder if present next to .ibin
+    std::string vbin_path = ibin_path;
+    if (vbin_path.size() >= 5 && vbin_path.substr(vbin_path.size() - 5) == ".ibin") {
+        vbin_path.replace(vbin_path.size() - 5, 5, ".vbin");
+    } else {
+        vbin_path += ".vbin";
+    }
+    double tv0 = now_ms();
+    if (vision_.load_vbin(vbin_path)) {
+        std::fprintf(stderr, "[model] Vision encoder loaded in %.1f ms (%s)\n",
+                     now_ms() - tv0, vbin_path.c_str());
+    }
+
     // Build 48-visit schedule: prelude [0..5], 3x core [6..17], coda [18..23]
     int v = 0;
     num_local_visits_ = 0;
@@ -482,12 +495,14 @@ bool InklingModel::restore_best_session_from_host(const std::vector<int32_t>& pr
 }
 
 void InklingModel::forward_target(const int32_t* h_tokens, int T, int start_pos,
-                                  bool compute_all_logits, bool record_verify_hist) {
+                                  bool compute_all_logits, bool record_verify_hist,
+                                  const __nv_bfloat16* d_img_embeds,
+                                  const std::vector<ImgSpan>* img_spans) {
     std::memcpy(h_tokens_pinned_, h_tokens, static_cast<size_t>(T) * sizeof(int32_t));
     cudaMemcpyAsync(d_token_ids_, h_tokens_pinned_, static_cast<size_t>(T) * sizeof(int32_t),
                     cudaMemcpyHostToDevice, stream_);
 
-    if (T == 1 && !compute_all_logits && !record_verify_hist) {
+    if (T == 1 && !compute_all_logits && !record_verify_hist && !d_img_embeds) {
         *h_step_pos_pinned_ = start_pos;
         cudaMemcpyAsync(d_step_pos_, h_step_pos_pinned_, sizeof(int32_t), cudaMemcpyHostToDevice, stream_);
         if (!graph_t1_exec_) {
@@ -505,7 +520,7 @@ void InklingModel::forward_target(const int32_t* h_tokens, int T, int start_pos,
             cudaGraphLaunch(graph_t1_exec_, stream_);
             return;
         }
-    } else if (T == 8 && compute_all_logits && record_verify_hist) {
+    } else if (T == 8 && compute_all_logits && record_verify_hist && !d_img_embeds) {
         *h_step_pos_pinned_ = start_pos;
         cudaMemcpyAsync(d_step_pos_, h_step_pos_pinned_, sizeof(int32_t), cudaMemcpyHostToDevice, stream_);
         if (!graph_t8_exec_) {
@@ -525,11 +540,14 @@ void InklingModel::forward_target(const int32_t* h_tokens, int T, int start_pos,
         }
     }
 
-    forward_target_body(T, start_pos, nullptr, compute_all_logits, record_verify_hist);
+    forward_target_body(T, start_pos, nullptr, compute_all_logits, record_verify_hist,
+                        d_img_embeds, img_spans);
 }
 
 void InklingModel::forward_target_body(int T, int start_pos, const int32_t* d_start_pos,
-                                       bool compute_all_logits, bool record_verify_hist) {
+                                       bool compute_all_logits, bool record_verify_hist,
+                                       const __nv_bfloat16* d_img_embeds,
+                                       const std::vector<ImgSpan>* img_spans) {
     constexpr int H = InklingConfig::HIDDEN;
     constexpr int MAX_T = MAX_PREFILL_CHUNK;
     const size_t stack_stride = static_cast<size_t>(MAX_T) * H;
@@ -538,6 +556,15 @@ void InklingModel::forward_target_body(int T, int start_pos, const int32_t* d_st
     // stack[0] = embed_norm(embed_uva[ids])
     launch_embed_rms_norm(d_token_ids_, weights_.embed_uva, weights_.embed_norm,
                           ws_stack_, T, H, InklingConfig::RMS_NORM_EPS, stream_);
+    if (d_img_embeds && img_spans && !img_spans->empty()) {
+        for (const auto& sp : *img_spans) {
+            cudaMemcpyAsync(
+                ws_stack_ + static_cast<size_t>(sp.chunk_offset) * H,
+                d_img_embeds + static_cast<size_t>(sp.img_offset) * H,
+                static_cast<size_t>(sp.count) * H * sizeof(__nv_bfloat16),
+                cudaMemcpyDeviceToDevice, stream_);
+        }
+    }
 
     int num_blocks = 0;
     int prelude_blocks = 0;
@@ -1040,7 +1067,8 @@ int32_t InklingModel::sample_token(const float* logits, const GenerateParams& pa
 
 GenerateResult InklingModel::generate(const std::vector<int32_t>& prompt_ids,
                                       const GenerateParams& params,
-                                      const std::function<bool(int32_t)>& on_token) {
+                                      const std::function<bool(int32_t)>& on_token,
+                                      const std::vector<PreprocessedImage>* images) {
     std::lock_guard<std::mutex> lock(gpu_mu_);
     stats_.requests_total.fetch_add(1);
     stats_.requests_active.fetch_add(1);
@@ -1055,33 +1083,68 @@ GenerateResult InklingModel::generate(const std::vector<int32_t>& prompt_ids,
         return res;
     }
 
+    const bool has_images = (images != nullptr && !images->empty());
+    __nv_bfloat16* d_img_embeds = nullptr;
+    int total_img_tokens = 0;
+    if (has_images) {
+        if (!vision_.loaded()) {
+            res.finish_reason = "error";
+            stats_.requests_active.fetch_sub(1);
+            return res;
+        }
+        for (const auto& im : *images) total_img_tokens += im.num_tokens();
+        if (total_img_tokens > 0) {
+            if (cudaMalloc(&d_img_embeds,
+                           static_cast<size_t>(total_img_tokens) * InklingConfig::HIDDEN * sizeof(__nv_bfloat16)) != cudaSuccess) {
+                res.finish_reason = "error";
+                stats_.requests_active.fetch_sub(1);
+                return res;
+            }
+            int cur = 0;
+            for (const auto& im : *images) {
+                if (!vision_.encode_image(im, d_img_embeds + static_cast<size_t>(cur) * InklingConfig::HIDDEN, stream_)) {
+                    cudaFree(d_img_embeds);
+                    res.finish_reason = "error";
+                    stats_.requests_active.fetch_sub(1);
+                    return res;
+                }
+                cur += im.num_tokens();
+            }
+        }
+    }
+
     uint64_t rng_state = params.seed;
     if (rng_state == 0) {
         std::random_device rd;
         rng_state = (static_cast<uint64_t>(rd()) << 32) ^ rd() ^ 0x9E3779B97F4A7C15ULL;
     }
 
-    // Prefix cache check:
-    // 1. Check active on-GPU sequence first (0 ms instant hit)
-    // 2. Otherwise spill active sequence to host-RAM LRU cache and check host-RAM sessions (~50-200 ms restore!)
+    // Prefix cache check (skipped for multimodal prompts so image content never collides)
     int common = 0;
-    if (!seq_.tokens.empty() && seq_.tokens.size() < prompt_ids.size()) {
-        bool match = std::equal(seq_.tokens.begin(), seq_.tokens.end(), prompt_ids.begin());
-        if (match) common = static_cast<int>(seq_.tokens.size());
-    }
-    if (common == 0) {
+    if (has_images) {
         if (seq_.tokens.size() >= 64) {
             save_current_session_to_host();
         }
-        if (restore_best_session_from_host(prompt_ids, common)) {
+        reset_sequence();
+    } else {
+        if (!seq_.tokens.empty() && seq_.tokens.size() < prompt_ids.size()) {
+            bool match = std::equal(seq_.tokens.begin(), seq_.tokens.end(), prompt_ids.begin());
+            if (match) common = static_cast<int>(seq_.tokens.size());
+        }
+        if (common == 0) {
+            if (seq_.tokens.size() >= 64) {
+                save_current_session_to_host();
+            }
+            if (restore_best_session_from_host(prompt_ids, common)) {
+                res.cached_tokens = common;
+                stats_.cached_tokens_total.fetch_add(common);
+            } else {
+                reset_sequence();
+            }
+        } else {
             res.cached_tokens = common;
             stats_.cached_tokens_total.fetch_add(common);
-        } else {
-            reset_sequence();
         }
-    } else {
-        res.cached_tokens = common;
-        stats_.cached_tokens_total.fetch_add(common);
     }
 
     // Prefill uncached prompt tokens in chunks of MAX_PREFILL_CHUNK
@@ -1089,21 +1152,47 @@ GenerateResult InklingModel::generate(const std::vector<int32_t>& prompt_ids,
     int pos = common;
     int prompt_len = static_cast<int>(prompt_ids.size());
     if (!ensure_pages_for_len(prompt_len + params.max_tokens + 16)) {
+        if (d_img_embeds) cudaFree(d_img_embeds);
         res.finish_reason = "length";
         stats_.requests_active.fetch_sub(1);
         return res;
     }
 
     int last_chunk = 0;
+    int img_cursor = 0;
+    std::vector<ImgSpan> chunk_spans;
     while (pos < prompt_len) {
         int chunk = std::min(MAX_PREFILL_CHUNK, prompt_len - pos);
-        forward_target(prompt_ids.data() + pos, chunk, pos, /*compute_all_logits=*/false, false);
+        chunk_spans.clear();
+        if (d_img_embeds) {
+            int k = 0;
+            while (k < chunk) {
+                if (prompt_ids[pos + k] == VisionConfig::IMAGE_TOKEN_ID) {
+                    int start_k = k;
+                    while (k < chunk && prompt_ids[pos + k] == VisionConfig::IMAGE_TOKEN_ID) ++k;
+                    int cnt = k - start_k;
+                    if (img_cursor + cnt <= total_img_tokens) {
+                        chunk_spans.push_back({start_k, img_cursor, cnt});
+                    }
+                    img_cursor += cnt;
+                } else {
+                    ++k;
+                }
+            }
+        }
+        forward_target(prompt_ids.data() + pos, chunk, pos, /*compute_all_logits=*/false, false,
+                       d_img_embeds, chunk_spans.empty() ? nullptr : &chunk_spans);
         if (dspark_enabled_) {
             draft_store_context(chunk, pos);
         }
         for (int k = 0; k < chunk; ++k) seq_.tokens.push_back(prompt_ids[pos + k]);
         pos += chunk;
         last_chunk = chunk;
+    }
+    if (d_img_embeds) {
+        cudaStreamSynchronize(stream_);
+        cudaFree(d_img_embeds);
+        d_img_embeds = nullptr;
     }
     // Copy last prompt token's DFlare taps to row 0 for the first draft_propose()!
     if (dspark_enabled_ && last_chunk > 1) {
