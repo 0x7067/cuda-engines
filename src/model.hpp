@@ -219,16 +219,23 @@ private:
     std::atomic<uint64_t> m_reasoning_budget_hits_{0};
 
     cudaStream_t stream_ = nullptr;
+    cudaStream_t ckpt_stream_ = nullptr;
+    cudaEvent_t ckpt_ready_ev_ = nullptr;
+    cudaEvent_t ckpt_done_ev_ = nullptr;
+    bool ckpt_inflight_ = false;
     bool graph_t1_captured_ = false;
     cudaGraphExec_t graph_t1_ = nullptr;
     cudaGraphExec_t graph_ver_greedy_[MAX_T_VER + 1] = {};
     cudaGraphExec_t graph_ver_sample_[MAX_T_VER + 1] = {};
+    cudaGraphExec_t graph_ver_reject_mtp_[MAX_T_VER + 1] = {};
+    cudaGraphExec_t graph_ver_reject_suf_[MAX_T_VER + 1] = {};
     cudaGraphExec_t graph_mtp_t1_ = nullptr;
     cudaGraphExec_t graph_mtp_draft_greedy_[MAX_SPEC_K + 1] = {};
     cudaGraphExec_t graph_mtp_draft_sample_[MAX_SPEC_K + 1] = {};
     cudaGraphExec_t graph_mtp_sync_greedy_[MAX_T_VER + 1] = {};
     cudaGraphExec_t graph_mtp_sync_sample_[MAX_T_VER + 1] = {};
     SampleGraphKey mtp_sample_graph_key_;
+    SampleGraphKey ver_sample_graph_key_;
 
     // Paged KV Cache (16 full-attn layers + 1 MTP layer): BF16 or INT8+FP16 scale
     std::vector<__nv_bfloat16*> k_cache_;
@@ -303,7 +310,20 @@ private:
     int32_t* d_sample_tok_ = nullptr;        // [1]
     float* d_sample_prob_ = nullptr;         // [1]
     float* d_ver_p_ = nullptr;               // [MAX_SPEC_K]
+    float* d_spec_u_ = nullptr;              // [MAX_SPEC_K + 1] (K accept uniforms + 1 bonus uniform)
+    int32_t* d_spec_accepted_ = nullptr;     // [1]
     int32_t* d_seen_toks_ = nullptr;         // [MAX_SEEN_CAP]
+
+    // Async prefix-checkpoint device staging buffers (overlaps 147 MiB PCIe D2H with next prefill chunk)
+    __nv_bfloat16* d_ckpt_conv_stg_ = nullptr;
+    float* d_ckpt_ssm_stg_ = nullptr;
+    __nv_bfloat16* d_ckpt_hid_stg_ = nullptr;
+
+    // O(1) 5-gram suffix index covering full max_ctx_ (172K)
+    static constexpr uint32_t SUFFIX_HT_SIZE = 1u << 18;
+    std::vector<int32_t> suffix_ht_;
+    std::vector<int32_t> suffix_prev_;
+    int suffix_indexed_len_ = 0;
     static constexpr int MAX_SEEN_CAP = 32768;
     std::vector<uint8_t> seen_mask_;         // [VOCAB_SIZE]
     std::vector<int32_t> unique_seen_toks_;
@@ -328,6 +348,10 @@ private:
     bool alloc_runtime_buffers(bool need_mtp_buffers);
     void free_runtime_buffers();
     void destroy_mtp_sample_graphs();
+    void destroy_ver_sample_graphs();
+    void wait_ckpt_inflight();
+    void reset_suffix_index();
+    void update_suffix_index();
 
     // Paged KV block pool, Host-RAM spill, & multi-session prefix checkpoint management
     void clear_active_block_flags();
@@ -355,6 +379,7 @@ private:
     void run_target_layers(int T, int pos_start, bool use_d_pos, bool save_compact);
     void run_target_t1_graph();
     void run_target_ver_graph(int T_ver, bool greedy);
+    void run_ver_reject_sample_graph(int T_ver, bool is_suffix, const GenParams& params);
     void emit_mtp_forward_ops(int T, const int32_t* d_toks, const __nv_bfloat16* d_prev_hids,
                               const int32_t* d_pos_arr, int host_pos_start);
     void emit_mtp_t1_ops();

@@ -4626,6 +4626,7 @@ __global__ void sample_chunk_sums_kernel(
 
 __global__ void sample_pick_kernel(
     const float* __restrict__ probs_row, const float* __restrict__ fallback_row,
+    const int32_t* __restrict__ d_fallback_row_idx,
     int V, int chunks, float u_rand, const float* __restrict__ d_u_rand,
     float* __restrict__ chunk_sums,
     int32_t* __restrict__ out_tok, float* __restrict__ out_prob) {
@@ -4641,7 +4642,9 @@ __global__ void sample_pick_kernel(
 
     const float* active = probs_row;
     if (total <= 1e-8f && fallback_row != nullptr) {
-        active = fallback_row;
+        active = d_fallback_row_idx
+            ? (fallback_row + static_cast<int64_t>(*d_fallback_row_idx) * V)
+            : fallback_row;
         int cs = (V + chunks - 1) / chunks;
         int s = tid * cs;
         int e = min(V, s + cs);
@@ -4732,11 +4735,89 @@ __global__ void sample_pick_kernel(
 void launch_sample_from_probs(
     const float* probs_row, const float* fallback_row, int V, float u_rand,
     const float* d_u_rand, int32_t* d_out_tok, float* d_out_prob,
-    float* d_chunk_sums, cudaStream_t s) {
+    float* d_chunk_sums, cudaStream_t s,
+    const int32_t* d_fallback_row_idx) {
     constexpr int chunks = 256;
     sample_chunk_sums_kernel<<<chunks, 256, 0, s>>>(probs_row, V, chunks, d_chunk_sums);
     sample_pick_kernel<<<1, 256, 0, s>>>(
-        probs_row, fallback_row, V, chunks, u_rand, d_u_rand, d_chunk_sums, d_out_tok, d_out_prob);
+        probs_row, fallback_row, d_fallback_row_idx, V, chunks, u_rand, d_u_rand,
+        d_chunk_sums, d_out_tok, d_out_prob);
+}
+
+__global__ void spec_accept_decide_kernel(
+    const float* __restrict__ target_probs, const int32_t* __restrict__ d_draft_toks,
+    const float* __restrict__ d_draft_probs, const float* __restrict__ d_u_acc,
+    int K, int V, bool is_suffix, int32_t* __restrict__ d_out_accepted) {
+    int acc = 0;
+    for (int d = 0; d < K; ++d) {
+        int tok = d_draft_toks[d];
+        float pv = (tok >= 0 && tok < V) ? target_probs[static_cast<int64_t>(d) * V + tok] : 0.0f;
+        float pd = is_suffix ? 1.0f : d_draft_probs[d];
+        bool ok = (pd <= 0.0f)
+            ? (pv > 0.0f)
+            : (static_cast<double>(d_u_acc[d]) * static_cast<double>(pd) < static_cast<double>(pv));
+        if (ok) ++acc;
+        else break;
+    }
+    *d_out_accepted = acc;
+}
+
+void launch_spec_accept_decide(
+    const float* target_probs, const int32_t* d_draft_toks,
+    const float* d_draft_probs, const float* d_u_acc,
+    int K, int V, bool is_suffix, int32_t* d_out_accepted, cudaStream_t s) {
+    spec_accept_decide_kernel<<<1, 1, 0, s>>>(
+        target_probs, d_draft_toks, d_draft_probs, d_u_acc, K, V, is_suffix, d_out_accepted);
+}
+
+__global__ void spec_copy_accepted_row_kernel(
+    const float* __restrict__ target_probs, const int32_t* __restrict__ d_accepted,
+    int V, float* __restrict__ out_residual) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < V) {
+        int acc = *d_accepted;
+        out_residual[i] = target_probs[static_cast<int64_t>(acc) * V + i];
+    }
+}
+
+__global__ void spec_sub_accepted_draft_kernel(
+    float* __restrict__ out_residual, const float* __restrict__ d_mtp_probs_f32,
+    const int64_t* __restrict__ draft_vocab_ids, const int32_t* __restrict__ d_accepted,
+    int K, int V, int draft_V) {
+    int acc = *d_accepted;
+    if (acc >= K) return;
+    int j = blockIdx.x * blockDim.x + threadIdx.x;
+    if (j >= draft_V) return;
+    int64_t full_id = draft_vocab_ids[j];
+    if (full_id >= 0 && full_id < V) {
+        float dp = d_mtp_probs_f32[static_cast<int64_t>(acc) * draft_V + j];
+        out_residual[full_id] = fmaxf(0.0f, out_residual[full_id] - dp);
+    }
+}
+
+__global__ void spec_zero_accepted_point_mass_kernel(
+    float* __restrict__ out_residual, const int32_t* __restrict__ d_draft_toks,
+    const int32_t* __restrict__ d_accepted, int K, int V) {
+    int acc = *d_accepted;
+    if (acc >= K) return;
+    int tok = d_draft_toks[acc];
+    if (tok >= 0 && tok < V) out_residual[tok] = 0.0f;
+}
+
+void launch_spec_build_bonus_row(
+    const float* target_probs, const float* d_mtp_probs_f32,
+    const int64_t* draft_vocab_ids, const int32_t* d_draft_toks,
+    const int32_t* d_accepted, int K, int V, int draft_V,
+    bool is_suffix, float* out_residual_row, cudaStream_t s) {
+    spec_copy_accepted_row_kernel<<<(V + 255) / 256, 256, 0, s>>>(
+        target_probs, d_accepted, V, out_residual_row);
+    if (is_suffix) {
+        spec_zero_accepted_point_mass_kernel<<<1, 1, 0, s>>>(
+            out_residual_row, d_draft_toks, d_accepted, K, V);
+    } else {
+        spec_sub_accepted_draft_kernel<<<(draft_V + 255) / 256, 256, 0, s>>>(
+            out_residual_row, d_mtp_probs_f32, draft_vocab_ids, d_accepted, K, V, draft_V);
+    }
 }
 
 __global__ void map_draft_id_kernel(

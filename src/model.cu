@@ -71,6 +71,9 @@ size_t common_prefix_len(const std::vector<int32_t>& a, const std::vector<int32_
 QwenEngine::~QwenEngine() {
     clear_prefix_cache();
     free_runtime_buffers();
+    if (ckpt_done_ev_) cudaEventDestroy(ckpt_done_ev_);
+    if (ckpt_ready_ev_) cudaEventDestroy(ckpt_ready_ev_);
+    if (ckpt_stream_) cudaStreamDestroy(ckpt_stream_);
     if (stream_) cudaStreamDestroy(stream_);
 }
 
@@ -92,6 +95,8 @@ void QwenEngine::free_runtime_buffers() {
     for (int i = 0; i <= MAX_T_VER; ++i) {
         destroy_graph(graph_ver_greedy_[i]);
         destroy_graph(graph_ver_sample_[i]);
+        destroy_graph(graph_ver_reject_mtp_[i]);
+        destroy_graph(graph_ver_reject_suf_[i]);
         destroy_graph(graph_mtp_sync_greedy_[i]);
         destroy_graph(graph_mtp_sync_sample_[i]);
     }
@@ -100,6 +105,7 @@ void QwenEngine::free_runtime_buffers() {
         destroy_graph(graph_mtp_draft_sample_[i]);
     }
     mtp_sample_graph_key_.valid = false;
+    ver_sample_graph_key_.valid = false;
 
     free_host_kv_pool();
 
@@ -152,6 +158,12 @@ void QwenEngine::free_runtime_buffers() {
     d_draft_u_ = nullptr;
     d_draft_probs_ = nullptr;
     d_one_f32_ = nullptr;
+    d_spec_u_ = nullptr;
+    d_spec_accepted_ = nullptr;
+    d_ckpt_conv_stg_ = nullptr;
+    d_ckpt_ssm_stg_ = nullptr;
+    d_ckpt_hid_stg_ = nullptr;
+    reset_suffix_index();
     runtime_vram_bytes_ = 0;
     m_kv_used_.store(0);
     m_kv_total_.store(0);
@@ -171,6 +183,70 @@ void QwenEngine::destroy_mtp_sample_graphs() {
         }
     }
     mtp_sample_graph_key_.valid = false;
+}
+
+void QwenEngine::destroy_ver_sample_graphs() {
+    for (int i = 0; i <= MAX_T_VER; ++i) {
+        if (graph_ver_reject_mtp_[i]) {
+            cudaGraphExecDestroy(graph_ver_reject_mtp_[i]);
+            graph_ver_reject_mtp_[i] = nullptr;
+        }
+        if (graph_ver_reject_suf_[i]) {
+            cudaGraphExecDestroy(graph_ver_reject_suf_[i]);
+            graph_ver_reject_suf_[i] = nullptr;
+        }
+    }
+    ver_sample_graph_key_.valid = false;
+}
+
+void QwenEngine::wait_ckpt_inflight() {
+    if (ckpt_inflight_ && ckpt_done_ev_) {
+        CUDA_CHECK(cudaEventSynchronize(ckpt_done_ev_));
+        ckpt_inflight_ = false;
+    }
+}
+
+void QwenEngine::reset_suffix_index() {
+    if (suffix_ht_.size() != SUFFIX_HT_SIZE) {
+        suffix_ht_.assign(SUFFIX_HT_SIZE, -1);
+    } else if (suffix_indexed_len_ > 0) {
+        std::fill(suffix_ht_.begin(), suffix_ht_.end(), -1);
+    }
+    suffix_indexed_len_ = 0;
+}
+
+static inline uint32_t hash5_tokens(int32_t a, int32_t b, int32_t c, int32_t d, int32_t e) {
+    uint64_t h = static_cast<uint64_t>(static_cast<uint32_t>(a)) * 0x9E3779B97F4A7C15ULL;
+    h ^= static_cast<uint64_t>(static_cast<uint32_t>(b)) * 0xBF58476D1CE4E5B9ULL;
+    h ^= static_cast<uint64_t>(static_cast<uint32_t>(c)) * 0x94D049BB133111EBULL;
+    h ^= static_cast<uint64_t>(static_cast<uint32_t>(d)) * 0xD6E8FEB86659FD93ULL;
+    h ^= static_cast<uint64_t>(static_cast<uint32_t>(e)) * 0xA0761D6478BD642FULL;
+    h ^= h >> 30;
+    h *= 0xBF58476D1CE4E5B9ULL;
+    h ^= h >> 27;
+    return static_cast<uint32_t>(h);
+}
+
+void QwenEngine::update_suffix_index() {
+    int len = static_cast<int>(active_tokens_.size());
+    if (len < suffix_indexed_len_) {
+        reset_suffix_index();
+    }
+    if (suffix_ht_.size() != SUFFIX_HT_SIZE) {
+        suffix_ht_.assign(SUFFIX_HT_SIZE, -1);
+        suffix_indexed_len_ = 0;
+    }
+    if (static_cast<int>(suffix_prev_.size()) < len) {
+        suffix_prev_.resize(std::max<size_t>(static_cast<size_t>(len), suffix_prev_.size() * 2 + 1024), -1);
+    }
+    int start = std::max(4, suffix_indexed_len_);
+    const int32_t* t = active_tokens_.data();
+    for (int p = start; p < len; ++p) {
+        uint32_t b = hash5_tokens(t[p - 4], t[p - 3], t[p - 2], t[p - 1], t[p]) & (SUFFIX_HT_SIZE - 1);
+        suffix_prev_[p] = suffix_ht_[b];
+        suffix_ht_[b] = p;
+    }
+    suffix_indexed_len_ = len;
 }
 
 void QwenEngine::update_live_kv_gauges() const {
@@ -205,6 +281,7 @@ EngineMetricsSnapshot QwenEngine::metrics_snapshot() const {
 }
 
 void QwenEngine::clear_prefix_cache() {
+    wait_ckpt_inflight();
     for (auto& ck : prefix_checkpoints_) {
         if (ck.conv_host) cudaFreeHost(ck.conv_host);
         if (ck.ssm_host) cudaFreeHost(ck.ssm_host);
@@ -310,6 +387,9 @@ bool QwenEngine::alloc_runtime_buffers(bool need_mtp_buffers) {
     free_runtime_buffers();
     init_kernel_attributes();
     if (!stream_) CUDA_CHECK(cudaStreamCreate(&stream_));
+    if (!ckpt_stream_) CUDA_CHECK(cudaStreamCreateWithFlags(&ckpt_stream_, cudaStreamNonBlocking));
+    if (!ckpt_ready_ev_) CUDA_CHECK(cudaEventCreateWithFlags(&ckpt_ready_ev_, cudaEventDisableTiming));
+    if (!ckpt_done_ev_) CUDA_CHECK(cudaEventCreateWithFlags(&ckpt_done_ev_, cudaEventDisableTiming));
 
     think_close_toks_ = tok_.encode("\n</think>\n\n", true);
     num_kv_blocks_ = (max_ctx_ + KV_BLOCK_SIZE - 1) / KV_BLOCK_SIZE;
@@ -414,7 +494,14 @@ bool QwenEngine::alloc_runtime_buffers(bool need_mtp_buffers) {
     d_sample_tok_ = static_cast<int32_t*>(alloc_dev(sizeof(int32_t)));
     d_sample_prob_ = static_cast<float*>(alloc_dev(sizeof(float)));
     d_ver_p_ = static_cast<float*>(alloc_dev(MAX_SPEC_K * sizeof(float)));
+    d_spec_u_ = static_cast<float*>(alloc_dev((MAX_SPEC_K + 1) * sizeof(float)));
+    d_spec_accepted_ = static_cast<int32_t*>(alloc_dev(sizeof(int32_t)));
     d_seen_toks_ = static_cast<int32_t*>(alloc_dev(MAX_SEEN_CAP * sizeof(int32_t)));
+    if (prefix_cache_slots_ > 0) {
+        d_ckpt_conv_stg_ = static_cast<__nv_bfloat16*>(alloc_dev(ModelConfig::NUM_LINEAR * 10240ULL * 3 * sizeof(__nv_bfloat16)));
+        d_ckpt_ssm_stg_ = static_cast<float*>(alloc_dev(ModelConfig::NUM_LINEAR * 48ULL * 128 * 128 * sizeof(float)));
+        d_ckpt_hid_stg_ = static_cast<__nv_bfloat16*>(alloc_dev(5120ULL * sizeof(__nv_bfloat16)));
+    }
     seen_mask_.assign(ModelConfig::VOCAB_SIZE, 0);
     unique_seen_toks_.clear();
 
@@ -801,6 +888,7 @@ void QwenEngine::reset_state() {
     mtp_kv_valid_len_ = 0;
     mtp_last_synced_tok_ = -1;
     active_tokens_.clear();
+    reset_suffix_index();
     clear_active_block_flags();
     for (int32_t id : unique_seen_toks_) {
         if (id >= 0 && id < ModelConfig::VOCAB_SIZE) seen_mask_[id] = 0;
@@ -843,6 +931,7 @@ void QwenEngine::upload_new_seen_tokens(int& uploaded_count) {
 }
 
 void QwenEngine::prune_invalid_checkpoints() {
+    wait_ckpt_inflight();
     for (size_t i = 0; i < prefix_checkpoints_.size();) {
         const auto& ck = prefix_checkpoints_[i];
         bool ok = !ck.block_ids.empty() && (ck.block_ids.size() == ck.block_epochs.size());
@@ -925,10 +1014,24 @@ void QwenEngine::save_prefix_checkpoint(const std::vector<int32_t>& tokens_prefi
         ck.last_hid_host = prefix_checkpoints_[reuse_idx].last_hid_host;
         prefix_checkpoints_.erase(prefix_checkpoints_.begin() + reuse_idx);
     } else if (static_cast<int>(prefix_checkpoints_.size()) >= prefix_cache_slots_) {
-        size_t vic = 0;
-        for (size_t i = 1; i < prefix_checkpoints_.size(); ++i) {
-            if (prefix_checkpoints_[i].lru_tick < prefix_checkpoints_[vic].lru_tick) vic = i;
+        // Respect pinned_keep: evict oldest non-pinned checkpoint first; only evict pinned if all are pinned
+        int vic = -1;
+        for (size_t i = 0; i < prefix_checkpoints_.size(); ++i) {
+            if (!prefix_checkpoints_[i].pinned_keep) {
+                if (vic < 0 || prefix_checkpoints_[i].lru_tick < prefix_checkpoints_[vic].lru_tick) {
+                    vic = static_cast<int>(i);
+                }
+            }
         }
+        if (vic < 0) {
+            vic = 0;
+            for (size_t i = 1; i < prefix_checkpoints_.size(); ++i) {
+                if (prefix_checkpoints_[i].lru_tick < prefix_checkpoints_[vic].lru_tick) {
+                    vic = static_cast<int>(i);
+                }
+            }
+        }
+        wait_ckpt_inflight();
         ck.conv_host = prefix_checkpoints_[vic].conv_host;
         ck.ssm_host = prefix_checkpoints_[vic].ssm_host;
         ck.last_hid_host = prefix_checkpoints_[vic].last_hid_host;
@@ -945,14 +1048,30 @@ void QwenEngine::save_prefix_checkpoint(const std::vector<int32_t>& tokens_prefi
     ck.lru_tick = tick;
     ck.has_mtp_kv = has_mtp_kv;
     ck.pinned_keep = pinned_keep;
-    CUDA_CHECK(cudaMemcpyAsync(ck.conv_host, conv_state_buf_, conv_bytes, cudaMemcpyDeviceToHost, stream_));
-    CUDA_CHECK(cudaMemcpyAsync(ck.ssm_host, ssm_state_buf_, ssm_bytes, cudaMemcpyDeviceToHost, stream_));
-    CUDA_CHECK(cudaMemcpyAsync(ck.last_hid_host, d_cur_last_hid_, 5120ULL * sizeof(__nv_bfloat16), cudaMemcpyDeviceToHost, stream_));
-    CUDA_CHECK(cudaStreamSynchronize(stream_));
+    if (d_ckpt_conv_stg_ && d_ckpt_ssm_stg_ && d_ckpt_hid_stg_ && ckpt_stream_) {
+        // Overlap 147 MiB PCIe D2H with next prefill chunk via fast D2D snapshot + async ckpt_stream_
+        wait_ckpt_inflight();
+        CUDA_CHECK(cudaMemcpyAsync(d_ckpt_conv_stg_, conv_state_buf_, conv_bytes, cudaMemcpyDeviceToDevice, stream_));
+        CUDA_CHECK(cudaMemcpyAsync(d_ckpt_ssm_stg_, ssm_state_buf_, ssm_bytes, cudaMemcpyDeviceToDevice, stream_));
+        CUDA_CHECK(cudaMemcpyAsync(d_ckpt_hid_stg_, d_cur_last_hid_, 5120ULL * sizeof(__nv_bfloat16), cudaMemcpyDeviceToDevice, stream_));
+        CUDA_CHECK(cudaEventRecord(ckpt_ready_ev_, stream_));
+        CUDA_CHECK(cudaStreamWaitEvent(ckpt_stream_, ckpt_ready_ev_, 0));
+        CUDA_CHECK(cudaMemcpyAsync(ck.conv_host, d_ckpt_conv_stg_, conv_bytes, cudaMemcpyDeviceToHost, ckpt_stream_));
+        CUDA_CHECK(cudaMemcpyAsync(ck.ssm_host, d_ckpt_ssm_stg_, ssm_bytes, cudaMemcpyDeviceToHost, ckpt_stream_));
+        CUDA_CHECK(cudaMemcpyAsync(ck.last_hid_host, d_ckpt_hid_stg_, 5120ULL * sizeof(__nv_bfloat16), cudaMemcpyDeviceToHost, ckpt_stream_));
+        CUDA_CHECK(cudaEventRecord(ckpt_done_ev_, ckpt_stream_));
+        ckpt_inflight_ = true;
+    } else {
+        CUDA_CHECK(cudaMemcpyAsync(ck.conv_host, conv_state_buf_, conv_bytes, cudaMemcpyDeviceToHost, stream_));
+        CUDA_CHECK(cudaMemcpyAsync(ck.ssm_host, ssm_state_buf_, ssm_bytes, cudaMemcpyDeviceToHost, stream_));
+        CUDA_CHECK(cudaMemcpyAsync(ck.last_hid_host, d_cur_last_hid_, 5120ULL * sizeof(__nv_bfloat16), cudaMemcpyDeviceToHost, stream_));
+        CUDA_CHECK(cudaStreamSynchronize(stream_));
+    }
     prefix_checkpoints_.push_back(std::move(ck));
 }
 
 void QwenEngine::restore_prefix_checkpoint(uint64_t ckpt_id) {
+    wait_ckpt_inflight();
     PrefixCheckpoint* cp = find_prefix_ckpt(ckpt_id);
     if (!cp) {
         reset_state();
@@ -995,6 +1114,7 @@ void QwenEngine::restore_prefix_checkpoint(uint64_t ckpt_id) {
 
     cur_pos_ = static_cast<int>(cp->tokens.size());
     active_tokens_ = cp->tokens;
+    reset_suffix_index();
     mtp_kv_valid_len_ = cp->has_mtp_kv ? std::max(0, cur_pos_ - 1) : 0;
     mtp_last_synced_tok_ = -1;
 }
@@ -1155,6 +1275,42 @@ void QwenEngine::run_target_ver_graph(int T_ver, bool greedy) {
             launch_argmax_bf16(d_logits_, T_ver, ModelConfig::VOCAB_SIZE, d_argmax_out_,
                                d_argmax_vals_, d_argmax_idxs_, stream_);
         }
+        cudaGraph_t graph = nullptr;
+        CUDA_CHECK(cudaStreamEndCapture(stream_, &graph));
+        CUDA_CHECK(cudaGraphInstantiate(&ge, graph, nullptr, nullptr, 0));
+        cudaGraphDestroy(graph);
+    }
+    CUDA_CHECK(cudaGraphLaunch(ge, stream_));
+}
+
+void QwenEngine::run_ver_reject_sample_graph(int T_ver, bool is_suffix, const GenParams& params) {
+    SampleGraphKey key{true, 1.0f / params.temperature, params.top_k, params.top_p, params.min_p};
+    if (!(ver_sample_graph_key_ == key)) {
+        destroy_ver_sample_graphs();
+        ver_sample_graph_key_ = key;
+    }
+    cudaGraphExec_t& ge = is_suffix ? graph_ver_reject_suf_[T_ver] : graph_ver_reject_mtp_[T_ver];
+    if (!ge) {
+        int K_eff = T_ver - 1;
+        CUDA_CHECK(cudaStreamBeginCapture(stream_, cudaStreamCaptureModeGlobal));
+        launch_softmax_probs_bf16(d_logits_, d_probs_f32_, T_ver, ModelConfig::VOCAB_SIZE,
+                                  key.inv_temp, key.min_p, d_sample_scratch_, stream_);
+        if (key.top_p < 0.9999f || (key.top_k > 0 && key.top_k < ModelConfig::VOCAB_SIZE)) {
+            launch_topk_topp_filter_probs(d_probs_f32_, T_ver, ModelConfig::VOCAB_SIZE,
+                                          key.top_k, key.top_p, d_sample_scratch_, stream_);
+        }
+        launch_spec_accept_decide(d_probs_f32_, d_tok_ids_ + 1,
+                                  is_suffix ? nullptr : d_draft_probs_,
+                                  d_spec_u_, K_eff, ModelConfig::VOCAB_SIZE,
+                                  is_suffix, d_spec_accepted_, stream_);
+        launch_spec_build_bonus_row(d_probs_f32_, d_mtp_probs_f32_,
+                                    w_.mtp.loaded ? w_.mtp.draft_vocab_ids : nullptr,
+                                    d_tok_ids_ + 1, d_spec_accepted_,
+                                    K_eff, ModelConfig::VOCAB_SIZE, ModelConfig::MTP_DRAFT_VOCAB,
+                                    is_suffix, d_residual_row_, stream_);
+        launch_sample_from_probs(d_residual_row_, d_probs_f32_, ModelConfig::VOCAB_SIZE, 0.0f,
+                                 d_spec_u_ + K_eff, d_sample_tok_, d_sample_prob_,
+                                 d_sample_scratch_, stream_, d_spec_accepted_);
         cudaGraph_t graph = nullptr;
         CUDA_CHECK(cudaStreamEndCapture(stream_, &graph));
         CUDA_CHECK(cudaGraphInstantiate(&ge, graph, nullptr, nullptr, 0));
@@ -1644,7 +1800,7 @@ GenStats QwenEngine::generate(
         }
 
         bool at_sys = (cur_pos_ == sys_boundary);
-        bool at_step = (cur_pos_ - last_ckpt_pos >= 4096);
+        bool at_step = (cur_pos_ - last_ckpt_pos >= 8192);
         bool at_tail = (is_last && c >= 64);
         if (prefix_cache_slots_ > 0 && params.enable_prefix_cache && (at_sys || at_step || at_tail)) {
             save_prefix_checkpoint(active_tokens_, (use_mtp > 0), (at_sys || at_step));
@@ -1881,23 +2037,27 @@ GenStats QwenEngine::generate(
             out_suff.clear();
             int len = static_cast<int>(active_tokens_.size());
             if (len < 12) return false;
-            int min_p = std::max(4, len - 16384);
+            update_suffix_index();
+            const int32_t* t = active_tokens_.data();
+            int32_t t_1 = t[len - 1];
+            int32_t t_2 = t[len - 2];
+            int32_t t_3 = t[len - 3];
+            int32_t t_4 = t[len - 4];
+
+            uint32_t b = hash5_tokens(t_4, t_3, t_2, t_1, cur_tok) & (SUFFIX_HT_SIZE - 1);
             int best_p = -1;
             int best_mlen = 4;  // Require >= 5-gram match ending at cur_tok
-            int32_t t_1 = active_tokens_[len - 1];
-            int32_t t_2 = active_tokens_[len - 2];
-            int32_t t_3 = active_tokens_[len - 3];
-            int32_t t_4 = active_tokens_[len - 4];
-
-            for (int p = len - 5; p >= min_p; --p) {
-                if (active_tokens_[p] == cur_tok &&
-                    active_tokens_[p - 1] == t_1 &&
-                    active_tokens_[p - 2] == t_2 &&
-                    active_tokens_[p - 3] == t_3 &&
-                    active_tokens_[p - 4] == t_4) {
+            int hops = 0;
+            for (int p = suffix_ht_[b]; p >= 4 && hops < 16; p = suffix_prev_[p], ++hops) {
+                if (p > len - 5) continue;
+                if (t[p] == cur_tok &&
+                    t[p - 1] == t_1 &&
+                    t[p - 2] == t_2 &&
+                    t[p - 3] == t_3 &&
+                    t[p - 4] == t_4) {
                     int mlen = 5;
                     while (mlen < 32 && p - mlen >= 0 &&
-                           active_tokens_[p - mlen] == active_tokens_[len - mlen]) {
+                           t[p - mlen] == t[len - mlen]) {
                         ++mlen;
                     }
                     int avail = (len - 1) - p;
@@ -1911,7 +2071,7 @@ GenStats QwenEngine::generate(
             if (best_p < 0) return false;
             int K_suf = std::min({MAX_SPEC_K, (len - 1) - best_p, max_ctx_ - cur_pos_ - 1});
             if (K_suf < 4) return false;
-            for (int i = 1; i <= K_suf; ++i) out_suff.push_back(active_tokens_[best_p + i]);
+            for (int i = 1; i <= K_suf; ++i) out_suff.push_back(t[best_p + i]);
             return true;
         };
 
@@ -1972,9 +2132,9 @@ GenStats QwenEngine::generate(
             bool budget_on_draft = false;
             bool budget_on_next = false;
             int32_t drafts[MAX_SPEC_K] = {};
-            float draft_probs[MAX_SPEC_K] = {};
             int32_t target_picks[MAX_T_VER] = {};
-            float p_ver[MAX_SPEC_K] = {};
+            int32_t gpu_accepted = 0;
+            int32_t gpu_bonus_tok = 0;
             auto tp1 = tp0;
 
             if (step_suffix) {
@@ -1983,7 +2143,6 @@ GenStats QwenEngine::generate(
                 for (int i = 0; i < K_eff; ++i) {
                     ver_buf[i + 1] = suff_cand[i];
                     drafts[i] = suff_cand[i];
-                    draft_probs[i] = 1.0f;
                 }
                 CUDA_CHECK(cudaMemcpyAsync(d_tok_ids_, ver_buf, T_ver * sizeof(int32_t),
                                            cudaMemcpyHostToDevice, stream_));
@@ -2035,26 +2194,41 @@ GenStats QwenEngine::generate(
                                            cudaMemcpyDeviceToHost, stream_));
                 CUDA_CHECK(cudaStreamSynchronize(stream_));
             } else {
+                // Single-sync GPU speculative rejection + residual bonus sampling!
+                float h_spec_u[MAX_SPEC_K + 1];
+                for (int d = 0; d <= K_eff; ++d) h_spec_u[d] = static_cast<float>(rand_uniform01(rng));
+                CUDA_CHECK(cudaMemcpyAsync(d_spec_u_, h_spec_u, (K_eff + 1) * sizeof(float),
+                                           cudaMemcpyHostToDevice, stream_));
                 if (need_penalties) {
                     upload_new_seen_tokens(seen_uploaded);
                     launch_apply_penalties_bf16(d_logits_, T_ver, ModelConfig::VOCAB_SIZE,
                                                 d_seen_toks_, static_cast<int>(unique_seen_toks_.size()),
                                                 params.repetition_penalty, params.presence_penalty, stream_);
+                    launch_softmax_probs_bf16(d_logits_, d_probs_f32_, T_ver, ModelConfig::VOCAB_SIZE,
+                                              1.0f / params.temperature, params.min_p,
+                                              d_sample_scratch_, stream_);
+                    if (params.top_p < 0.9999f || (params.top_k > 0 && params.top_k < ModelConfig::VOCAB_SIZE)) {
+                        launch_topk_topp_filter_probs(d_probs_f32_, T_ver, ModelConfig::VOCAB_SIZE,
+                                                      params.top_k, params.top_p, d_sample_scratch_, stream_);
+                    }
+                    launch_spec_accept_decide(d_probs_f32_, d_tok_ids_ + 1,
+                                              step_suffix ? nullptr : d_draft_probs_,
+                                              d_spec_u_, K_eff, ModelConfig::VOCAB_SIZE,
+                                              step_suffix, d_spec_accepted_, stream_);
+                    launch_spec_build_bonus_row(d_probs_f32_, d_mtp_probs_f32_,
+                                                w_.mtp.loaded ? w_.mtp.draft_vocab_ids : nullptr,
+                                                d_tok_ids_ + 1, d_spec_accepted_,
+                                                K_eff, ModelConfig::VOCAB_SIZE, ModelConfig::MTP_DRAFT_VOCAB,
+                                                step_suffix, d_residual_row_, stream_);
+                    launch_sample_from_probs(d_residual_row_, d_probs_f32_, ModelConfig::VOCAB_SIZE, 0.0f,
+                                             d_spec_u_ + K_eff, d_sample_tok_, d_sample_prob_,
+                                             d_sample_scratch_, stream_, d_spec_accepted_);
+                } else {
+                    run_ver_reject_sample_graph(T_ver, step_suffix, params);
                 }
-                launch_softmax_probs_bf16(d_logits_, d_probs_f32_, T_ver, ModelConfig::VOCAB_SIZE,
-                                          1.0f / params.temperature, params.min_p,
-                                          d_sample_scratch_, stream_);
-                if (params.top_p < 0.9999f || (params.top_k > 0 && params.top_k < ModelConfig::VOCAB_SIZE)) {
-                    launch_topk_topp_filter_probs(d_probs_f32_, T_ver, ModelConfig::VOCAB_SIZE,
-                                                  params.top_k, params.top_p, d_sample_scratch_, stream_);
-                }
-                launch_gather_draft_probs(d_probs_f32_, d_tok_ids_ + 1, d_ver_p_, K_eff,
-                                          ModelConfig::VOCAB_SIZE, stream_);
-                if (!step_suffix) {
-                    CUDA_CHECK(cudaMemcpyAsync(draft_probs, d_draft_probs_, K_eff * sizeof(float),
-                                               cudaMemcpyDeviceToHost, stream_));
-                }
-                CUDA_CHECK(cudaMemcpyAsync(p_ver, d_ver_p_, K_eff * sizeof(float),
+                CUDA_CHECK(cudaMemcpyAsync(&gpu_accepted, d_spec_accepted_, sizeof(int32_t),
+                                           cudaMemcpyDeviceToHost, stream_));
+                CUDA_CHECK(cudaMemcpyAsync(&gpu_bonus_tok, d_sample_tok_, sizeof(int32_t),
                                            cudaMemcpyDeviceToHost, stream_));
                 CUDA_CHECK(cudaStreamSynchronize(stream_));
             }
@@ -2065,35 +2239,30 @@ GenStats QwenEngine::generate(
             }
 
             int32_t prev_next_tok = next_tok;
-            for (int d = 0; d < K_eff; ++d) {
-                bool acc = greedy
-                    ? (target_picks[d] == drafts[d])
-                    : ((draft_probs[d] <= 0.0f)
-                           ? (p_ver[d] > 0.0f)
-                           : (rand_uniform01(rng) * static_cast<double>(draft_probs[d]) < static_cast<double>(p_ver[d])));
-                if (acc) {
-                    if (params.return_logprobs) {
-                        stats.logprobs.push_back(compute_row_token_logprob(d, drafts[d], params.top_logprobs));
-                    }
-                    ++accepted;
-                    if (step_suffix) {
-                        stats.spec_suffix_accepted++;
-                        m_suffix_accepted_.fetch_add(1, std::memory_order_relaxed);
-                    } else {
-                        stats.draft_accepted++;
-                        m_draft_accepted_.fetch_add(1, std::memory_order_relaxed);
-                        stats.draft_accepted_per_pos[d]++;
-                        m_draft_acc_pos_[d].fetch_add(1, std::memory_order_relaxed);
-                    }
-                    if (!emit(drafts[d]) || stats.gen_tokens >= params.max_tokens) {
-                        stopped = true;
-                        break;
-                    }
-                    if (in_thinking && params.reasoning_budget >= 0 && think_tokens >= params.reasoning_budget) {
-                        budget_on_draft = true;
-                        break;
-                    }
+            int n_acc = greedy ? 0 : gpu_accepted;
+            if (greedy) {
+                while (n_acc < K_eff && target_picks[n_acc] == drafts[n_acc]) ++n_acc;
+            }
+            for (int d = 0; d < n_acc; ++d) {
+                if (params.return_logprobs) {
+                    stats.logprobs.push_back(compute_row_token_logprob(d, drafts[d], params.top_logprobs));
+                }
+                ++accepted;
+                if (step_suffix) {
+                    stats.spec_suffix_accepted++;
+                    m_suffix_accepted_.fetch_add(1, std::memory_order_relaxed);
                 } else {
+                    stats.draft_accepted++;
+                    m_draft_accepted_.fetch_add(1, std::memory_order_relaxed);
+                    stats.draft_accepted_per_pos[d]++;
+                    m_draft_acc_pos_[d].fetch_add(1, std::memory_order_relaxed);
+                }
+                if (!emit(drafts[d]) || stats.gen_tokens >= params.max_tokens) {
+                    stopped = true;
+                    break;
+                }
+                if (in_thinking && params.reasoning_budget >= 0 && think_tokens >= params.reasoning_budget) {
+                    budget_on_draft = true;
                     break;
                 }
             }
@@ -2103,30 +2272,7 @@ GenStats QwenEngine::generate(
             }
 
             if (!stopped && !budget_on_draft && stats.gen_tokens < params.max_tokens) {
-                if (greedy) {
-                    next_tok = target_picks[accepted];
-                } else {
-                    float p_dummy = 0.0f;
-                    if (accepted == K_eff) {
-                        sample_target_probs_row(K_eff, params, rng,
-                                                d_probs_f32_ + static_cast<int64_t>(K_eff) * ModelConfig::VOCAB_SIZE,
-                                                nullptr, next_tok, p_dummy);
-                    } else if (step_suffix) {
-                        const float* target_row = d_probs_f32_ + static_cast<int64_t>(accepted) * ModelConfig::VOCAB_SIZE;
-                        launch_residual_point_mass(target_row, drafts[accepted], ModelConfig::VOCAB_SIZE,
-                                                   d_residual_row_, stream_);
-                        sample_target_probs_row(accepted, params, rng, d_residual_row_, target_row,
-                                                next_tok, p_dummy);
-                    } else {
-                        const float* target_row = d_probs_f32_ + static_cast<int64_t>(accepted) * ModelConfig::VOCAB_SIZE;
-                        const float* draft_row = d_mtp_probs_f32_ + static_cast<int64_t>(accepted) * ModelConfig::MTP_DRAFT_VOCAB;
-                        launch_residual_probs(target_row, draft_row, w_.mtp.draft_vocab_ids,
-                                              ModelConfig::VOCAB_SIZE, ModelConfig::MTP_DRAFT_VOCAB,
-                                              d_residual_row_, stream_);
-                        sample_target_probs_row(accepted, params, rng, d_residual_row_, target_row,
-                                                next_tok, p_dummy);
-                    }
-                }
+                next_tok = greedy ? target_picks[accepted] : gpu_bonus_tok;
                 if (params.return_logprobs) {
                     stats.logprobs.push_back(compute_row_token_logprob(accepted, next_tok, params.top_logprobs));
                 }

@@ -217,10 +217,24 @@ void launch_topk_topp_filter_probs(
 
 // Samples 1 token from probs_row [V] (or fallback_row if sum<=1e-8) in GPU.
 // d_chunk_sums requires >= 256 floats. If d_u_rand != nullptr, reads *d_u_rand instead of u_rand.
+// If d_fallback_row_idx != nullptr, fallback_row is treated as [*, V] and indexed by *d_fallback_row_idx.
 void launch_sample_from_probs(
     const float* probs_row, const float* fallback_row, int V, float u_rand,
     const float* d_u_rand, int32_t* d_out_tok, float* d_out_prob,
-    float* d_chunk_sums, cudaStream_t s);
+    float* d_chunk_sums, cudaStream_t s,
+    const int32_t* d_fallback_row_idx = nullptr);
+
+// Fused GPU speculative rejection decision + bonus/residual probability row construction
+void launch_spec_accept_decide(
+    const float* target_probs, const int32_t* d_draft_toks,
+    const float* d_draft_probs, const float* d_u_acc,
+    int K, int V, bool is_suffix, int32_t* d_out_accepted, cudaStream_t s);
+
+void launch_spec_build_bonus_row(
+    const float* target_probs, const float* d_mtp_probs_f32,
+    const int64_t* draft_vocab_ids, const int32_t* d_draft_toks,
+    const int32_t* d_accepted, int K, int V, int draft_V,
+    bool is_suffix, float* out_residual_row, cudaStream_t s);
 
 void launch_map_draft_id(
     const int32_t* d_sub_id, const int64_t* draft_vocab_ids,
