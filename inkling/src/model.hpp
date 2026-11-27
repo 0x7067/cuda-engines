@@ -19,7 +19,7 @@ struct GenerateParams {
     float temperature = 0.6f;      // v3 card recommendation
     float top_p = 1.0f;
     int top_k = 0;
-    float min_p = 0.0f;
+    float min_p = 0.02f;           // 200K softcapped vocab tail protection (caller can override)
     float repetition_penalty = 1.0f;
     uint64_t seed = 0;             // 0 = random
     bool use_dspark = true;

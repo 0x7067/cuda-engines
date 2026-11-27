@@ -1401,14 +1401,15 @@ GenerateResult InklingModel::generate(const std::vector<int32_t>& prompt_ids,
                 cudaStreamSynchronize(stream_);
                 while (accepted < 7 && h_argmax_pinned_[accepted] == spec[accepted]) ++accepted;
                 bonus = h_argmax_pinned_[accepted];
-            } else if (params.top_p >= 0.9999f && params.top_k <= 0 && params.min_p <= 0.0f) {
-                // Fast GPU exact speculative rejection sampling (Gumbel-Max residual):
+            } else if (params.top_p >= 0.9999f && params.top_k <= 0) {
+                // Fast GPU exact speculative rejection sampling (Gumbel-Max residual with min_p):
                 // Copies only 88 bytes D2H total (spec + probs + argmax) instead of 6.4 MB!
                 uint64_t step_seed = xorshift64(rng_state);
                 launch_spec_verify_sample_f32(
                     ws_logits_, d_token_ids_ + 1, params.temperature, step_seed,
                     d_spec_probs_, d_argmax_,
-                    InklingConfig::UNPADDED_VOCAB_SIZE, InklingConfig::VOCAB_SIZE, stream_);
+                    InklingConfig::UNPADDED_VOCAB_SIZE, InklingConfig::VOCAB_SIZE, stream_,
+                    params.min_p);
                 cudaMemcpyAsync(h_spec_probs_pinned_, d_spec_probs_, 7 * sizeof(float),
                                 cudaMemcpyDeviceToHost, stream_);
                 cudaMemcpyAsync(h_argmax_pinned_, d_argmax_, 8 * sizeof(int32_t),

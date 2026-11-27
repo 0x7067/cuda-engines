@@ -3700,6 +3700,7 @@ __global__ void spec_verify_sample_f32_kernel(
     const float* __restrict__ logits,
     const int32_t* __restrict__ spec_ids,
     float inv_temp,
+    float min_scaled,
     uint64_t rng_seed,
     float* __restrict__ out_spec_probs,
     int32_t* __restrict__ out_bonus_ids,
@@ -3728,22 +3729,22 @@ __global__ void spec_verify_sample_f32_kernel(
     __syncthreads();
     float row_max = sm_val[0];
 
-    // Pass 2: sum_exp + exact Gumbel-Max residual argmax
+    // Pass 2: min_p-filtered sum_exp + exact Gumbel-Max residual argmax
     float sum_e = 0.0f;
     float best_g = -INFINITY;
     int32_t best_id = 0;
     for (int i = tid; i < V; i += blockDim.x) {
         float scaled = (row[i] - row_max) * inv_temp;
-        if (scaled > -30.0f) {
+        if (scaled >= min_scaled) {
             sum_e += __expf(scaled);
-        }
-        if (i != excl) {
-            float u = hash_uniform_open01(rng_seed, static_cast<uint32_t>(r), static_cast<uint32_t>(i));
-            float gumbel = -__logf(-__logf(u));
-            float score = scaled + gumbel;
-            if (score > best_g) {
-                best_g = score;
-                best_id = i;
+            if (i != excl) {
+                float u = hash_uniform_open01(rng_seed, static_cast<uint32_t>(r), static_cast<uint32_t>(i));
+                float gumbel = -__logf(-__logf(u));
+                float score = scaled + gumbel;
+                if (score > best_g) {
+                    best_g = score;
+                    best_id = i;
+                }
             }
         }
     }
@@ -3759,7 +3760,7 @@ __global__ void spec_verify_sample_f32_kernel(
             float p_tok = 0.0f;
             if (excl >= 0 && excl < V && tot > 0.0f) {
                 float sc = (row[excl] - row_max) * inv_temp;
-                p_tok = (sc > -40.0f) ? (__expf(sc) / tot) : 0.0f;
+                p_tok = (sc >= min_scaled) ? (__expf(sc) / tot) : 0.0f;
             }
             out_spec_probs[r] = p_tok;
         }
@@ -3800,10 +3801,12 @@ void launch_spec_verify_sample_f32(const float* logits,
                                    float* out_spec_probs,
                                    int32_t* out_bonus_ids,
                                    int V, int ld,
-                                   cudaStream_t stream) {
+                                   cudaStream_t stream,
+                                   float min_p) {
     float inv_temp = 1.0f / fmaxf(temperature, 1e-6f);
+    float min_scaled = (min_p > 0.0f && min_p < 1.0f) ? logf(min_p) : -16.0f;
     spec_verify_sample_f32_kernel<<<8, 256, 0, stream>>>(
-        logits, spec_ids, inv_temp, rng_seed, out_spec_probs, out_bonus_ids, V, ld);
+        logits, spec_ids, inv_temp, min_scaled, rng_seed, out_spec_probs, out_bonus_ids, V, ld);
 }
 
 }  // namespace inkling
