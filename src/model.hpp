@@ -70,6 +70,9 @@ public:
                             const GenerateParams& params,
                             const std::function<bool(int32_t)>& on_token = nullptr);
 
+    // Run kernel/phase benchmark (T=1, T=8, draft_propose, pp=512, pp=2048)
+    void run_profile_bench();
+
     const Tokenizer& tokenizer() const { return tokenizer_; }
     const EngineStats& stats() const { return stats_; }
     int max_model_len() const { return max_model_len_; }
@@ -127,14 +130,15 @@ private:
     // When `record_verify_hist` is true (T <= 8), records conv histories for zero-cost rollback!
     void forward_target(const int32_t* h_tokens, int T, int start_pos,
                         bool compute_all_logits, bool record_verify_hist = false);
+    void forward_target_body(int T, int start_pos, const int32_t* d_start_pos,
+                             bool compute_all_logits, bool record_verify_hist);
 
     // Store DFlare context K/V for positions [start_pos, start_pos + T) into draft caches
     void draft_store_context(int T, int start_pos);
 
-    // Propose 7 speculative tokens using DSpark 3-layer draft + folded Markov head
-    // If out_draft_logits != nullptr, copies [7, VOCAB_SIZE] FP32 draft logits to host for probabilistic verify
-    void draft_propose(int32_t anchor_token, int anchor_pos, int32_t out_spec[7],
-                       float* out_draft_logits = nullptr);
+    // Propose 7 speculative tokens using DSpark 3-layer draft + folded Markov head (CUDA-graph accelerated!)
+    void draft_propose(int32_t anchor_token, int anchor_pos, int32_t out_spec[7]);
+    void draft_propose_body();
 
     // Zero-cost exact conv-state commit after speculative verification (`commit_count` in 1..8)
     void commit_conv_verify(int commit_count);
@@ -189,10 +193,14 @@ private:
     __nv_bfloat16* draft_global_k_ = nullptr;
     __nv_bfloat16* draft_global_v_ = nullptr;
 
-    // Device page table for current active sequence
+    // Device page table & dynamic step metadata for CUDA Graph replay
     int32_t* d_page_table_ = nullptr;
     int32_t* d_token_ids_ = nullptr;
+    int32_t* d_step_pos_ = nullptr;
     int32_t* d_argmax_ = nullptr;
+    cudaGraphExec_t graph_t1_exec_ = nullptr;
+    cudaGraphExec_t graph_t8_exec_ = nullptr;
+    cudaGraphExec_t graph_draft_exec_ = nullptr;
 
     // Activation scratch workspace (sized for MAX_PREFILL_CHUNK = 128 tokens)
     void* scratch_arena_ = nullptr;
@@ -248,6 +256,7 @@ private:
     // Pinned host staging for logits & tokens
     float* h_logits_ = nullptr;                  // [8, VOCAB_SIZE]
     int32_t* h_tokens_pinned_ = nullptr;         // [MAX_PREFILL_CHUNK]
+    int32_t* h_step_pos_pinned_ = nullptr;       // [1]
     int32_t* h_argmax_pinned_ = nullptr;         // [8]
 
     SequenceState seq_;

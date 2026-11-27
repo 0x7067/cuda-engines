@@ -105,7 +105,8 @@ void launch_hidden_sconv(const __nv_bfloat16* x,
                          const __nv_bfloat16* residual,    // optional [T, H]
                          __nv_bfloat16* out,               // [T, H]
                          int T, int H, int start_pos,
-                         cudaStream_t stream);
+                         cudaStream_t stream,
+                         const int32_t* d_start_pos = nullptr);
 
 // Attention prologue (same optional `kv_verify_hist [2, 11, 1024]` for zero-cost rollback)
 void launch_attn_prologue(const __nv_bfloat16* qkvr,      // [T, ld_qkvr] (q, r, gate, sink, k, v) or separate k,v
@@ -128,7 +129,8 @@ void launch_attn_prologue(const __nv_bfloat16* qkvr,      // [T, ld_qkvr] (q, r,
                           int page_size, int swa_cap,
                           bool is_local,
                           int T, int start_pos,
-                          cudaStream_t stream);
+                          cudaStream_t stream,
+                          const int32_t* d_start_pos = nullptr);
 
 // Commit exact conv state at `commit_count` (1..8) from recorded verify histories (zero recompute!)
 void launch_commit_conv_hist(const __nv_bfloat16* hidden_hist,  // [48, 2, 11, 2304]
@@ -156,7 +158,8 @@ void launch_rel_attention(const __nv_bfloat16* q,
                           __nv_bfloat16* out,
                           float* split_out_buf,   // workspace for split-K decode
                           float* split_lse_buf,
-                          cudaStream_t stream);
+                          cudaStream_t stream,
+                          const int32_t* d_start_pos = nullptr);
 
 // ============================================================================
 // MoE Router, NVFP4 / MXFP8 Expert GEMMs, Softcapped SiTU, Weighted Combine
@@ -241,7 +244,8 @@ void launch_draft_embed_block(int32_t anchor_id,
                               const __nv_bfloat16* mask_embed,
                               __nv_bfloat16* out,  // [8, H]
                               int H, float eps,
-                              cudaStream_t stream);
+                              cudaStream_t stream,
+                              const int32_t* d_anchor_id = nullptr);
 
 // Fused residual add + RMSNorm: residual += x; out = rms_norm(residual, norm_w)
 void launch_add_rms_norm(__nv_bfloat16* residual,
@@ -257,7 +261,8 @@ void launch_draft_qk_norm_rope(__nv_bfloat16* qkv,
                                const __nv_bfloat16* k_norm_w,
                                int T, int start_pos,
                                float rope_theta, float eps,
-                               cudaStream_t stream);
+                               cudaStream_t stream,
+                               const int32_t* d_start_pos = nullptr);
 
 // Draft context K/V store: k_norm_ctx + NeoX RoPE on K, then store K,V to draft FP8/BF16 cache
 void launch_draft_store_kv(const __nv_bfloat16* kv_in,   // [T, 2048] (k[1024], v[1024])
@@ -269,7 +274,8 @@ void launch_draft_store_kv(const __nv_bfloat16* kv_in,   // [T, 2048] (k[1024], 
                            bool is_local, bool apply_norm_rope,
                            int T, int start_pos,
                            float rope_theta, float eps,
-                           cudaStream_t stream);
+                           cudaStream_t stream,
+                           const int32_t* d_start_pos = nullptr);
 
 // Draft bidirectional block attention (all 8 tokens in block attend to [window_lo..end_pos])
 void launch_draft_block_attention(const __nv_bfloat16* q,       // [8, 24, 128]
@@ -280,7 +286,11 @@ void launch_draft_block_attention(const __nv_bfloat16* q,       // [8, 24, 128]
                                   bool is_local,
                                   int seq_len,  // total visible keys including this 8-token block
                                   __nv_bfloat16* out,           // [8, 3072]
-                                  cudaStream_t stream);
+                                  cudaStream_t stream,
+                                  const int32_t* d_anchor_pos = nullptr);
+
+// Pre-allocate Markov argmax scratch buffers (must be called before CUDA Graph capture!)
+void prealloc_markov_scratch();
 
 // Standard SiLU(gate) * up on split [T, 2*N] -> [T, N]
 void launch_silu_mul(const __nv_bfloat16* gate_up, __nv_bfloat16* out,
@@ -289,11 +299,12 @@ void launch_silu_mul(const __nv_bfloat16* gate_up, __nv_bfloat16* out,
 // Add 1D FP32 bias[N] to every row of out[M, N] in-place
 void launch_add_bias_f32(float* out, const float* bias, int M, int N, cudaStream_t stream);
 
-// Markov head step:
+// Markov head step (reads prev_token from device pointer if prev_token_dev != nullptr, avoiding host sync!):
 //   raw = ctx[step] + [state, markov_w1_uva[prev_token]] @ rnn_proj_step[768, 512]^T
 //   (new_state, latent) = markov_gate(raw, state)
 void launch_markov_step(const __nv_bfloat16* state_in,
-                        int32_t prev_token,
+                        int32_t prev_token_imm,
+                        const int32_t* prev_token_dev,
                         const __nv_bfloat16* markov_w1_uva,
                         const float* ctx_step,              // [768] FP32
                         const __nv_bfloat16* rnn_proj_step, // [768, 512]

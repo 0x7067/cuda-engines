@@ -52,6 +52,7 @@ int main(int argc, char** argv) {
     double cli_effort = 0.9;
     bool enable_dspark = true;
     bool self_test = false;
+    bool run_bench = false;
 
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
@@ -97,6 +98,8 @@ int main(int argc, char** argv) {
             cli_effort = std::strtod(need("--reasoning-effort").c_str(), nullptr);
         } else if (a == "--self-test") {
             self_test = true;
+        } else if (a == "--bench") {
+            run_bench = true;
         } else if (a == "-h" || a == "--help") {
             print_usage(argv[0]);
             return 0;
@@ -126,6 +129,11 @@ int main(int argc, char** argv) {
     if (!model.init(model_path, tok_path, max_model_len, enable_dspark, scfg.default_reasoning_budget, host_kv_mb)) {
         std::fprintf(stderr, "Model initialization failed\n");
         return 1;
+    }
+
+    if (run_bench) {
+        model.run_profile_bench();
+        return 0;
     }
 
     if (!prompt.empty()) {

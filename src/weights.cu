@@ -642,28 +642,46 @@ bool InklingWeights::load_ibin(const std::string& ibin_path) {
         return false;
     }
 
-    // Stream GPU arena in 128 MiB pinned staging chunks for peak NVMe + PCIe throughput
-    constexpr size_t CHUNK = 128ull * 1024 * 1024;
-    void* stage = nullptr;
-    if (cudaHostAlloc(&stage, CHUNK, cudaHostAllocDefault) != cudaSuccess) {
+    // Double-buffered async H2D streaming: overlaps NVMe pread with PCIe DMA!
+    constexpr size_t CHUNK = 64ull * 1024 * 1024;
+    void* stage[2] = {nullptr, nullptr};
+    cudaStream_t copy_stream = nullptr;
+    cudaEvent_t done_ev[2] = {nullptr, nullptr};
+    if (cudaHostAlloc(&stage[0], CHUNK, cudaHostAllocDefault) != cudaSuccess ||
+        cudaHostAlloc(&stage[1], CHUNK, cudaHostAllocDefault) != cudaSuccess ||
+        cudaStreamCreateWithFlags(&copy_stream, cudaStreamNonBlocking) != cudaSuccess ||
+        cudaEventCreateWithFlags(&done_ev[0], cudaEventDisableTiming) != cudaSuccess ||
+        cudaEventCreateWithFlags(&done_ev[1], cudaEventDisableTiming) != cudaSuccess) {
+        if (stage[0]) cudaFreeHost(stage[0]);
+        if (stage[1]) cudaFreeHost(stage[1]);
         ::close(fd);
         return false;
     }
+    int buf_idx = 0;
+    bool buf_busy[2] = {false, false};
     for (uint64_t off = 0; off < gpu_arena_bytes; off += CHUNK) {
         size_t n = static_cast<size_t>(std::min<uint64_t>(CHUNK, gpu_arena_bytes - off));
-        if (!read_all_at(fd, stage, n, hdr.data_offset + off)) {
-            cudaFreeHost(stage);
+        if (buf_busy[buf_idx]) cudaEventSynchronize(done_ev[buf_idx]);
+        if (!read_all_at(fd, stage[buf_idx], n, hdr.data_offset + off)) {
+            cudaStreamSynchronize(copy_stream);
+            cudaEventDestroy(done_ev[0]); cudaEventDestroy(done_ev[1]);
+            cudaStreamDestroy(copy_stream);
+            cudaFreeHost(stage[0]); cudaFreeHost(stage[1]);
             ::close(fd);
             return false;
         }
-        if (cudaMemcpy(static_cast<uint8_t*>(gpu_arena) + off, stage, n,
-                       cudaMemcpyHostToDevice) != cudaSuccess) {
-            cudaFreeHost(stage);
-            ::close(fd);
-            return false;
-        }
+        cudaMemcpyAsync(static_cast<uint8_t*>(gpu_arena) + off, stage[buf_idx], n,
+                        cudaMemcpyHostToDevice, copy_stream);
+        cudaEventRecord(done_ev[buf_idx], copy_stream);
+        buf_busy[buf_idx] = true;
+        buf_idx ^= 1;
     }
-    cudaFreeHost(stage);
+    cudaStreamSynchronize(copy_stream);
+    cudaEventDestroy(done_ev[0]);
+    cudaEventDestroy(done_ev[1]);
+    cudaStreamDestroy(copy_stream);
+    cudaFreeHost(stage[0]);
+    cudaFreeHost(stage[1]);
 
     // Load UVA host arena directly into pinned memory
     if (!read_all_at(fd, host_uva_arena, host_uva_bytes, hdr.data_offset + gpu_arena_bytes)) {
