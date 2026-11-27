@@ -5,11 +5,17 @@
 #include "weights.hpp"
 
 #include <atomic>
+#include <chrono>
+#include <condition_variable>
 #include <cstdint>
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
+#include <deque>
+#include <exception>
 #include <functional>
+#include <mutex>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -112,6 +118,15 @@ public:
                       std::vector<int32_t>& out_tokens,
                       const std::function<bool(int32_t tok, const std::string& text_chunk)>& on_piece = nullptr);
 
+    // Thread-safe continuous-batching entrypoint for concurrent HTTP requests.
+    // Runs solo requests on the zero-overhead MTP-5+suffix CUDA-graph fast path,
+    // and seamlessly transitions to M=2..4 batched decode when concurrent requests arrive.
+    GenStats generate_concurrent(const std::vector<int32_t>& prompt_tokens,
+                                 const GenParams& params,
+                                 std::vector<int32_t>& out_tokens,
+                                 const std::function<bool(int32_t tok, const std::string& text_chunk)>& on_piece = nullptr,
+                                 const std::function<void()>& on_admit = nullptr);
+
     // Logprobs of top-k tokens from last forward pass's last token (or row `row_idx`)
     std::vector<std::pair<int32_t, float>> top_logprobs(int k, int row_idx = 0);
 
@@ -119,6 +134,7 @@ public:
     const ModelWeights& weights() const { return w_; }
     int max_ctx() const { return max_ctx_; }
     int cur_pos() const { return cur_pos_; }
+    int max_batch_slots() const { return num_batch_slots_; }
     KvCacheType kv_type() const { return kv_type_; }
     size_t runtime_vram_bytes() const { return runtime_vram_bytes_; }
     int prefix_cache_count() const { return static_cast<int>(prefix_checkpoints_.size()); }
@@ -130,12 +146,48 @@ private:
     static constexpr int MAX_SPEC_K = 7;
     static constexpr int MAX_T_VER = 8;
     static constexpr int MAX_SPILL_BATCH = 32;
+    static constexpr int MAX_BATCH_SLOTS = 4;
 
     struct KvBlock {
         uint64_t epoch = 1;
         int64_t last_used_tick = 0;
-        bool in_active = false;
+        int ref_count = 0;
         bool sealed = false;
+        bool is_active() const { return ref_count > 0; }
+    };
+
+    struct BatchSlotArena {
+        __nv_bfloat16* conv_buf = nullptr;   // [48, 10240, 3] BF16
+        float* ssm_buf = nullptr;            // [48, 48, 128, 128] FP32
+        int32_t* d_block_table = nullptr;    // [num_kv_blocks_]
+        std::vector<__nv_bfloat16*> conv_state;
+        std::vector<float*> ssm_state;
+    };
+
+    struct ConcurrentReq {
+        const std::vector<int32_t>* prompt_tokens = nullptr;
+        GenParams params;
+        std::vector<int32_t>* out_tokens = nullptr;
+        std::function<bool(int32_t, const std::string&)> on_piece;
+        std::function<void()> on_admit;
+        GenStats stats;
+        std::exception_ptr error;
+        bool done = false;
+        std::mutex mu;
+        std::condition_variable cv;
+    };
+
+    struct SoloHandoff {
+        bool active = false;
+        int32_t next_tok = 0;
+        uint64_t rng = 0;
+        bool in_thinking = false;
+        int think_tokens = 0;
+        int last_ckpt_pos = 0;
+        StreamUtf8Decoder utf8_dec;
+        std::string accum_text;
+        GenStats stats;
+        std::chrono::steady_clock::time_point t_prefill;
     };
 
     struct HostKvSlot {
@@ -394,6 +446,35 @@ private:
                                  const float* override_probs, const float* fallback_probs,
                                  int32_t& out_tok, float& out_prob);
     TokenLogprob compute_row_token_logprob(int row_idx, int32_t chosen_tok, int top_k);
+
+    // Continuous batching (2..4 slots) state & helpers
+    int num_batch_slots_ = 1;
+    std::vector<BatchSlotArena> batch_slots_;
+    std::mutex sched_mu_;
+    std::condition_variable sched_cv_;
+    std::deque<ConcurrentReq*> pending_reqs_;
+    std::atomic<int> pending_count_{0};
+    bool sched_stop_ = false;
+    bool sched_started_ = false;
+    std::thread sched_thread_;
+
+    void start_scheduler_if_needed();
+    void stop_scheduler();
+    void scheduler_loop();
+    void ensure_blocks_writable_slot(int slot, std::vector<int32_t>& blocks, int pos_start, int count);
+    void release_slot_blocks(std::vector<int32_t>& blocks);
+    void sync_slot_block_table(int slot, const std::vector<int32_t>& blocks, int first_lb, int end_lb);
+    bool restore_prefix_to_slot(int slot, uint64_t ckpt_id, std::vector<int32_t>& out_blocks,
+                                std::vector<int32_t>& out_tokens, int& out_pos);
+    void save_prefix_from_slot(int slot, const std::vector<int32_t>& tokens,
+                               const std::vector<int32_t>& blocks, bool pinned_keep = false);
+    void run_target_layers_slot(int slot, int T, int pos_start);
+    void run_target_layers_batch(const int* slot_ids, const int* positions, int B);
+    GenStats generate_internal(const std::vector<int32_t>& prompt_tokens,
+                               const GenParams& params,
+                               std::vector<int32_t>& out_tokens,
+                               const std::function<bool(int32_t tok, const std::string& text_chunk)>& on_piece,
+                               SoloHandoff* handoff);
 };
 
 }  // namespace qwen

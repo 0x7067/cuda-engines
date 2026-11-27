@@ -317,12 +317,11 @@ int run_http_server(QwenEngine& engine, const ServerConfig& cfg) {
         return 1;
     }
 
-    std::fprintf(stderr, "HTTP server listening on http://%s:%d (model=%s, ctx=%d, kv=%s, mtp=%d, temp=%.2f)\n",
+    std::fprintf(stderr, "HTTP server listening on http://%s:%d (model=%s, ctx=%d, kv=%s, mtp=%d, batch_slots=%d, temp=%.2f)\n",
                  cfg.host.c_str(), cfg.port, cfg.served_model_name.c_str(), engine.max_ctx(),
                  engine.kv_type() == KvCacheType::INT8 ? "int8" : "bf16",
-                 cfg.default_mtp_steps, cfg.default_temp);
+                 cfg.default_mtp_steps, engine.max_batch_slots(), cfg.default_temp);
 
-    std::mutex engine_mu;
     std::atomic<uint64_t> req_counter{0};
     std::atomic<int> open_workers{0};
     ServerMetrics metrics;
@@ -646,10 +645,13 @@ int run_http_server(QwenEngine& engine, const ServerConfig& cfg) {
                     else w.fetch_sub(1);
                 }
             } wr_guard{metrics.requests_waiting, metrics.requests_running, false};
-            std::lock_guard<std::mutex> lk(engine_mu);
-            metrics.requests_waiting.fetch_sub(1);
-            metrics.requests_running.fetch_add(1);
-            wr_guard.acquired = true;
+            auto on_admit = [&]() {
+                if (!wr_guard.acquired) {
+                    metrics.requests_waiting.fetch_sub(1);
+                    metrics.requests_running.fetch_add(1);
+                    wr_guard.acquired = true;
+                }
+            };
 
             if (stream) {
                 const char* sse_hdr =
@@ -738,7 +740,7 @@ int run_http_server(QwenEngine& engine, const ServerConfig& cfg) {
                 };
 
                 std::vector<int32_t> out_toks;
-                GenStats st = engine.generate(prompt_toks, gp, out_toks,
+                GenStats st = engine.generate_concurrent(prompt_toks, gp, out_toks,
                     [&](int32_t, const std::string& piece) -> bool {
                         if (socket_client_closed(cfd)) {
                             client_ok = false;
@@ -750,7 +752,8 @@ int run_http_server(QwenEngine& engine, const ServerConfig& cfg) {
                             process_safe_text(safe);
                         }
                         return client_ok;
-                    });
+                    },
+                    on_admit);
 
                 if (client_ok) {
                     process_safe_text(stop_filter.flush());
@@ -817,7 +820,7 @@ int run_http_server(QwenEngine& engine, const ServerConfig& cfg) {
             } else {
                 std::vector<int32_t> out_toks;
                 std::string full_safe;
-                GenStats st = engine.generate(prompt_toks, gp, out_toks,
+                GenStats st = engine.generate_concurrent(prompt_toks, gp, out_toks,
                     [&](int32_t, const std::string& piece) -> bool {
                         if (socket_client_closed(cfd)) return false;
                         if (!piece.empty()) {
@@ -826,7 +829,8 @@ int run_http_server(QwenEngine& engine, const ServerConfig& cfg) {
                             full_safe += safe;
                         }
                         return true;
-                    });
+                    },
+                    on_admit);
                 full_safe += stop_filter.flush();
 
                 const bool stopped_eos =

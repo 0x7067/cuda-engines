@@ -69,6 +69,7 @@ size_t common_prefix_len(const std::vector<int32_t>& a, const std::vector<int32_
 }  // namespace
 
 QwenEngine::~QwenEngine() {
+    stop_scheduler();
     clear_prefix_cache();
     free_runtime_buffers();
     if (ckpt_done_ev_) cudaEventDestroy(ckpt_done_ev_);
@@ -123,6 +124,8 @@ void QwenEngine::free_runtime_buffers() {
     ssm_state_.clear();
     conv_state_buf_ = nullptr;
     ssm_state_buf_ = nullptr;
+    batch_slots_.clear();
+    num_batch_slots_ = 1;
     d_conv_raw_in_ = nullptr;
     d_gdn_decay_ = nullptr;
     d_gdn_knorm_ = nullptr;
@@ -252,7 +255,7 @@ void QwenEngine::update_suffix_index() {
 void QwenEngine::update_live_kv_gauges() const {
     uint64_t used = 0;
     for (const auto& b : kv_blocks_) {
-        if (b.in_active || b.sealed) ++used;
+        if (b.is_active() || b.sealed) ++used;
     }
     m_kv_used_.store(used, std::memory_order_relaxed);
 }
@@ -291,7 +294,7 @@ void QwenEngine::clear_prefix_cache() {
     for (auto& blk : kv_blocks_) {
         blk.sealed = false;
         blk.epoch++;
-        if (!blk.in_active) blk.last_used_tick = 0;
+        if (!blk.is_active()) blk.last_used_tick = 0;
     }
     for (auto& hs : host_slots_) {
         hs.occupied = false;
@@ -543,10 +546,49 @@ bool QwenEngine::alloc_runtime_buffers(bool need_mtp_buffers) {
     d_spill_page_ids_ = static_cast<int32_t*>(alloc_dev(MAX_SPILL_BATCH * sizeof(int32_t)));
     init_host_kv_pool();
 
+    // Allocate extra continuous-batching GDN/block-table slots (slot 0 aliases existing arenas)
+    batch_slots_.clear();
+    {
+        BatchSlotArena s0;
+        s0.conv_buf = conv_state_buf_;
+        s0.ssm_buf = ssm_state_buf_;
+        s0.d_block_table = d_block_table_;
+        s0.conv_state = conv_state_;
+        s0.ssm_state = ssm_state_;
+        batch_slots_.push_back(std::move(s0));
+    }
+    {
+        constexpr size_t conv_bytes = ModelConfig::NUM_LINEAR * 10240ULL * 3 * sizeof(__nv_bfloat16);
+        constexpr size_t ssm_bytes = ModelConfig::NUM_LINEAR * 48ULL * 128 * 128 * sizeof(float);
+        size_t tbl_bytes = static_cast<size_t>(num_kv_blocks_) * sizeof(int32_t);
+        size_t slot_bytes = conv_bytes + ssm_bytes + tbl_bytes;
+        size_t free_b = 0, total_b = 0;
+        cudaMemGetInfo(&free_b, &total_b);
+        constexpr size_t headroom = 512ULL * 1024 * 1024;
+        for (int s = 1; s < MAX_BATCH_SLOTS; ++s) {
+            if (free_b < slot_bytes + headroom) break;
+            BatchSlotArena sa;
+            sa.conv_buf = static_cast<__nv_bfloat16*>(alloc_dev(conv_bytes));
+            sa.ssm_buf = static_cast<float*>(alloc_dev(ssm_bytes));
+            sa.d_block_table = static_cast<int32_t*>(alloc_dev(tbl_bytes));
+            sa.conv_state.resize(ModelConfig::NUM_LINEAR);
+            sa.ssm_state.resize(ModelConfig::NUM_LINEAR);
+            for (int i = 0; i < ModelConfig::NUM_LINEAR; ++i) {
+                sa.conv_state[i] = sa.conv_buf + static_cast<size_t>(i) * (10240ULL * 3);
+                sa.ssm_state[i] = sa.ssm_buf + static_cast<size_t>(i) * (48ULL * 128 * 128);
+            }
+            CUDA_CHECK(cudaMemset(sa.conv_buf, 0, conv_bytes));
+            CUDA_CHECK(cudaMemset(sa.ssm_buf, 0, ssm_bytes));
+            batch_slots_.push_back(std::move(sa));
+            free_b -= slot_bytes;
+        }
+        num_batch_slots_ = static_cast<int>(batch_slots_.size());
+    }
+
     reset_state();
-    std::fprintf(stderr, "Allocated runtime buffers (ctx=%d, blocks=%d, kv=%s, prefix_slots=%d, runtime VRAM=%.2f GiB)\n",
+    std::fprintf(stderr, "Allocated runtime buffers (ctx=%d, blocks=%d, kv=%s, prefix_slots=%d, batch_slots=%d, runtime VRAM=%.2f GiB)\n",
                  max_ctx_, num_kv_blocks_, kv_type_ == KvCacheType::INT8 ? "int8" : "bf16",
-                 prefix_cache_slots_, runtime_vram_bytes_ / double(1ULL << 30));
+                 prefix_cache_slots_, num_batch_slots_, runtime_vram_bytes_ / double(1ULL << 30));
     return true;
 }
 
@@ -589,7 +631,9 @@ bool QwenEngine::init_from_qbin(const std::string& qbin_path, int max_ctx,
 
 void QwenEngine::clear_active_block_flags() {
     for (int32_t b : active_blocks_) {
-        if (b >= 0 && b < num_kv_blocks_) kv_blocks_[b].in_active = false;
+        if (b >= 0 && b < num_kv_blocks_ && kv_blocks_[b].ref_count > 0) {
+            kv_blocks_[b].ref_count--;
+        }
     }
     active_blocks_.clear();
 }
@@ -598,7 +642,7 @@ bool QwenEngine::spill_coldest_vram_blocks_to_host(int max_pages) {
     if (host_kv_max_slots_ == 0 || host_spill_stage_ == nullptr || kv_layers_count_ <= 0) return false;
     std::vector<std::pair<int64_t, int32_t>> cands;
     for (int i = 0; i < num_kv_blocks_; ++i) {
-        if (!kv_blocks_[i].in_active && kv_blocks_[i].sealed) {
+        if (!kv_blocks_[i].is_active() && kv_blocks_[i].sealed) {
             cands.emplace_back(kv_blocks_[i].last_used_tick, i);
         }
     }
@@ -761,7 +805,7 @@ int32_t QwenEngine::alloc_kv_block() {
         int32_t victim = -1;
         int64_t best_tick = std::numeric_limits<int64_t>::max();
         for (int i = 0; i < num_kv_blocks_; ++i) {
-            if (kv_blocks_[i].in_active) continue;
+            if (kv_blocks_[i].is_active()) continue;
             if (kv_blocks_[i].last_used_tick == 0) return i;
             if (!kv_blocks_[i].sealed && kv_blocks_[i].last_used_tick < best_tick) {
                 best_tick = kv_blocks_[i].last_used_tick;
@@ -780,7 +824,7 @@ int32_t QwenEngine::alloc_kv_block() {
     if (victim < 0) {
         int64_t best_tick = std::numeric_limits<int64_t>::max();
         for (int i = 0; i < num_kv_blocks_; ++i) {
-            if (kv_blocks_[i].in_active) continue;
+            if (kv_blocks_[i].is_active()) continue;
             if (kv_blocks_[i].last_used_tick < best_tick) {
                 best_tick = kv_blocks_[i].last_used_tick;
                 victim = i;
@@ -792,7 +836,7 @@ int32_t QwenEngine::alloc_kv_block() {
     }
     kv_blocks_[victim].epoch++;
     kv_blocks_[victim].sealed = false;
-    kv_blocks_[victim].in_active = true;
+    kv_blocks_[victim].ref_count = 1;
     kv_blocks_[victim].last_used_tick = ++lru_clock_;
     update_live_kv_gauges();
     return victim;
@@ -867,10 +911,10 @@ void QwenEngine::ensure_blocks_writable(int pos_start, int count, bool include_m
 
     for (int lb = first_lb; lb <= last_lb; ++lb) {
         int32_t cur_b = active_blocks_[lb];
-        if (kv_blocks_[cur_b].sealed) {
+        if (kv_blocks_[cur_b].sealed || kv_blocks_[cur_b].ref_count > 1) {
             int32_t new_b = alloc_kv_block();
             copy_kv_page_dev(cur_b, new_b);
-            kv_blocks_[cur_b].in_active = false;
+            if (kv_blocks_[cur_b].ref_count > 0) kv_blocks_[cur_b].ref_count--;
             active_blocks_[lb] = new_b;
             mark_dirty(lb);
         }
@@ -1088,23 +1132,32 @@ void QwenEngine::restore_prefix_checkpoint(uint64_t ckpt_id) {
 
     clear_active_block_flags();
     // Protect VRAM-resident blocks of cp BEFORE restoring any host-spilled pages
+    std::vector<int32_t> protected_blocks;
+    protected_blocks.reserve(cp->block_ids.size());
     for (int32_t b : cp->block_ids) {
         if (b >= 0) {
-            kv_blocks_[b].in_active = true;
+            kv_blocks_[b].ref_count++;
             kv_blocks_[b].sealed = true;
             kv_blocks_[b].last_used_tick = tick;
+            protected_blocks.push_back(b);
         }
     }
     restore_host_pages_to_vram(ckpt_id);
 
     cp = find_prefix_ckpt(ckpt_id);
     if (!cp) {
+        for (int32_t b : protected_blocks) {
+            if (kv_blocks_[b].ref_count > 0) kv_blocks_[b].ref_count--;
+        }
         reset_state();
         return;
     }
+    for (int32_t b : protected_blocks) {
+        if (kv_blocks_[b].ref_count > 0) kv_blocks_[b].ref_count--;
+    }
     active_blocks_ = cp->block_ids;
     for (int32_t b : active_blocks_) {
-        kv_blocks_[b].in_active = true;
+        kv_blocks_[b].ref_count++;
         kv_blocks_[b].sealed = true;
         kv_blocks_[b].last_used_tick = tick;
     }
@@ -1665,6 +1718,15 @@ GenStats QwenEngine::generate(
     const GenParams& params,
     std::vector<int32_t>& out_tokens,
     const std::function<bool(int32_t tok, const std::string& text_chunk)>& on_piece) {
+    return generate_internal(prompt_tokens, params, out_tokens, on_piece, nullptr);
+}
+
+GenStats QwenEngine::generate_internal(
+    const std::vector<int32_t>& prompt_tokens,
+    const GenParams& params,
+    std::vector<int32_t>& out_tokens,
+    const std::function<bool(int32_t tok, const std::string& text_chunk)>& on_piece,
+    SoloHandoff* handoff) {
     GenStats stats;
     stats.prompt_tokens = static_cast<int>(prompt_tokens.size());
     out_tokens.clear();
@@ -1996,6 +2058,21 @@ GenStats QwenEngine::generate(
 
     if (!has_spec_mode) {
         while (stats.gen_tokens < params.max_tokens && cur_pos_ < max_ctx_) {
+            if (handoff != nullptr && num_batch_slots_ >= 2 &&
+                pending_count_.load(std::memory_order_acquire) > 0 &&
+                !params.return_logprobs) {
+                handoff->active = true;
+                handoff->next_tok = next_tok;
+                handoff->rng = rng;
+                handoff->in_thinking = in_thinking;
+                handoff->think_tokens = think_tokens;
+                handoff->last_ckpt_pos = last_ckpt_pos;
+                handoff->utf8_dec = std::move(utf8_dec);
+                handoff->accum_text = std::move(accum_text);
+                handoff->stats = stats;
+                handoff->t_prefill = t_prefill;
+                return stats;
+            }
             ensure_blocks_writable(cur_pos_, 1, w_.mtp.loaded);
             CUDA_CHECK(cudaMemcpyAsync(d_tok_ids_, &next_tok, sizeof(int32_t),
                                        cudaMemcpyHostToDevice, stream_));
@@ -2077,6 +2154,21 @@ GenStats QwenEngine::generate(
 
         std::vector<int32_t> suff_cand;
         while (stats.gen_tokens < params.max_tokens && cur_pos_ + 2 <= max_ctx_) {
+            if (handoff != nullptr && num_batch_slots_ >= 2 &&
+                pending_count_.load(std::memory_order_acquire) > 0 &&
+                !params.return_logprobs) {
+                handoff->active = true;
+                handoff->next_tok = next_tok;
+                handoff->rng = rng;
+                handoff->in_thinking = in_thinking;
+                handoff->think_tokens = think_tokens;
+                handoff->last_ckpt_pos = last_ckpt_pos;
+                handoff->utf8_dec = std::move(utf8_dec);
+                handoff->accum_text = std::move(accum_text);
+                handoff->stats = stats;
+                handoff->t_prefill = t_prefill;
+                return stats;
+            }
             bool step_suffix = false;
             int K_eff = use_mtp;
             if (use_suffix) {
@@ -2392,6 +2484,865 @@ GenStats QwenEngine::generate(
     auto t_end = std::chrono::steady_clock::now();
     stats.decode_ms = std::chrono::duration<double, std::milli>(t_end - t_prefill).count();
     return stats;
+}
+
+// ============================================================================
+// Continuous Batching (2..4 concurrent slots sharing paged KV + Marlin W4A16/W8A16)
+// ============================================================================
+void QwenEngine::sync_slot_block_table(int slot, const std::vector<int32_t>& blocks,
+                                       int first_lb, int end_lb) {
+    if (first_lb >= end_lb) return;
+    CUDA_CHECK(cudaMemcpyAsync(batch_slots_[slot].d_block_table + first_lb,
+                               blocks.data() + first_lb,
+                               static_cast<size_t>(end_lb - first_lb) * sizeof(int32_t),
+                               cudaMemcpyHostToDevice, stream_));
+}
+
+void QwenEngine::release_slot_blocks(std::vector<int32_t>& blocks) {
+    for (int32_t b : blocks) {
+        if (b >= 0 && b < num_kv_blocks_ && kv_blocks_[b].ref_count > 0) {
+            kv_blocks_[b].ref_count--;
+        }
+    }
+    blocks.clear();
+    update_live_kv_gauges();
+}
+
+void QwenEngine::ensure_blocks_writable_slot(int slot, std::vector<int32_t>& blocks,
+                                             int pos_start, int count) {
+    if (count <= 0) return;
+    int first_lb = pos_start >> 4;
+    int last_lb = (pos_start + count - 1) >> 4;
+    if (last_lb >= num_kv_blocks_) {
+        throw std::runtime_error("Context length exceeded KV block pool");
+    }
+
+    int dirty_begin = -1;
+    int dirty_end = -1;
+    auto mark_dirty = [&](int lb) {
+        if (dirty_begin < 0 || lb < dirty_begin) dirty_begin = lb;
+        if (lb + 1 > dirty_end) dirty_end = lb + 1;
+    };
+
+    while (static_cast<int>(blocks.size()) <= last_lb) {
+        int lb = static_cast<int>(blocks.size());
+        int32_t nb = alloc_kv_block();
+        blocks.push_back(nb);
+        mark_dirty(lb);
+    }
+
+    for (int lb = first_lb; lb <= last_lb; ++lb) {
+        int32_t cur_b = blocks[lb];
+        if (kv_blocks_[cur_b].sealed || kv_blocks_[cur_b].ref_count > 1) {
+            int32_t new_b = alloc_kv_block();
+            copy_kv_page_dev(cur_b, new_b);
+            if (kv_blocks_[cur_b].ref_count > 0) kv_blocks_[cur_b].ref_count--;
+            blocks[lb] = new_b;
+            mark_dirty(lb);
+        }
+    }
+
+    if (dirty_begin >= 0) {
+        sync_slot_block_table(slot, blocks, dirty_begin, dirty_end);
+        prune_invalid_checkpoints();
+    }
+}
+
+bool QwenEngine::restore_prefix_to_slot(int slot, uint64_t ckpt_id,
+                                        std::vector<int32_t>& out_blocks,
+                                        std::vector<int32_t>& out_tokens,
+                                        int& out_pos) {
+    wait_ckpt_inflight();
+    PrefixCheckpoint* cp = find_prefix_ckpt(ckpt_id);
+    if (!cp) return false;
+    int64_t tick = ++lru_clock_;
+    cp->lru_tick = tick;
+
+    constexpr size_t conv_bytes = ModelConfig::NUM_LINEAR * 10240ULL * 3 * sizeof(__nv_bfloat16);
+    constexpr size_t ssm_bytes = ModelConfig::NUM_LINEAR * 48ULL * 128 * 128 * sizeof(float);
+    CUDA_CHECK(cudaMemcpyAsync(batch_slots_[slot].conv_buf, cp->conv_host, conv_bytes, cudaMemcpyHostToDevice, stream_));
+    CUDA_CHECK(cudaMemcpyAsync(batch_slots_[slot].ssm_buf, cp->ssm_host, ssm_bytes, cudaMemcpyHostToDevice, stream_));
+
+    release_slot_blocks(out_blocks);
+    std::vector<int32_t> protected_blocks;
+    protected_blocks.reserve(cp->block_ids.size());
+    for (int32_t b : cp->block_ids) {
+        if (b >= 0) {
+            kv_blocks_[b].ref_count++;
+            kv_blocks_[b].sealed = true;
+            kv_blocks_[b].last_used_tick = tick;
+            protected_blocks.push_back(b);
+        }
+    }
+    restore_host_pages_to_vram(ckpt_id);
+
+    cp = find_prefix_ckpt(ckpt_id);
+    for (int32_t b : protected_blocks) {
+        if (kv_blocks_[b].ref_count > 0) kv_blocks_[b].ref_count--;
+    }
+    if (!cp) return false;
+
+    out_blocks = cp->block_ids;
+    for (int32_t b : out_blocks) {
+        kv_blocks_[b].ref_count++;
+        kv_blocks_[b].sealed = true;
+        kv_blocks_[b].last_used_tick = tick;
+    }
+    sync_slot_block_table(slot, out_blocks, 0, static_cast<int>(out_blocks.size()));
+    CUDA_CHECK(cudaStreamSynchronize(stream_));
+    update_live_kv_gauges();
+
+    out_pos = static_cast<int>(cp->tokens.size());
+    out_tokens = cp->tokens;
+    return true;
+}
+
+void QwenEngine::save_prefix_from_slot(int slot, const std::vector<int32_t>& tokens,
+                                       const std::vector<int32_t>& blocks, bool pinned_keep) {
+    if (prefix_cache_slots_ <= 0 || tokens.size() < 64) return;
+    int need_blocks = (static_cast<int>(tokens.size()) + KV_BLOCK_SIZE - 1) / KV_BLOCK_SIZE;
+    if (need_blocks > static_cast<int>(blocks.size())) return;
+
+    wait_ckpt_inflight();
+    std::vector<int32_t> bids(blocks.begin(), blocks.begin() + need_blocks);
+    std::vector<uint64_t> beps(need_blocks);
+    int64_t tick = ++lru_clock_;
+    for (int i = 0; i < need_blocks; ++i) {
+        kv_blocks_[bids[i]].sealed = true;
+        kv_blocks_[bids[i]].last_used_tick = tick;
+        beps[i] = kv_blocks_[bids[i]].epoch;
+    }
+
+    for (auto& ck : prefix_checkpoints_) {
+        if (ck.tokens.size() == tokens.size() && ck.tokens == tokens) {
+            ck.block_ids = std::move(bids);
+            ck.block_epochs = std::move(beps);
+            ck.lru_tick = tick;
+            ck.pinned_keep = ck.pinned_keep || pinned_keep;
+            return;
+        }
+    }
+
+    constexpr size_t conv_bytes = ModelConfig::NUM_LINEAR * 10240ULL * 3 * sizeof(__nv_bfloat16);
+    constexpr size_t ssm_bytes = ModelConfig::NUM_LINEAR * 48ULL * 128 * 128 * sizeof(float);
+    constexpr size_t hid_bytes = 5120ULL * sizeof(__nv_bfloat16);
+
+    PrefixCheckpoint ck;
+    if (static_cast<int>(prefix_checkpoints_.size()) >= prefix_cache_slots_) {
+        int vic = -1;
+        int64_t oldest = std::numeric_limits<int64_t>::max();
+        for (int i = 0; i < static_cast<int>(prefix_checkpoints_.size()); ++i) {
+            if (!prefix_checkpoints_[i].pinned_keep && prefix_checkpoints_[i].lru_tick < oldest) {
+                oldest = prefix_checkpoints_[i].lru_tick;
+                vic = i;
+            }
+        }
+        if (vic < 0) {
+            for (int i = 0; i < static_cast<int>(prefix_checkpoints_.size()); ++i) {
+                if (prefix_checkpoints_[i].lru_tick < oldest) {
+                    oldest = prefix_checkpoints_[i].lru_tick;
+                    vic = i;
+                }
+            }
+        }
+        if (vic >= 0) {
+            ck.conv_host = prefix_checkpoints_[vic].conv_host;
+            ck.ssm_host = prefix_checkpoints_[vic].ssm_host;
+            ck.last_hid_host = prefix_checkpoints_[vic].last_hid_host;
+            prefix_checkpoints_.erase(prefix_checkpoints_.begin() + vic);
+        }
+    }
+    if (!ck.conv_host) CUDA_CHECK(cudaMallocHost(&ck.conv_host, conv_bytes));
+    if (!ck.ssm_host) CUDA_CHECK(cudaMallocHost(&ck.ssm_host, ssm_bytes));
+    if (!ck.last_hid_host) CUDA_CHECK(cudaMallocHost(&ck.last_hid_host, hid_bytes));
+
+    ck.id = next_ckpt_id_++;
+    ck.tokens = tokens;
+    ck.block_ids = std::move(bids);
+    ck.block_epochs = std::move(beps);
+    ck.lru_tick = tick;
+    ck.has_mtp_kv = false;
+    ck.pinned_keep = pinned_keep;
+
+    CUDA_CHECK(cudaMemcpyAsync(ck.conv_host, batch_slots_[slot].conv_buf, conv_bytes, cudaMemcpyDeviceToHost, stream_));
+    CUDA_CHECK(cudaMemcpyAsync(ck.ssm_host, batch_slots_[slot].ssm_buf, ssm_bytes, cudaMemcpyDeviceToHost, stream_));
+    CUDA_CHECK(cudaMemsetAsync(ck.last_hid_host, 0, hid_bytes, stream_));
+    CUDA_CHECK(cudaStreamSynchronize(stream_));
+    prefix_checkpoints_.push_back(std::move(ck));
+    update_live_kv_gauges();
+}
+
+void QwenEngine::run_target_layers_slot(int slot, int T, int pos_start) {
+    const auto& sa = batch_slots_[slot];
+    int kv_hint = pos_start + T;
+    int lin_idx = 0;
+    int full_idx = 0;
+
+    for (int l = 0; l < ModelConfig::NUM_LAYERS; ++l) {
+        const LayerWeights& lw = w_.layers[l];
+        if (l == 0) {
+            launch_gemma_rmsnorm(d_x_, lw.input_norm, d_norm_, T, 5120, ModelConfig::RMS_EPS, stream_);
+        } else {
+            launch_fused_add_gemma_rmsnorm(d_proj_out_, d_x_, lw.input_norm, d_norm_, T, 5120, ModelConfig::RMS_EPS, stream_);
+        }
+
+        if (!lw.is_full) {
+            const auto& lin = lw.lin;
+            __nv_bfloat16* qkv_ptr = nullptr;
+            const __nv_bfloat16* z_ptr = nullptr;
+            int qkv_stride = 10240;
+            int z_stride = 6144;
+            if (w_.has_fused_qkv) {
+                dispatch_w4a16(w_, lin.in_proj_qkvz, d_norm_, d_lin_qkvz_, T, stream_);
+                qkv_ptr = d_lin_qkvz_;
+                z_ptr = d_lin_qkvz_ + 10240;
+                qkv_stride = 16384;
+                z_stride = 16384;
+            } else {
+                dispatch_w4a16(w_, lin.in_proj_qkv, d_norm_, d_lin_qkv_, T, stream_);
+                dispatch_w4a16(w_, lin.in_proj_z, d_norm_, d_lin_z_, T, stream_);
+                qkv_ptr = d_lin_qkv_;
+                z_ptr = d_lin_z_;
+            }
+            launch_bf16_linear(d_norm_, lin.in_proj_a, d_lin_a_, T, 48, 5120, stream_);
+            launch_bf16_linear(d_norm_, lin.in_proj_b, d_lin_b_, T, 48, 5120, stream_);
+
+            launch_causal_conv1d_silu(qkv_ptr, sa.conv_state[lin_idx], lin.conv1d_w,
+                                      T, nullptr, stream_, qkv_stride);
+            if (T >= 32) {
+                launch_gated_deltanet_chunkwise(
+                    qkv_ptr, d_lin_a_, d_lin_b_, lin.A_log, lin.dt_bias,
+                    sa.ssm_state[lin_idx], d_lin_core_, T, qkv_stride,
+                    d_mlp_gate_up_, stream_);
+            } else {
+                launch_gated_deltanet_recurrent(
+                    qkv_ptr, d_lin_a_, d_lin_b_, lin.A_log, lin.dt_bias,
+                    sa.ssm_state[lin_idx], d_lin_core_, T, nullptr, nullptr, nullptr,
+                    stream_, qkv_stride);
+            }
+            launch_rmsnorm_gated_silu(d_lin_core_, z_ptr, lin.norm_w, d_attn_out_,
+                                      T, 48, 128, ModelConfig::RMS_EPS, stream_, z_stride);
+            dispatch_w4a16(w_, lin.out_proj, d_attn_out_, d_proj_out_, T, stream_);
+            ++lin_idx;
+        } else {
+            const auto& fa = lw.full;
+            const __nv_bfloat16* qg_ptr = nullptr;
+            const __nv_bfloat16* k_ptr = nullptr;
+            const __nv_bfloat16* v_ptr = nullptr;
+            int qg_stride = 12288;
+            int kv_stride = 1024;
+            if (w_.has_fused_qkv) {
+                dispatch_w4a16(w_, fa.qkv_proj, d_norm_, d_full_qkv_, T, stream_);
+                qg_ptr = d_full_qkv_;
+                k_ptr = d_full_qkv_ + 12288;
+                v_ptr = d_full_qkv_ + 13312;
+                qg_stride = 14336;
+                kv_stride = 14336;
+            } else {
+                dispatch_w4a16(w_, fa.q_proj, d_norm_, d_q_gate_, T, stream_);
+                dispatch_w4a16(w_, fa.k_proj, d_norm_, d_k_in_, T, stream_);
+                dispatch_w4a16(w_, fa.v_proj, d_norm_, d_v_in_, T, stream_);
+                qg_ptr = d_q_gate_;
+                k_ptr = d_k_in_;
+                v_ptr = d_v_in_;
+            }
+
+            if (kv_type_ == KvCacheType::INT8) {
+                launch_qk_norm_rope_split_gate_kv8(
+                    qg_ptr, k_ptr, v_ptr, fa.q_norm_w, fa.k_norm_w, nullptr, pos_start, T,
+                    d_q_rot_, d_gate_rot_, k_cache_i8_[full_idx], v_cache_i8_[full_idx],
+                    k_scale_[full_idx], v_scale_[full_idx],
+                    ModelConfig::ROPE_THETA, ModelConfig::RMS_EPS, stream_,
+                    qg_stride, kv_stride, sa.d_block_table);
+                launch_gqa_attention_gated_kv8(
+                    d_q_rot_, d_gate_rot_, k_cache_i8_[full_idx], v_cache_i8_[full_idx],
+                    k_scale_[full_idx], v_scale_[full_idx],
+                    nullptr, pos_start, T, kv_hint, d_gqa_split_, d_attn_out_, stream_,
+                    sa.d_block_table);
+            } else {
+                launch_qk_norm_rope_split_gate(
+                    qg_ptr, k_ptr, v_ptr, fa.q_norm_w, fa.k_norm_w, nullptr, pos_start, T,
+                    d_q_rot_, d_gate_rot_, k_cache_[full_idx], v_cache_[full_idx],
+                    ModelConfig::ROPE_THETA, ModelConfig::RMS_EPS, stream_,
+                    qg_stride, kv_stride, sa.d_block_table);
+                launch_gqa_attention_gated(
+                    d_q_rot_, d_gate_rot_, k_cache_[full_idx], v_cache_[full_idx],
+                    nullptr, pos_start, T, kv_hint, d_gqa_split_, d_attn_out_, stream_,
+                    sa.d_block_table);
+            }
+            dispatch_w4a16(w_, fa.o_proj, d_attn_out_, d_proj_out_, T, stream_);
+            ++full_idx;
+        }
+
+        launch_fused_add_gemma_rmsnorm(d_proj_out_, d_x_, lw.post_norm, d_norm_,
+                                       T, 5120, ModelConfig::RMS_EPS, stream_);
+
+        if (w_.has_fused_qkv) {
+            dispatch_w4a16(w_, lw.gate_up_proj, d_norm_, d_mlp_gate_up_, T, stream_);
+            launch_swiglu_split(d_mlp_gate_up_, d_mlp_act_, T, 17408, stream_);
+        } else {
+            dispatch_w4a16(w_, lw.gate_proj, d_norm_, d_mlp_gate_, T, stream_);
+            dispatch_w4a16(w_, lw.up_proj, d_norm_, d_mlp_up_, T, stream_);
+            launch_swiglu(d_mlp_gate_, d_mlp_up_, d_mlp_act_, T * 17408, stream_);
+        }
+        dispatch_w4a16(w_, lw.down_proj, d_mlp_act_, d_proj_out_, T, stream_);
+    }
+
+    launch_fused_add_gemma_rmsnorm(d_proj_out_, d_x_, w_.final_norm, d_last_hid_,
+                                   T, 5120, ModelConfig::RMS_EPS, stream_);
+}
+
+void QwenEngine::run_target_layers_batch(const int* slot_ids, const int* positions, int B) {
+    int lin_idx = 0;
+    int full_idx = 0;
+
+    for (int l = 0; l < ModelConfig::NUM_LAYERS; ++l) {
+        const LayerWeights& lw = w_.layers[l];
+        if (l == 0) {
+            launch_gemma_rmsnorm(d_x_, lw.input_norm, d_norm_, B, 5120, ModelConfig::RMS_EPS, stream_);
+        } else {
+            launch_fused_add_gemma_rmsnorm(d_proj_out_, d_x_, lw.input_norm, d_norm_, B, 5120, ModelConfig::RMS_EPS, stream_);
+        }
+
+        if (!lw.is_full) {
+            const auto& lin = lw.lin;
+            __nv_bfloat16* qkv_ptr = nullptr;
+            const __nv_bfloat16* z_ptr = nullptr;
+            int qkv_stride = 10240;
+            int z_stride = 6144;
+            if (w_.has_fused_qkv) {
+                dispatch_w4a16(w_, lin.in_proj_qkvz, d_norm_, d_lin_qkvz_, B, stream_);
+                qkv_ptr = d_lin_qkvz_;
+                z_ptr = d_lin_qkvz_ + 10240;
+                qkv_stride = 16384;
+                z_stride = 16384;
+            } else {
+                dispatch_w4a16(w_, lin.in_proj_qkv, d_norm_, d_lin_qkv_, B, stream_);
+                dispatch_w4a16(w_, lin.in_proj_z, d_norm_, d_lin_z_, B, stream_);
+                qkv_ptr = d_lin_qkv_;
+                z_ptr = d_lin_z_;
+            }
+            launch_bf16_linear(d_norm_, lin.in_proj_a, d_lin_a_, B, 48, 5120, stream_);
+            launch_bf16_linear(d_norm_, lin.in_proj_b, d_lin_b_, B, 48, 5120, stream_);
+
+            for (int b = 0; b < B; ++b) {
+                const auto& sa = batch_slots_[slot_ids[b]];
+                launch_causal_conv1d_silu(qkv_ptr + static_cast<int64_t>(b) * qkv_stride,
+                                          sa.conv_state[lin_idx], lin.conv1d_w,
+                                          1, nullptr, stream_, qkv_stride);
+                launch_gated_deltanet_recurrent(
+                    qkv_ptr + static_cast<int64_t>(b) * qkv_stride,
+                    d_lin_a_ + static_cast<int64_t>(b) * 48,
+                    d_lin_b_ + static_cast<int64_t>(b) * 48,
+                    lin.A_log, lin.dt_bias, sa.ssm_state[lin_idx],
+                    d_lin_core_ + static_cast<int64_t>(b) * 6144,
+                    1, nullptr, nullptr, nullptr, stream_, qkv_stride);
+            }
+            launch_rmsnorm_gated_silu(d_lin_core_, z_ptr, lin.norm_w, d_attn_out_,
+                                      B, 48, 128, ModelConfig::RMS_EPS, stream_, z_stride);
+            dispatch_w4a16(w_, lin.out_proj, d_attn_out_, d_proj_out_, B, stream_);
+            ++lin_idx;
+        } else {
+            const auto& fa = lw.full;
+            const __nv_bfloat16* qg_ptr = nullptr;
+            const __nv_bfloat16* k_ptr = nullptr;
+            const __nv_bfloat16* v_ptr = nullptr;
+            int qg_stride = 12288;
+            int kv_stride = 1024;
+            if (w_.has_fused_qkv) {
+                dispatch_w4a16(w_, fa.qkv_proj, d_norm_, d_full_qkv_, B, stream_);
+                qg_ptr = d_full_qkv_;
+                k_ptr = d_full_qkv_ + 12288;
+                v_ptr = d_full_qkv_ + 13312;
+                qg_stride = 14336;
+                kv_stride = 14336;
+            } else {
+                dispatch_w4a16(w_, fa.q_proj, d_norm_, d_q_gate_, B, stream_);
+                dispatch_w4a16(w_, fa.k_proj, d_norm_, d_k_in_, B, stream_);
+                dispatch_w4a16(w_, fa.v_proj, d_norm_, d_v_in_, B, stream_);
+                qg_ptr = d_q_gate_;
+                k_ptr = d_k_in_;
+                v_ptr = d_v_in_;
+            }
+
+            for (int b = 0; b < B; ++b) {
+                const auto& sa = batch_slots_[slot_ids[b]];
+                int p = positions[b];
+                if (kv_type_ == KvCacheType::INT8) {
+                    launch_qk_norm_rope_split_gate_kv8(
+                        qg_ptr + static_cast<int64_t>(b) * qg_stride,
+                        k_ptr + static_cast<int64_t>(b) * kv_stride,
+                        v_ptr + static_cast<int64_t>(b) * kv_stride,
+                        fa.q_norm_w, fa.k_norm_w, nullptr, p, 1,
+                        d_q_rot_ + static_cast<int64_t>(b) * 6144,
+                        d_gate_rot_ + static_cast<int64_t>(b) * 6144,
+                        k_cache_i8_[full_idx], v_cache_i8_[full_idx],
+                        k_scale_[full_idx], v_scale_[full_idx],
+                        ModelConfig::ROPE_THETA, ModelConfig::RMS_EPS, stream_,
+                        qg_stride, kv_stride, sa.d_block_table);
+                    launch_gqa_attention_gated_kv8(
+                        d_q_rot_ + static_cast<int64_t>(b) * 6144,
+                        d_gate_rot_ + static_cast<int64_t>(b) * 6144,
+                        k_cache_i8_[full_idx], v_cache_i8_[full_idx],
+                        k_scale_[full_idx], v_scale_[full_idx],
+                        nullptr, p, 1, p + 1, d_gqa_split_,
+                        d_attn_out_ + static_cast<int64_t>(b) * 6144, stream_,
+                        sa.d_block_table);
+                } else {
+                    launch_qk_norm_rope_split_gate(
+                        qg_ptr + static_cast<int64_t>(b) * qg_stride,
+                        k_ptr + static_cast<int64_t>(b) * kv_stride,
+                        v_ptr + static_cast<int64_t>(b) * kv_stride,
+                        fa.q_norm_w, fa.k_norm_w, nullptr, p, 1,
+                        d_q_rot_ + static_cast<int64_t>(b) * 6144,
+                        d_gate_rot_ + static_cast<int64_t>(b) * 6144,
+                        k_cache_[full_idx], v_cache_[full_idx],
+                        ModelConfig::ROPE_THETA, ModelConfig::RMS_EPS, stream_,
+                        qg_stride, kv_stride, sa.d_block_table);
+                    launch_gqa_attention_gated(
+                        d_q_rot_ + static_cast<int64_t>(b) * 6144,
+                        d_gate_rot_ + static_cast<int64_t>(b) * 6144,
+                        k_cache_[full_idx], v_cache_[full_idx],
+                        nullptr, p, 1, p + 1, d_gqa_split_,
+                        d_attn_out_ + static_cast<int64_t>(b) * 6144, stream_,
+                        sa.d_block_table);
+                }
+            }
+            dispatch_w4a16(w_, fa.o_proj, d_attn_out_, d_proj_out_, B, stream_);
+            ++full_idx;
+        }
+
+        launch_fused_add_gemma_rmsnorm(d_proj_out_, d_x_, lw.post_norm, d_norm_,
+                                       B, 5120, ModelConfig::RMS_EPS, stream_);
+
+        if (w_.has_fused_qkv) {
+            dispatch_w4a16(w_, lw.gate_up_proj, d_norm_, d_mlp_gate_up_, B, stream_);
+            launch_swiglu_split(d_mlp_gate_up_, d_mlp_act_, B, 17408, stream_);
+        } else {
+            dispatch_w4a16(w_, lw.gate_proj, d_norm_, d_mlp_gate_, B, stream_);
+            dispatch_w4a16(w_, lw.up_proj, d_norm_, d_mlp_up_, B, stream_);
+            launch_swiglu(d_mlp_gate_, d_mlp_up_, d_mlp_act_, B * 17408, stream_);
+        }
+        dispatch_w4a16(w_, lw.down_proj, d_mlp_act_, d_proj_out_, B, stream_);
+    }
+
+    launch_fused_add_gemma_rmsnorm(d_proj_out_, d_x_, w_.final_norm, d_last_hid_,
+                                   B, 5120, ModelConfig::RMS_EPS, stream_);
+}
+
+void QwenEngine::start_scheduler_if_needed() {
+    std::lock_guard<std::mutex> lk(sched_mu_);
+    if (!sched_started_) {
+        sched_stop_ = false;
+        sched_started_ = true;
+        sched_thread_ = std::thread(&QwenEngine::scheduler_loop, this);
+    }
+}
+
+void QwenEngine::stop_scheduler() {
+    {
+        std::lock_guard<std::mutex> lk(sched_mu_);
+        if (!sched_started_) return;
+        sched_stop_ = true;
+    }
+    sched_cv_.notify_all();
+    if (sched_thread_.joinable()) sched_thread_.join();
+    sched_started_ = false;
+}
+
+GenStats QwenEngine::generate_concurrent(
+    const std::vector<int32_t>& prompt_tokens,
+    const GenParams& params,
+    std::vector<int32_t>& out_tokens,
+    const std::function<bool(int32_t tok, const std::string& text_chunk)>& on_piece,
+    const std::function<void()>& on_admit) {
+    start_scheduler_if_needed();
+    ConcurrentReq req;
+    req.prompt_tokens = &prompt_tokens;
+    req.params = params;
+    req.out_tokens = &out_tokens;
+    req.on_piece = on_piece;
+    req.on_admit = on_admit;
+    {
+        std::lock_guard<std::mutex> lk(sched_mu_);
+        pending_reqs_.push_back(&req);
+        pending_count_.fetch_add(1, std::memory_order_release);
+    }
+    sched_cv_.notify_one();
+
+    std::unique_lock<std::mutex> lk(req.mu);
+    req.cv.wait(lk, [&] { return req.done; });
+    if (req.error) std::rethrow_exception(req.error);
+    return req.stats;
+}
+
+void QwenEngine::scheduler_loop() {
+    struct ActiveSlot {
+        int slot_id = -1;
+        ConcurrentReq* req = nullptr;
+        std::vector<int32_t> blocks;
+        std::vector<int32_t> tokens;
+        int pos = 0;
+        int32_t next_tok = 0;
+        uint64_t rng = 0;
+        bool in_thinking = false;
+        int think_tokens = 0;
+        int last_ckpt_pos = 0;
+        size_t max_stop_len = 0;
+        StreamUtf8Decoder utf8_dec;
+        std::string accum_text;
+        GenStats stats;
+        std::chrono::steady_clock::time_point t_prefill;
+    };
+
+    auto finish_req = [&](ConcurrentReq* req, const GenStats& st, std::exception_ptr err) {
+        {
+            std::lock_guard<std::mutex> lk(req->mu);
+            req->stats = st;
+            req->error = err;
+            req->done = true;
+        }
+        req->cv.notify_one();
+    };
+
+    auto emit_slot_tok = [&](ActiveSlot& as, int32_t tok) -> bool {
+        as.req->out_tokens->push_back(tok);
+        as.stats.gen_tokens++;
+        m_gen_tokens_live_.fetch_add(1, std::memory_order_relaxed);
+        if (as.in_thinking) {
+            if (tok == Tokenizer::TOK_THINK_END) as.in_thinking = false;
+            else ++as.think_tokens;
+        }
+        if (as.req->params.stop_on_eos && tok_.is_eos(tok)) return false;
+
+        std::string piece = as.utf8_dec.push_token(tok_, tok, true);
+        if (as.max_stop_len > 0 && !piece.empty()) {
+            as.accum_text += piece;
+            size_t scan_from = (as.accum_text.size() > as.max_stop_len + piece.size() + 8)
+                ? (as.accum_text.size() - as.max_stop_len - piece.size() - 8) : 0;
+            for (const auto& st : as.req->params.stop_sequences) {
+                if (!st.empty() && as.accum_text.find(st, scan_from) != std::string::npos) {
+                    as.stats.stopped_by_stop_seq = true;
+                    if (as.req->on_piece) as.req->on_piece(tok, piece);
+                    return false;
+                }
+            }
+        }
+        if (as.req->on_piece && !as.req->on_piece(tok, piece)) return false;
+        return as.stats.gen_tokens < as.req->params.max_tokens;
+    };
+
+    auto retire_slot = [&](ActiveSlot& as, std::exception_ptr err) {
+        if (!err && as.req->on_piece) {
+            std::string tail = as.utf8_dec.flush();
+            if (!tail.empty()) as.req->on_piece(-1, tail);
+        }
+        if (!err && prefix_cache_slots_ > 0 && as.req->params.enable_prefix_cache &&
+            as.pos >= 64 && (as.pos > as.last_ckpt_pos || as.stats.gen_tokens > 0)) {
+            save_prefix_from_slot(as.slot_id, as.tokens, as.blocks, false);
+        }
+        release_slot_blocks(as.blocks);
+        as.stats.decode_ms = std::chrono::duration<double, std::milli>(
+            std::chrono::steady_clock::now() - as.t_prefill).count();
+        finish_req(as.req, as.stats, err);
+    };
+
+    std::vector<ActiveSlot> active;
+    std::vector<bool> slot_in_use(num_batch_slots_, false);
+
+    auto pop_pending = [&]() -> ConcurrentReq* {
+        std::lock_guard<std::mutex> lk(sched_mu_);
+        if (pending_reqs_.empty()) return nullptr;
+        ConcurrentReq* r = pending_reqs_.front();
+        pending_reqs_.pop_front();
+        pending_count_.fetch_sub(1, std::memory_order_release);
+        return r;
+    };
+
+    auto admit_to_slot = [&](ConcurrentReq* req, int s) -> bool {
+        ActiveSlot as;
+        as.slot_id = s;
+        as.req = req;
+        as.req->out_tokens->clear();
+        as.stats.prompt_tokens = static_cast<int>(req->prompt_tokens->size());
+        as.rng = req->params.seed;
+        as.in_thinking = req->params.start_in_thinking;
+        for (const auto& st : req->params.stop_sequences) {
+            if (st.size() > as.max_stop_len) as.max_stop_len = st.size();
+        }
+        if (req->on_admit) req->on_admit();
+
+        try {
+            const auto& prompt = *req->prompt_tokens;
+            int N = static_cast<int>(prompt.size());
+            if (prompt.empty() || req->params.max_tokens <= 0) {
+                finish_req(req, as.stats, nullptr);
+                return false;
+            }
+            if (N >= max_ctx_) {
+                throw std::runtime_error("Prompt length exceeded max_ctx");
+            }
+
+            auto t_start = std::chrono::steady_clock::now();
+            int cached = 0;
+            prune_invalid_checkpoints();
+            if (req->params.enable_prefix_cache) {
+                m_prefix_queries_.fetch_add(1, std::memory_order_relaxed);
+                uint64_t best_id = 0;
+                size_t best_len = 0;
+                for (const auto& ck : prefix_checkpoints_) {
+                    size_t lcp = common_prefix_len(ck.tokens, prompt);
+                    if (lcp == ck.tokens.size() && lcp < static_cast<size_t>(N) && lcp > best_len) {
+                        best_id = ck.id;
+                        best_len = lcp;
+                    }
+                }
+                if (best_id != 0 && restore_prefix_to_slot(s, best_id, as.blocks, as.tokens, as.pos)) {
+                    cached = as.pos;
+                    m_prefix_hits_.fetch_add(1, std::memory_order_relaxed);
+                }
+            }
+            if (cached == 0) {
+                as.pos = 0;
+                as.tokens.clear();
+                constexpr size_t conv_bytes = ModelConfig::NUM_LINEAR * 10240ULL * 3 * sizeof(__nv_bfloat16);
+                constexpr size_t ssm_bytes = ModelConfig::NUM_LINEAR * 48ULL * 128 * 128 * sizeof(float);
+                CUDA_CHECK(cudaMemsetAsync(batch_slots_[s].conv_buf, 0, conv_bytes, stream_));
+                CUDA_CHECK(cudaMemsetAsync(batch_slots_[s].ssm_buf, 0, ssm_bytes, stream_));
+            }
+            as.stats.cached_tokens = cached;
+            as.last_ckpt_pos = cached;
+
+            int offset = cached;
+            while (offset < N) {
+                int c = std::min(N - offset, MAX_CHUNK);
+                ensure_blocks_writable_slot(s, as.blocks, as.pos, c);
+                CUDA_CHECK(cudaMemcpyAsync(d_tok_ids_, prompt.data() + offset,
+                                           c * sizeof(int32_t), cudaMemcpyHostToDevice, stream_));
+                launch_embed_lookup_w8(d_tok_ids_, c, w_.embed_tokens.packed, w_.embed_tokens.scale,
+                                       d_x_, stream_);
+                run_target_layers_slot(s, c, as.pos);
+                as.pos += c;
+                for (int i = 0; i < c; ++i) as.tokens.push_back(prompt[offset + i]);
+                offset += c;
+            }
+
+            // Sample first token from last prompt position
+            int last_row = std::max(0, ((N - cached) % MAX_CHUNK == 0 ? MAX_CHUNK : (N - cached) % MAX_CHUNK) - 1);
+            if (N - cached <= 0) last_row = 0;
+            dispatch_w8a16(w_, w_.lm_head, d_last_hid_ + static_cast<int64_t>(last_row) * 5120, d_logits_, 1, stream_);
+            if (req->params.temperature <= 0.0f) {
+                launch_argmax_bf16(d_logits_, 1, ModelConfig::VOCAB_SIZE, d_argmax_out_,
+                                   d_argmax_vals_, d_argmax_idxs_, stream_);
+                CUDA_CHECK(cudaMemcpyAsync(&as.next_tok, d_argmax_out_, sizeof(int32_t),
+                                           cudaMemcpyDeviceToHost, stream_));
+                CUDA_CHECK(cudaStreamSynchronize(stream_));
+            } else {
+                float p_dummy = 0.0f;
+                sample_target_probs_row(0, req->params, as.rng, nullptr, nullptr, as.next_tok, p_dummy);
+            }
+
+            if (prefix_cache_slots_ > 0 && req->params.enable_prefix_cache && N - cached >= 64) {
+                save_prefix_from_slot(s, as.tokens, as.blocks, false);
+                as.last_ckpt_pos = as.pos;
+            }
+
+            as.t_prefill = std::chrono::steady_clock::now();
+            as.stats.prefill_ms = std::chrono::duration<double, std::milli>(as.t_prefill - t_start).count();
+            as.stats.first_token_ms = as.stats.prefill_ms;
+
+            if (!emit_slot_tok(as, as.next_tok)) {
+                retire_slot(as, nullptr);
+                return false;
+            }
+
+            slot_in_use[s] = true;
+            active.push_back(std::move(as));
+            return true;
+        } catch (...) {
+            release_slot_blocks(as.blocks);
+            finish_req(req, as.stats, std::current_exception());
+            return false;
+        }
+    };
+
+    while (true) {
+        if (active.empty()) {
+            ConcurrentReq* req = nullptr;
+            bool more_pending = false;
+            {
+                std::unique_lock<std::mutex> lk(sched_mu_);
+                sched_cv_.wait(lk, [&] { return sched_stop_ || !pending_reqs_.empty(); });
+                if (sched_stop_ && pending_reqs_.empty()) break;
+                req = pending_reqs_.front();
+                pending_reqs_.pop_front();
+                pending_count_.fetch_sub(1, std::memory_order_release);
+                more_pending = !pending_reqs_.empty();
+            }
+
+            // Solo fast path: zero-overhead MTP-5 + suffix CUDA-graph decode on slot 0!
+            // If a 2nd request arrives mid-generation, generate_internal hands off slot 0 cleanly.
+            if (!more_pending || num_batch_slots_ < 2) {
+                if (req->on_admit) req->on_admit();
+                SoloHandoff handoff;
+                try {
+                    GenStats st = generate_internal(*req->prompt_tokens, req->params, *req->out_tokens,
+                                                    req->on_piece,
+                                                    (num_batch_slots_ >= 2) ? &handoff : nullptr);
+                    if (!handoff.active) {
+                        finish_req(req, st, nullptr);
+                        continue;
+                    }
+                    // Seamless handoff of live slot 0 into continuous batching!
+                    ActiveSlot as;
+                    as.slot_id = 0;
+                    as.req = req;
+                    as.blocks = std::move(active_blocks_);
+                    active_blocks_.clear();
+                    as.tokens = std::move(active_tokens_);
+                    active_tokens_.clear();
+                    as.pos = cur_pos_;
+                    cur_pos_ = 0;
+                    mtp_kv_valid_len_ = 0;
+                    mtp_last_synced_tok_ = -1;
+                    as.next_tok = handoff.next_tok;
+                    as.rng = handoff.rng;
+                    as.in_thinking = handoff.in_thinking;
+                    as.think_tokens = handoff.think_tokens;
+                    as.last_ckpt_pos = handoff.last_ckpt_pos;
+                    for (const auto& sseq : req->params.stop_sequences) {
+                        if (sseq.size() > as.max_stop_len) as.max_stop_len = sseq.size();
+                    }
+                    as.utf8_dec = std::move(handoff.utf8_dec);
+                    as.accum_text = std::move(handoff.accum_text);
+                    as.stats = handoff.stats;
+                    as.t_prefill = handoff.t_prefill;
+                    slot_in_use[0] = true;
+                    active.push_back(std::move(as));
+                } catch (...) {
+                    finish_req(req, GenStats{}, std::current_exception());
+                    continue;
+                }
+            } else {
+                // Multiple requests already queued: admit first directly into slot 0
+                admit_to_slot(req, 0);
+            }
+        }
+
+        // Admit any pending requests into free batch slots
+        while (static_cast<int>(active.size()) < num_batch_slots_) {
+            ConcurrentReq* next_req = pop_pending();
+            if (!next_req) break;
+            int free_s = -1;
+            for (int s = 0; s < num_batch_slots_; ++s) {
+                if (!slot_in_use[s]) { free_s = s; break; }
+            }
+            if (free_s < 0) break;
+            admit_to_slot(next_req, free_s);
+        }
+
+        if (active.empty()) continue;
+
+        // Batched decode step across all B active slots (M = B Marlin W4A16/W8A16 GEMMs!)
+        int B = static_cast<int>(active.size());
+        int slot_ids[MAX_BATCH_SLOTS];
+        int positions[MAX_BATCH_SLOTS];
+        int32_t h_toks[MAX_BATCH_SLOTS];
+        bool all_greedy = true;
+
+        for (int b = 0; b < B; ++b) {
+            auto& as = active[b];
+            slot_ids[b] = as.slot_id;
+            positions[b] = as.pos;
+            h_toks[b] = as.next_tok;
+            if (as.req->params.temperature > 0.0f) all_greedy = false;
+            ensure_blocks_writable_slot(as.slot_id, as.blocks, as.pos, 1);
+        }
+
+        CUDA_CHECK(cudaMemcpyAsync(d_tok_ids_, h_toks, B * sizeof(int32_t), cudaMemcpyHostToDevice, stream_));
+        launch_embed_lookup_w8(d_tok_ids_, B, w_.embed_tokens.packed, w_.embed_tokens.scale, d_x_, stream_);
+        run_target_layers_batch(slot_ids, positions, B);
+        dispatch_w8a16(w_, w_.lm_head, d_last_hid_, d_logits_, B, stream_);
+
+        int32_t sampled[MAX_BATCH_SLOTS] = {};
+        if (all_greedy) {
+            launch_argmax_bf16(d_logits_, B, ModelConfig::VOCAB_SIZE, d_argmax_out_,
+                               d_argmax_vals_, d_argmax_idxs_, stream_);
+            CUDA_CHECK(cudaMemcpyAsync(sampled, d_argmax_out_, B * sizeof(int32_t),
+                                       cudaMemcpyDeviceToHost, stream_));
+            CUDA_CHECK(cudaStreamSynchronize(stream_));
+        } else {
+            for (int b = 0; b < B; ++b) {
+                const auto& gp = active[b].req->params;
+                if (gp.temperature <= 0.0f) {
+                    launch_argmax_bf16(d_logits_ + static_cast<int64_t>(b) * ModelConfig::VOCAB_SIZE,
+                                       1, ModelConfig::VOCAB_SIZE, d_argmax_out_,
+                                       d_argmax_vals_, d_argmax_idxs_, stream_);
+                    CUDA_CHECK(cudaMemcpyAsync(&sampled[b], d_argmax_out_, sizeof(int32_t),
+                                               cudaMemcpyDeviceToHost, stream_));
+                    CUDA_CHECK(cudaStreamSynchronize(stream_));
+                } else {
+                    float p_dummy = 0.0f;
+                    sample_target_probs_row(b, gp, active[b].rng, nullptr, nullptr, sampled[b], p_dummy);
+                }
+            }
+        }
+
+        // Advance each active slot, stream tokens, handle reasoning_budget & retire finished slots
+        for (int b = B - 1; b >= 0; --b) {
+            auto& as = active[b];
+            as.tokens.push_back(as.next_tok);
+            as.pos += 1;
+            as.next_tok = sampled[b];
+
+            bool keep = (as.pos < max_ctx_) && emit_slot_tok(as, as.next_tok);
+            if (keep && as.in_thinking && as.req->params.reasoning_budget >= 0 &&
+                as.think_tokens >= as.req->params.reasoning_budget) {
+                as.in_thinking = false;
+                as.stats.reasoning_budget_triggered = true;
+                m_reasoning_budget_hits_.fetch_add(1, std::memory_order_relaxed);
+                std::vector<int32_t> feed;
+                feed.push_back(as.next_tok);
+                for (int32_t ct : think_close_toks_) {
+                    feed.push_back(ct);
+                    if (!emit_slot_tok(as, ct)) { keep = false; break; }
+                }
+                if (keep && as.pos + static_cast<int>(feed.size()) < max_ctx_) {
+                    int fl = static_cast<int>(feed.size());
+                    ensure_blocks_writable_slot(as.slot_id, as.blocks, as.pos, fl);
+                    CUDA_CHECK(cudaMemcpyAsync(d_tok_ids_, feed.data(), fl * sizeof(int32_t),
+                                               cudaMemcpyHostToDevice, stream_));
+                    launch_embed_lookup_w8(d_tok_ids_, fl, w_.embed_tokens.packed, w_.embed_tokens.scale,
+                                           d_x_, stream_);
+                    run_target_layers_slot(as.slot_id, fl, as.pos);
+                    for (int32_t ft : feed) as.tokens.push_back(ft);
+                    as.pos += fl;
+                    dispatch_w8a16(w_, w_.lm_head, d_last_hid_ + static_cast<int64_t>(fl - 1) * 5120,
+                                   d_logits_, 1, stream_);
+                    if (as.req->params.temperature <= 0.0f) {
+                        launch_argmax_bf16(d_logits_, 1, ModelConfig::VOCAB_SIZE, d_argmax_out_,
+                                           d_argmax_vals_, d_argmax_idxs_, stream_);
+                        CUDA_CHECK(cudaMemcpyAsync(&as.next_tok, d_argmax_out_, sizeof(int32_t),
+                                                   cudaMemcpyDeviceToHost, stream_));
+                        CUDA_CHECK(cudaStreamSynchronize(stream_));
+                    } else {
+                        float p_dummy = 0.0f;
+                        sample_target_probs_row(0, as.req->params, as.rng, nullptr, nullptr, as.next_tok, p_dummy);
+                    }
+                    keep = emit_slot_tok(as, as.next_tok);
+                } else {
+                    keep = false;
+                }
+            }
+
+            if (!keep) {
+                int sid = as.slot_id;
+                retire_slot(as, nullptr);
+                slot_in_use[sid] = false;
+                active.erase(active.begin() + b);
+            }
+        }
+    }
 }
 
 }  // namespace qwen
