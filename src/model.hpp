@@ -81,8 +81,8 @@ public:
 
 private:
     static constexpr int PAGE_SIZE = 16;
-    static constexpr int SWA_CAP = 1088;  // > 1024 + 8 (DSpark block) + margin
-    static constexpr int MAX_PREFILL_CHUNK = 128;
+    static constexpr int SWA_CAP = 1536;  // >= 1024 + MAX_PREFILL_CHUNK (512)
+    static constexpr int MAX_PREFILL_CHUNK = 512;
 
     // 48 logical layer visits: 8 global visits (layers 5, 11x3, 17x3, 23), 40 local visits
     struct VisitInfo {

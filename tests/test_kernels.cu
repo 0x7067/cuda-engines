@@ -152,11 +152,149 @@ bool test_nvfp4_moe() {
     return true;
 }
 
+bool test_moe_mma_grouped() {
+    constexpr int T = 40;
+    constexpr int H = inkling::InklingConfig::HIDDEN;
+    constexpr int INTER = inkling::InklingConfig::INTER_SIZE;
+    constexpr int E = 8;  // 40*8 / 8 = 40 tokens per expert (> BM=32, tests multi-batch loop!)
+    std::mt19937 rng(19);
+    std::uniform_real_distribution<float> dist(-0.2f, 0.2f);
+    std::uniform_int_distribution<int> byte_d(0, 255);
+    std::uniform_int_distribution<int> sc_d(0x28, 0x48);
+
+    std::vector<__nv_bfloat16> hX(T * H);
+    for (auto& v : hX) v = to_bf16(dist(rng));
+
+    std::vector<uint8_t> hW13(E * 2304 * 1152), hS13(E * 2304 * 144);
+    std::vector<uint8_t> hW2(E * 2304 * 576), hS2(E * 2304 * 72);
+    std::vector<float> hG13(E, 0.01f), hG2(E, 0.01f);
+    for (auto& b : hW13) b = static_cast<uint8_t>(byte_d(rng));
+    for (auto& b : hS13) b = static_cast<uint8_t>(sc_d(rng));
+    for (auto& b : hW2) b = static_cast<uint8_t>(byte_d(rng));
+    for (auto& b : hS2) b = static_cast<uint8_t>(sc_d(rng));
+
+    std::vector<int32_t> hIds(T * 8);
+    std::vector<float> hWts(T * 8);
+    for (int t = 0; t < T; ++t) {
+        for (int k = 0; k < 8; ++k) {
+            hIds[t * 8 + k] = (t + k) % E;
+            hWts[t * 8 + k] = 0.1f * (1 + k);
+        }
+    }
+
+    __nv_bfloat16 *dX, *dInter, *dW2Slots, *dOut;
+    uint8_t *dW13, *dS13, *dW2, *dS2;
+    float *dG13, *dG2, *dWts;
+    int32_t *dIds, *dOff, *dSort;
+    cudaMalloc(&dX, hX.size() * 2);
+    cudaMalloc(&dInter, T * 8 * INTER * 2);
+    cudaMalloc(&dW2Slots, T * 8 * H * 2);
+    cudaMalloc(&dOut, T * H * 2);
+    cudaMalloc(&dW13, hW13.size());
+    cudaMalloc(&dS13, hS13.size());
+    cudaMalloc(&dW2, hW2.size());
+    cudaMalloc(&dS2, hS2.size());
+    cudaMalloc(&dG13, hG13.size() * 4);
+    cudaMalloc(&dG2, hG2.size() * 4);
+    cudaMalloc(&dIds, hIds.size() * 4);
+    cudaMalloc(&dWts, hWts.size() * 4);
+    cudaMalloc(&dOff, 129 * 4);
+    cudaMalloc(&dSort, T * 8 * 4);
+
+    cudaMemcpy(dX, hX.data(), hX.size() * 2, cudaMemcpyHostToDevice);
+    cudaMemcpy(dW13, hW13.data(), hW13.size(), cudaMemcpyHostToDevice);
+    cudaMemcpy(dS13, hS13.data(), hS13.size(), cudaMemcpyHostToDevice);
+    cudaMemcpy(dW2, hW2.data(), hW2.size(), cudaMemcpyHostToDevice);
+    cudaMemcpy(dS2, hS2.data(), hS2.size(), cudaMemcpyHostToDevice);
+    cudaMemcpy(dG13, hG13.data(), hG13.size() * 4, cudaMemcpyHostToDevice);
+    cudaMemcpy(dG2, hG2.data(), hG2.size() * 4, cudaMemcpyHostToDevice);
+    cudaMemcpy(dIds, hIds.data(), hIds.size() * 4, cudaMemcpyHostToDevice);
+    cudaMemcpy(dWts, hWts.data(), hWts.size() * 4, cudaMemcpyHostToDevice);
+
+    inkling::launch_moe_nvfp4_w13_situ(dX, dW13, dS13, dG13, dIds, dWts, dOff, dSort, dInter, T, 0);
+    inkling::launch_moe_nvfp4_w2_combine(dInter, dW2, dS2, dG2, dIds, dOff, dSort, dW2Slots, dOut, T, 0);
+    cudaDeviceSynchronize();
+
+    std::vector<__nv_bfloat16> hInter(T * 8 * INTER), hOut(T * H);
+    cudaMemcpy(hInter.data(), dInter, hInter.size() * 2, cudaMemcpyDeviceToHost);
+    cudaMemcpy(hOut.data(), dOut, hOut.size() * 2, cudaMemcpyDeviceToHost);
+
+    // Check token 37 (second BM=32 batch!) across all 8 slots and 32 features
+    float max_err_w13 = 0.0f;
+    for (int t : {0, 37}) {
+        for (int s = 0; s < 8; ++s) {
+            int ts = t * 8 + s;
+            int exp_id = hIds[ts];
+            for (int j = 0; j < 32; ++j) {
+                float acc_g = 0.0f, acc_u = 0.0f;
+                for (int g = 0; g < H / 16; ++g) {
+                    float sg = e4m3_cpu(hS13[(exp_id * 2304 + 2 * j) * 144 + g]);
+                    float su = e4m3_cpu(hS13[(exp_id * 2304 + 2 * j + 1) * 144 + g]);
+                    float dg = 0.0f, du = 0.0f;
+                    for (int u = 0; u < 8; ++u) {
+                        uint8_t bg = hW13[(exp_id * 2304 + 2 * j) * 1152 + g * 8 + u];
+                        uint8_t bu = hW13[(exp_id * 2304 + 2 * j + 1) * 1152 + g * 8 + u];
+                        float x0 = to_f32(hX[t * H + g * 16 + 2 * u]);
+                        float x1 = to_f32(hX[t * H + g * 16 + 2 * u + 1]);
+                        dg += x0 * e2m1_cpu(bg & 0xF) + x1 * e2m1_cpu((bg >> 4) & 0xF);
+                        du += x0 * e2m1_cpu(bu & 0xF) + x1 * e2m1_cpu((bu >> 4) & 0xF);
+                    }
+                    acc_g += dg * sg;
+                    acc_u += du * su;
+                }
+                float gv = to_f32(to_bf16(acc_g * hG13[exp_id]));
+                float uv = to_f32(to_bf16(acc_u * hG13[exp_id]));
+                float sig = 1.0f / (1.0f + std::exp(-gv));
+                float ref = to_f32(to_bf16(((4.0f * std::tanh(gv / 4.0f)) * sig) * (25.0f * std::tanh(uv / 25.0f)) * hWts[ts]));
+                max_err_w13 = std::max(max_err_w13, std::fabs(ref - to_f32(hInter[ts * INTER + j])));
+            }
+        }
+    }
+
+    float max_err_w2 = 0.0f;
+    for (int t : {0, 37}) {
+        for (int row = 0; row < 32; ++row) {
+            float sum8 = 0.0f;
+            for (int s = 0; s < 8; ++s) {
+                int ts = t * 8 + s;
+                int exp_id = hIds[ts];
+                float acc = 0.0f;
+                for (int g = 0; g < INTER / 16; ++g) {
+                    float sc = e4m3_cpu(hS2[(exp_id * H + row) * 72 + g]);
+                    float d = 0.0f;
+                    for (int u = 0; u < 8; ++u) {
+                        uint8_t b = hW2[(exp_id * H + row) * 576 + g * 8 + u];
+                        float x0 = to_f32(hInter[ts * INTER + g * 16 + 2 * u]);
+                        float x1 = to_f32(hInter[ts * INTER + g * 16 + 2 * u + 1]);
+                        d += x0 * e2m1_cpu(b & 0xF) + x1 * e2m1_cpu((b >> 4) & 0xF);
+                    }
+                    acc += d * sc;
+                }
+                sum8 += to_f32(to_bf16(acc * hG2[exp_id]));
+            }
+            float ref = to_f32(to_bf16(sum8));
+            max_err_w2 = std::max(max_err_w2, std::fabs(ref - to_f32(hOut[t * H + row])));
+        }
+    }
+
+    cudaFree(dX); cudaFree(dInter); cudaFree(dW2Slots); cudaFree(dOut);
+    cudaFree(dW13); cudaFree(dS13); cudaFree(dW2); cudaFree(dS2);
+    cudaFree(dG13); cudaFree(dG2); cudaFree(dIds); cudaFree(dWts);
+    cudaFree(dOff); cudaFree(dSort);
+    if (max_err_w13 > 5e-2f || max_err_w2 > 5e-2f) {
+        std::fprintf(stderr, "NVFP4 MoE MMA FAIL w13=%g w2=%g\n", max_err_w13, max_err_w2);
+        return false;
+    }
+    std::printf("test_moe_mma_grouped PASS (w13=%g, w2=%g)\n", max_err_w13, max_err_w2);
+    return true;
+}
+
 }  // namespace
 
 int main() {
     if (!test_bf16_gemm()) return 1;
     if (!test_nvfp4_moe()) return 1;
+    if (!test_moe_mma_grouped()) return 1;
     std::printf("ALL GPU KERNEL TESTS PASS\n");
     return 0;
 }

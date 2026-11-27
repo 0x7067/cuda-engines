@@ -1419,17 +1419,15 @@ void InklingModel::run_profile_bench() {
             draft_store_context(8, 160 + i * 8);
         });
     }
-    bench_fn("prefill T=128 (4 chunks=512)", 1, [&](int) {
+    bench_fn("prefill T=512 (1 chunk=512)", 1, [&](int) {
         reset_sequence();
         ensure_pages_for_len(1024);
-        for (int p = 0; p < 512; p += 128) {
-            forward_target(toks.data() + p, 128, p, false, false);
-            if (dspark_enabled_) draft_store_context(128, p);
-        }
+        forward_target(toks.data(), 512, 0, false, false);
+        if (dspark_enabled_) draft_store_context(512, 0);
     });
 
-    // Sub-component breakdown on Layer 0 (NVFP4) & Layer 20 (MXFP8) & LM head for T=1 and T=8
-    for (int T : {1, 8, 128}) {
+    // Sub-component breakdown on Layer 0 (NVFP4) & Layer 20 (MXFP8) & LM head for T=1, 8, 128, 512
+    for (int T : {1, 8, 128, 512}) {
         const auto& lw0 = weights_.layers[0];
         const auto& lw20 = weights_.layers[20];
         char buf[64];
