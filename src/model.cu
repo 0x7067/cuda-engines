@@ -1,0 +1,1310 @@
+#include "model.hpp"
+#include "kernels.cuh"
+
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <cstdio>
+#include <cstring>
+#include <numeric>
+#include <random>
+
+namespace inkling {
+
+namespace {
+
+inline size_t align256(size_t n) { return (n + 255ull) & ~255ull; }
+
+inline uint64_t xorshift64(uint64_t& s) {
+    s ^= s << 13;
+    s ^= s >> 7;
+    s ^= s << 17;
+    return s;
+}
+
+inline double now_ms() {
+    using namespace std::chrono;
+    return duration<double, std::milli>(steady_clock::now().time_since_epoch()).count();
+}
+
+}  // namespace
+
+InklingModel::InklingModel() = default;
+
+InklingModel::~InklingModel() {
+    free_all();
+}
+
+void InklingModel::free_all() {
+    if (stream_) { cudaStreamDestroy(stream_); stream_ = nullptr; }
+    if (global_kv_pool_) { cudaFree(global_kv_pool_); global_kv_pool_ = nullptr; }
+    if (local_kv_pool_) { cudaFree(local_kv_pool_); local_kv_pool_ = nullptr; }
+    if (hidden_conv_states_) { cudaFree(hidden_conv_states_); hidden_conv_states_ = nullptr; }
+    if (kv_conv_states_) { cudaFree(kv_conv_states_); kv_conv_states_ = nullptr; }
+    if (hidden_conv_hist_) { cudaFree(hidden_conv_hist_); hidden_conv_hist_ = nullptr; }
+    if (kv_conv_hist_) { cudaFree(kv_conv_hist_); kv_conv_hist_ = nullptr; }
+    if (draft_local_kv_pool_) { cudaFree(draft_local_kv_pool_); draft_local_kv_pool_ = nullptr; }
+    if (draft_global_k_) { cudaFree(draft_global_k_); draft_global_k_ = nullptr; }
+    if (draft_global_v_) { cudaFree(draft_global_v_); draft_global_v_ = nullptr; }
+    if (d_page_table_) { cudaFree(d_page_table_); d_page_table_ = nullptr; }
+    if (d_token_ids_) { cudaFree(d_token_ids_); d_token_ids_ = nullptr; }
+    if (d_argmax_) { cudaFree(d_argmax_); d_argmax_ = nullptr; }
+    if (scratch_arena_) { cudaFree(scratch_arena_); scratch_arena_ = nullptr; }
+    if (h_logits_) { cudaFreeHost(h_logits_); h_logits_ = nullptr; }
+    if (h_tokens_pinned_) { cudaFreeHost(h_tokens_pinned_); h_tokens_pinned_ = nullptr; }
+    if (h_argmax_pinned_) { cudaFreeHost(h_argmax_pinned_); h_argmax_pinned_ = nullptr; }
+}
+
+bool InklingModel::init(const std::string& ibin_path,
+                        const std::string& tokenizer_json_path,
+                        int max_model_len,
+                        bool enable_dspark,
+                        int default_reasoning_budget,
+                        size_t host_kv_budget_mb) {
+    max_model_len_ = max_model_len;
+    default_reasoning_budget_ = default_reasoning_budget;
+    host_kv_budget_bytes_ = host_kv_budget_mb * 1024ull * 1024ull;
+
+    double t0 = now_ms();
+    if (!tokenizer_.load(tokenizer_json_path)) {
+        std::fprintf(stderr, "[model] Failed to load tokenizer: %s\n", tokenizer_json_path.c_str());
+        return false;
+    }
+    std::fprintf(stderr, "[model] Tokenizer loaded in %.1f ms (vocab=%d)\n",
+                 now_ms() - t0, tokenizer_.vocab_size());
+
+    double t1 = now_ms();
+    if (!weights_.load_ibin(ibin_path)) {
+        std::fprintf(stderr, "[model] Failed to load weights: %s\n", ibin_path.c_str());
+        return false;
+    }
+    std::fprintf(stderr, "[model] Weights loaded in %.1f ms (GPU=%.2f GiB, UVA=%.1f MiB, draft=%s)\n",
+                 now_ms() - t1,
+                 weights_.gpu_arena_bytes / (1024.0 * 1024.0 * 1024.0),
+                 weights_.host_uva_bytes / (1024.0 * 1024.0),
+                 weights_.draft.present ? "yes" : "no");
+
+    dspark_enabled_ = enable_dspark && weights_.draft.present;
+
+    // Build 48-visit schedule: prelude [0..5], 3x core [6..17], coda [18..23]
+    int v = 0;
+    num_local_visits_ = 0;
+    num_global_visits_ = 0;
+    auto add_visit = [&](int layer_id, int pass_idx) {
+        VisitInfo vi;
+        vi.layer_id = layer_id;
+        vi.pass_idx = pass_idx;
+        vi.is_local = InklingConfig::is_local_layer(layer_id);
+        if (vi.is_local) vi.local_slot = num_local_visits_++;
+        else vi.global_slot = num_global_visits_++;
+        visits_[v++] = vi;
+    };
+    for (int i = 0; i < InklingConfig::CORE_START; ++i) add_visit(i, 0);
+    for (int p = 0; p < InklingConfig::NUM_PASSES; ++p) {
+        for (int i = InklingConfig::CORE_START; i < InklingConfig::CORE_END; ++i) add_visit(i, p);
+    }
+    for (int i = InklingConfig::CORE_END; i < InklingConfig::NUM_LAYERS; ++i) add_visit(i, 0);
+
+    if (cudaStreamCreateWithFlags(&stream_, cudaStreamNonBlocking) != cudaSuccess) return false;
+    if (!allocate_kv_and_workspace()) return false;
+
+    reset_sequence();
+    return true;
+}
+
+bool InklingModel::allocate_kv_and_workspace() {
+    constexpr int MAX_T = MAX_PREFILL_CHUNK;
+    constexpr int H = InklingConfig::HIDDEN;
+    constexpr int V = InklingConfig::VOCAB_SIZE;
+
+    // 1. Local SWA-1024 ring buffers: 40 visits x 2 (K/V) x SWA_CAP x 8 x 128 x 1 byte (~89 MiB)
+    size_t local_one = static_cast<size_t>(SWA_CAP) * 8 * 128;
+    size_t local_total = static_cast<size_t>(num_local_visits_) * 2 * local_one;
+    if (cudaMalloc(&local_kv_pool_, local_total) != cudaSuccess) return false;
+    for (int i = 0; i < num_local_visits_; ++i) {
+        local_k_fp8_[i] = local_kv_pool_ + static_cast<size_t>(2 * i) * local_one;
+        local_v_fp8_[i] = local_kv_pool_ + static_cast<size_t>(2 * i + 1) * local_one;
+    }
+
+    // 2. Conv states (active + 11-slot verify histories for zero-cost DSpark rollback)
+    size_t h_conv_bytes = static_cast<size_t>(InklingConfig::NUM_VISITS) * 2 * 3 * H * sizeof(__nv_bfloat16);
+    size_t kv_conv_bytes = static_cast<size_t>(InklingConfig::NUM_VISITS) * 2 * 3 * 1024 * sizeof(__nv_bfloat16);
+    size_t h_hist_bytes = static_cast<size_t>(InklingConfig::NUM_VISITS) * 2 * 11 * H * sizeof(__nv_bfloat16);
+    size_t kv_hist_bytes = static_cast<size_t>(InklingConfig::NUM_VISITS) * 2 * 11 * 1024 * sizeof(__nv_bfloat16);
+    if (cudaMalloc(&hidden_conv_states_, h_conv_bytes) != cudaSuccess) return false;
+    if (cudaMalloc(&kv_conv_states_, kv_conv_bytes) != cudaSuccess) return false;
+    if (cudaMalloc(&hidden_conv_hist_, h_hist_bytes) != cudaSuccess) return false;
+    if (cudaMalloc(&kv_conv_hist_, kv_hist_bytes) != cudaSuccess) return false;
+
+    // 3. Draft local SWA ring buffers (2 local draft layers, BF16: ~9 MiB)
+    if (dspark_enabled_) {
+        size_t dl_one = static_cast<size_t>(SWA_CAP) * 8 * 128;
+        if (cudaMalloc(&draft_local_kv_pool_, 4 * dl_one * sizeof(__nv_bfloat16)) != cudaSuccess) return false;
+        draft_local_k_[0] = draft_local_kv_pool_ + 0 * dl_one;
+        draft_local_v_[0] = draft_local_kv_pool_ + 1 * dl_one;
+        draft_local_k_[1] = draft_local_kv_pool_ + 2 * dl_one;
+        draft_local_v_[1] = draft_local_kv_pool_ + 3 * dl_one;
+    }
+
+    // 4. Scratch workspace arena
+    size_t off = 0;
+    auto reserve = [&](size_t bytes) -> size_t {
+        size_t r = off;
+        off += align256(bytes);
+        return r;
+    };
+    size_t o_stack = reserve(5ull * MAX_T * H * sizeof(__nv_bfloat16));
+    size_t o_pp    = reserve(1ull * MAX_T * H * sizeof(__nv_bfloat16));
+    size_t o_bank  = reserve(2ull * MAX_T * H * sizeof(__nv_bfloat16));
+    size_t o_pdest = reserve(1ull * MAX_T * H * sizeof(float));
+    size_t o_inf32 = reserve(3ull * MAX_T * H * sizeof(float));
+    size_t o_msg   = reserve(4ull * MAX_T * H * sizeof(float));
+    size_t o_mdest = reserve(1ull * MAX_T * H * sizeof(float));
+    size_t o_inb16 = reserve(3ull * MAX_T * H * sizeof(__nv_bfloat16));
+    size_t o_pair  = reserve(3ull * MAX_T * 2 * H * sizeof(__nv_bfloat16));
+    size_t o_chid  = reserve(3ull * MAX_T * 64 * sizeof(__nv_bfloat16));
+    size_t o_cgf   = reserve(3ull * MAX_T * 2 * H * sizeof(float));
+    size_t o_qkvr  = reserve(1ull * MAX_T * InklingConfig::QKVR_DIM * sizeof(__nv_bfloat16));
+    size_t o_ksep  = reserve(1ull * MAX_T * 1024 * sizeof(__nv_bfloat16));
+    size_t o_vsep  = reserve(1ull * MAX_T * 1024 * sizeof(__nv_bfloat16));
+    size_t o_kdyn  = reserve(1ull * MAX_T * 32 * sizeof(__nv_bfloat16));
+    size_t o_vdyn  = reserve(1ull * MAX_T * 32 * sizeof(__nv_bfloat16));
+    size_t o_qclip = reserve(1ull * MAX_T * 3072 * sizeof(__nv_bfloat16));
+    size_t o_rclip = reserve(1ull * MAX_T * 384 * sizeof(__nv_bfloat16));
+    size_t o_relb  = reserve(1ull * MAX_T * 24 * 1024 * sizeof(__nv_bfloat16));
+    size_t o_aout  = reserve(1ull * MAX_T * 3072 * sizeof(__nv_bfloat16));
+    size_t o_wo    = reserve(1ull * MAX_T * H * sizeof(__nv_bfloat16));
+    size_t o_asconv= reserve(1ull * MAX_T * H * sizeof(__nv_bfloat16));
+    size_t o_min   = reserve(1ull * MAX_T * H * sizeof(__nv_bfloat16));
+    size_t o_rlog  = reserve(1ull * MAX_T * 128 * sizeof(float));
+    size_t o_tids  = reserve(1ull * MAX_T * 8 * sizeof(int32_t));
+    size_t o_tw    = reserve(1ull * MAX_T * 8 * sizeof(float));
+    size_t o_eoff  = reserve(129ull * sizeof(int32_t));
+    size_t o_esort = reserve(1ull * MAX_T * 8 * sizeof(int32_t));
+    size_t o_inter = reserve(1ull * MAX_T * 8 * InklingConfig::INTER_SIZE * sizeof(__nv_bfloat16));
+    size_t o_w2sl  = reserve(1ull * MAX_T * 8 * H * sizeof(__nv_bfloat16));
+    size_t o_mout  = reserve(1ull * MAX_T * H * sizeof(__nv_bfloat16));
+    size_t o_sout  = reserve(8ull * 24 * 32 * 128 * sizeof(float));
+    size_t o_slse  = reserve(8ull * 24 * 32 * sizeof(float));
+    size_t o_taps[4];
+    for (int k = 0; k < 4; ++k) o_taps[k] = reserve(1ull * MAX_T * H * sizeof(__nv_bfloat16));
+    size_t o_dctx  = reserve(1ull * MAX_T * H * sizeof(__nv_bfloat16));
+    size_t o_dkvc  = reserve(1ull * MAX_T * 2048 * sizeof(__nv_bfloat16));
+    size_t o_dres  = reserve(8ull * H * sizeof(__nv_bfloat16));
+    size_t o_dx    = reserve(8ull * H * sizeof(__nv_bfloat16));
+    size_t o_dqkv  = reserve(8ull * 5120 * sizeof(__nv_bfloat16));
+    size_t o_dao   = reserve(8ull * 3072 * sizeof(__nv_bfloat16));
+    size_t o_dgu   = reserve(8ull * 2 * InklingConfig::DRAFT_INTER * sizeof(__nv_bfloat16));
+    size_t o_dact  = reserve(8ull * InklingConfig::DRAFT_INTER * sizeof(__nv_bfloat16));
+    size_t o_mkin  = reserve(7ull * 2 * H * sizeof(__nv_bfloat16));
+    size_t o_mkctx = reserve(7ull * 768 * sizeof(float));
+    size_t o_mkst0 = reserve(256 * sizeof(__nv_bfloat16));
+    size_t o_mkst1 = reserve(256 * sizeof(__nv_bfloat16));
+    size_t o_mklat = reserve(256 * sizeof(__nv_bfloat16));
+    size_t o_dblg  = reserve(7ull * V * sizeof(float));
+    size_t o_lg    = reserve(8ull * V * sizeof(float));
+
+    if (cudaMalloc(&scratch_arena_, off) != cudaSuccess) {
+        std::fprintf(stderr, "[model] Failed to alloc scratch arena (%.1f MiB)\n", off / (1024.0 * 1024.0));
+        return false;
+    }
+    auto ptr = [&](size_t o) -> void* { return static_cast<uint8_t*>(scratch_arena_) + o; };
+    ws_stack_ = static_cast<__nv_bfloat16*>(ptr(o_stack));
+    ws_prelude_partial_ = static_cast<__nv_bfloat16*>(ptr(o_pp));
+    ws_bank_ = static_cast<__nv_bfloat16*>(ptr(o_bank));
+    ws_prelude_dest_ = static_cast<float*>(ptr(o_pdest));
+    ws_inputs_f32_ = static_cast<float*>(ptr(o_inf32));
+    ws_messages_f32_ = static_cast<float*>(ptr(o_msg));
+    ws_mlp_dest_f32_ = static_cast<float*>(ptr(o_mdest));
+    ws_inputs_bf16_ = static_cast<__nv_bfloat16*>(ptr(o_inb16));
+    ws_pair_bf16_ = static_cast<__nv_bfloat16*>(ptr(o_pair));
+    ws_ctrl_hid_ = static_cast<__nv_bfloat16*>(ptr(o_chid));
+    ws_ctrl_gf_ = static_cast<float*>(ptr(o_cgf));
+    ws_qkvr_ = static_cast<__nv_bfloat16*>(ptr(o_qkvr));
+    ws_k_sep_ = static_cast<__nv_bfloat16*>(ptr(o_ksep));
+    ws_v_sep_ = static_cast<__nv_bfloat16*>(ptr(o_vsep));
+    ws_k_dyn_ = static_cast<__nv_bfloat16*>(ptr(o_kdyn));
+    ws_v_dyn_ = static_cast<__nv_bfloat16*>(ptr(o_vdyn));
+    ws_q_clip_ = static_cast<__nv_bfloat16*>(ptr(o_qclip));
+    ws_r_clip_ = static_cast<__nv_bfloat16*>(ptr(o_rclip));
+    ws_rel_bias_ = static_cast<__nv_bfloat16*>(ptr(o_relb));
+    ws_attn_out_ = static_cast<__nv_bfloat16*>(ptr(o_aout));
+    ws_wo_out_ = static_cast<__nv_bfloat16*>(ptr(o_wo));
+    ws_attn_sconv_ = static_cast<__nv_bfloat16*>(ptr(o_asconv));
+    ws_mlp_in_ = static_cast<__nv_bfloat16*>(ptr(o_min));
+    ws_router_logits_ = static_cast<float*>(ptr(o_rlog));
+    ws_topk_ids_ = static_cast<int32_t*>(ptr(o_tids));
+    ws_topk_weights_ = static_cast<float*>(ptr(o_tw));
+    ws_exp_offsets_ = static_cast<int32_t*>(ptr(o_eoff));
+    ws_exp_sorted_ts_ = static_cast<int32_t*>(ptr(o_esort));
+    ws_moe_inter_ = static_cast<__nv_bfloat16*>(ptr(o_inter));
+    ws_moe_w2_slots_ = static_cast<__nv_bfloat16*>(ptr(o_w2sl));
+    ws_moe_out_ = static_cast<__nv_bfloat16*>(ptr(o_mout));
+    ws_split_out_ = static_cast<float*>(ptr(o_sout));
+    ws_split_lse_ = static_cast<float*>(ptr(o_slse));
+    for (int k = 0; k < 4; ++k) ws_dflare_taps_[k] = static_cast<__nv_bfloat16*>(ptr(o_taps[k]));
+    ws_dflare_ctx_ = static_cast<__nv_bfloat16*>(ptr(o_dctx));
+    ws_draft_kv_ctx_ = static_cast<__nv_bfloat16*>(ptr(o_dkvc));
+    ws_draft_res_ = static_cast<__nv_bfloat16*>(ptr(o_dres));
+    ws_draft_x_ = static_cast<__nv_bfloat16*>(ptr(o_dx));
+    ws_draft_qkv_ = static_cast<__nv_bfloat16*>(ptr(o_dqkv));
+    ws_draft_ao_ = static_cast<__nv_bfloat16*>(ptr(o_dao));
+    ws_draft_gu_ = static_cast<__nv_bfloat16*>(ptr(o_dgu));
+    ws_draft_act_ = static_cast<__nv_bfloat16*>(ptr(o_dact));
+    ws_markov_in_ = static_cast<__nv_bfloat16*>(ptr(o_mkin));
+    ws_markov_ctx_ = static_cast<float*>(ptr(o_mkctx));
+    ws_markov_state_[0] = static_cast<__nv_bfloat16*>(ptr(o_mkst0));
+    ws_markov_state_[1] = static_cast<__nv_bfloat16*>(ptr(o_mkst1));
+    ws_markov_latent_ = static_cast<__nv_bfloat16*>(ptr(o_mklat));
+    ws_draft_base_logits_ = static_cast<float*>(ptr(o_dblg));
+    ws_logits_ = static_cast<float*>(ptr(o_lg));
+
+    // 5. Auto-size global paged KV cache from remaining free GPU memory!
+    size_t free_bytes = 0, total_bytes = 0;
+    cudaMemGetInfo(&free_bytes, &total_bytes);
+    size_t headroom = 512ull * 1024 * 1024;
+    size_t avail = (free_bytes > headroom) ? (free_bytes - headroom) : 0;
+
+    // Bytes per page:
+    //   target: 8 global visits * 2 (K/V) * PAGE_SIZE * 8 * 128 * 1 byte = 262,144 bytes (256 KiB)
+    //   draft (if enabled): 1 global layer * 2 (K/V) * PAGE_SIZE * 8 * 128 * 2 bytes = 65,536 bytes (64 KiB)
+    size_t target_page_bytes = static_cast<size_t>(num_global_visits_) * 2 * PAGE_SIZE * 8 * 128;
+    size_t draft_page_bytes  = dspark_enabled_ ? (2ull * PAGE_SIZE * 8 * 128 * sizeof(__nv_bfloat16)) : 0;
+    size_t bytes_per_page = target_page_bytes + draft_page_bytes;
+
+    int max_needed_pages = (max_model_len_ + PAGE_SIZE - 1) / PAGE_SIZE + 4;
+    int max_fit_pages = static_cast<int>(avail / bytes_per_page);
+    total_pages_ = std::min(max_needed_pages, max_fit_pages);
+    if (total_pages_ < 64) {
+        std::fprintf(stderr, "[model] Insufficient VRAM for KV cache: free=%.1f MiB, pages=%d\n",
+                     free_bytes / (1024.0 * 1024.0), total_pages_);
+        return false;
+    }
+    max_model_len_ = std::min(max_model_len_, (total_pages_ - 2) * PAGE_SIZE);
+
+    size_t one_global_slot = static_cast<size_t>(total_pages_) * PAGE_SIZE * 8 * 128;
+    if (cudaMalloc(&global_kv_pool_, static_cast<size_t>(num_global_visits_) * 2 * one_global_slot) != cudaSuccess) {
+        return false;
+    }
+    for (int g = 0; g < num_global_visits_; ++g) {
+        global_k_fp8_[g] = global_kv_pool_ + static_cast<size_t>(2 * g) * one_global_slot;
+        global_v_fp8_[g] = global_kv_pool_ + static_cast<size_t>(2 * g + 1) * one_global_slot;
+    }
+    if (dspark_enabled_) {
+        size_t dg_elems = static_cast<size_t>(total_pages_) * PAGE_SIZE * 8 * 128;
+        if (cudaMalloc(&draft_global_k_, dg_elems * sizeof(__nv_bfloat16)) != cudaSuccess) return false;
+        if (cudaMalloc(&draft_global_v_, dg_elems * sizeof(__nv_bfloat16)) != cudaSuccess) return false;
+    }
+
+    if (cudaMalloc(&d_page_table_, total_pages_ * sizeof(int32_t)) != cudaSuccess) return false;
+    if (cudaMalloc(&d_token_ids_, MAX_T * sizeof(int32_t)) != cudaSuccess) return false;
+    if (cudaMalloc(&d_argmax_, 8 * sizeof(int32_t)) != cudaSuccess) return false;
+    if (cudaHostAlloc(&h_logits_, 8ull * V * sizeof(float), cudaHostAllocDefault) != cudaSuccess) return false;
+    if (cudaHostAlloc(&h_tokens_pinned_, MAX_T * sizeof(int32_t), cudaHostAllocDefault) != cudaSuccess) return false;
+    if (cudaHostAlloc(&h_argmax_pinned_, 8 * sizeof(int32_t), cudaHostAllocDefault) != cudaSuccess) return false;
+
+    stats_.kv_pages_total.store(total_pages_);
+    std::fprintf(stderr,
+                 "[model] Ready! KV pages=%d (max_ctx=%d tokens, global_kv=%.2f GiB, scratch=%.1f MiB)\n",
+                 total_pages_, max_model_len_,
+                 (static_cast<double>(total_pages_) * bytes_per_page) / (1024.0 * 1024.0 * 1024.0),
+                 off / (1024.0 * 1024.0));
+    return true;
+}
+
+void InklingModel::reset_sequence() {
+    seq_.tokens.clear();
+    seq_.global_pages.clear();
+    stats_.kv_pages_used.store(0);
+    cudaMemsetAsync(hidden_conv_states_, 0,
+                    static_cast<size_t>(InklingConfig::NUM_VISITS) * 2 * 3 * InklingConfig::HIDDEN * sizeof(__nv_bfloat16),
+                    stream_);
+    cudaMemsetAsync(kv_conv_states_, 0,
+                    static_cast<size_t>(InklingConfig::NUM_VISITS) * 2 * 3 * 1024 * sizeof(__nv_bfloat16),
+                    stream_);
+}
+
+bool InklingModel::ensure_pages_for_len(int needed_len) {
+    int need_pages = (needed_len + PAGE_SIZE - 1) / PAGE_SIZE;
+    if (need_pages > total_pages_) return false;
+    while (static_cast<int>(seq_.global_pages.size()) < need_pages) {
+        seq_.global_pages.push_back(static_cast<int32_t>(seq_.global_pages.size()));
+    }
+    stats_.kv_pages_used.store(static_cast<int64_t>(seq_.global_pages.size()));
+    cudaMemcpyAsync(d_page_table_, seq_.global_pages.data(),
+                    seq_.global_pages.size() * sizeof(int32_t),
+                    cudaMemcpyHostToDevice, stream_);
+    return true;
+}
+
+void InklingModel::commit_conv_verify(int commit_count) {
+    launch_commit_conv_hist(hidden_conv_hist_, hidden_conv_states_,
+                            kv_conv_hist_, kv_conv_states_,
+                            InklingConfig::NUM_VISITS, commit_count, stream_);
+}
+
+void InklingModel::save_current_session_to_host() {
+    if (host_kv_budget_bytes_ == 0 || seq_.tokens.size() < 64) return;
+
+    // Avoid duplicate save if exact token vector already cached
+    for (auto& s : saved_sessions_) {
+        if (s.tokens == seq_.tokens) {
+            s.lru_tick = ++host_lru_clock_;
+            return;
+        }
+    }
+
+    int npages = (static_cast<int>(seq_.tokens.size()) + PAGE_SIZE - 1) / PAGE_SIZE;
+    size_t page_elems = static_cast<size_t>(PAGE_SIZE) * 8 * 128;
+    size_t one_global_slot = static_cast<size_t>(total_pages_) * page_elems;
+    size_t copy_per_slot = static_cast<size_t>(npages) * page_elems;
+    size_t gkv_bytes = static_cast<size_t>(num_global_visits_) * 2 * copy_per_slot;
+    size_t dgkv_bytes = dspark_enabled_ ? (2ull * copy_per_slot * sizeof(__nv_bfloat16)) : 0;
+    size_t local_one = static_cast<size_t>(SWA_CAP) * 8 * 128;
+    size_t lkv_bytes = static_cast<size_t>(num_local_visits_) * 2 * local_one;
+    size_t dlkv_bytes = dspark_enabled_ ? (4ull * local_one * sizeof(__nv_bfloat16)) : 0;
+    size_t hconv_bytes = static_cast<size_t>(InklingConfig::NUM_VISITS) * 2 * 3 * InklingConfig::HIDDEN * sizeof(__nv_bfloat16);
+    size_t kvconv_bytes = static_cast<size_t>(InklingConfig::NUM_VISITS) * 2 * 3 * 1024 * sizeof(__nv_bfloat16);
+    size_t dflare_bytes = dspark_enabled_ ? (4ull * InklingConfig::HIDDEN * sizeof(__nv_bfloat16)) : 0;
+    size_t need_bytes = gkv_bytes + dgkv_bytes + lkv_bytes + dlkv_bytes + hconv_bytes + kvconv_bytes + dflare_bytes;
+
+    if (need_bytes > host_kv_budget_bytes_) return;
+
+    // Evict LRU sessions until budget fits
+    while (host_kv_used_bytes_ + need_bytes > host_kv_budget_bytes_ && !saved_sessions_.empty()) {
+        size_t victim = 0;
+        for (size_t i = 1; i < saved_sessions_.size(); ++i) {
+            if (saved_sessions_[i].lru_tick < saved_sessions_[victim].lru_tick) victim = i;
+        }
+        host_kv_used_bytes_ -= saved_sessions_[victim].total_bytes();
+        saved_sessions_.erase(saved_sessions_.begin() + static_cast<ptrdiff_t>(victim));
+    }
+
+    SavedSession s;
+    s.tokens = seq_.tokens;
+    s.num_pages = npages;
+    s.lru_tick = ++host_lru_clock_;
+    s.global_kv.resize(gkv_bytes);
+    for (int slot = 0; slot < num_global_visits_ * 2; ++slot) {
+        cudaMemcpyAsync(s.global_kv.data() + static_cast<size_t>(slot) * copy_per_slot,
+                        global_kv_pool_ + static_cast<size_t>(slot) * one_global_slot,
+                        copy_per_slot, cudaMemcpyDeviceToHost, stream_);
+    }
+    if (dspark_enabled_) {
+        s.draft_gkv.resize(dgkv_bytes);
+        size_t half = copy_per_slot * sizeof(__nv_bfloat16);
+        cudaMemcpyAsync(s.draft_gkv.data(), draft_global_k_, half, cudaMemcpyDeviceToHost, stream_);
+        cudaMemcpyAsync(s.draft_gkv.data() + half, draft_global_v_, half, cudaMemcpyDeviceToHost, stream_);
+    }
+    s.local_kv.resize(lkv_bytes);
+    cudaMemcpyAsync(s.local_kv.data(), local_kv_pool_, lkv_bytes, cudaMemcpyDeviceToHost, stream_);
+    if (dspark_enabled_) {
+        s.draft_lkv.resize(dlkv_bytes);
+        cudaMemcpyAsync(s.draft_lkv.data(), draft_local_kv_pool_, dlkv_bytes, cudaMemcpyDeviceToHost, stream_);
+    }
+    s.hidden_conv.resize(hconv_bytes);
+    cudaMemcpyAsync(s.hidden_conv.data(), hidden_conv_states_, hconv_bytes, cudaMemcpyDeviceToHost, stream_);
+    s.kv_conv.resize(kvconv_bytes);
+    cudaMemcpyAsync(s.kv_conv.data(), kv_conv_states_, kvconv_bytes, cudaMemcpyDeviceToHost, stream_);
+    if (dspark_enabled_) {
+        s.last_dflare.resize(dflare_bytes);
+        size_t tap_b = InklingConfig::HIDDEN * sizeof(__nv_bfloat16);
+        for (int tap = 0; tap < 4; ++tap) {
+            cudaMemcpyAsync(s.last_dflare.data() + tap * tap_b, ws_dflare_taps_[tap],
+                            tap_b, cudaMemcpyDeviceToHost, stream_);
+        }
+    }
+    cudaStreamSynchronize(stream_);
+    host_kv_used_bytes_ += s.total_bytes();
+    saved_sessions_.push_back(std::move(s));
+}
+
+bool InklingModel::restore_best_session_from_host(const std::vector<int32_t>& prompt_ids, int& out_common) {
+    int best_idx = -1;
+    size_t best_len = 0;
+    for (size_t i = 0; i < saved_sessions_.size(); ++i) {
+        const auto& s = saved_sessions_[i];
+        if (s.tokens.size() < prompt_ids.size() && s.tokens.size() > best_len) {
+            if (std::equal(s.tokens.begin(), s.tokens.end(), prompt_ids.begin())) {
+                best_idx = static_cast<int>(i);
+                best_len = s.tokens.size();
+            }
+        }
+    }
+    if (best_idx < 0) return false;
+
+    auto& s = saved_sessions_[best_idx];
+    s.lru_tick = ++host_lru_clock_;
+    reset_sequence();
+    seq_.tokens = s.tokens;
+    ensure_pages_for_len(static_cast<int>(s.tokens.size()));
+
+    size_t page_elems = static_cast<size_t>(PAGE_SIZE) * 8 * 128;
+    size_t one_global_slot = static_cast<size_t>(total_pages_) * page_elems;
+    size_t copy_per_slot = static_cast<size_t>(s.num_pages) * page_elems;
+    for (int slot = 0; slot < num_global_visits_ * 2; ++slot) {
+        cudaMemcpyAsync(global_kv_pool_ + static_cast<size_t>(slot) * one_global_slot,
+                        s.global_kv.data() + static_cast<size_t>(slot) * copy_per_slot,
+                        copy_per_slot, cudaMemcpyHostToDevice, stream_);
+    }
+    if (dspark_enabled_ && !s.draft_gkv.empty()) {
+        size_t half = copy_per_slot * sizeof(__nv_bfloat16);
+        cudaMemcpyAsync(draft_global_k_, s.draft_gkv.data(), half, cudaMemcpyHostToDevice, stream_);
+        cudaMemcpyAsync(draft_global_v_, s.draft_gkv.data() + half, half, cudaMemcpyHostToDevice, stream_);
+    }
+    cudaMemcpyAsync(local_kv_pool_, s.local_kv.data(), s.local_kv.size(), cudaMemcpyHostToDevice, stream_);
+    if (dspark_enabled_ && !s.draft_lkv.empty()) {
+        cudaMemcpyAsync(draft_local_kv_pool_, s.draft_lkv.data(), s.draft_lkv.size(), cudaMemcpyHostToDevice, stream_);
+    }
+    cudaMemcpyAsync(hidden_conv_states_, s.hidden_conv.data(), s.hidden_conv.size(), cudaMemcpyHostToDevice, stream_);
+    cudaMemcpyAsync(kv_conv_states_, s.kv_conv.data(), s.kv_conv.size(), cudaMemcpyHostToDevice, stream_);
+    if (dspark_enabled_ && !s.last_dflare.empty()) {
+        size_t tap_b = InklingConfig::HIDDEN * sizeof(__nv_bfloat16);
+        for (int tap = 0; tap < 4; ++tap) {
+            cudaMemcpyAsync(ws_dflare_taps_[tap], s.last_dflare.data() + tap * tap_b,
+                            tap_b, cudaMemcpyHostToDevice, stream_);
+        }
+    }
+    out_common = static_cast<int>(best_len);
+    return true;
+}
+
+void InklingModel::forward_target(const int32_t* h_tokens, int T, int start_pos,
+                                  bool compute_all_logits, bool record_verify_hist) {
+    constexpr int H = InklingConfig::HIDDEN;
+    constexpr int MAX_T = MAX_PREFILL_CHUNK;
+    const size_t stack_stride = static_cast<size_t>(MAX_T) * H;
+    const size_t t_h = static_cast<size_t>(T) * H;
+
+    std::memcpy(h_tokens_pinned_, h_tokens, static_cast<size_t>(T) * sizeof(int32_t));
+    cudaMemcpyAsync(d_token_ids_, h_tokens_pinned_, static_cast<size_t>(T) * sizeof(int32_t),
+                    cudaMemcpyHostToDevice, stream_);
+
+    // stack[0] = embed_norm(embed_uva[ids])
+    launch_embed_rms_norm(d_token_ids_, weights_.embed_uva, weights_.embed_norm,
+                          ws_stack_, T, H, InklingConfig::RMS_NORM_EPS, stream_);
+
+    int num_blocks = 0;
+    int prelude_blocks = 0;
+    bool have_prelude_dest = false;
+    bool inputs_ready = false;
+
+    for (int visit = 0; visit < InklingConfig::NUM_VISITS; ++visit) {
+        const VisitInfo& vi = visits_[visit];
+        const int i = vi.layer_id;
+        const int pass_idx = vi.pass_idx;
+        const bool looped = (pass_idx > 0);
+        const LayerWeights& lw = weights_.layers[i];
+
+        // Loop pass boundaries (exact match to loop.py lines 349-371)
+        if (i == InklingConfig::CORE_START && !looped) {
+            prelude_blocks = num_blocks;
+            cudaMemcpyAsync(ws_prelude_partial_, ws_stack_ + static_cast<size_t>(num_blocks) * stack_stride,
+                            t_h * sizeof(__nv_bfloat16), cudaMemcpyDeviceToDevice, stream_);
+        } else if (i == InklingConfig::CORE_START && looped) {
+            // bank = stack[prelude_blocks + 1 .. num_blocks] (always 2 blocks: stack[2], stack[3])
+            cudaMemcpyAsync(ws_bank_, ws_stack_ + static_cast<size_t>(prelude_blocks + 1) * stack_stride,
+                            t_h * sizeof(__nv_bfloat16), cudaMemcpyDeviceToDevice, stream_);
+            cudaMemcpyAsync(ws_bank_ + t_h, ws_stack_ + static_cast<size_t>(prelude_blocks + 2) * stack_stride,
+                            t_h * sizeof(__nv_bfloat16), cudaMemcpyDeviceToDevice, stream_);
+            num_blocks = prelude_blocks;
+            cudaMemcpyAsync(ws_stack_ + static_cast<size_t>(num_blocks) * stack_stride,
+                            ws_prelude_partial_, t_h * sizeof(__nv_bfloat16),
+                            cudaMemcpyDeviceToDevice, stream_);
+            if (!have_prelude_dest) {
+                launch_attn_res(ws_stack_, stack_stride, num_blocks,
+                                ws_prelude_partial_, nullptr,
+                                weights_.attn_queries[i - 1], 1,
+                                nullptr, nullptr, ws_prelude_dest_,
+                                T, H, InklingConfig::RMS_NORM_EPS, stream_);
+                have_prelude_dest = true;
+            }
+            cudaMemcpyAsync(ws_inputs_f32_, ws_prelude_dest_, t_h * sizeof(float),
+                            cudaMemcpyDeviceToDevice, stream_);
+            inputs_ready = true;
+        }
+
+        __nv_bfloat16* partial = ws_stack_ + static_cast<size_t>(num_blocks) * stack_stride;
+
+        // Capture DFlare taps at visits {5, 23, 41}
+        if (dspark_enabled_) {
+            if (visit == 5) {
+                cudaMemcpyAsync(ws_dflare_taps_[0], partial, t_h * sizeof(__nv_bfloat16),
+                                cudaMemcpyDeviceToDevice, stream_);
+            } else if (visit == 23) {
+                cudaMemcpyAsync(ws_dflare_taps_[1], partial, t_h * sizeof(__nv_bfloat16),
+                                cudaMemcpyDeviceToDevice, stream_);
+            } else if (visit == 41) {
+                cudaMemcpyAsync(ws_dflare_taps_[2], partial, t_h * sizeof(__nv_bfloat16),
+                                cudaMemcpyDeviceToDevice, stream_);
+            }
+        }
+
+        // Prepare attention inputs (1 stream if local & pass 0; 3 streams if global or pass > 0)
+        int num_attn_streams = (lw.is_local && !looped) ? 1 : 3;
+        if (looped) {
+            // Compute 4-stream cross-pass messages from bank[0..1]
+            const float* mq = weights_.message_queries + static_cast<size_t>(i - InklingConfig::CORE_START) * 4 * H;
+            launch_attn_res(ws_bank_, t_h, 1, ws_bank_ + t_h, nullptr,
+                            mq, 4, nullptr, nullptr, ws_messages_f32_,
+                            T, H, InklingConfig::RMS_NORM_EPS, stream_);
+            // Blend streams 0..2 (attn, k, v) into BF16 ws_inputs_bf16_[0..2]
+            int dest_streams = lw.is_local ? 1 : 3;
+            int norm_streams = lw.is_local ? 1 : 3;
+            launch_pair_rms_norm(ws_inputs_f32_, dest_streams, ws_messages_f32_,
+                                 ws_pair_bf16_, 3, T, H, InklingConfig::RMS_NORM_EPS, stream_);
+            launch_bf16_bmm(ws_pair_bf16_, lw.ctrl_down, ws_ctrl_hid_, nullptr,
+                            3, T, InklingConfig::GATE_RANK, 2 * H, stream_);
+            launch_bf16_bmm(ws_ctrl_hid_, lw.ctrl_gain_forget, nullptr, ws_ctrl_gf_,
+                            3, T, 2 * H, InklingConfig::GATE_RANK, stream_);
+            launch_blend_rms_norm(ws_inputs_f32_, dest_streams, ws_messages_f32_,
+                                  ws_ctrl_gf_, lw.attn_norm, norm_streams,
+                                  ws_inputs_bf16_, 3, T, H, InklingConfig::RMS_NORM_EPS, stream_);
+        } else if (!inputs_ready) {
+            // Visit 0 (num_blocks == 0): direct attn_norm on stack[0]
+            launch_rms_norm(partial, lw.attn_norm, ws_inputs_bf16_, T, H, InklingConfig::RMS_NORM_EPS, stream_);
+        }
+
+        // Attention projections
+        const __nv_bfloat16* x_q = ws_inputs_bf16_;
+        const __nv_bfloat16* x_k = (num_attn_streams == 3) ? (ws_inputs_bf16_ + t_h) : x_q;
+        const __nv_bfloat16* x_v = (num_attn_streams == 3) ? (ws_inputs_bf16_ + 2 * t_h) : x_q;
+
+        const __nv_bfloat16* k_in = nullptr;
+        const __nv_bfloat16* v_in = nullptr;
+        int ld_qkvr = 0, ld_k = 0, ld_v = 0;
+
+        if (num_attn_streams == 1) {
+            ld_qkvr = InklingConfig::QKVR_DIM;
+            launch_bf16_gemm(x_q, lw.qkvr_weight, ws_qkvr_, nullptr,
+                             T, InklingConfig::QKVR_DIM, H, H, ld_qkvr, stream_);
+            k_in = ws_qkvr_ + InklingConfig::Q_SIDE_DIM;
+            v_in = ws_qkvr_ + InklingConfig::Q_SIDE_DIM + InklingConfig::KV_DIM;
+            ld_k = ld_qkvr;
+            ld_v = ld_qkvr;
+        } else {
+            ld_qkvr = InklingConfig::Q_SIDE_DIM;
+            launch_bf16_gemm(x_q, lw.qkvr_weight, ws_qkvr_, nullptr,
+                             T, InklingConfig::Q_SIDE_DIM, H, H, ld_qkvr, stream_);
+            const __nv_bfloat16* wk = lw.qkvr_weight + static_cast<size_t>(InklingConfig::Q_SIDE_DIM) * H;
+            const __nv_bfloat16* wv = wk + static_cast<size_t>(InklingConfig::KV_DIM) * H;
+            launch_bf16_gemm(x_k, wk, ws_k_sep_, nullptr, T, InklingConfig::KV_DIM, H, H, InklingConfig::KV_DIM, stream_);
+            launch_bf16_gemm(x_v, wv, ws_v_sep_, nullptr, T, InklingConfig::KV_DIM, H, H, InklingConfig::KV_DIM, stream_);
+            k_in = ws_k_sep_;
+            v_in = ws_v_sep_;
+            ld_k = InklingConfig::KV_DIM;
+            ld_v = InklingConfig::KV_DIM;
+        }
+
+        // Dynamic K/V sconv tap deltas on global layers
+        if (!lw.is_local) {
+            launch_bf16_gemm(x_k, lw.k_sconv_proj, ws_k_dyn_, nullptr, T, 32, H, H, 32, stream_);
+            launch_bf16_gemm(x_v, lw.v_sconv_proj, ws_v_dyn_, nullptr, T, 32, H, H, 32, stream_);
+        }
+
+        __nv_bfloat16* visit_kv_conv = kv_conv_states_ + static_cast<size_t>(visit) * 2 * 3 * 1024;
+        __nv_bfloat16* visit_kv_hist = record_verify_hist
+            ? (kv_conv_hist_ + static_cast<size_t>(visit) * 2 * 11 * 1024) : nullptr;
+        uint8_t* kc = vi.is_local ? local_k_fp8_[vi.local_slot] : global_k_fp8_[vi.global_slot];
+        uint8_t* vc = vi.is_local ? local_v_fp8_[vi.local_slot] : global_v_fp8_[vi.global_slot];
+
+        launch_attn_prologue(ws_qkvr_, k_in, v_in, ld_qkvr, ld_k, ld_v,
+                             lw.q_scale, lw.r_scale,
+                             lw.k_sconv_w, lw.v_sconv_w,
+                             lw.is_local ? nullptr : ws_k_dyn_,
+                             lw.is_local ? nullptr : ws_v_dyn_,
+                             visit_kv_conv, visit_kv_hist, ws_q_clip_, ws_r_clip_,
+                             kc, vc, vi.is_local ? nullptr : d_page_table_,
+                             PAGE_SIZE, SWA_CAP, vi.is_local, T, start_pos, stream_);
+
+        // Relative bias: [T * 24, 16] @ rel_logits_proj_T[1024, 16]^T -> [T * 24, 1024]
+        launch_bf16_gemm(ws_r_clip_, lw.rel_logits_proj, ws_rel_bias_, nullptr,
+                         T * InklingConfig::NUM_HEADS, InklingConfig::REL_EXTENT,
+                         InklingConfig::D_REL, InklingConfig::D_REL, InklingConfig::REL_EXTENT, stream_);
+
+        const __nv_bfloat16* gate_ptr = ws_qkvr_ + InklingConfig::Q_DIM + InklingConfig::R_DIM;
+        const __nv_bfloat16* sink_ptr = gate_ptr + InklingConfig::Q_DIM;
+        launch_rel_attention(ws_q_clip_, kc, vc, ws_rel_bias_,
+                             gate_ptr, ld_qkvr, sink_ptr, ld_qkvr,
+                             vi.is_local ? nullptr : d_page_table_,
+                             PAGE_SIZE, SWA_CAP, vi.is_local, T, start_pos,
+                             ws_attn_out_, ws_split_out_, ws_split_lse_, stream_);
+
+        // Output projection wo_ud: [T, 3072] -> [T, 2304]
+        launch_bf16_gemm(ws_attn_out_, lw.wo_ud, ws_wo_out_, nullptr,
+                         T, H, InklingConfig::Q_DIM, InklingConfig::Q_DIM, H, stream_);
+
+        // Attention short conv
+        __nv_bfloat16* visit_attn_conv = hidden_conv_states_ + static_cast<size_t>(visit * 2 + 0) * 3 * H;
+        __nv_bfloat16* visit_mlp_conv  = hidden_conv_states_ + static_cast<size_t>(visit * 2 + 1) * 3 * H;
+        __nv_bfloat16* visit_attn_hist = record_verify_hist
+            ? (hidden_conv_hist_ + static_cast<size_t>(visit * 2 + 0) * 11 * H) : nullptr;
+        __nv_bfloat16* visit_mlp_hist  = record_verify_hist
+            ? (hidden_conv_hist_ + static_cast<size_t>(visit * 2 + 1) * 11 * H) : nullptr;
+        launch_hidden_sconv(ws_wo_out_, lw.attn_sconv_w, visit_attn_conv, visit_attn_hist,
+                            nullptr, nullptr, ws_attn_sconv_, T, H, start_pos, stream_);
+
+        // AttnRes for MLP input
+        bool first = (i % InklingConfig::ATTN_RES_BLOCK == 0);
+        int mlp_n_stack = num_blocks + (first ? 1 : 0);
+        const __nv_bfloat16* mlp_last   = first ? ws_attn_sconv_ : partial;
+        const __nv_bfloat16* mlp_addend = first ? nullptr : ws_attn_sconv_;
+
+        if (looped) {
+            launch_attn_res(ws_stack_, stack_stride, mlp_n_stack, mlp_last, mlp_addend,
+                            weights_.mlp_queries[i], 1, nullptr, nullptr, ws_mlp_dest_f32_,
+                            T, H, InklingConfig::RMS_NORM_EPS, stream_);
+            const float* mlp_msg = ws_messages_f32_ + 3 * t_h;
+            const __nv_bfloat16* cdown_mlp = lw.ctrl_down + 3ull * InklingConfig::GATE_RANK * (2 * H);
+            const __nv_bfloat16* cgf_mlp   = lw.ctrl_gain_forget + 3ull * (2 * H) * InklingConfig::GATE_RANK;
+            launch_pair_rms_norm(ws_mlp_dest_f32_, 1, mlp_msg, ws_pair_bf16_,
+                                 1, T, H, InklingConfig::RMS_NORM_EPS, stream_);
+            launch_bf16_gemm(ws_pair_bf16_, cdown_mlp, ws_ctrl_hid_, nullptr,
+                             T, InklingConfig::GATE_RANK, 2 * H, 2 * H, InklingConfig::GATE_RANK, stream_);
+            launch_bf16_gemm(ws_ctrl_hid_, cgf_mlp, nullptr, ws_ctrl_gf_,
+                             T, 2 * H, InklingConfig::GATE_RANK, InklingConfig::GATE_RANK, 2 * H, stream_);
+            launch_blend_rms_norm(ws_mlp_dest_f32_, 1, mlp_msg, ws_ctrl_gf_,
+                                  lw.mlp_norm, 1, ws_mlp_in_, 1, T, H, InklingConfig::RMS_NORM_EPS, stream_);
+        } else {
+            launch_attn_res(ws_stack_, stack_stride, mlp_n_stack, mlp_last, mlp_addend,
+                            weights_.mlp_queries[i], 1, lw.mlp_norm, ws_mlp_in_, nullptr,
+                            T, H, InklingConfig::RMS_NORM_EPS, stream_);
+        }
+
+        // MoE Router + Top-8 NVFP4 / MXFP8 Experts + SiTU + Combine
+        launch_bf16_gemm(ws_mlp_in_, lw.gate_weight, nullptr, ws_router_logits_,
+                         T, InklingConfig::NUM_EXPERTS, H, H, InklingConfig::NUM_EXPERTS, stream_);
+        launch_moe_route(ws_router_logits_, lw.gate_bias, ws_topk_ids_, ws_topk_weights_,
+                         T, InklingConfig::ROUTE_SCALE, stream_);
+        if (!lw.is_mxfp8) {
+            launch_moe_nvfp4_w13_situ(ws_mlp_in_, lw.w13_weight, lw.w13_scale, lw.w13_global_scale,
+                                      ws_topk_ids_, ws_topk_weights_,
+                                      ws_exp_offsets_, ws_exp_sorted_ts_,
+                                      ws_moe_inter_, T, stream_);
+            launch_moe_nvfp4_w2_combine(ws_moe_inter_, lw.w2_weight, lw.w2_scale, lw.w2_global_scale,
+                                        ws_topk_ids_, ws_exp_offsets_, ws_exp_sorted_ts_,
+                                        ws_moe_w2_slots_, ws_moe_out_, T, stream_);
+        } else {
+            launch_moe_mxfp8_w13_situ(ws_mlp_in_, lw.w13_weight, lw.w13_scale,
+                                      ws_topk_ids_, ws_topk_weights_,
+                                      ws_exp_offsets_, ws_exp_sorted_ts_,
+                                      ws_moe_inter_, T, stream_);
+            launch_moe_mxfp8_w2_combine(ws_moe_inter_, lw.w2_weight, lw.w2_scale,
+                                        ws_topk_ids_, ws_exp_offsets_, ws_exp_sorted_ts_,
+                                        ws_moe_w2_slots_, ws_moe_out_, T, stream_);
+        }
+
+        // MLP short conv + residual update into stack[num_blocks]
+        const __nv_bfloat16* residual = first ? nullptr : partial;
+        if (first) num_blocks += 1;
+        __nv_bfloat16* dst_block = ws_stack_ + static_cast<size_t>(num_blocks) * stack_stride;
+        launch_hidden_sconv(ws_moe_out_, lw.mlp_sconv_w, visit_mlp_conv, visit_mlp_hist,
+                            ws_attn_sconv_, residual, dst_block, T, H, start_pos, stream_);
+
+        // Compute AttnRes inputs for next visit (or final output after visit 47)
+        if (visit + 1 == InklingConfig::NUM_VISITS) {
+            launch_attn_res(ws_stack_, stack_stride, num_blocks, dst_block, nullptr,
+                            weights_.output_query, 1, weights_.final_norm, ws_inputs_bf16_, nullptr,
+                            T, H, InklingConfig::RMS_NORM_EPS, stream_);
+        } else {
+            const VisitInfo& nxt = visits_[visit + 1];
+            if (!(nxt.layer_id == InklingConfig::CORE_START && nxt.pass_idx > 0)) {
+                int nq = nxt.is_local ? 1 : 3;
+                const float* q_ptr = weights_.attn_queries[nxt.layer_id - 1];
+                if (nxt.pass_idx > 0) {
+                    launch_attn_res(ws_stack_, stack_stride, num_blocks, dst_block, nullptr,
+                                    q_ptr, nq, nullptr, nullptr, ws_inputs_f32_,
+                                    T, H, InklingConfig::RMS_NORM_EPS, stream_);
+                } else {
+                    launch_attn_res(ws_stack_, stack_stride, num_blocks, dst_block, nullptr,
+                                    q_ptr, nq, weights_.layers[nxt.layer_id].attn_norm,
+                                    ws_inputs_bf16_, nullptr,
+                                    T, H, InklingConfig::RMS_NORM_EPS, stream_);
+                }
+                inputs_ready = true;
+            }
+        }
+    }
+
+    // Final output is in ws_inputs_bf16_ [T, H]; capture as DFlare tap 3 (visit 48)
+    if (dspark_enabled_) {
+        cudaMemcpyAsync(ws_dflare_taps_[3], ws_inputs_bf16_, t_h * sizeof(__nv_bfloat16),
+                        cudaMemcpyDeviceToDevice, stream_);
+    }
+
+    // LM head: compute logits for all T tokens (spec verify) or only the last token (prefill/decode)
+    if (compute_all_logits) {
+        launch_int8_linear(ws_inputs_bf16_, weights_.lm_head.weight, weights_.lm_head.scale,
+                           nullptr, nullptr, ws_logits_,
+                           T, InklingConfig::VOCAB_SIZE, H,
+                           InklingConfig::FINAL_LOGIT_SOFTCAP, stream_);
+    } else {
+        const __nv_bfloat16* last_h = ws_inputs_bf16_ + static_cast<size_t>(T - 1) * H;
+        launch_int8_linear(last_h, weights_.lm_head.weight, weights_.lm_head.scale,
+                           nullptr, nullptr, ws_logits_,
+                           1, InklingConfig::VOCAB_SIZE, H,
+                           InklingConfig::FINAL_LOGIT_SOFTCAP, stream_);
+    }
+}
+
+void InklingModel::draft_store_context(int T, int start_pos) {
+    if (!dspark_enabled_ || T <= 0) return;
+    constexpr int H = InklingConfig::HIDDEN;
+    for (int l = 0; l < InklingConfig::DRAFT_LAYERS; ++l) {
+        const auto& dl = weights_.draft.layers[l];
+        launch_dflare_mix(ws_dflare_taps_, weights_.draft.fuse_alpha + l * 4,
+                          dl.dflare_norm, ws_dflare_ctx_, T, H, InklingConfig::RMS_NORM_EPS, stream_);
+        launch_int8_linear(ws_dflare_ctx_, dl.kv_proj_ctx.weight, dl.kv_proj_ctx.scale,
+                           nullptr, ws_draft_kv_ctx_, nullptr, T, 2048, H, 0.0f, stream_);
+        bool is_local = InklingConfig::is_draft_local_layer(l);
+        int local_idx = (l == 0) ? 0 : 1;
+        __nv_bfloat16* kc = is_local ? draft_local_k_[local_idx] : draft_global_k_;
+        __nv_bfloat16* vc = is_local ? draft_local_v_[local_idx] : draft_global_v_;
+        launch_draft_store_kv(ws_draft_kv_ctx_, dl.k_norm_ctx, kc, vc,
+                              is_local ? nullptr : d_page_table_,
+                              PAGE_SIZE, SWA_CAP, is_local, /*apply_norm_rope=*/true,
+                              T, start_pos, InklingConfig::DRAFT_ROPE_THETA,
+                              InklingConfig::RMS_NORM_EPS, stream_);
+    }
+}
+
+void InklingModel::draft_propose(int32_t anchor_token, int anchor_pos, int32_t out_spec[7],
+                                 float* out_draft_logits) {
+    constexpr int H = InklingConfig::HIDDEN;
+    constexpr int B = InklingConfig::DRAFT_BLOCK_SIZE;  // 8
+    constexpr int V = InklingConfig::VOCAB_SIZE;
+    constexpr int R = InklingConfig::MARKOV_RANK;
+
+    // 1. Embed anchor (pos = anchor_pos) + 7 mask tokens (pos = anchor_pos+1 .. anchor_pos+7)
+    launch_draft_embed_block(anchor_token, weights_.embed_uva, weights_.embed_norm,
+                             weights_.draft.mask_embed, ws_draft_res_, H,
+                             InklingConfig::RMS_NORM_EPS, stream_);
+
+    // Ensure pages exist up to anchor_pos + B
+    ensure_pages_for_len(anchor_pos + B);
+
+    // 2. Run 3 dense draft layers with bidirectional block attention
+    for (int l = 0; l < InklingConfig::DRAFT_LAYERS; ++l) {
+        const auto& dl = weights_.draft.layers[l];
+        if (l == 0) {
+            launch_rms_norm(ws_draft_res_, dl.input_layernorm, ws_draft_x_,
+                            B, H, InklingConfig::RMS_NORM_EPS, stream_);
+        } else {
+            launch_add_rms_norm(ws_draft_res_, ws_draft_x_, dl.input_layernorm, ws_draft_x_,
+                                B, H, InklingConfig::RMS_NORM_EPS, stream_);
+        }
+        launch_int8_linear(ws_draft_x_, dl.qkv_proj.weight, dl.qkv_proj.scale,
+                           nullptr, ws_draft_qkv_, nullptr, B, 5120, H, 0.0f, stream_);
+        launch_draft_qk_norm_rope(ws_draft_qkv_, dl.q_norm, dl.k_norm, B, anchor_pos,
+                                  InklingConfig::DRAFT_ROPE_THETA, InklingConfig::RMS_NORM_EPS, stream_);
+
+        bool is_local = InklingConfig::is_draft_local_layer(l);
+        int local_idx = (l == 0) ? 0 : 1;
+        __nv_bfloat16* kc = is_local ? draft_local_k_[local_idx] : draft_global_k_;
+        __nv_bfloat16* vc = is_local ? draft_local_v_[local_idx] : draft_global_v_;
+
+        // Temporarily write block K/V at [anchor_pos .. anchor_pos + 7]
+        launch_draft_store_kv(ws_draft_qkv_, nullptr, kc, vc,
+                              is_local ? nullptr : d_page_table_,
+                              PAGE_SIZE, SWA_CAP, is_local, /*apply_norm_rope=*/false,
+                              B, anchor_pos, InklingConfig::DRAFT_ROPE_THETA,
+                              InklingConfig::RMS_NORM_EPS, stream_);
+
+        launch_draft_block_attention(ws_draft_qkv_, kc, vc,
+                                     is_local ? nullptr : d_page_table_,
+                                     PAGE_SIZE, SWA_CAP, is_local, anchor_pos + B,
+                                     ws_draft_ao_, stream_);
+
+        launch_int8_linear(ws_draft_ao_, dl.o_proj.weight, dl.o_proj.scale,
+                           nullptr, ws_draft_x_, nullptr, B, H, 3072, 0.0f, stream_);
+        launch_add_rms_norm(ws_draft_res_, ws_draft_x_, dl.post_attention_layernorm, ws_draft_x_,
+                            B, H, InklingConfig::RMS_NORM_EPS, stream_);
+
+        launch_int8_linear(ws_draft_x_, dl.gate_up_proj.weight, dl.gate_up_proj.scale,
+                           nullptr, ws_draft_gu_, nullptr, B, 2 * InklingConfig::DRAFT_INTER, H, 0.0f, stream_);
+        launch_silu_mul(ws_draft_gu_, ws_draft_act_, B, InklingConfig::DRAFT_INTER, stream_);
+        launch_int8_linear(ws_draft_act_, dl.down_proj.weight, dl.down_proj.scale,
+                           nullptr, ws_draft_x_, nullptr, B, H, InklingConfig::DRAFT_INTER, 0.0f, stream_);
+    }
+
+    // Final draft norm on all 8 rows; rows 1..7 predict tokens at anchor_pos+1 .. anchor_pos+7
+    launch_add_rms_norm(ws_draft_res_, ws_draft_x_, weights_.draft.norm, ws_draft_x_,
+                        B, H, InklingConfig::RMS_NORM_EPS, stream_);
+
+    // 3. Base logits for the 7 mask rows [1..7] (un-softcapped FP32!)
+    launch_int8_linear(ws_draft_x_ + H, weights_.lm_head.weight, weights_.lm_head.scale,
+                       nullptr, nullptr, ws_draft_base_logits_, 7, V, H, 0.0f, stream_);
+
+    // 4. Compute f_rnn from last committed token's DFlare taps (row 0 of ws_dflare_taps_ after last single/tail token)
+    //    Note: caller ensures ws_dflare_taps_[0..3] row 0 holds the anchor's target features!
+    launch_dflare_mix(ws_dflare_taps_, weights_.draft.fuse_alpha + 3 * 4,
+                      weights_.draft.markov_dflare_norm, ws_dflare_ctx_, 1, H,
+                      InklingConfig::RMS_NORM_EPS, stream_);
+
+    // Assemble markov context inputs [7, 2*H] = [hidden[1..7], f_rnn]
+    for (int s = 0; s < 7; ++s) {
+        cudaMemcpyAsync(ws_markov_in_ + static_cast<size_t>(s) * (2 * H),
+                        ws_draft_x_ + static_cast<size_t>(s + 1) * H,
+                        H * sizeof(__nv_bfloat16), cudaMemcpyDeviceToDevice, stream_);
+        cudaMemcpyAsync(ws_markov_in_ + static_cast<size_t>(s) * (2 * H) + H,
+                        ws_dflare_ctx_, H * sizeof(__nv_bfloat16), cudaMemcpyDeviceToDevice, stream_);
+    }
+    // ctx[7, 768] = rnn_bias + [hidden[1..7], f_rnn] @ rnn_proj_ctx[768, 4608]^T
+    launch_bf16_gemm(ws_markov_in_, weights_.draft.rnn_proj_ctx, nullptr, ws_markov_ctx_,
+                     7, 3 * R, 2 * H, 2 * H, 3 * R, stream_);
+    launch_add_bias_f32(ws_markov_ctx_, weights_.draft.rnn_proj_bias, 7, 3 * R, stream_);
+    cudaMemsetAsync(ws_markov_state_[0], 0, R * sizeof(__nv_bfloat16), stream_);
+
+    int32_t prev = anchor_token;
+    for (int s = 0; s < 7; ++s) {
+        launch_markov_step(ws_markov_state_[s & 1], prev, weights_.draft.markov_w1_uva,
+                           ws_markov_ctx_ + static_cast<size_t>(s) * 3 * R,
+                           weights_.draft.rnn_proj_step,
+                           ws_markov_state_[(s + 1) & 1], ws_markov_latent_, stream_);
+        float* step_logits_dev = out_draft_logits ? (ws_logits_ + static_cast<size_t>(s) * V) : nullptr;
+        launch_markov_logits_argmax(ws_draft_base_logits_ + static_cast<size_t>(s) * V,
+                                    weights_.draft.fold_bias, ws_markov_latent_,
+                                    weights_.draft.fold_weight.weight,
+                                    weights_.draft.fold_weight.scale,
+                                    step_logits_dev, d_argmax_,
+                                    InklingConfig::UNPADDED_VOCAB_SIZE,
+                                    InklingConfig::FINAL_LOGIT_SOFTCAP, stream_);
+        cudaMemcpyAsync(h_argmax_pinned_, d_argmax_, sizeof(int32_t), cudaMemcpyDeviceToHost, stream_);
+        if (out_draft_logits) {
+            cudaMemcpyAsync(out_draft_logits + static_cast<size_t>(s) * V, step_logits_dev,
+                            InklingConfig::UNPADDED_VOCAB_SIZE * sizeof(float),
+                            cudaMemcpyDeviceToHost, stream_);
+        }
+        cudaStreamSynchronize(stream_);
+        prev = h_argmax_pinned_[0];
+        out_spec[s] = prev;
+    }
+}
+
+int32_t InklingModel::sample_token(const float* logits, const GenerateParams& params,
+                                   const std::vector<int32_t>& history, uint64_t& rng_state) {
+    const int V = InklingConfig::UNPADDED_VOCAB_SIZE;
+
+    // Fast greedy path
+    if (params.temperature <= 1e-5f) {
+        int best = 0;
+        float best_v = -1e30f;
+        for (int i = 0; i < V; ++i) {
+            float v = logits[i];
+            if (v > best_v) { best_v = v; best = i; }
+        }
+        return best;
+    }
+
+    // Apply optional repetition penalty on a small working copy
+    std::vector<float> adj(logits, logits + V);
+    if (params.repetition_penalty != 1.0f && !history.empty()) {
+        int start = std::max(0, static_cast<int>(history.size()) - 256);
+        for (int idx = start; idx < static_cast<int>(history.size()); ++idx) {
+            int32_t tok = history[idx];
+            if (tok >= 0 && tok < V) {
+                if (adj[tok] > 0.0f) adj[tok] /= params.repetition_penalty;
+                else adj[tok] *= params.repetition_penalty;
+            }
+        }
+    }
+
+    float max_l = -1e30f;
+    for (int i = 0; i < V; ++i) if (adj[i] > max_l) max_l = adj[i];
+
+    // Collect candidates above a safe threshold (exp((x - max)/T) > 1e-7)
+    float inv_t = 1.0f / params.temperature;
+    float cutoff = max_l - 16.0f * params.temperature;
+    std::vector<std::pair<float, int32_t>> cands;
+    cands.reserve(256);
+    for (int i = 0; i < V; ++i) {
+        if (adj[i] >= cutoff) cands.emplace_back(adj[i], i);
+    }
+    if (cands.empty()) return 0;
+
+    std::sort(cands.begin(), cands.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
+    if (params.top_k > 0 && static_cast<int>(cands.size()) > params.top_k) {
+        cands.resize(params.top_k);
+    }
+
+    double sum = 0.0;
+    for (auto& c : cands) {
+        c.first = std::exp((c.first - max_l) * inv_t);
+        sum += c.first;
+    }
+    if (params.min_p > 0.0f) {
+        float min_prob = cands[0].first * params.min_p;
+        size_t keep = 1;
+        while (keep < cands.size() && cands[keep].first >= min_prob) ++keep;
+        cands.resize(keep);
+        sum = 0.0;
+        for (const auto& c : cands) sum += c.first;
+    }
+    if (params.top_p < 1.0f && params.top_p > 0.0f) {
+        double cum = 0.0;
+        size_t keep = 0;
+        for (; keep < cands.size(); ++keep) {
+            cum += cands[keep].first / sum;
+            if (cum >= params.top_p) { ++keep; break; }
+        }
+        cands.resize(std::max<size_t>(1, keep));
+        sum = 0.0;
+        for (const auto& c : cands) sum += c.first;
+    }
+
+    double u = (static_cast<double>(xorshift64(rng_state) >> 11) * (1.0 / 9007199254740992.0)) * sum;
+    double acc = 0.0;
+    for (const auto& c : cands) {
+        acc += c.first;
+        if (acc >= u) return c.second;
+    }
+    return cands.back().second;
+}
+
+GenerateResult InklingModel::generate(const std::vector<int32_t>& prompt_ids,
+                                      const GenerateParams& params,
+                                      const std::function<bool(int32_t)>& on_token) {
+    std::lock_guard<std::mutex> lock(gpu_mu_);
+    stats_.requests_total.fetch_add(1);
+    stats_.requests_active.fetch_add(1);
+
+    GenerateResult res;
+    res.prompt_tokens = static_cast<int>(prompt_ids.size());
+    stats_.prompt_tokens_total.fetch_add(res.prompt_tokens);
+
+    if (prompt_ids.empty() || static_cast<int>(prompt_ids.size()) >= max_model_len_) {
+        res.finish_reason = "length";
+        stats_.requests_active.fetch_sub(1);
+        return res;
+    }
+
+    uint64_t rng_state = params.seed;
+    if (rng_state == 0) {
+        std::random_device rd;
+        rng_state = (static_cast<uint64_t>(rd()) << 32) ^ rd() ^ 0x9E3779B97F4A7C15ULL;
+    }
+
+    // Prefix cache check:
+    // 1. Check active on-GPU sequence first (0 ms instant hit)
+    // 2. Otherwise spill active sequence to host-RAM LRU cache and check host-RAM sessions (~50-200 ms restore!)
+    int common = 0;
+    if (!seq_.tokens.empty() && seq_.tokens.size() < prompt_ids.size()) {
+        bool match = std::equal(seq_.tokens.begin(), seq_.tokens.end(), prompt_ids.begin());
+        if (match) common = static_cast<int>(seq_.tokens.size());
+    }
+    if (common == 0) {
+        if (seq_.tokens.size() >= 64) {
+            save_current_session_to_host();
+        }
+        if (restore_best_session_from_host(prompt_ids, common)) {
+            res.cached_tokens = common;
+            stats_.cached_tokens_total.fetch_add(common);
+        } else {
+            reset_sequence();
+        }
+    } else {
+        res.cached_tokens = common;
+        stats_.cached_tokens_total.fetch_add(common);
+    }
+
+    // Prefill uncached prompt tokens in chunks of MAX_PREFILL_CHUNK
+    double t_prefill0 = now_ms();
+    int pos = common;
+    int prompt_len = static_cast<int>(prompt_ids.size());
+    if (!ensure_pages_for_len(prompt_len + params.max_tokens + 16)) {
+        res.finish_reason = "length";
+        stats_.requests_active.fetch_sub(1);
+        return res;
+    }
+
+    int last_chunk = 0;
+    while (pos < prompt_len) {
+        int chunk = std::min(MAX_PREFILL_CHUNK, prompt_len - pos);
+        forward_target(prompt_ids.data() + pos, chunk, pos, /*compute_all_logits=*/false, false);
+        if (dspark_enabled_) {
+            draft_store_context(chunk, pos);
+        }
+        for (int k = 0; k < chunk; ++k) seq_.tokens.push_back(prompt_ids[pos + k]);
+        pos += chunk;
+        last_chunk = chunk;
+    }
+    // Copy last prompt token's DFlare taps to row 0 for the first draft_propose()!
+    if (dspark_enabled_ && last_chunk > 1) {
+        for (int tap = 0; tap < 4; ++tap) {
+            cudaMemcpyAsync(ws_dflare_taps_[tap],
+                            ws_dflare_taps_[tap] + static_cast<size_t>(last_chunk - 1) * InklingConfig::HIDDEN,
+                            InklingConfig::HIDDEN * sizeof(__nv_bfloat16),
+                            cudaMemcpyDeviceToDevice, stream_);
+        }
+    }
+
+    cudaMemcpyAsync(h_logits_, ws_logits_, InklingConfig::VOCAB_SIZE * sizeof(float),
+                    cudaMemcpyDeviceToHost, stream_);
+    cudaStreamSynchronize(stream_);
+    // Snapshot prompt-end state if we prefilled a substantial uncached suffix (>= 256 tokens),
+    // so multi-turn clients that strip assistant reasoning still get a fast prefix cache hit!
+    if (prompt_len - common >= 256) {
+        save_current_session_to_host();
+    }
+    res.prefill_ms = now_ms() - t_prefill0;
+    stats_.prefill_us_total.fetch_add(static_cast<uint64_t>(res.prefill_ms * 1000.0));
+
+    // Track thinking state for reasoning_budget enforcement
+    bool in_thinking = false;
+    int thinking_tokens = 0;
+    int budget = (params.reasoning_budget > 0) ? params.reasoning_budget : 0;
+    auto is_stop = [&](int32_t tok) -> bool {
+        if (tokenizer_.is_eos(tok)) return true;
+        for (int32_t s : params.stop_token_ids) if (tok == s) return true;
+        return false;
+    };
+
+    auto track_thinking = [&](int32_t tok) {
+        if (tok == tokenizer_.content_thinking_id()) in_thinking = true;
+        else if (tok == tokenizer_.end_message_id() || tok == tokenizer_.content_text_id() ||
+                 tok == tokenizer_.content_model_end_sampling_id()) in_thinking = false;
+        else if (in_thinking && !tokenizer_.is_control_token(tok)) ++thinking_tokens;
+    };
+
+    // Sample first completion token
+    double t_decode0 = now_ms();
+    int32_t next_tok = sample_token(h_logits_, params, seq_.tokens, rng_state);
+
+    auto emit_tok = [&](int32_t tok) -> bool {
+        res.token_ids.push_back(tok);
+        res.completion_tokens++;
+        stats_.generated_tokens_total.fetch_add(1);
+        track_thinking(tok);
+        if (on_token && !on_token(tok)) {
+            res.finish_reason = "stop";
+            return false;
+        }
+        return true;
+    };
+
+    if (is_stop(next_tok)) {
+        emit_tok(next_tok);
+        res.decode_ms = now_ms() - t_decode0;
+        stats_.decode_us_total.fetch_add(static_cast<uint64_t>(res.decode_ms * 1000.0));
+        stats_.requests_active.fetch_sub(1);
+        return res;
+    }
+
+    if (!emit_tok(next_tok)) {
+        res.decode_ms = now_ms() - t_decode0;
+        stats_.decode_us_total.fetch_add(static_cast<uint64_t>(res.decode_ms * 1000.0));
+        stats_.requests_active.fetch_sub(1);
+        return res;
+    }
+
+    // Decode loop (1-token or DSpark 7-token speculative verification with zero-cost conv rollback!)
+    // Supports BOTH greedy (temperature <= 1e-5) AND exact lossless probabilistic rejection sampling
+    // (temperature > 0, e.g. Inkling v3's recommended temperature=0.6)!
+    bool use_spec = dspark_enabled_ && params.use_dspark && (params.repetition_penalty == 1.0f);
+    std::vector<float> draft_logits_host;
+    if (use_spec && params.temperature > 1e-5f) {
+        draft_logits_host.resize(7ull * InklingConfig::VOCAB_SIZE);
+    }
+
+    auto compute_probs_norm = [&](const float* lg, float temp, float top_p, int top_k,
+                                  std::vector<float>& probs) {
+        const int V = InklingConfig::UNPADDED_VOCAB_SIZE;
+        probs.assign(V, 0.0f);
+        float mx = -1e30f;
+        for (int i = 0; i < V; ++i) if (lg[i] > mx) mx = lg[i];
+        float inv_t = 1.0f / temp;
+        float cutoff = mx - 16.0f * temp;
+        std::vector<std::pair<float, int32_t>> cands;
+        cands.reserve(256);
+        for (int i = 0; i < V; ++i) if (lg[i] >= cutoff) cands.emplace_back(lg[i], i);
+        std::sort(cands.begin(), cands.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
+        if (top_k > 0 && static_cast<int>(cands.size()) > top_k) cands.resize(top_k);
+        double sum = 0.0;
+        for (auto& c : cands) { c.first = std::exp((c.first - mx) * inv_t); sum += c.first; }
+        if (top_p < 1.0f && top_p > 0.0f) {
+            double cum = 0.0;
+            size_t keep = 0;
+            for (; keep < cands.size(); ++keep) {
+                cum += cands[keep].first / sum;
+                if (cum >= top_p) { ++keep; break; }
+            }
+            cands.resize(std::max<size_t>(1, keep));
+            sum = 0.0;
+            for (const auto& c : cands) sum += c.first;
+        }
+        double inv_s = (sum > 0.0) ? (1.0 / sum) : 0.0;
+        for (const auto& c : cands) probs[c.second] = static_cast<float>(c.first * inv_s);
+    };
+
+    while (res.completion_tokens < params.max_tokens && pos + 8 < max_model_len_) {
+        // Check reasoning budget: if thinking hit budget, inject <|end_message|><|message_model|><|content_text|>
+        if (budget > 0 && in_thinking && thinking_tokens >= budget) {
+            int32_t forced[3] = {
+                tokenizer_.end_message_id(),
+                tokenizer_.message_model_id(),
+                tokenizer_.content_text_id()
+            };
+            int32_t batch[4] = { next_tok, forced[0], forced[1], forced[2] };
+            forward_target(batch, 4, pos, false, false);
+            if (dspark_enabled_) {
+                draft_store_context(4, pos);
+                for (int tap = 0; tap < 4; ++tap) {
+                    cudaMemcpyAsync(ws_dflare_taps_[tap],
+                                    ws_dflare_taps_[tap] + 3ull * InklingConfig::HIDDEN,
+                                    InklingConfig::HIDDEN * sizeof(__nv_bfloat16),
+                                    cudaMemcpyDeviceToDevice, stream_);
+                }
+            }
+            for (int k = 0; k < 4; ++k) seq_.tokens.push_back(batch[k]);
+            pos += 4;
+            in_thinking = false;
+            bool cont = true;
+            for (int k = 0; k < 3 && cont; ++k) cont = emit_tok(forced[k]);
+            if (!cont) break;
+            cudaMemcpyAsync(h_logits_, ws_logits_, InklingConfig::VOCAB_SIZE * sizeof(float),
+                            cudaMemcpyDeviceToHost, stream_);
+            cudaStreamSynchronize(stream_);
+            next_tok = sample_token(h_logits_, params, seq_.tokens, rng_state);
+            if (is_stop(next_tok)) { emit_tok(next_tok); break; }
+            if (!emit_tok(next_tok)) break;
+            continue;
+        }
+
+        if (use_spec) {
+            // Propose 7 draft tokens from `next_tok` at position `pos`
+            int32_t spec[7];
+            bool greedy = (params.temperature <= 1e-5f);
+            draft_propose(next_tok, pos, spec, greedy ? nullptr : draft_logits_host.data());
+            res.dspark_draft_tokens += 7;
+            stats_.dspark_draft_total.fetch_add(7);
+
+            // Verify [next_tok, spec[0..6]] in one 8-token target forward pass with zero-cost conv history!
+            int32_t verify_in[8] = { next_tok, spec[0], spec[1], spec[2], spec[3], spec[4], spec[5], spec[6] };
+            forward_target(verify_in, 8, pos, /*compute_all_logits=*/true, /*record_verify_hist=*/true);
+
+            int accepted = 0;
+            int32_t bonus = 0;
+
+            if (greedy) {
+                launch_argmax_f32(ws_logits_, d_argmax_, 8, InklingConfig::UNPADDED_VOCAB_SIZE,
+                                  InklingConfig::VOCAB_SIZE, stream_);
+                cudaMemcpyAsync(h_argmax_pinned_, d_argmax_, 8 * sizeof(int32_t),
+                                cudaMemcpyDeviceToHost, stream_);
+                cudaStreamSynchronize(stream_);
+                while (accepted < 7 && h_argmax_pinned_[accepted] == spec[accepted]) ++accepted;
+                bonus = h_argmax_pinned_[accepted];
+            } else {
+                // Exact speculative rejection sampling (Leviathan et al.):
+                // Draft proposed argmax(q_s) (or peak); wait: to be 100% lossless with arbitrary draft proposal,
+                // evaluate q_s(x) under same temp/top_p and p_s(x) under target temp/top_p!
+                // Even better: sample spec_s from q_s? Since draft_propose used greedy prev token in RNN,
+                // its distribution at step s is q_s = softmax(draft_logits[s]/T); accept with min(1, p_s(tok)/q_s(tok))!
+                cudaMemcpyAsync(h_logits_, ws_logits_, 8ull * InklingConfig::VOCAB_SIZE * sizeof(float),
+                                cudaMemcpyDeviceToHost, stream_);
+                cudaStreamSynchronize(stream_);
+
+                std::vector<float> p_dist, q_dist;
+                bool rejected = false;
+                for (int s = 0; s < 7; ++s) {
+                    const float* p_lg = h_logits_ + static_cast<size_t>(s) * InklingConfig::VOCAB_SIZE;
+                    const float* q_lg = draft_logits_host.data() + static_cast<size_t>(s) * InklingConfig::VOCAB_SIZE;
+                    compute_probs_norm(p_lg, params.temperature, params.top_p, params.top_k, p_dist);
+                    compute_probs_norm(q_lg, params.temperature, params.top_p, params.top_k, q_dist);
+                    int32_t tok = spec[s];
+                    float pt = p_dist[tok];
+                    float qt = q_dist[tok];
+                    double r = static_cast<double>(xorshift64(rng_state) >> 11) * (1.0 / 9007199254740992.0);
+                    if (qt > 0.0f && r <= static_cast<double>(pt / qt)) {
+                        ++accepted;
+                    } else {
+                        // Sample from residual max(0, p - q)
+                        double rsum = 0.0;
+                        const int V = InklingConfig::UNPADDED_VOCAB_SIZE;
+                        for (int i = 0; i < V; ++i) {
+                            float diff = p_dist[i] - q_dist[i];
+                            if (diff > 0.0f) rsum += diff;
+                        }
+                        if (rsum > 1e-12) {
+                            double u = static_cast<double>(xorshift64(rng_state) >> 11) * (1.0 / 9007199254740992.0) * rsum;
+                            double acc = 0.0;
+                            bonus = V - 1;
+                            for (int i = 0; i < V; ++i) {
+                                float diff = p_dist[i] - q_dist[i];
+                                if (diff > 0.0f) {
+                                    acc += diff;
+                                    if (acc >= u) { bonus = i; break; }
+                                }
+                            }
+                        } else {
+                            bonus = sample_token(p_lg, params, seq_.tokens, rng_state);
+                        }
+                        rejected = true;
+                        break;
+                    }
+                }
+                if (!rejected) {
+                    bonus = sample_token(h_logits_ + 7ull * InklingConfig::VOCAB_SIZE,
+                                         params, seq_.tokens, rng_state);
+                }
+            }
+
+            res.dspark_accepted_tokens += accepted;
+            stats_.dspark_accepted_total.fetch_add(accepted);
+
+            int commit_count = accepted + 1;  // next_tok + accepted spec tokens
+            // ZERO-COST exact conv-state rollback to exact `commit_count` (1..8)!
+            if (commit_count < 8) {
+                commit_conv_verify(commit_count);
+            }
+            // Store draft context KV for the exact committed tokens & copy tail DFlare tap to row 0
+            draft_store_context(commit_count, pos);
+            if (commit_count > 1) {
+                for (int tap = 0; tap < 4; ++tap) {
+                    cudaMemcpyAsync(ws_dflare_taps_[tap],
+                                    ws_dflare_taps_[tap] + static_cast<size_t>(commit_count - 1) * InklingConfig::HIDDEN,
+                                    InklingConfig::HIDDEN * sizeof(__nv_bfloat16),
+                                    cudaMemcpyDeviceToDevice, stream_);
+                }
+            }
+            for (int k = 0; k < commit_count; ++k) seq_.tokens.push_back(verify_in[k]);
+            pos += commit_count;
+
+            bool stopped = false;
+            for (int k = 0; k < accepted; ++k) {
+                if (is_stop(spec[k])) { emit_tok(spec[k]); stopped = true; break; }
+                if (!emit_tok(spec[k]) || res.completion_tokens >= params.max_tokens) {
+                    stopped = true; break;
+                }
+            }
+            if (stopped) break;
+
+            next_tok = bonus;
+            if (is_stop(next_tok)) { emit_tok(next_tok); break; }
+            if (!emit_tok(next_tok)) break;
+        } else {
+            // Standard 1-token autoregressive decode step
+            forward_target(&next_tok, 1, pos, /*compute_all_logits=*/false, false);
+            if (dspark_enabled_) draft_store_context(1, pos);
+            seq_.tokens.push_back(next_tok);
+            pos += 1;
+
+            cudaMemcpyAsync(h_logits_, ws_logits_, InklingConfig::VOCAB_SIZE * sizeof(float),
+                            cudaMemcpyDeviceToHost, stream_);
+            cudaStreamSynchronize(stream_);
+
+            next_tok = sample_token(h_logits_, params, seq_.tokens, rng_state);
+            if (is_stop(next_tok)) { emit_tok(next_tok); break; }
+            if (!emit_tok(next_tok)) break;
+        }
+    }
+
+    if (res.completion_tokens >= params.max_tokens && !res.token_ids.empty() && !is_stop(res.token_ids.back())) {
+        res.finish_reason = "length";
+    }
+    res.decode_ms = now_ms() - t_decode0;
+    stats_.decode_us_total.fetch_add(static_cast<uint64_t>(res.decode_ms * 1000.0));
+    stats_.requests_active.fetch_sub(1);
+    return res;
+}
+
+}  // namespace inkling

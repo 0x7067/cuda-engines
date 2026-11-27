@@ -1,0 +1,162 @@
+#include "kernels.cuh"
+#include "weights.hpp"
+
+#include <cmath>
+#include <cstdio>
+#include <cuda_bf16.h>
+#include <cuda_runtime.h>
+#include <random>
+#include <vector>
+
+namespace {
+
+inline __nv_bfloat16 to_bf16(float f) { return __float2bfloat16(f); }
+inline float to_f32(__nv_bfloat16 b) { return __bfloat162float(b); }
+
+float e4m3_cpu(uint8_t b) {
+    int sign = (b & 0x80) ? -1 : 1;
+    int exp = (b >> 3) & 0xF;
+    int mant = b & 0x7;
+    if (exp == 0) return sign * (mant / 512.0f);
+    return sign * std::ldexp(1.0f + mant / 8.0f, exp - 7);
+}
+
+float e2m1_cpu(uint8_t nib) {
+    static constexpr float LUT[16] = {
+        0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f,
+        -0.0f, -0.5f, -1.0f, -1.5f, -2.0f, -3.0f, -4.0f, -6.0f
+    };
+    return LUT[nib & 0xFu];
+}
+
+bool test_bf16_gemm() {
+    std::mt19937 rng(42);
+    std::uniform_real_distribution<float> dist(-0.5f, 0.5f);
+    for (int M : {1, 4, 8, 37, 64}) {
+        int N = 128, K = 256;
+        std::vector<__nv_bfloat16> hX(M * K), hW(N * K);
+        for (auto& v : hX) v = to_bf16(dist(rng));
+        for (auto& v : hW) v = to_bf16(dist(rng));
+
+        __nv_bfloat16 *dX, *dW, *dY;
+        float* dYf;
+        cudaMalloc(&dX, hX.size() * 2);
+        cudaMalloc(&dW, hW.size() * 2);
+        cudaMalloc(&dY, M * N * 2);
+        cudaMalloc(&dYf, M * N * 4);
+        cudaMemcpy(dX, hX.data(), hX.size() * 2, cudaMemcpyHostToDevice);
+        cudaMemcpy(dW, hW.data(), hW.size() * 2, cudaMemcpyHostToDevice);
+
+        inkling::launch_bf16_gemm(dX, dW, dY, dYf, M, N, K, K, N, 0);
+        cudaDeviceSynchronize();
+
+        std::vector<float> hYf(M * N);
+        cudaMemcpy(hYf.data(), dYf, M * N * 4, cudaMemcpyDeviceToHost);
+
+        float max_err = 0.0f;
+        for (int m = 0; m < M; ++m) {
+            for (int n = 0; n < N; ++n) {
+                float ref = 0.0f;
+                for (int k = 0; k < K; ++k) ref += to_f32(hX[m * K + k]) * to_f32(hW[n * K + k]);
+                max_err = std::max(max_err, std::fabs(ref - hYf[m * N + n]));
+            }
+        }
+        cudaFree(dX); cudaFree(dW); cudaFree(dY); cudaFree(dYf);
+        if (max_err > 1e-3f) {
+            std::fprintf(stderr, "BF16 GEMM FAIL M=%d max_err=%g\n", M, max_err);
+            return false;
+        }
+    }
+    std::printf("test_bf16_gemm PASS\n");
+    return true;
+}
+
+bool test_nvfp4_moe() {
+    constexpr int T = 2, H = inkling::InklingConfig::HIDDEN, INTER = inkling::InklingConfig::INTER_SIZE;
+    std::mt19937 rng(7);
+    std::uniform_real_distribution<float> dist(-0.2f, 0.2f);
+    std::uniform_int_distribution<int> byte_d(0, 255);
+    std::uniform_int_distribution<int> sc_d(0x28, 0x48);  // positive small E4M3 scales
+
+    std::vector<__nv_bfloat16> hX(T * H);
+    for (auto& v : hX) v = to_bf16(dist(rng));
+
+    // Only populate experts 0..15 for fast test (kernel indexes topk_ids < 16)
+    int E = 16;
+    std::vector<uint8_t> hW13(E * 2304 * 1152), hS13(E * 2304 * 144);
+    std::vector<float> hG13(E, 0.01f);
+    for (auto& b : hW13) b = static_cast<uint8_t>(byte_d(rng));
+    for (auto& b : hS13) b = static_cast<uint8_t>(sc_d(rng));
+
+    std::vector<int32_t> hIds(T * 8);
+    std::vector<float> hWts(T * 8, 1.0f);
+    for (int i = 0; i < T * 8; ++i) hIds[i] = i % E;
+
+    __nv_bfloat16 *dX, *dInter;
+    uint8_t *dW13, *dS13;
+    float *dG13, *dWts;
+    int32_t* dIds;
+    cudaMalloc(&dX, hX.size() * 2);
+    cudaMalloc(&dInter, T * 8 * INTER * 2);
+    cudaMalloc(&dW13, hW13.size());
+    cudaMalloc(&dS13, hS13.size());
+    cudaMalloc(&dG13, hG13.size() * 4);
+    cudaMalloc(&dIds, hIds.size() * 4);
+    cudaMalloc(&dWts, hWts.size() * 4);
+
+    cudaMemcpy(dX, hX.data(), hX.size() * 2, cudaMemcpyHostToDevice);
+    cudaMemcpy(dW13, hW13.data(), hW13.size(), cudaMemcpyHostToDevice);
+    cudaMemcpy(dS13, hS13.data(), hS13.size(), cudaMemcpyHostToDevice);
+    cudaMemcpy(dG13, hG13.data(), hG13.size() * 4, cudaMemcpyHostToDevice);
+    cudaMemcpy(dIds, hIds.data(), hIds.size() * 4, cudaMemcpyHostToDevice);
+    cudaMemcpy(dWts, hWts.data(), hWts.size() * 4, cudaMemcpyHostToDevice);
+
+    inkling::launch_moe_nvfp4_w13_situ(dX, dW13, dS13, dG13, dIds, dWts, nullptr, nullptr, dInter, T, 0);
+    cudaDeviceSynchronize();
+
+    std::vector<__nv_bfloat16> hInter(T * 8 * INTER);
+    cudaMemcpy(hInter.data(), dInter, hInter.size() * 2, cudaMemcpyDeviceToHost);
+
+    // Check first 32 features of (t=0, slot=0)
+    float max_err = 0.0f;
+    int exp_id = hIds[0];
+    for (int j = 0; j < 32; ++j) {
+        float acc_g = 0.0f, acc_u = 0.0f;
+        for (int g = 0; g < H / 16; ++g) {
+            float sg = e4m3_cpu(hS13[(exp_id * 2304 + 2 * j) * 144 + g]);
+            float su = e4m3_cpu(hS13[(exp_id * 2304 + 2 * j + 1) * 144 + g]);
+            float dg = 0.0f, du = 0.0f;
+            for (int u = 0; u < 8; ++u) {
+                uint8_t bg = hW13[(exp_id * 2304 + 2 * j) * 1152 + g * 8 + u];
+                uint8_t bu = hW13[(exp_id * 2304 + 2 * j + 1) * 1152 + g * 8 + u];
+                float x0 = to_f32(hX[g * 16 + 2 * u]);
+                float x1 = to_f32(hX[g * 16 + 2 * u + 1]);
+                dg += x0 * e2m1_cpu(bg & 0xF) + x1 * e2m1_cpu((bg >> 4) & 0xF);
+                du += x0 * e2m1_cpu(bu & 0xF) + x1 * e2m1_cpu((bu >> 4) & 0xF);
+            }
+            acc_g += dg * sg;
+            acc_u += du * su;
+        }
+        float gv = to_f32(to_bf16(acc_g * hG13[exp_id]));
+        float uv = to_f32(to_bf16(acc_u * hG13[exp_id]));
+        float sig = 1.0f / (1.0f + std::exp(-gv));
+        float ref = to_f32(to_bf16(((4.0f * std::tanh(gv / 4.0f)) * sig) * (25.0f * std::tanh(uv / 25.0f)) * hWts[0]));
+        max_err = std::max(max_err, std::fabs(ref - to_f32(hInter[j])));
+    }
+    cudaFree(dX); cudaFree(dInter); cudaFree(dW13); cudaFree(dS13); cudaFree(dG13); cudaFree(dIds); cudaFree(dWts);
+    if (max_err > 5e-2f) {
+        std::fprintf(stderr, "NVFP4 MoE FAIL max_err=%g\n", max_err);
+        return false;
+    }
+    std::printf("test_nvfp4_moe PASS (max_err=%g)\n", max_err);
+    return true;
+}
+
+}  // namespace
+
+int main() {
+    if (!test_bf16_gemm()) return 1;
+    if (!test_nvfp4_moe()) return 1;
+    std::printf("ALL GPU KERNEL TESTS PASS\n");
+    return 0;
+}
