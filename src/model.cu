@@ -105,6 +105,10 @@ void QwenEngine::free_runtime_buffers() {
         destroy_graph(graph_mtp_draft_greedy_[i]);
         destroy_graph(graph_mtp_draft_sample_[i]);
     }
+    for (int i = 0; i < (1 << MAX_BATCH_SLOTS); ++i) {
+        destroy_graph(graph_batch_exec_[i]);
+    }
+    d_pos_batch_ = nullptr;
     mtp_sample_graph_key_.valid = false;
     ver_sample_graph_key_.valid = false;
 
@@ -583,6 +587,7 @@ bool QwenEngine::alloc_runtime_buffers(bool need_mtp_buffers) {
             free_b -= slot_bytes;
         }
         num_batch_slots_ = static_cast<int>(batch_slots_.size());
+        d_pos_batch_ = static_cast<int32_t*>(alloc_dev(MAX_BATCH_SLOTS * sizeof(int32_t)));
     }
 
     reset_state();
@@ -2792,7 +2797,7 @@ void QwenEngine::run_target_layers_slot(int slot, int T, int pos_start) {
                                    T, 5120, ModelConfig::RMS_EPS, stream_);
 }
 
-void QwenEngine::run_target_layers_batch(const int* slot_ids, const int* positions, int B) {
+void QwenEngine::run_target_layers_batch(const int* slot_ids, const int* positions, int B, bool use_d_pos) {
     int lin_idx = 0;
     int full_idx = 0;
 
@@ -2867,13 +2872,15 @@ void QwenEngine::run_target_layers_batch(const int* slot_ids, const int* positio
 
             for (int b = 0; b < B; ++b) {
                 const auto& sa = batch_slots_[slot_ids[b]];
-                int p = positions[b];
+                int p = use_d_pos ? 0 : positions[b];
+                const int32_t* d_p = use_d_pos ? (d_pos_batch_ + b) : nullptr;
+                int kv_hint = use_d_pos ? max_ctx_ : (p + 1);
                 if (kv_type_ == KvCacheType::INT8) {
                     launch_qk_norm_rope_split_gate_kv8(
                         qg_ptr + static_cast<int64_t>(b) * qg_stride,
                         k_ptr + static_cast<int64_t>(b) * kv_stride,
                         v_ptr + static_cast<int64_t>(b) * kv_stride,
-                        fa.q_norm_w, fa.k_norm_w, nullptr, p, 1,
+                        fa.q_norm_w, fa.k_norm_w, d_p, p, 1,
                         d_q_rot_ + static_cast<int64_t>(b) * 6144,
                         d_gate_rot_ + static_cast<int64_t>(b) * 6144,
                         k_cache_i8_[full_idx], v_cache_i8_[full_idx],
@@ -2885,7 +2892,7 @@ void QwenEngine::run_target_layers_batch(const int* slot_ids, const int* positio
                         d_gate_rot_ + static_cast<int64_t>(b) * 6144,
                         k_cache_i8_[full_idx], v_cache_i8_[full_idx],
                         k_scale_[full_idx], v_scale_[full_idx],
-                        nullptr, p, 1, p + 1, d_gqa_split_,
+                        d_p, p, 1, kv_hint, d_gqa_split_,
                         d_attn_out_ + static_cast<int64_t>(b) * 6144, stream_,
                         sa.d_block_table);
                 } else {
@@ -2893,7 +2900,7 @@ void QwenEngine::run_target_layers_batch(const int* slot_ids, const int* positio
                         qg_ptr + static_cast<int64_t>(b) * qg_stride,
                         k_ptr + static_cast<int64_t>(b) * kv_stride,
                         v_ptr + static_cast<int64_t>(b) * kv_stride,
-                        fa.q_norm_w, fa.k_norm_w, nullptr, p, 1,
+                        fa.q_norm_w, fa.k_norm_w, d_p, p, 1,
                         d_q_rot_ + static_cast<int64_t>(b) * 6144,
                         d_gate_rot_ + static_cast<int64_t>(b) * 6144,
                         k_cache_[full_idx], v_cache_[full_idx],
@@ -2903,7 +2910,7 @@ void QwenEngine::run_target_layers_batch(const int* slot_ids, const int* positio
                         d_q_rot_ + static_cast<int64_t>(b) * 6144,
                         d_gate_rot_ + static_cast<int64_t>(b) * 6144,
                         k_cache_[full_idx], v_cache_[full_idx],
-                        nullptr, p, 1, p + 1, d_gqa_split_,
+                        d_p, p, 1, kv_hint, d_gqa_split_,
                         d_attn_out_ + static_cast<int64_t>(b) * 6144, stream_,
                         sa.d_block_table);
                 }
@@ -2928,6 +2935,25 @@ void QwenEngine::run_target_layers_batch(const int* slot_ids, const int* positio
 
     launch_fused_add_gemma_rmsnorm(d_proj_out_, d_x_, w_.final_norm, d_last_hid_,
                                    B, 5120, ModelConfig::RMS_EPS, stream_);
+}
+
+void QwenEngine::run_target_batch_graph(const int* slot_ids, const int* positions, int B) {
+    int mask = 0;
+    for (int b = 0; b < B; ++b) mask |= (1 << slot_ids[b]);
+    CUDA_CHECK(cudaMemcpyAsync(d_pos_batch_, positions, B * sizeof(int32_t),
+                               cudaMemcpyHostToDevice, stream_));
+    if (!graph_batch_exec_[mask]) {
+        CUDA_CHECK(cudaStreamBeginCapture(stream_, cudaStreamCaptureModeGlobal));
+        launch_embed_lookup_w8(d_tok_ids_, B, w_.embed_tokens.packed, w_.embed_tokens.scale,
+                               d_x_, stream_);
+        run_target_layers_batch(slot_ids, positions, B, /*use_d_pos=*/true);
+        dispatch_w8a16(w_, w_.lm_head, d_last_hid_, d_logits_, B, stream_);
+        cudaGraph_t g = nullptr;
+        CUDA_CHECK(cudaStreamEndCapture(stream_, &g));
+        CUDA_CHECK(cudaGraphInstantiate(&graph_batch_exec_[mask], g, nullptr, nullptr, 0));
+        CUDA_CHECK(cudaGraphDestroy(g));
+    }
+    CUDA_CHECK(cudaGraphLaunch(graph_batch_exec_[mask], stream_));
 }
 
 void QwenEngine::start_scheduler_if_needed() {
@@ -3243,7 +3269,11 @@ void QwenEngine::scheduler_loop() {
 
         if (active.empty()) continue;
 
-        // Batched decode step across all B active slots (M = B Marlin W4A16/W8A16 GEMMs!)
+        // Sort active by slot_id so bitmask uniquely identifies the exact slot_ids ordering for CUDA graph cache
+        std::sort(active.begin(), active.end(),
+                  [](const auto& a, const auto& b) { return a.slot_id < b.slot_id; });
+
+        // Batched decode step across all B active slots (M = B Marlin W4A16/W8A16 GEMMs, CUDA-graphed!)
         int B = static_cast<int>(active.size());
         int slot_ids[MAX_BATCH_SLOTS];
         int positions[MAX_BATCH_SLOTS];
@@ -3260,9 +3290,7 @@ void QwenEngine::scheduler_loop() {
         }
 
         CUDA_CHECK(cudaMemcpyAsync(d_tok_ids_, h_toks, B * sizeof(int32_t), cudaMemcpyHostToDevice, stream_));
-        launch_embed_lookup_w8(d_tok_ids_, B, w_.embed_tokens.packed, w_.embed_tokens.scale, d_x_, stream_);
-        run_target_layers_batch(slot_ids, positions, B);
-        dispatch_w8a16(w_, w_.lm_head, d_last_hid_, d_logits_, B, stream_);
+        run_target_batch_graph(slot_ids, positions, B);
 
         int32_t sampled[MAX_BATCH_SLOTS] = {};
         if (all_greedy) {

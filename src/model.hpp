@@ -450,6 +450,8 @@ private:
     // Continuous batching (2..4 slots) state & helpers
     int num_batch_slots_ = 1;
     std::vector<BatchSlotArena> batch_slots_;
+    int32_t* d_pos_batch_ = nullptr; // [MAX_BATCH_SLOTS]
+    cudaGraphExec_t graph_batch_exec_[1 << MAX_BATCH_SLOTS] = {};
     std::mutex sched_mu_;
     std::condition_variable sched_cv_;
     std::deque<ConcurrentReq*> pending_reqs_;
@@ -469,7 +471,8 @@ private:
     void save_prefix_from_slot(int slot, const std::vector<int32_t>& tokens,
                                const std::vector<int32_t>& blocks, bool pinned_keep = false);
     void run_target_layers_slot(int slot, int T, int pos_start);
-    void run_target_layers_batch(const int* slot_ids, const int* positions, int B);
+    void run_target_layers_batch(const int* slot_ids, const int* positions, int B, bool use_d_pos = false);
+    void run_target_batch_graph(const int* slot_ids, const int* positions, int B);
     GenStats generate_internal(const std::vector<int32_t>& prompt_tokens,
                                const GenParams& params,
                                std::vector<int32_t>& out_tokens,
