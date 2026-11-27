@@ -396,6 +396,136 @@ bool test_spec_verify_sample() {
     return true;
 }
 
+bool test_rel_attention_mma() {
+    constexpr int T = 74;  // non-multiple of 64 to test tail masking too
+    constexpr int START_POS = 1000;
+    constexpr int TOTAL_KV = START_POS + T;
+    constexpr int PAGE_SIZE = 16;
+    constexpr int NUM_PAGES = (TOTAL_KV + PAGE_SIZE - 1) / PAGE_SIZE;
+    constexpr int SWA_CAP = 1536;
+    constexpr int H = 24;
+    constexpr int KVH = 8;
+    constexpr int D = 128;
+
+    std::mt19937 rng(123);
+    std::uniform_real_distribution<float> dist(-0.5f, 0.5f);
+    std::uniform_int_distribution<int> fp8_dist(0, 255);
+
+    auto e4m3_cpu = [](uint8_t b) -> float {
+        int s = (b >> 7) & 1;
+        int e = (b >> 3) & 0xF;
+        int m = b & 0x7;
+        float val = 0.0f;
+        if (e == 15 && m == 7) val = 0.0f;
+        else if (e == 0) val = std::ldexp(static_cast<float>(m), -9);
+        else val = std::ldexp(static_cast<float>(8 + m), e - 10);
+        return s ? -val : val;
+    };
+
+    std::vector<__nv_bfloat16> hQ(T * H * D);
+    std::vector<__nv_bfloat16> hRB(T * H * 1024);
+    std::vector<__nv_bfloat16> hGate(T * H * D);
+    std::vector<__nv_bfloat16> hSink(T * H);
+    for (auto& v : hQ) v = __float2bfloat16_rn(dist(rng));
+    for (auto& v : hRB) v = __float2bfloat16_rn(dist(rng) * 0.25f);
+    for (auto& v : hGate) v = __float2bfloat16_rn(dist(rng));
+    for (auto& v : hSink) v = __float2bfloat16_rn(dist(rng));
+
+    // Use well-behaved finite FP8 values (exp 3..9)
+    auto rand_fp8 = [&]() -> uint8_t {
+        int s = rng() & 1;
+        int e = 4 + (rng() % 5);
+        int m = rng() & 7;
+        return static_cast<uint8_t>((s << 7) | (e << 3) | m);
+    };
+
+    std::vector<uint8_t> hK(SWA_CAP * KVH * D), hV(SWA_CAP * KVH * D);
+    for (auto& b : hK) b = rand_fp8();
+    for (auto& b : hV) b = rand_fp8();
+    std::vector<int32_t> hPT(NUM_PAGES);
+    for (int i = 0; i < NUM_PAGES; ++i) hPT[i] = NUM_PAGES - 1 - i;
+
+    __nv_bfloat16 *dQ, *dRB, *dGate, *dSink, *dOut;
+    uint8_t *dK, *dV;
+    int32_t *dPT;
+    cudaMalloc(&dQ, hQ.size() * 2);
+    cudaMalloc(&dRB, hRB.size() * 2);
+    cudaMalloc(&dGate, hGate.size() * 2);
+    cudaMalloc(&dSink, hSink.size() * 2);
+    cudaMalloc(&dOut, hQ.size() * 2);
+    cudaMalloc(&dK, hK.size());
+    cudaMalloc(&dV, hV.size());
+    cudaMalloc(&dPT, hPT.size() * 4);
+    cudaMemcpy(dQ, hQ.data(), hQ.size() * 2, cudaMemcpyHostToDevice);
+    cudaMemcpy(dRB, hRB.data(), hRB.size() * 2, cudaMemcpyHostToDevice);
+    cudaMemcpy(dGate, hGate.data(), hGate.size() * 2, cudaMemcpyHostToDevice);
+    cudaMemcpy(dSink, hSink.data(), hSink.size() * 2, cudaMemcpyHostToDevice);
+    cudaMemcpy(dK, hK.data(), hK.size(), cudaMemcpyHostToDevice);
+    cudaMemcpy(dV, hV.data(), hV.size(), cudaMemcpyHostToDevice);
+    cudaMemcpy(dPT, hPT.data(), hPT.size() * 4, cudaMemcpyHostToDevice);
+
+    float max_err = 0.0f;
+    for (int is_local = 0; is_local <= 1; ++is_local) {
+        inkling::launch_rel_attention(dQ, dK, dV, dRB, dGate, H * D, dSink, H,
+                                      dPT, PAGE_SIZE, SWA_CAP, is_local != 0,
+                                      T, START_POS, dOut, nullptr, nullptr, 0);
+        cudaDeviceSynchronize();
+        std::vector<__nv_bfloat16> hOut(hQ.size());
+        cudaMemcpy(hOut.data(), dOut, hOut.size() * 2, cudaMemcpyDeviceToHost);
+
+        // Spot-check several (t, h) pairs against exact FP32 reference
+        const float qk_scale = 1.0f / std::sqrt(128.0f);
+        for (int t : {0, 15, 31, 63, 64, 73}) {
+            int pos = START_POS + t;
+            int k_lo = is_local ? std::max(0, pos - 1023) : 0;
+            for (int h : {0, 2, 11, 23}) {
+                int kvh = h / 3;
+                std::vector<float> scores(pos - k_lo + 1);
+                float mx = -1e30f;
+                for (int kp = k_lo; kp <= pos; ++kp) {
+                    size_t kv_base = is_local
+                        ? (static_cast<size_t>(kp % SWA_CAP) * KVH + kvh) * D
+                        : ((static_cast<size_t>(hPT[kp / PAGE_SIZE]) * PAGE_SIZE + (kp % PAGE_SIZE)) * KVH + kvh) * D;
+                    float dot = 0.0f;
+                    for (int d = 0; d < D; ++d) {
+                        dot += __bfloat162float(hQ[(t * H + h) * D + d]) * e4m3_cpu(hK[kv_base + d]);
+                    }
+                    dot *= qk_scale;
+                    if (pos - kp < 1024) dot += __bfloat162float(hRB[(t * H + h) * 1024 + (pos - kp)]);
+                    scores[kp - k_lo] = dot;
+                    mx = std::max(mx, dot);
+                }
+                float lsum = 0.0f;
+                std::vector<float> acc(D, 0.0f);
+                for (int kp = k_lo; kp <= pos; ++kp) {
+                    float p = std::exp(scores[kp - k_lo] - mx);
+                    lsum += p;
+                    size_t kv_base = is_local
+                        ? (static_cast<size_t>(kp % SWA_CAP) * KVH + kvh) * D
+                        : ((static_cast<size_t>(hPT[kp / PAGE_SIZE]) * PAGE_SIZE + (kp % PAGE_SIZE)) * KVH + kvh) * D;
+                    for (int d = 0; d < D; ++d) acc[d] += p * e4m3_cpu(hV[kv_base + d]);
+                }
+                float lse = mx + std::log(lsum);
+                float sgate = 1.0f / (1.0f + std::exp(-(lse - __bfloat162float(hSink[t * H + h]))));
+                for (int d = 0; d < D; ++d) {
+                    float gv = 1.0f / (1.0f + std::exp(-__bfloat162float(hGate[(t * H + h) * D + d])));
+                    float ref = (acc[d] / lsum) * gv * sgate;
+                    float got = __bfloat162float(hOut[(t * H + h) * D + d]);
+                    max_err = std::max(max_err, std::fabs(ref - got));
+                }
+            }
+        }
+    }
+    cudaFree(dQ); cudaFree(dRB); cudaFree(dGate); cudaFree(dSink); cudaFree(dOut);
+    cudaFree(dK); cudaFree(dV); cudaFree(dPT);
+    if (max_err > 1.5e-2f) {
+        std::fprintf(stderr, "REL ATTN MMA FAIL max_err=%g\n", max_err);
+        return false;
+    }
+    std::printf("test_rel_attention_mma PASS (max_err=%g)\n", max_err);
+    return true;
+}
+
 }  // namespace
 
 int main() {
@@ -404,6 +534,7 @@ int main() {
     if (!test_moe_mma_grouped()) return 1;
     if (!test_int8_linear_mma()) return 1;
     if (!test_spec_verify_sample()) return 1;
+    if (!test_rel_attention_mma()) return 1;
     std::printf("ALL GPU KERNEL TESTS PASS\n");
     return 0;
 }
