@@ -7,7 +7,6 @@
 #include <atomic>
 #include <cstdint>
 #include <functional>
-#include <memory>
 #include <mutex>
 #include <string>
 #include <vector>
@@ -154,6 +153,10 @@ private:
     void draft_propose(int32_t anchor_token, int anchor_pos, int32_t out_spec[7]);
     void draft_propose_body();
 
+    // Fused single-CUDA-graph DSpark propose + 8-token target verify with ZERO mid-step host sync.
+    // Writes proposed spec[0..6] asynchronously into h_spec_pinned_[0..6] and target logits into ws_logits_[0..7].
+    void draft_propose_and_verify(int32_t anchor_token, int anchor_pos);
+
     // Zero-cost exact conv-state commit after speculative verification (`commit_count` in 1..8)
     void commit_conv_verify(int commit_count);
 
@@ -217,6 +220,7 @@ private:
     cudaGraphExec_t graph_t1_exec_ = nullptr;
     cudaGraphExec_t graph_t8_exec_ = nullptr;
     cudaGraphExec_t graph_draft_exec_ = nullptr;
+    cudaGraphExec_t graph_dspark_step_exec_ = nullptr;
 
     // Activation scratch workspace (sized for MAX_PREFILL_CHUNK = 128 tokens)
     void* scratch_arena_ = nullptr;
@@ -274,6 +278,7 @@ private:
     int32_t* h_tokens_pinned_ = nullptr;         // [MAX_PREFILL_CHUNK]
     int32_t* h_step_pos_pinned_ = nullptr;       // [1]
     int32_t* h_argmax_pinned_ = nullptr;         // [8]
+    int32_t* h_spec_pinned_ = nullptr;           // [7]
     float* h_spec_probs_pinned_ = nullptr;       // [7]
 
     SequenceState seq_;

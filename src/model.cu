@@ -39,6 +39,7 @@ void InklingModel::free_all() {
     if (graph_t1_exec_) { cudaGraphExecDestroy(graph_t1_exec_); graph_t1_exec_ = nullptr; }
     if (graph_t8_exec_) { cudaGraphExecDestroy(graph_t8_exec_); graph_t8_exec_ = nullptr; }
     if (graph_draft_exec_) { cudaGraphExecDestroy(graph_draft_exec_); graph_draft_exec_ = nullptr; }
+    if (graph_dspark_step_exec_) { cudaGraphExecDestroy(graph_dspark_step_exec_); graph_dspark_step_exec_ = nullptr; }
     if (stream_) { cudaStreamDestroy(stream_); stream_ = nullptr; }
     if (global_kv_pool_) { cudaFree(global_kv_pool_); global_kv_pool_ = nullptr; }
     if (local_kv_pool_) { cudaFree(local_kv_pool_); local_kv_pool_ = nullptr; }
@@ -59,6 +60,7 @@ void InklingModel::free_all() {
     if (h_tokens_pinned_) { cudaFreeHost(h_tokens_pinned_); h_tokens_pinned_ = nullptr; }
     if (h_step_pos_pinned_) { cudaFreeHost(h_step_pos_pinned_); h_step_pos_pinned_ = nullptr; }
     if (h_argmax_pinned_) { cudaFreeHost(h_argmax_pinned_); h_argmax_pinned_ = nullptr; }
+    if (h_spec_pinned_) { cudaFreeHost(h_spec_pinned_); h_spec_pinned_ = nullptr; }
     if (h_spec_probs_pinned_) { cudaFreeHost(h_spec_probs_pinned_); h_spec_probs_pinned_ = nullptr; }
 }
 
@@ -325,6 +327,7 @@ bool InklingModel::allocate_kv_and_workspace() {
     if (cudaHostAlloc(&h_tokens_pinned_, MAX_T * sizeof(int32_t), cudaHostAllocDefault) != cudaSuccess) return false;
     if (cudaHostAlloc(&h_step_pos_pinned_, sizeof(int32_t), cudaHostAllocDefault) != cudaSuccess) return false;
     if (cudaHostAlloc(&h_argmax_pinned_, 8 * sizeof(int32_t), cudaHostAllocDefault) != cudaSuccess) return false;
+    if (cudaHostAlloc(&h_spec_pinned_, 7 * sizeof(int32_t), cudaHostAllocDefault) != cudaSuccess) return false;
     if (cudaHostAlloc(&h_spec_probs_pinned_, 7 * sizeof(float), cudaHostAllocDefault) != cudaSuccess) return false;
     prealloc_markov_scratch();
 
@@ -883,6 +886,44 @@ void InklingModel::draft_propose(int32_t anchor_token, int anchor_pos, int32_t o
     for (int s = 0; s < 7; ++s) out_spec[s] = h_argmax_pinned_[s];
 }
 
+void InklingModel::draft_propose_and_verify(int32_t anchor_token, int anchor_pos) {
+    constexpr int B = InklingConfig::DRAFT_BLOCK_SIZE;  // 8
+
+    // Ensure pages exist up to anchor_pos + B BEFORE graph launch
+    ensure_pages_for_len(anchor_pos + B);
+
+    *h_tokens_pinned_ = anchor_token;
+    cudaMemcpyAsync(d_token_ids_, h_tokens_pinned_, sizeof(int32_t), cudaMemcpyHostToDevice, stream_);
+    *h_step_pos_pinned_ = anchor_pos;
+    cudaMemcpyAsync(d_step_pos_, h_step_pos_pinned_, sizeof(int32_t), cudaMemcpyHostToDevice, stream_);
+
+    if (!graph_dspark_step_exec_) {
+        cudaStreamSynchronize(stream_);
+        cudaGraph_t g = nullptr;
+        if (cudaStreamBeginCapture(stream_, cudaStreamCaptureModeThreadLocal) == cudaSuccess) {
+            draft_propose_body();
+            cudaMemcpyAsync(d_token_ids_ + 1, d_argmax_, 7 * sizeof(int32_t),
+                            cudaMemcpyDeviceToDevice, stream_);
+            forward_target_body(8, 0, d_step_pos_, true, true);
+            if (cudaStreamEndCapture(stream_, &g) == cudaSuccess && g) {
+                cudaGraphInstantiate(&graph_dspark_step_exec_, g, nullptr, nullptr, 0);
+                cudaGraphDestroy(g);
+            }
+        }
+    }
+    if (graph_dspark_step_exec_) {
+        cudaGraphLaunch(graph_dspark_step_exec_, stream_);
+    } else {
+        draft_propose_body();
+        cudaMemcpyAsync(d_token_ids_ + 1, d_argmax_, 7 * sizeof(int32_t),
+                        cudaMemcpyDeviceToDevice, stream_);
+        forward_target_body(8, 0, d_step_pos_, true, true);
+    }
+    // Async D2H of proposed spec[0..6] (overlaps with downstream argmax/Gumbel-Max kernel!)
+    cudaMemcpyAsync(h_spec_pinned_, d_token_ids_ + 1, 7 * sizeof(int32_t),
+                    cudaMemcpyDeviceToHost, stream_);
+}
+
 void InklingModel::draft_propose_body() {
     constexpr int H = InklingConfig::HIDDEN;
     constexpr int B = InklingConfig::DRAFT_BLOCK_SIZE;  // 8
@@ -1342,19 +1383,15 @@ GenerateResult InklingModel::generate(const std::vector<int32_t>& prompt_ids,
         }
 
         if (use_spec) {
-            // Propose 7 draft tokens from `next_tok` at position `pos` (CUDA-graph accelerated!)
-            int32_t spec[7];
+            // Fused single-CUDA-graph DSpark propose + 8-token target verify (ZERO mid-step host sync!)
             bool greedy = (params.temperature <= 1e-5f);
-            draft_propose(next_tok, pos, spec);
+            draft_propose_and_verify(next_tok, pos);
             res.dspark_draft_tokens += 7;
             stats_.dspark_draft_total.fetch_add(7);
 
-            // Verify [next_tok, spec[0..6]] in one 8-token target forward pass (CUDA-graph accelerated!)
-            int32_t verify_in[8] = { next_tok, spec[0], spec[1], spec[2], spec[3], spec[4], spec[5], spec[6] };
-            forward_target(verify_in, 8, pos, /*compute_all_logits=*/true, /*record_verify_hist=*/true);
-
             int accepted = 0;
             int32_t bonus = 0;
+            const int32_t* spec = h_spec_pinned_;
 
             if (greedy) {
                 launch_argmax_f32(ws_logits_, d_argmax_, 8, InklingConfig::UNPADDED_VOCAB_SIZE,
@@ -1366,7 +1403,7 @@ GenerateResult InklingModel::generate(const std::vector<int32_t>& prompt_ids,
                 bonus = h_argmax_pinned_[accepted];
             } else if (params.top_p >= 0.9999f && params.top_k <= 0 && params.min_p <= 0.0f) {
                 // Fast GPU exact speculative rejection sampling (Gumbel-Max residual):
-                // Copies only 60 bytes D2H instead of 6.4 MB and avoids 7x CPU 200K-vocab scans!
+                // Copies only 88 bytes D2H total (spec + probs + argmax) instead of 6.4 MB!
                 uint64_t step_seed = xorshift64(rng_state);
                 launch_spec_verify_sample_f32(
                     ws_logits_, d_token_ids_ + 1, params.temperature, step_seed,
@@ -1456,7 +1493,8 @@ GenerateResult InklingModel::generate(const std::vector<int32_t>& prompt_ids,
                                     cudaMemcpyDeviceToDevice, stream_);
                 }
             }
-            for (int k = 0; k < commit_count; ++k) seq_.tokens.push_back(verify_in[k]);
+            seq_.tokens.push_back(next_tok);
+            for (int k = 0; k < accepted; ++k) seq_.tokens.push_back(spec[k]);
             pos += commit_count;
 
             bool stopped = false;
@@ -1478,11 +1516,20 @@ GenerateResult InklingModel::generate(const std::vector<int32_t>& prompt_ids,
             seq_.tokens.push_back(next_tok);
             pos += 1;
 
-            cudaMemcpyAsync(h_logits_, ws_logits_, InklingConfig::VOCAB_SIZE * sizeof(float),
-                            cudaMemcpyDeviceToHost, stream_);
-            cudaStreamSynchronize(stream_);
-
-            next_tok = sample_token(h_logits_, params, seq_.tokens, rng_state);
+            if (params.temperature <= 1e-5f && params.repetition_penalty == 1.0f) {
+                // Fast GPU argmax (4 bytes D2H instead of 800 KB!)
+                launch_argmax_f32(ws_logits_, d_argmax_, 1, InklingConfig::UNPADDED_VOCAB_SIZE,
+                                  InklingConfig::VOCAB_SIZE, stream_);
+                cudaMemcpyAsync(h_argmax_pinned_, d_argmax_, sizeof(int32_t),
+                                cudaMemcpyDeviceToHost, stream_);
+                cudaStreamSynchronize(stream_);
+                next_tok = h_argmax_pinned_[0];
+            } else {
+                cudaMemcpyAsync(h_logits_, ws_logits_, InklingConfig::VOCAB_SIZE * sizeof(float),
+                                cudaMemcpyDeviceToHost, stream_);
+                cudaStreamSynchronize(stream_);
+                next_tok = sample_token(h_logits_, params, seq_.tokens, rng_state);
+            }
             if (is_stop(next_tok)) { emit_tok(next_tok); break; }
             if (!emit_tok(next_tok)) break;
         }
