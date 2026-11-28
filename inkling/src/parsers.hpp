@@ -75,6 +75,7 @@ inline std::string extract_inkling_tool_args(const std::string& raw, bool partia
 
     std::string args_span;
     bool found_args = false;
+    bool has_other_key = false;
 
     while (i < n) {
         skip_ws();
@@ -140,6 +141,7 @@ inline std::string extract_inkling_tool_args(const std::string& raw, bool partia
                 break;
             }
         } else {
+            has_other_key = true;
             // Skip unknown value
             if (raw[i] == '"') {
                 std::string dummy;
@@ -168,7 +170,17 @@ inline std::string extract_inkling_tool_args(const std::string& raw, bool partia
         }
     }
 
-    if (!found_args) return partial ? "" : "{}";
+    if (!found_args) {
+        if (!partial && has_other_key) {
+            size_t b = 0, e = raw.size();
+            while (b < e && std::isspace(static_cast<unsigned char>(raw[b]))) ++b;
+            while (e > b && std::isspace(static_cast<unsigned char>(raw[e - 1]))) --e;
+            if (e > b && raw[b] == '{' && raw[e - 1] == '}') {
+                return raw.substr(b, e - b);
+            }
+        }
+        return partial ? "" : "{}";
+    }
     return args_span;
 }
 

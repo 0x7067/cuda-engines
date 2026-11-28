@@ -1348,9 +1348,33 @@ GenerateResult InklingModel::generate(const std::vector<int32_t>& prompt_ids,
     std::vector<std::pair<float, int32_t>> cands_buf;
     cands_buf.reserve(256);
 
+    // Degenerate repetition-loop detector: catches exact P-token cycles (P in 1..64)
+    // repeated at least max(6, 48/P) consecutive times in the generated tail.
+    auto detect_rep_loop = [&]() -> bool {
+        const auto& tv = res.token_ids;
+        const size_t n = tv.size();
+        if (n < 48) return false;
+        for (size_t p = 1; p <= 64; ++p) {
+            size_t reps = std::max<size_t>(6, (48 + p - 1) / p);
+            size_t need = p * reps;
+            if (n < need) continue;
+            bool match = true;
+            for (size_t k = 0; k < need - p; ++k) {
+                if (tv[n - 1 - k] != tv[n - 1 - k - p]) { match = false; break; }
+            }
+            if (match) return true;
+        }
+        return false;
+    };
+
     while (res.completion_tokens < params.max_tokens && pos + 8 < max_model_len_) {
-        // Check reasoning budget: if thinking hit budget, inject <|end_message|><|message_model|><|content_text|>
-        if (budget > 0 && in_thinking && thinking_tokens >= budget) {
+        bool rep_loop = detect_rep_loop();
+        if (rep_loop && !in_thinking) {
+            res.finish_reason = "stop";
+            break;
+        }
+        // Check reasoning budget (or stuck thinking loop): inject <|end_message|><|message_model|><|content_text|>
+        if ((budget > 0 && in_thinking && thinking_tokens >= budget) || (rep_loop && in_thinking)) {
             int32_t forced[3] = {
                 tokenizer_.end_message_id(),
                 tokenizer_.message_model_id(),
