@@ -101,7 +101,18 @@ public:
             }
             if (in_thinking_) {
                 constexpr std::string_view kEnd = "</think>";
+                constexpr std::string_view kTool = "<tool_call>";
                 size_t pos = buf_.find(kEnd);
+                size_t tpos = buf_.find(kTool);
+                if (tpos != std::string::npos && (pos == std::string::npos || tpos < pos)) {
+                    // Model jumped straight into <tool_call> without closing </think>:
+                    // auto-exit thinking right before <tool_call> so tool_parser catches it live.
+                    reasoning_delta.append(buf_, 0, tpos);
+                    buf_.erase(0, tpos);
+                    in_thinking_ = false;
+                    strip_leading_nl_ = false;
+                    continue;
+                }
                 if (pos != std::string::npos) {
                     reasoning_delta.append(buf_, 0, pos);
                     buf_.erase(0, pos + kEnd.size());
@@ -109,7 +120,8 @@ public:
                     strip_leading_nl_ = true;
                     continue;
                 }
-                size_t keep = partial_tag_suffix_len(buf_, kEnd);
+                size_t keep = std::max(partial_tag_suffix_len(buf_, kEnd),
+                                       partial_tag_suffix_len(buf_, kTool));
                 size_t emit = buf_.size() - keep;
                 if (emit > 0) {
                     reasoning_delta.append(buf_, 0, emit);
@@ -222,17 +234,31 @@ public:
         while (!buf_.empty()) {
             if (!in_tool_call_) {
                 constexpr std::string_view kOpen = "<tool_call>";
+                constexpr std::string_view kBareFn = "<function=";
                 size_t pos = buf_.find(kOpen);
-                if (pos != std::string::npos) {
+                size_t fpos = buf_.find(kBareFn);
+                if (pos != std::string::npos && (fpos == std::string::npos || pos <= fpos)) {
                     if (pos > 0) delta.content_delta.append(buf_, 0, pos);
                     buf_.erase(0, pos + kOpen.size());
                     in_tool_call_ = true;
+                    bare_fn_mode_ = false;
                     emitted_open_ = false;
                     cur_block_.clear();
                     cur_index_ = next_index_++;
                     continue;
                 }
-                size_t keep = partial_tag_suffix_len(buf_, kOpen);
+                if (fpos != std::string::npos) {
+                    if (fpos > 0) delta.content_delta.append(buf_, 0, fpos);
+                    buf_.erase(0, fpos);
+                    in_tool_call_ = true;
+                    bare_fn_mode_ = true;
+                    emitted_open_ = false;
+                    cur_block_.clear();
+                    cur_index_ = next_index_++;
+                    continue;
+                }
+                size_t keep = std::max(partial_tag_suffix_len(buf_, kOpen),
+                                       partial_tag_suffix_len(buf_, kBareFn));
                 size_t emit = buf_.size() - keep;
                 if (emit > 0) {
                     delta.content_delta.append(buf_, 0, emit);
@@ -248,39 +274,45 @@ public:
                     if (fn_pos != std::string::npos) {
                         size_t fn_end = cur_block_.find('>', fn_pos + 10);
                         if (fn_end != std::string::npos) {
-                            cur_name_ = cur_block_.substr(fn_pos + 10, fn_end - (fn_pos + 10));
-                            while (!cur_name_.empty() && std::isspace(static_cast<unsigned char>(cur_name_.back()))) {
-                                cur_name_.pop_back();
+                            cur_name_ = clean_tag_name(cur_block_.substr(fn_pos + 10, fn_end - (fn_pos + 10)));
+                            if (!cur_name_.empty()) {
+                                emitted_open_ = true;
+                                ParsedToolCall opened;
+                                opened.index = cur_index_;
+                                opened.id = id_prefix_ + "_" + std::to_string(cur_index_);
+                                opened.name = cur_name_;
+                                delta.opened_calls.push_back(std::move(opened));
                             }
-                            emitted_open_ = true;
-                            ParsedToolCall opened;
-                            opened.index = cur_index_;
-                            opened.id = id_prefix_ + "_" + std::to_string(cur_index_);
-                            opened.name = cur_name_;
-                            delta.opened_calls.push_back(std::move(opened));
                         }
                     }
                 }
 
-                constexpr std::string_view kClose = "</tool_call>";
-                size_t close_pos = cur_block_.find(kClose);
+                std::string_view close_tag = bare_fn_mode_ ? std::string_view("</function>")
+                                                           : std::string_view("</tool_call>");
+                size_t close_pos = cur_block_.find(close_tag);
                 if (close_pos != std::string::npos) {
                     std::string body = cur_block_.substr(0, close_pos);
-                    std::string rest = cur_block_.substr(close_pos + kClose.size());
+                    std::string rest = cur_block_.substr(close_pos + close_tag.size());
                     cur_block_.clear();
                     in_tool_call_ = false;
+                    bare_fn_mode_ = false;
 
                     ParsedToolCall tc = parse_block(cur_index_, body);
-                    if (!emitted_open_) {
-                        ParsedToolCall opened = tc;
-                        opened.arguments_json.clear();
-                        delta.opened_calls.push_back(std::move(opened));
+                    if (!tc.name.empty()) {
+                        if (!emitted_open_) {
+                            ParsedToolCall opened = tc;
+                            opened.arguments_json.clear();
+                            delta.opened_calls.push_back(std::move(opened));
+                        }
+                        delta.arg_deltas.emplace_back(tc.index, tc.arguments_json);
+                        completed_calls_.push_back(std::move(tc));
+                    } else if (!emitted_open_) {
+                        // Malformed block with no valid tool name: fall back to text
+                        delta.content_delta += body;
                     }
-                    delta.arg_deltas.emplace_back(tc.index, tc.arguments_json);
-                    completed_calls_.push_back(std::move(tc));
 
                     buf_ = std::move(rest);
-                    // Trim single leading newline after </tool_call>
+                    // Trim single leading newline after </tool_call> or </function>
                     if (!buf_.empty() && buf_[0] == '\n') buf_.erase(0, 1);
                     continue;
                 }
@@ -298,9 +330,9 @@ public:
             }
             return delta;
         }
-        // Unclosed <tool_call> at EOS: recover arguments if <function=...> present, else emit raw text
-        if (cur_block_.find("<function=") != std::string::npos) {
-            ParsedToolCall tc = parse_block(cur_index_, cur_block_);
+        // Unclosed <tool_call> / <function=...> at EOS: recover arguments if valid, else emit raw text
+        ParsedToolCall tc = parse_block(cur_index_, cur_block_);
+        if (!tc.name.empty()) {
             if (!emitted_open_) {
                 ParsedToolCall opened = tc;
                 opened.arguments_json.clear();
@@ -309,10 +341,11 @@ public:
             delta.arg_deltas.emplace_back(tc.index, tc.arguments_json);
             completed_calls_.push_back(std::move(tc));
         } else {
-            delta.content_delta = "<tool_call>" + cur_block_;
+            delta.content_delta = (bare_fn_mode_ ? "" : "<tool_call>") + cur_block_;
         }
         cur_block_.clear();
         in_tool_call_ = false;
+        bare_fn_mode_ = false;
         return delta;
     }
 
@@ -320,6 +353,7 @@ private:
     ToolSchemaMap schemas_;
     std::string id_prefix_;
     bool in_tool_call_ = false;
+    bool bare_fn_mode_ = false;
     bool emitted_open_ = false;
     int next_index_ = 0;
     int cur_index_ = 0;
@@ -327,6 +361,16 @@ private:
     std::string buf_;
     std::string cur_block_;
     std::vector<ParsedToolCall> completed_calls_;
+
+    static std::string clean_tag_name(std::string s) {
+        size_t b = 0, e = s.size();
+        while (b < e && std::isspace(static_cast<unsigned char>(s[b]))) ++b;
+        while (e > b && std::isspace(static_cast<unsigned char>(s[e - 1]))) --e;
+        if (e - b >= 2 && ((s[b] == '"' && s[e - 1] == '"') || (s[b] == '\'' && s[e - 1] == '\''))) {
+            ++b; --e;
+        }
+        return s.substr(b, e - b);
+    }
 
     static std::string trim_param_val(std::string s) {
         if (!s.empty() && s.front() == '\r') s.erase(0, 1);
@@ -402,10 +446,7 @@ private:
         if (fn_pos != std::string::npos) {
             size_t fn_end = body.find('>', fn_pos + 10);
             if (fn_end != std::string::npos) {
-                tc.name = body.substr(fn_pos + 10, fn_end - (fn_pos + 10));
-                while (!tc.name.empty() && std::isspace(static_cast<unsigned char>(tc.name.back()))) {
-                    tc.name.pop_back();
-                }
+                tc.name = clean_tag_name(body.substr(fn_pos + 10, fn_end - (fn_pos + 10)));
                 JsonValue args_obj;
                 args_obj.type = JsonType::Object;
                 size_t pos = fn_end + 1;
@@ -414,19 +455,17 @@ private:
                     if (p_pos == std::string::npos) break;
                     size_t p_end = body.find('>', p_pos + 11);
                     if (p_end == std::string::npos) break;
-                    std::string pname = body.substr(p_pos + 11, p_end - (p_pos + 11));
-                    while (!pname.empty() && std::isspace(static_cast<unsigned char>(pname.back()))) {
-                        pname.pop_back();
-                    }
+                    std::string pname = clean_tag_name(body.substr(p_pos + 11, p_end - (p_pos + 11)));
                     size_t val_start = p_end + 1;
-                    size_t val_end = body.find("</parameter>", val_start);
-                    if (val_end == std::string::npos) {
-                        val_end = body.find("</function>", val_start);
-                        if (val_end == std::string::npos) val_end = body.size();
-                        pos = val_end;
-                    } else {
-                        pos = val_end + 12;
-                    }
+                    size_t close_p = body.find("</parameter>", val_start);
+                    size_t next_p = body.find("<parameter=", val_start);
+                    size_t close_f = body.find("</function>", val_start);
+                    size_t val_end = body.size();
+                    if (close_p != std::string::npos && close_p < val_end) val_end = close_p;
+                    if (next_p != std::string::npos && next_p < val_end) val_end = next_p;
+                    if (close_f != std::string::npos && close_f < val_end) val_end = close_f;
+                    pos = (val_end == close_p) ? (close_p + 12) : val_end;
+
                     std::string pval = trim_param_val(body.substr(val_start, val_end - val_start));
                     if (pname == "arguments" && pval.size() >= 2 && pval.front() == '{') {
                         try {
@@ -442,6 +481,30 @@ private:
                 }
                 tc.arguments_json = json_serialize(args_obj);
                 return tc;
+            }
+        }
+        // Fallback: Hermes/OpenAI JSON format inside <tool_call>{"name":"...","arguments":{...}}</tool_call>
+        size_t jstart = body.find('{');
+        size_t jend = body.rfind('}');
+        if (jstart != std::string::npos && jend != std::string::npos && jend > jstart) {
+            try {
+                JsonValue parsed = parse_json(body.substr(jstart, jend - jstart + 1));
+                if (parsed.is_object()) {
+                    const JsonValue* nv = parsed.get("name");
+                    if (nv && nv->is_string() && !nv->str_val.empty()) {
+                        tc.name = nv->str_val;
+                        const JsonValue* av = parsed.get("arguments");
+                        if (!av) av = parsed.get("args");
+                        if (!av) av = parsed.get("parameters");
+                        if (av) {
+                            tc.arguments_json = av->is_string() ? av->str_val : json_serialize(*av);
+                        } else {
+                            tc.arguments_json = "{}";
+                        }
+                        return tc;
+                    }
+                }
+            } catch (...) {
             }
         }
         tc.arguments_json = "{}";

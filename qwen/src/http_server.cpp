@@ -474,7 +474,9 @@ int run_http_server(QwenEngine& engine, const ServerConfig& cfg) {
                 ? static_cast<float>(body.get("top_p")->as_double(cfg.default_top_p))
                 : cfg.default_top_p;
             gp.top_k = body.get("top_k") ? static_cast<int>(body.get("top_k")->as_int(-1)) : -1;
-            gp.min_p = body.get("min_p") ? static_cast<float>(body.get("min_p")->as_double(0.0)) : 0.0f;
+            gp.min_p = body.get("min_p")
+                ? static_cast<float>(body.get("min_p")->as_double(0.0))
+                : ((gp.top_p >= 0.9999f && gp.top_k <= 0) ? 0.01f : 0.0f);
             gp.repetition_penalty = body.get("repetition_penalty")
                 ? static_cast<float>(body.get("repetition_penalty")->as_double(1.0)) : 1.0f;
             gp.presence_penalty = body.get("presence_penalty")
@@ -567,11 +569,17 @@ int run_http_server(QwenEngine& engine, const ServerConfig& cfg) {
                 }
             }
 
+            std::string tool_choice_mode = "auto";
+            if (const auto* tc_v = body.get("tool_choice")) {
+                if (tc_v->is_string()) tool_choice_mode = tc_v->str_val;
+            }
             ToolSchemaMap tool_schemas;
-            if (const auto* tools_v = body.get("tools"); tools_v && tools_v->is_array() && !tools_v->arr_val.empty()) {
-                tool_schemas = extract_tool_schemas(tools_v);
-                for (const auto& tj : tools_v->arr_val) {
-                    cf_opts.tools_json.push_back(json_serialize(tj));
+            if (tool_choice_mode != "none") {
+                if (const auto* tools_v = body.get("tools"); tools_v && tools_v->is_array() && !tools_v->arr_val.empty()) {
+                    tool_schemas = extract_tool_schemas(tools_v);
+                    for (const auto& tj : tools_v->arr_val) {
+                        cf_opts.tools_json.push_back(json_serialize(tj));
+                    }
                 }
             }
             bool parse_tools = is_chat && !cf_opts.tools_json.empty();

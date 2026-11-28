@@ -1500,6 +1500,19 @@ GenerateResult InklingModel::generate(const std::vector<int32_t>& prompt_ids,
                 }
             }
 
+            // Truncate accepted at first EOS or max_tokens BEFORE committing KV/conv state
+            // so post-EOS phantom tokens are never stored in seq_.tokens or prefix cache.
+            int emit_accepted = 0;
+            bool hit_stop_in_spec = false;
+            for (int k = 0; k < accepted; ++k) {
+                ++emit_accepted;
+                if (is_stop(spec[k]) || (res.completion_tokens + emit_accepted) >= params.max_tokens) {
+                    hit_stop_in_spec = true;
+                    break;
+                }
+            }
+            accepted = emit_accepted;
+
             res.dspark_accepted_tokens += accepted;
             stats_.dspark_accepted_total.fetch_add(accepted);
 
@@ -1529,7 +1542,7 @@ GenerateResult InklingModel::generate(const std::vector<int32_t>& prompt_ids,
                     stopped = true; break;
                 }
             }
-            if (stopped) break;
+            if (stopped || hit_stop_in_spec) break;
 
             next_tok = bonus;
             if (is_stop(next_tok)) { emit_tok(next_tok); break; }

@@ -3732,7 +3732,7 @@ __global__ void spec_verify_sample_f32_kernel(
     // Pass 2: min_p-filtered sum_exp + exact Gumbel-Max residual argmax
     float sum_e = 0.0f;
     float best_g = -INFINITY;
-    int32_t best_id = 0;
+    int32_t best_id = (excl >= 0 && excl < V) ? excl : 0;
     for (int i = tid; i < V; i += blockDim.x) {
         float scaled = (row[i] - row_max) * inv_temp;
         if (scaled >= min_scaled) {
@@ -3783,6 +3783,13 @@ __global__ void spec_verify_sample_f32_kernel(
         int32_t bi = sm_idx[0];
         for (int w = 1; w < 8; ++w) {
             if (sm_val[w] > bg) { bg = sm_val[w]; bi = sm_idx[w]; }
+        }
+        if (r < 7) {
+            // If no other token survived min_p (best_g == -INFINITY), clamp p_tok = 1.0
+            // so FP32 rounding can never reject to an invalid residual token.
+            if (bg == -INFINITY && excl >= 0 && excl < V) {
+                out_spec_probs[r] = 1.0f;
+            }
         }
         out_bonus_ids[r] = bi;
     }
