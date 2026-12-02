@@ -24,7 +24,16 @@ namespace qwen {
 enum class KvCacheType : uint8_t {
     BF16 = 0,
     INT8 = 1,
+    WHT4 = 2,
 };
+
+inline const char* kv_cache_type_name(KvCacheType t) {
+    switch (t) {
+        case KvCacheType::INT8: return "int8";
+        case KvCacheType::WHT4: return "wht4";
+        default: return "bf16";
+    }
+}
 
 struct TokenLogprob {
     int32_t token = 0;

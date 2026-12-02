@@ -325,7 +325,9 @@ void QwenEngine::clear_prefix_cache() {
 void QwenEngine::init_host_kv_pool() {
     free_host_kv_pool();
     if (host_kv_gb_ <= 0.0 || kv_layers_count_ <= 0) return;
-    size_t per_layer = (kv_type_ == KvCacheType::INT8) ? 33024ULL : 65536ULL;
+    size_t per_layer = (kv_type_ == KvCacheType::WHT4) ? 16640ULL
+                     : (kv_type_ == KvCacheType::INT8) ? 33024ULL
+                                                       : 65536ULL;
     host_kv_page_bytes_ = static_cast<size_t>(kv_layers_count_) * per_layer;
     size_t budget_bytes = static_cast<size_t>(host_kv_gb_ * double(1ULL << 30));
     host_kv_max_slots_ = budget_bytes / host_kv_page_bytes_;
@@ -423,8 +425,9 @@ bool QwenEngine::alloc_runtime_buffers(bool need_mtp_buffers) {
     std::vector<KvLayerDevPtrs> layer_ptrs(kv_layers_count_);
 
     // Full attention paged KV cache: 16 layers (+ 1 MTP if loaded)
-    if (kv_type_ == KvCacheType::INT8) {
-        size_t kv_i8_bytes = static_cast<size_t>(kv_slots) * 4 * 256 * sizeof(int8_t);
+    if (kv_type_ == KvCacheType::INT8 || kv_type_ == KvCacheType::WHT4) {
+        size_t vec_bytes = (kv_type_ == KvCacheType::WHT4) ? 128ULL : 256ULL;
+        size_t kv_i8_bytes = static_cast<size_t>(kv_slots) * 4 * vec_bytes;
         size_t kv_sc_bytes = static_cast<size_t>(kv_slots) * 4 * sizeof(uint16_t);
         k_cache_i8_.resize(ModelConfig::NUM_FULL);
         v_cache_i8_.resize(ModelConfig::NUM_FULL);
@@ -526,8 +529,9 @@ bool QwenEngine::alloc_runtime_buffers(bool need_mtp_buffers) {
     unique_seen_toks_.clear();
 
     if (has_mtp) {
-        if (kv_type_ == KvCacheType::INT8) {
-            size_t kv_i8_bytes = static_cast<size_t>(kv_slots) * 4 * 256 * sizeof(int8_t);
+        if (kv_type_ == KvCacheType::INT8 || kv_type_ == KvCacheType::WHT4) {
+            size_t vec_bytes = (kv_type_ == KvCacheType::WHT4) ? 128ULL : 256ULL;
+            size_t kv_i8_bytes = static_cast<size_t>(kv_slots) * 4 * vec_bytes;
             size_t kv_sc_bytes = static_cast<size_t>(kv_slots) * 4 * sizeof(uint16_t);
             mtp_k_cache_i8_ = static_cast<int8_t*>(alloc_dev(kv_i8_bytes));
             mtp_v_cache_i8_ = static_cast<int8_t*>(alloc_dev(kv_i8_bytes));
@@ -630,7 +634,7 @@ bool QwenEngine::alloc_runtime_buffers(bool need_mtp_buffers) {
 
     reset_state();
     std::fprintf(stderr, "Allocated runtime buffers (ctx=%d, blocks=%d, kv=%s, prefix_slots=%d, batch_slots=%d, runtime VRAM=%.2f GiB)\n",
-                 max_ctx_, num_kv_blocks_, kv_type_ == KvCacheType::INT8 ? "int8" : "bf16",
+                 max_ctx_, num_kv_blocks_, kv_cache_type_name(kv_type_),
                  prefix_cache_slots_, num_batch_slots_, runtime_vram_bytes_ / double(1ULL << 30));
     return true;
 }
@@ -724,7 +728,9 @@ bool QwenEngine::spill_coldest_vram_blocks_to_host(int max_pages) {
     CUDA_CHECK(cudaMemcpyAsync(d_spill_page_ids_, to_spill.data(),
                                static_cast<size_t>(n) * sizeof(int32_t), cudaMemcpyHostToDevice, stream_));
     uint8_t* d_stg = reinterpret_cast<uint8_t*>(d_mlp_gate_up_);
-    if (kv_type_ == KvCacheType::INT8) {
+    if (kv_type_ == KvCacheType::WHT4) {
+        launch_transfer_kv_pages_wht4(d_kv_layer_ptrs_, kv_layers_count_, d_spill_page_ids_, n, d_stg, true, stream_);
+    } else if (kv_type_ == KvCacheType::INT8) {
         launch_transfer_kv_pages_kv8(d_kv_layer_ptrs_, kv_layers_count_, d_spill_page_ids_, n, d_stg, true, stream_);
     } else {
         launch_transfer_kv_pages_bf16(d_kv_layer_ptrs_, kv_layers_count_, d_spill_page_ids_, n, d_stg, true, stream_);
@@ -809,7 +815,9 @@ void QwenEngine::restore_host_pages_to_vram(uint64_t ckpt_id) {
         uint8_t* d_stg = reinterpret_cast<uint8_t*>(d_mlp_gate_up_);
         CUDA_CHECK(cudaMemcpyAsync(d_stg, host_spill_stage_,
                                    static_cast<size_t>(n) * host_kv_page_bytes_, cudaMemcpyHostToDevice, stream_));
-        if (kv_type_ == KvCacheType::INT8) {
+        if (kv_type_ == KvCacheType::WHT4) {
+            launch_transfer_kv_pages_wht4(d_kv_layer_ptrs_, kv_layers_count_, d_spill_page_ids_, n, d_stg, false, stream_);
+        } else if (kv_type_ == KvCacheType::INT8) {
             launch_transfer_kv_pages_kv8(d_kv_layer_ptrs_, kv_layers_count_, d_spill_page_ids_, n, d_stg, false, stream_);
         } else {
             launch_transfer_kv_pages_bf16(d_kv_layer_ptrs_, kv_layers_count_, d_spill_page_ids_, n, d_stg, false, stream_);
@@ -886,8 +894,9 @@ int32_t QwenEngine::alloc_kv_block() {
 }
 
 void QwenEngine::copy_kv_page_dev(int32_t src_blk, int32_t dst_blk) {
-    if (kv_type_ == KvCacheType::INT8) {
-        constexpr size_t page_bytes = KV_BLOCK_SIZE * 4ULL * 256ULL * sizeof(int8_t);
+    if (kv_type_ == KvCacheType::INT8 || kv_type_ == KvCacheType::WHT4) {
+        size_t vec_bytes = (kv_type_ == KvCacheType::WHT4) ? 128ULL : 256ULL;
+        size_t page_bytes = KV_BLOCK_SIZE * 4ULL * vec_bytes;
         constexpr size_t sc_bytes = KV_BLOCK_SIZE * 4ULL * sizeof(uint16_t);
         size_t p_off_s = static_cast<size_t>(src_blk) * page_bytes;
         size_t p_off_d = static_cast<size_t>(dst_blk) * page_bytes;
@@ -1296,7 +1305,23 @@ void QwenEngine::run_target_layers(int T, int pos_start, bool use_d_pos, bool sa
                 v_ptr = d_v_in_;
             }
 
-            if (kv_type_ == KvCacheType::INT8) {
+            if (kv_type_ == KvCacheType::WHT4) {
+                launch_qk_norm_rope_split_gate_wht4(
+                    qg_ptr, k_ptr, v_ptr, fa.q_norm_w, fa.k_norm_w, d_pos_arg, pos_start, T,
+                    d_q_rot_, d_gate_rot_,
+                    reinterpret_cast<uint8_t*>(k_cache_i8_[full_idx]),
+                    reinterpret_cast<uint8_t*>(v_cache_i8_[full_idx]),
+                    k_scale_[full_idx], v_scale_[full_idx],
+                    ModelConfig::ROPE_THETA, ModelConfig::RMS_EPS, stream_,
+                    qg_stride, kv_stride, d_block_table_);
+                launch_gqa_attention_gated_wht4(
+                    d_q_rot_, d_gate_rot_,
+                    reinterpret_cast<const uint8_t*>(k_cache_i8_[full_idx]),
+                    reinterpret_cast<const uint8_t*>(v_cache_i8_[full_idx]),
+                    k_scale_[full_idx], v_scale_[full_idx],
+                    d_pos_arg, pos_start, T, kv_hint, d_gqa_split_, d_attn_out_, stream_,
+                    d_block_table_);
+            } else if (kv_type_ == KvCacheType::INT8) {
                 launch_qk_norm_rope_split_gate_kv8(
                     qg_ptr, k_ptr, v_ptr, fa.q_norm_w, fa.k_norm_w, d_pos_arg, pos_start, T,
                     d_q_rot_, d_gate_rot_, k_cache_i8_[full_idx], v_cache_i8_[full_idx],
@@ -1449,7 +1474,21 @@ void QwenEngine::emit_mtp_forward_ops(
         v_ptr = d_v_in_;
     }
 
-    if (kv_type_ == KvCacheType::INT8) {
+    if (kv_type_ == KvCacheType::WHT4) {
+        launch_qk_norm_rope_split_gate_wht4(
+            qg_ptr, k_ptr, v_ptr, m.q_norm_w, m.k_norm_w, d_pos_arr, host_pos_start, T,
+            d_q_rot_, d_gate_rot_,
+            reinterpret_cast<uint8_t*>(mtp_k_cache_i8_),
+            reinterpret_cast<uint8_t*>(mtp_v_cache_i8_),
+            mtp_k_scale_, mtp_v_scale_, ModelConfig::ROPE_THETA, ModelConfig::RMS_EPS, stream_,
+            qg_stride, kv_stride, d_block_table_);
+        launch_gqa_attention_gated_wht4(
+            d_q_rot_, d_gate_rot_,
+            reinterpret_cast<const uint8_t*>(mtp_k_cache_i8_),
+            reinterpret_cast<const uint8_t*>(mtp_v_cache_i8_),
+            mtp_k_scale_, mtp_v_scale_, d_pos_arr, host_pos_start, T, kv_hint,
+            d_gqa_split_, d_attn_out_, stream_, d_block_table_);
+    } else if (kv_type_ == KvCacheType::INT8) {
         launch_qk_norm_rope_split_gate_kv8(
             qg_ptr, k_ptr, v_ptr, m.q_norm_w, m.k_norm_w, d_pos_arr, host_pos_start, T,
             d_q_rot_, d_gate_rot_, mtp_k_cache_i8_, mtp_v_cache_i8_,
@@ -2794,7 +2833,23 @@ void QwenEngine::run_target_layers_slot(int slot, int T, int pos_start) {
                 v_ptr = d_v_in_;
             }
 
-            if (kv_type_ == KvCacheType::INT8) {
+            if (kv_type_ == KvCacheType::WHT4) {
+                launch_qk_norm_rope_split_gate_wht4(
+                    qg_ptr, k_ptr, v_ptr, fa.q_norm_w, fa.k_norm_w, nullptr, pos_start, T,
+                    d_q_rot_, d_gate_rot_,
+                    reinterpret_cast<uint8_t*>(k_cache_i8_[full_idx]),
+                    reinterpret_cast<uint8_t*>(v_cache_i8_[full_idx]),
+                    k_scale_[full_idx], v_scale_[full_idx],
+                    ModelConfig::ROPE_THETA, ModelConfig::RMS_EPS, stream_,
+                    qg_stride, kv_stride, sa.d_block_table);
+                launch_gqa_attention_gated_wht4(
+                    d_q_rot_, d_gate_rot_,
+                    reinterpret_cast<const uint8_t*>(k_cache_i8_[full_idx]),
+                    reinterpret_cast<const uint8_t*>(v_cache_i8_[full_idx]),
+                    k_scale_[full_idx], v_scale_[full_idx],
+                    nullptr, pos_start, T, kv_hint, d_gqa_split_, d_attn_out_, stream_,
+                    sa.d_block_table);
+            } else if (kv_type_ == KvCacheType::INT8) {
                 launch_qk_norm_rope_split_gate_kv8(
                     qg_ptr, k_ptr, v_ptr, fa.q_norm_w, fa.k_norm_w, nullptr, pos_start, T,
                     d_q_rot_, d_gate_rot_, k_cache_i8_[full_idx], v_cache_i8_[full_idx],
@@ -2917,7 +2972,29 @@ void QwenEngine::run_target_layers_batch(const int* slot_ids, const int* positio
                 int p = use_d_pos ? 0 : positions[b];
                 const int32_t* d_p = use_d_pos ? (d_pos_batch_ + b) : nullptr;
                 int kv_hint = use_d_pos ? max_ctx_ : (p + 1);
-                if (kv_type_ == KvCacheType::INT8) {
+                if (kv_type_ == KvCacheType::WHT4) {
+                    launch_qk_norm_rope_split_gate_wht4(
+                        qg_ptr + static_cast<int64_t>(b) * qg_stride,
+                        k_ptr + static_cast<int64_t>(b) * kv_stride,
+                        v_ptr + static_cast<int64_t>(b) * kv_stride,
+                        fa.q_norm_w, fa.k_norm_w, d_p, p, 1,
+                        d_q_rot_ + static_cast<int64_t>(b) * 6144,
+                        d_gate_rot_ + static_cast<int64_t>(b) * 6144,
+                        reinterpret_cast<uint8_t*>(k_cache_i8_[full_idx]),
+                        reinterpret_cast<uint8_t*>(v_cache_i8_[full_idx]),
+                        k_scale_[full_idx], v_scale_[full_idx],
+                        ModelConfig::ROPE_THETA, ModelConfig::RMS_EPS, stream_,
+                        qg_stride, kv_stride, sa.d_block_table);
+                    launch_gqa_attention_gated_wht4(
+                        d_q_rot_ + static_cast<int64_t>(b) * 6144,
+                        d_gate_rot_ + static_cast<int64_t>(b) * 6144,
+                        reinterpret_cast<const uint8_t*>(k_cache_i8_[full_idx]),
+                        reinterpret_cast<const uint8_t*>(v_cache_i8_[full_idx]),
+                        k_scale_[full_idx], v_scale_[full_idx],
+                        d_p, p, 1, kv_hint, d_gqa_split_,
+                        d_attn_out_ + static_cast<int64_t>(b) * 6144, stream_,
+                        sa.d_block_table);
+                } else if (kv_type_ == KvCacheType::INT8) {
                     launch_qk_norm_rope_split_gate_kv8(
                         qg_ptr + static_cast<int64_t>(b) * qg_stride,
                         k_ptr + static_cast<int64_t>(b) * kv_stride,
@@ -3081,7 +3158,29 @@ void QwenEngine::run_target_layers_batch_spec(const int* slot_ids, int B, int T_
                 const auto& sa = batch_slots_[slot_ids[b]];
                 int64_t row_off = static_cast<int64_t>(b) * T_ver;
                 const int32_t* d_p = d_pos_batch_ + b;
-                if (kv_type_ == KvCacheType::INT8) {
+                if (kv_type_ == KvCacheType::WHT4) {
+                    launch_qk_norm_rope_split_gate_wht4(
+                        qg_ptr + row_off * qg_stride,
+                        k_ptr + row_off * kv_stride,
+                        v_ptr + row_off * kv_stride,
+                        fa.q_norm_w, fa.k_norm_w, d_p, 0, T_ver,
+                        d_q_rot_ + row_off * 6144,
+                        d_gate_rot_ + row_off * 6144,
+                        reinterpret_cast<uint8_t*>(k_cache_i8_[full_idx]),
+                        reinterpret_cast<uint8_t*>(v_cache_i8_[full_idx]),
+                        k_scale_[full_idx], v_scale_[full_idx],
+                        ModelConfig::ROPE_THETA, ModelConfig::RMS_EPS, stream_,
+                        qg_stride, kv_stride, sa.d_block_table);
+                    launch_gqa_attention_gated_wht4(
+                        d_q_rot_ + row_off * 6144,
+                        d_gate_rot_ + row_off * 6144,
+                        reinterpret_cast<const uint8_t*>(k_cache_i8_[full_idx]),
+                        reinterpret_cast<const uint8_t*>(v_cache_i8_[full_idx]),
+                        k_scale_[full_idx], v_scale_[full_idx],
+                        d_p, 0, T_ver, kv_hint, d_gqa_split_,
+                        d_attn_out_ + row_off * 6144, stream_,
+                        sa.d_block_table);
+                } else if (kv_type_ == KvCacheType::INT8) {
                     launch_qk_norm_rope_split_gate_kv8(
                         qg_ptr + row_off * qg_stride,
                         k_ptr + row_off * kv_stride,
@@ -3262,7 +3361,21 @@ void QwenEngine::emit_mtp_forward_ops_slot(
         v_ptr = d_v_in_;
     }
 
-    if (kv_type_ == KvCacheType::INT8) {
+    if (kv_type_ == KvCacheType::WHT4) {
+        launch_qk_norm_rope_split_gate_wht4(
+            qg_ptr, k_ptr, v_ptr, m.q_norm_w, m.k_norm_w, nullptr, host_pos_start, T,
+            d_q_rot_, d_gate_rot_,
+            reinterpret_cast<uint8_t*>(mtp_k_cache_i8_),
+            reinterpret_cast<uint8_t*>(mtp_v_cache_i8_),
+            mtp_k_scale_, mtp_v_scale_, ModelConfig::ROPE_THETA, ModelConfig::RMS_EPS, stream_,
+            qg_stride, kv_stride, sa.d_block_table);
+        launch_gqa_attention_gated_wht4(
+            d_q_rot_, d_gate_rot_,
+            reinterpret_cast<const uint8_t*>(mtp_k_cache_i8_),
+            reinterpret_cast<const uint8_t*>(mtp_v_cache_i8_),
+            mtp_k_scale_, mtp_v_scale_, nullptr, host_pos_start, T, kv_hint,
+            d_gqa_split_, d_attn_out_, stream_, sa.d_block_table);
+    } else if (kv_type_ == KvCacheType::INT8) {
         launch_qk_norm_rope_split_gate_kv8(
             qg_ptr, k_ptr, v_ptr, m.q_norm_w, m.k_norm_w, nullptr, host_pos_start, T,
             d_q_rot_, d_gate_rot_, mtp_k_cache_i8_, mtp_v_cache_i8_,
@@ -3334,7 +3447,29 @@ void QwenEngine::emit_mtp_batch_ops(const int* slot_ids, const int* positions, i
         int p = use_d_pos ? 0 : positions[b];
         const int32_t* d_p = use_d_pos ? (d_mtp_batch_pos_ + b) : nullptr;
         int kh = use_d_pos ? kv_hint : (p + 1);
-        if (kv_type_ == KvCacheType::INT8) {
+        if (kv_type_ == KvCacheType::WHT4) {
+            launch_qk_norm_rope_split_gate_wht4(
+                qg_ptr + static_cast<int64_t>(b) * qg_stride,
+                k_ptr + static_cast<int64_t>(b) * kv_stride,
+                v_ptr + static_cast<int64_t>(b) * kv_stride,
+                m.q_norm_w, m.k_norm_w, d_p, p, 1,
+                d_q_rot_ + static_cast<int64_t>(b) * 6144,
+                d_gate_rot_ + static_cast<int64_t>(b) * 6144,
+                reinterpret_cast<uint8_t*>(mtp_k_cache_i8_),
+                reinterpret_cast<uint8_t*>(mtp_v_cache_i8_),
+                mtp_k_scale_, mtp_v_scale_,
+                ModelConfig::ROPE_THETA, ModelConfig::RMS_EPS, stream_,
+                qg_stride, kv_stride, sa.d_block_table);
+            launch_gqa_attention_gated_wht4(
+                d_q_rot_ + static_cast<int64_t>(b) * 6144,
+                d_gate_rot_ + static_cast<int64_t>(b) * 6144,
+                reinterpret_cast<const uint8_t*>(mtp_k_cache_i8_),
+                reinterpret_cast<const uint8_t*>(mtp_v_cache_i8_),
+                mtp_k_scale_, mtp_v_scale_,
+                d_p, p, 1, kh, d_gqa_split_,
+                d_attn_out_ + static_cast<int64_t>(b) * 6144, stream_,
+                sa.d_block_table);
+        } else if (kv_type_ == KvCacheType::INT8) {
             launch_qk_norm_rope_split_gate_kv8(
                 qg_ptr + static_cast<int64_t>(b) * qg_stride,
                 k_ptr + static_cast<int64_t>(b) * kv_stride,

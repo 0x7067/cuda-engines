@@ -21,8 +21,8 @@ void print_usage(const char* prog) {
         "  --qbin <file>               Load pre-packed .qbin engine file\n"
         "  --pack <out.qbin>           Pack --model safetensors into .qbin v2 and exit\n"
         "  --draft-vocab <file>        Optional mtp_draft_vocab_ids.pt when packing Cyber/custom models\n"
-        "  --ctx <N>                   Max context tokens (default: 32768; e.g. 172032)\n"
-        "  --kv-cache <bf16|int8>      KV cache precision (default: int8 if ctx>98304 else bf16)\n"
+        "  --ctx <N>                   Max context tokens (default: 32768; e.g. 262144)\n"
+        "  --kv-cache <bf16|int8|wht4> KV cache precision (default: wht4 if ctx>196608, int8 if ctx>98304, else bf16)\n"
         "  --prefix-cache-slots <N>    Max prefix GDN checkpoints in pinned RAM (default: 16)\n"
         "  --host-kv-gb <F>            Pinned host-RAM KV spill budget in GiB (default: 0)\n"
         "  --embed-uva <0|1>           Keep embed_tokens in UVA host RAM (default: 1)\n"
@@ -367,12 +367,15 @@ int main(int argc, char** argv) {
         return w.pack_to_qbin(model_dir, pack_out, tblob, draft_vocab_path) ? 0 : 1;
     }
 
-    qwen::KvCacheType kv_type = (ctx > 98304) ? qwen::KvCacheType::INT8 : qwen::KvCacheType::BF16;
+    qwen::KvCacheType kv_type = (ctx > 196608) ? qwen::KvCacheType::WHT4
+                              : (ctx > 98304)  ? qwen::KvCacheType::INT8
+                                               : qwen::KvCacheType::BF16;
     if (!kv_cache_arg.empty()) {
-        if (kv_cache_arg == "int8") kv_type = qwen::KvCacheType::INT8;
+        if (kv_cache_arg == "wht4") kv_type = qwen::KvCacheType::WHT4;
+        else if (kv_cache_arg == "int8") kv_type = qwen::KvCacheType::INT8;
         else if (kv_cache_arg == "bf16") kv_type = qwen::KvCacheType::BF16;
         else {
-            std::fprintf(stderr, "Invalid --kv-cache: %s (expected bf16 or int8)\n", kv_cache_arg.c_str());
+            std::fprintf(stderr, "Invalid --kv-cache: %s (expected bf16, int8, or wht4)\n", kv_cache_arg.c_str());
             return 1;
         }
     }

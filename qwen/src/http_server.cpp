@@ -319,7 +319,7 @@ int run_http_server(QwenEngine& engine, const ServerConfig& cfg) {
 
     std::fprintf(stderr, "HTTP server listening on http://%s:%d (model=%s, ctx=%d, kv=%s, mtp=%d, batch_slots=%d, temp=%.2f)\n",
                  cfg.host.c_str(), cfg.port, cfg.served_model_name.c_str(), engine.max_ctx(),
-                 engine.kv_type() == KvCacheType::INT8 ? "int8" : "bf16",
+                 kv_cache_type_name(engine.kv_type()),
                  cfg.default_mtp_steps, engine.max_batch_slots(), cfg.default_temp);
 
     std::atomic<uint64_t> req_counter{0};

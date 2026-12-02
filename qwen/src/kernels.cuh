@@ -146,6 +146,25 @@ void launch_qk_norm_rope_split_gate_kv8(
     int qg_stride = 12288, int kv_stride = 1024,
     const int32_t* block_table = nullptr);
 
+void launch_qk_norm_rope_split_gate_wht4(
+    const __nv_bfloat16* q_gate_in, // [T, qg_stride]
+    const __nv_bfloat16* k_in,      // [T, kv_stride]
+    const __nv_bfloat16* v_in,      // [T, kv_stride]
+    const uint16_t* q_norm_w,       // [256] (+1)
+    const uint16_t* k_norm_w,       // [256] (+1)
+    const int32_t* d_pos_arr,       // [1] starting position or null
+    int host_pos_start,
+    int T,
+    __nv_bfloat16* q_out,           // [T, 24, 256] (WHT-256 rotated)
+    __nv_bfloat16* gate_out,        // [T, 24, 256]
+    uint8_t* k_cache_wht4,          // [max_seq, 4, 128]
+    uint8_t* v_cache_wht4,          // [max_seq, 4, 128]
+    uint16_t* k_scale,              // [max_seq, 4] FP16
+    uint16_t* v_scale,              // [max_seq, 4] FP16
+    float rope_theta, float eps, cudaStream_t s,
+    int qg_stride = 12288, int kv_stride = 1024,
+    const int32_t* block_table = nullptr);
+
 // Causal GQA attention (24 Q heads, 4 KV heads, head_dim=256) fused with * sigmoid(gate)
 void launch_gqa_attention_gated(
     const __nv_bfloat16* q,         // [T, 24, 256]
@@ -166,6 +185,22 @@ void launch_gqa_attention_gated_kv8(
     const __nv_bfloat16* gate,      // [T, 24, 256]
     const int8_t* k_cache_i8,       // [max_seq, 4, 256]
     const int8_t* v_cache_i8,       // [max_seq, 4, 256]
+    const uint16_t* k_scale,        // [max_seq, 4] FP16
+    const uint16_t* v_scale,        // [max_seq, 4] FP16
+    const int32_t* d_pos_arr,
+    int host_pos_start,
+    int T,
+    int kv_len_hint,
+    float* split_scratch,
+    __nv_bfloat16* out,
+    cudaStream_t s,
+    const int32_t* block_table = nullptr);
+
+void launch_gqa_attention_gated_wht4(
+    const __nv_bfloat16* q,         // [T, 24, 256] (WHT-256 rotated)
+    const __nv_bfloat16* gate,      // [T, 24, 256]
+    const uint8_t* k_cache_wht4,    // [max_seq, 4, 128]
+    const uint8_t* v_cache_wht4,    // [max_seq, 4, 128]
     const uint16_t* k_scale,        // [max_seq, 4] FP16
     const uint16_t* v_scale,        // [max_seq, 4] FP16
     const int32_t* d_pos_arr,
@@ -265,6 +300,11 @@ struct KvLayerDevPtrs {
 };
 
 void launch_transfer_kv_pages_kv8(
+    const KvLayerDevPtrs* d_layers, int n_layers,
+    const int32_t* d_page_ids, int n_pages,
+    uint8_t* d_staging, bool gather_to_staging, cudaStream_t s);
+
+void launch_transfer_kv_pages_wht4(
     const KvLayerDevPtrs* d_layers, int n_layers,
     const int32_t* d_page_ids, int n_pages,
     uint8_t* d_staging, bool gather_to_staging, cudaStream_t s);

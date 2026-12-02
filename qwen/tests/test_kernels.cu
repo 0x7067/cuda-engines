@@ -614,6 +614,132 @@ int main() {
         cudaFree(d_li8); cudaFree(d_lbf); cudaFree(d_pids); cudaFree(d_stg);
     }
 
+    // ------------------------------------------------------------------------
+    // 6. WHT-KV4 (256-dim Rademacher WHT + Lloyd-Max 4-bit) GQA & Spill
+    // ------------------------------------------------------------------------
+    std::printf("\n=== Test 6: WHT-KV4 GQA (Prefill + Decode Split-K) & Spill ===\n");
+    {
+        const int T_pre = 48;
+        const int MAX_SEQ = 64;
+        uint32_t rng6 = 777;
+        auto rand_bf16 = [&](size_t n) {
+            std::vector<__nv_bfloat16> v(n);
+            for (auto& x : v) x = __float2bfloat16(rand_sym(rng6, 0.8f));
+            return v;
+        };
+        auto h_qg = rand_bf16(MAX_SEQ * 12288ULL);
+        auto h_k  = rand_bf16(MAX_SEQ * 1024ULL);
+        auto h_v  = rand_bf16(MAX_SEQ * 1024ULL);
+        std::vector<uint16_t> h_qn(256, 0), h_kn(256, 0);
+
+        __nv_bfloat16 *d_qg, *d_kin, *d_vin, *d_q, *d_g, *d_kbf, *d_vbf;
+        __nv_bfloat16 *d_out_bf, *d_out_w4, *d_out_dec1, *d_out_dec32;
+        uint16_t *d_qn, *d_kn, *d_ks, *d_vs;
+        uint8_t *d_kw4, *d_vw4;
+        float *d_split;
+        CUDA_CHECK(cudaMalloc(&d_qg, h_qg.size() * 2));
+        CUDA_CHECK(cudaMalloc(&d_kin, h_k.size() * 2));
+        CUDA_CHECK(cudaMalloc(&d_vin, h_v.size() * 2));
+        CUDA_CHECK(cudaMalloc(&d_q, MAX_SEQ * 6144ULL * 2));
+        CUDA_CHECK(cudaMalloc(&d_g, MAX_SEQ * 6144ULL * 2));
+        CUDA_CHECK(cudaMalloc(&d_kbf, MAX_SEQ * 1024ULL * 2));
+        CUDA_CHECK(cudaMalloc(&d_vbf, MAX_SEQ * 1024ULL * 2));
+        CUDA_CHECK(cudaMalloc(&d_kw4, MAX_SEQ * 4ULL * 128ULL));
+        CUDA_CHECK(cudaMalloc(&d_vw4, MAX_SEQ * 4ULL * 128ULL));
+        CUDA_CHECK(cudaMalloc(&d_ks, MAX_SEQ * 4ULL * 2));
+        CUDA_CHECK(cudaMalloc(&d_vs, MAX_SEQ * 4ULL * 2));
+        CUDA_CHECK(cudaMalloc(&d_qn, 512));
+        CUDA_CHECK(cudaMalloc(&d_kn, 512));
+        CUDA_CHECK(cudaMalloc(&d_out_bf, MAX_SEQ * 6144ULL * 2));
+        CUDA_CHECK(cudaMalloc(&d_out_w4, MAX_SEQ * 6144ULL * 2));
+        CUDA_CHECK(cudaMalloc(&d_out_dec1, 6144ULL * 2));
+        CUDA_CHECK(cudaMalloc(&d_out_dec32, 6144ULL * 2));
+        CUDA_CHECK(cudaMalloc(&d_split, 8ULL * 24 * 32 * 258 * 4));
+
+        CUDA_CHECK(cudaMemcpy(d_qg, h_qg.data(), h_qg.size() * 2, cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_kin, h_k.data(), h_k.size() * 2, cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_vin, h_v.data(), h_v.size() * 2, cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_qn, h_qn.data(), 512, cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_kn, h_kn.data(), 512, cudaMemcpyHostToDevice));
+
+        // BF16 reference prefill
+        qwen::launch_qk_norm_rope_split_gate(d_qg, d_kin, d_vin, d_qn, d_kn, nullptr, 0, T_pre,
+                                             d_q, d_g, d_kbf, d_vbf, 10000000.0f, 1e-6f, stream);
+        qwen::launch_gqa_attention_gated(d_q, d_g, d_kbf, d_vbf, nullptr, 0, T_pre, T_pre,
+                                         d_split, d_out_bf, stream);
+        // WHT-KV4 prefill
+        qwen::launch_qk_norm_rope_split_gate_wht4(d_qg, d_kin, d_vin, d_qn, d_kn, nullptr, 0, T_pre,
+                                                  d_q, d_g, d_kw4, d_vw4, d_ks, d_vs, 10000000.0f, 1e-6f, stream);
+        qwen::launch_gqa_attention_gated_wht4(d_q, d_g, d_kw4, d_vw4, d_ks, d_vs, nullptr, 0, T_pre, T_pre,
+                                              d_split, d_out_w4, stream);
+        // WHT-KV4 decode at last token (T=1, splits=1 vs splits=32)
+        qwen::launch_gqa_attention_gated_wht4(d_q + (T_pre - 1) * 6144ULL, d_g + (T_pre - 1) * 6144ULL,
+                                              d_kw4, d_vw4, d_ks, d_vs, nullptr, T_pre - 1, 1, 16,
+                                              d_split, d_out_dec1, stream);
+        qwen::launch_gqa_attention_gated_wht4(d_q + (T_pre - 1) * 6144ULL, d_g + (T_pre - 1) * 6144ULL,
+                                              d_kw4, d_vw4, d_ks, d_vs, nullptr, T_pre - 1, 1, 2048,
+                                              d_split, d_out_dec32, stream);
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+
+        std::vector<__nv_bfloat16> o_bf(T_pre * 6144ULL), o_w4(T_pre * 6144ULL), o_d1(6144), o_d32(6144);
+        CUDA_CHECK(cudaMemcpy(o_bf.data(), d_out_bf, o_bf.size() * 2, cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaMemcpy(o_w4.data(), d_out_w4, o_w4.size() * 2, cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaMemcpy(o_d1.data(), d_out_dec1, o_d1.size() * 2, cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaMemcpy(o_d32.data(), d_out_dec32, o_d32.size() * 2, cudaMemcpyDeviceToHost));
+
+        std::vector<float> f_bf(o_bf.size()), f_w4(o_w4.size());
+        for (size_t i = 0; i < o_bf.size(); ++i) {
+            f_bf[i] = __bfloat162float(o_bf[i]);
+            f_w4[i] = __bfloat162float(o_w4[i]);
+        }
+        auto st_pre = compare_vecs(f_bf, f_w4);
+        // Check decode splits=1 and splits=32 match prefill last token closely
+        std::vector<float> f_last(6144), f_d1(6144), f_d32(6144);
+        for (int i = 0; i < 6144; ++i) {
+            f_last[i] = __bfloat162float(o_w4[(T_pre - 1) * 6144ULL + i]);
+            f_d1[i] = __bfloat162float(o_d1[i]);
+            f_d32[i] = __bfloat162float(o_d32[i]);
+        }
+        auto st_d1 = compare_vecs(f_last, f_d1);
+        auto st_d32 = compare_vecs(f_last, f_d32);
+
+        // WHT4 spill gather/scatter round-trip
+        qwen::KvLayerDevPtrs lp_w4 = {d_kw4, d_vw4, d_ks, d_vs};
+        qwen::KvLayerDevPtrs* d_lw4;
+        int32_t h_pid[2] = {0, 2};
+        int32_t* d_pid;
+        uint8_t* d_stg;
+        CUDA_CHECK(cudaMalloc(&d_lw4, sizeof(qwen::KvLayerDevPtrs)));
+        CUDA_CHECK(cudaMalloc(&d_pid, 8));
+        CUDA_CHECK(cudaMalloc(&d_stg, 2 * 16640ULL));
+        CUDA_CHECK(cudaMemcpy(d_lw4, &lp_w4, sizeof(lp_w4), cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_pid, h_pid, 8, cudaMemcpyHostToDevice));
+        std::vector<uint8_t> s0(2 * 16640ULL), s1(2 * 16640ULL);
+        qwen::launch_transfer_kv_pages_wht4(d_lw4, 1, d_pid, 2, d_stg, true, stream);
+        CUDA_CHECK(cudaMemcpyAsync(s0.data(), d_stg, s0.size(), cudaMemcpyDeviceToHost, stream));
+        CUDA_CHECK(cudaMemsetAsync(d_kw4, 0, MAX_SEQ * 4ULL * 128ULL, stream));
+        CUDA_CHECK(cudaMemsetAsync(d_vw4, 0, MAX_SEQ * 4ULL * 128ULL, stream));
+        CUDA_CHECK(cudaMemsetAsync(d_ks, 0, MAX_SEQ * 4ULL * 2, stream));
+        CUDA_CHECK(cudaMemsetAsync(d_vs, 0, MAX_SEQ * 4ULL * 2, stream));
+        qwen::launch_transfer_kv_pages_wht4(d_lw4, 1, d_pid, 2, d_stg, false, stream);
+        CUDA_CHECK(cudaMemsetAsync(d_stg, 0xCC, s0.size(), stream));
+        qwen::launch_transfer_kv_pages_wht4(d_lw4, 1, d_pid, 2, d_stg, true, stream);
+        CUDA_CHECK(cudaMemcpyAsync(s1.data(), d_stg, s1.size(), cudaMemcpyDeviceToHost, stream));
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+        bool ok_spill = (s0 == s1);
+
+        bool ok_w4 = (st_pre.cos_sim > 0.990 && st_d1.max_abs < 0.005 && st_d32.max_abs < 0.005 && ok_spill);
+        if (!ok_w4) ++failures;
+        std::printf("  wht4 prefill vs bf16: cos=%.6f | dec1 vs pre max_abs=%.6g | dec32 vs pre max_abs=%.6g | spill=%s -> %s\n",
+                    st_pre.cos_sim, st_d1.max_abs, st_d32.max_abs, ok_spill ? "PASS" : "FAIL", ok_w4 ? "PASS" : "FAIL");
+
+        cudaFree(d_qg); cudaFree(d_kin); cudaFree(d_vin); cudaFree(d_q); cudaFree(d_g);
+        cudaFree(d_kbf); cudaFree(d_vbf); cudaFree(d_kw4); cudaFree(d_vw4);
+        cudaFree(d_ks); cudaFree(d_vs); cudaFree(d_qn); cudaFree(d_kn);
+        cudaFree(d_out_bf); cudaFree(d_out_w4); cudaFree(d_out_dec1); cudaFree(d_out_dec32);
+        cudaFree(d_split); cudaFree(d_lw4); cudaFree(d_pid); cudaFree(d_stg);
+    }
+
     cudaStreamDestroy(stream);
     std::printf("\n%s (%d failures)\n", failures == 0 ? "ALL KERNEL CHECKS PASSED" : "KERNEL CHECKS FAILED", failures);
     return failures == 0 ? 0 : 1;
