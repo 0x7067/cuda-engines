@@ -101,12 +101,14 @@ private:
 
     struct SequenceState {
         std::vector<int32_t> tokens;
+        std::vector<uint64_t> image_hashes;
         std::vector<int32_t> global_pages;
         // Rolling conv states & local SWA KV ring buffers live directly on GPU for active sequence
     };
 
     struct SavedSession {
         std::vector<int32_t> tokens;
+        std::vector<uint64_t> image_hashes;
         int num_pages = 0;
         std::vector<uint8_t> global_kv_data;  // 8 * 2 * num_pages * PAGE_SIZE * 8 * 64 bytes (WHT-KV4)
         std::vector<uint8_t> global_kv_scale; // 8 * 2 * num_pages * PAGE_SIZE * 8 * 2 bytes (FP16 scales)
@@ -127,7 +129,9 @@ private:
     void copy_d2h_staged(void* dst_host, const void* src_dev, size_t bytes);
     void copy_h2d_staged(void* dst_dev, const void* src_host, size_t bytes);
     void save_current_session_to_host();
-    bool restore_best_session_from_host(const std::vector<int32_t>& prompt_ids, int& out_common);
+    bool restore_best_session_from_host(const std::vector<int32_t>& prompt_ids,
+                                        const std::vector<uint64_t>& cur_image_hashes,
+                                        int& out_common);
 
     bool allocate_kv_and_workspace();
     void free_all();

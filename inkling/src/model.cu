@@ -27,6 +27,29 @@ inline double now_ms() {
     return duration<double, std::milli>(steady_clock::now().time_since_epoch()).count();
 }
 
+inline uint64_t hash_preprocessed_image(const PreprocessedImage& im) {
+    uint64_t h = 14695981039346656037ULL;
+    auto mix = [&](uint64_t v) {
+        h ^= v;
+        h *= 1099511628211ULL;
+    };
+    mix(static_cast<uint64_t>(im.rows));
+    mix(static_cast<uint64_t>(im.cols));
+    mix(static_cast<uint64_t>(im.patches_bf16.size()));
+    const uint8_t* p = reinterpret_cast<const uint8_t*>(im.patches_bf16.data());
+    size_t nbytes = im.patches_bf16.size() * sizeof(__nv_bfloat16);
+    size_t i = 0;
+    for (; i + 8 <= nbytes; i += 8) {
+        uint64_t w;
+        std::memcpy(&w, p + i, 8);
+        mix(w);
+    }
+    for (; i < nbytes; ++i) {
+        mix(p[i]);
+    }
+    return h;
+}
+
 }  // namespace
 
 InklingModel::InklingModel() = default;
@@ -373,6 +396,7 @@ bool InklingModel::allocate_kv_and_workspace() {
 
 void InklingModel::reset_sequence() {
     seq_.tokens.clear();
+    seq_.image_hashes.clear();
     seq_.global_pages.clear();
     stats_.kv_pages_used.store(0);
     cudaMemsetAsync(hidden_conv_states_, 0,
@@ -469,9 +493,9 @@ void InklingModel::copy_h2d_staged(void* dst_dev, const void* src_host, size_t b
 void InklingModel::save_current_session_to_host() {
     if (host_kv_budget_bytes_ == 0 || seq_.tokens.size() < 64) return;
 
-    // Avoid duplicate save if exact token vector already cached
+    // Avoid duplicate save if exact token + image sequence already cached
     for (auto& s : saved_sessions_) {
-        if (s.tokens == seq_.tokens) {
+        if (s.tokens == seq_.tokens && s.image_hashes == seq_.image_hashes) {
             s.lru_tick = ++host_lru_clock_;
             return;
         }
@@ -531,6 +555,7 @@ void InklingModel::save_current_session_to_host() {
 
     SavedSession s;
     s.tokens = seq_.tokens;
+    s.image_hashes = seq_.image_hashes;
     s.num_pages = npages;
     s.lru_tick = ++host_lru_clock_;
 
@@ -594,16 +619,19 @@ void InklingModel::save_current_session_to_host() {
     saved_sessions_.push_back(std::move(s));
 }
 
-bool InklingModel::restore_best_session_from_host(const std::vector<int32_t>& prompt_ids, int& out_common) {
+bool InklingModel::restore_best_session_from_host(const std::vector<int32_t>& prompt_ids,
+                                                  const std::vector<uint64_t>& cur_image_hashes,
+                                                  int& out_common) {
     int best_idx = -1;
     size_t best_len = 0;
     for (size_t i = 0; i < saved_sessions_.size(); ++i) {
         const auto& s = saved_sessions_[i];
-        if (s.tokens.size() < prompt_ids.size() && s.tokens.size() > best_len) {
-            if (std::equal(s.tokens.begin(), s.tokens.end(), prompt_ids.begin())) {
-                best_idx = static_cast<int>(i);
-                best_len = s.tokens.size();
-            }
+        if (s.tokens.size() < prompt_ids.size() && s.tokens.size() > best_len &&
+            s.image_hashes.size() <= cur_image_hashes.size() &&
+            std::equal(s.image_hashes.begin(), s.image_hashes.end(), cur_image_hashes.begin()) &&
+            std::equal(s.tokens.begin(), s.tokens.end(), prompt_ids.begin())) {
+            best_idx = static_cast<int>(i);
+            best_len = s.tokens.size();
         }
     }
     if (best_idx < 0) return false;
@@ -612,6 +640,7 @@ bool InklingModel::restore_best_session_from_host(const std::vector<int32_t>& pr
     s.lru_tick = ++host_lru_clock_;
     reset_sequence();
     seq_.tokens = s.tokens;
+    seq_.image_hashes = s.image_hashes;
     int seq_len = static_cast<int>(s.tokens.size());
     ensure_pages_for_len(seq_len);
 
@@ -1321,33 +1350,17 @@ GenerateResult InklingModel::generate(const std::vector<int32_t>& prompt_ids,
     }
 
     const bool has_images = (images != nullptr && !images->empty());
-    __nv_bfloat16* d_img_embeds = nullptr;
-    int total_img_tokens = 0;
+    if (has_images && !vision_.loaded()) {
+        res.finish_reason = "error";
+        stats_.requests_active.fetch_sub(1);
+        return res;
+    }
+
+    // Content-hash each image so multimodal conversations safely reuse prefix cache
+    std::vector<uint64_t> cur_image_hashes;
     if (has_images) {
-        if (!vision_.loaded()) {
-            res.finish_reason = "error";
-            stats_.requests_active.fetch_sub(1);
-            return res;
-        }
-        for (const auto& im : *images) total_img_tokens += im.num_tokens();
-        if (total_img_tokens > 0) {
-            if (cudaMalloc(&d_img_embeds,
-                           static_cast<size_t>(total_img_tokens) * InklingConfig::HIDDEN * sizeof(__nv_bfloat16)) != cudaSuccess) {
-                res.finish_reason = "error";
-                stats_.requests_active.fetch_sub(1);
-                return res;
-            }
-            int cur = 0;
-            for (const auto& im : *images) {
-                if (!vision_.encode_image(im, d_img_embeds + static_cast<size_t>(cur) * InklingConfig::HIDDEN, stream_)) {
-                    cudaFree(d_img_embeds);
-                    res.finish_reason = "error";
-                    stats_.requests_active.fetch_sub(1);
-                    return res;
-                }
-                cur += im.num_tokens();
-            }
-        }
+        cur_image_hashes.reserve(images->size());
+        for (const auto& im : *images) cur_image_hashes.push_back(hash_preprocessed_image(im));
     }
 
     uint64_t rng_state = params.seed;
@@ -1356,31 +1369,54 @@ GenerateResult InklingModel::generate(const std::vector<int32_t>& prompt_ids,
         rng_state = (static_cast<uint64_t>(rd()) << 32) ^ rd() ^ 0x9E3779B97F4A7C15ULL;
     }
 
-    // Prefix cache check (skipped for multimodal prompts so image content never collides)
+    // Prefix cache check (text + multimodal via per-image content hashes)
     int common = 0;
-    if (has_images) {
+    if (!seq_.tokens.empty() && seq_.tokens.size() < prompt_ids.size() &&
+        seq_.image_hashes.size() <= cur_image_hashes.size() &&
+        std::equal(seq_.image_hashes.begin(), seq_.image_hashes.end(), cur_image_hashes.begin()) &&
+        std::equal(seq_.tokens.begin(), seq_.tokens.end(), prompt_ids.begin())) {
+        common = static_cast<int>(seq_.tokens.size());
+    }
+    if (common == 0) {
         if (seq_.tokens.size() >= 64) {
             save_current_session_to_host();
         }
-        reset_sequence();
-    } else {
-        if (!seq_.tokens.empty() && seq_.tokens.size() < prompt_ids.size()) {
-            bool match = std::equal(seq_.tokens.begin(), seq_.tokens.end(), prompt_ids.begin());
-            if (match) common = static_cast<int>(seq_.tokens.size());
-        }
-        if (common == 0) {
-            if (seq_.tokens.size() >= 64) {
-                save_current_session_to_host();
-            }
-            if (restore_best_session_from_host(prompt_ids, common)) {
-                res.cached_tokens = common;
-                stats_.cached_tokens_total.fetch_add(common);
-            } else {
-                reset_sequence();
-            }
-        } else {
+        if (restore_best_session_from_host(prompt_ids, cur_image_hashes, common)) {
             res.cached_tokens = common;
             stats_.cached_tokens_total.fetch_add(common);
+        } else {
+            reset_sequence();
+        }
+    } else {
+        res.cached_tokens = common;
+        stats_.cached_tokens_total.fetch_add(common);
+    }
+
+    // Only ViT-encode images that appear in the uncached suffix [common, prompt_len)
+    size_t cached_img_count = seq_.image_hashes.size();
+    __nv_bfloat16* d_img_embeds = nullptr;
+    int total_new_img_tokens = 0;
+    if (has_images && cached_img_count < images->size()) {
+        for (size_t idx = cached_img_count; idx < images->size(); ++idx) {
+            total_new_img_tokens += (*images)[idx].num_tokens();
+        }
+        if (total_new_img_tokens > 0) {
+            if (cudaMalloc(&d_img_embeds,
+                           static_cast<size_t>(total_new_img_tokens) * InklingConfig::HIDDEN * sizeof(__nv_bfloat16)) != cudaSuccess) {
+                res.finish_reason = "error";
+                stats_.requests_active.fetch_sub(1);
+                return res;
+            }
+            int cur = 0;
+            for (size_t idx = cached_img_count; idx < images->size(); ++idx) {
+                if (!vision_.encode_image((*images)[idx], d_img_embeds + static_cast<size_t>(cur) * InklingConfig::HIDDEN, stream_)) {
+                    cudaFree(d_img_embeds);
+                    res.finish_reason = "error";
+                    stats_.requests_active.fetch_sub(1);
+                    return res;
+                }
+                cur += (*images)[idx].num_tokens();
+            }
         }
     }
 
@@ -1408,7 +1444,7 @@ GenerateResult InklingModel::generate(const std::vector<int32_t>& prompt_ids,
                     int start_k = k;
                     while (k < chunk && prompt_ids[pos + k] == VisionConfig::IMAGE_TOKEN_ID) ++k;
                     int cnt = k - start_k;
-                    if (img_cursor + cnt <= total_img_tokens) {
+                    if (img_cursor + cnt <= total_new_img_tokens) {
                         chunk_spans.push_back({start_k, img_cursor, cnt});
                     }
                     img_cursor += cnt;
@@ -1426,6 +1462,7 @@ GenerateResult InklingModel::generate(const std::vector<int32_t>& prompt_ids,
         pos += chunk;
         last_chunk = chunk;
     }
+    seq_.image_hashes = cur_image_hashes;
     if (d_img_embeds) {
         cudaStreamSynchronize(stream_);
         cudaFree(d_img_embeds);
