@@ -74,7 +74,9 @@ bool InklingModel::init(const std::string& ibin_path,
                         int max_model_len,
                         bool enable_dspark,
                         int default_reasoning_budget,
-                        size_t host_kv_budget_mb) {
+                        size_t host_kv_budget_mb,
+                        const std::string& lora_path,
+                        float lora_scale) {
     max_model_len_ = max_model_len;
     default_reasoning_budget_ = default_reasoning_budget;
     host_kv_budget_bytes_ = host_kv_budget_mb * 1024ull * 1024ull;
@@ -97,6 +99,13 @@ bool InklingModel::init(const std::string& ibin_path,
                  weights_.gpu_arena_bytes / (1024.0 * 1024.0 * 1024.0),
                  weights_.host_uva_bytes / (1024.0 * 1024.0),
                  weights_.draft.present ? "yes" : "no");
+
+    if (!lora_path.empty()) {
+        if (!weights_.apply_lora(lora_path, lora_scale)) {
+            std::fprintf(stderr, "[model] Failed to apply LoRA: %s\n", lora_path.c_str());
+            return false;
+        }
+    }
 
     dspark_enabled_ = enable_dspark && weights_.draft.present;
 

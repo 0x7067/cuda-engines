@@ -25,6 +25,8 @@ void print_usage(const char* prog) {
         "  --max-model-len <N>        Max context tokens (default 262144)\n"
         "  --host-kv-mb <MB>          Host-RAM multi-session prefix cache budget in MiB (default 12288)\n"
         "  --reasoning-budget <N>     Default thinking token budget (default 4096, 0=unlimited)\n"
+        "  --lora <dir|safetensors>   Merge PEFT LoRA adapter into BF16 attention weights at load\n"
+        "  --lora-scale <S>           Override LoRA scale (default: alpha/r from adapter_config.json)\n"
         "  --no-dspark                Disable DSpark speculative decoding\n"
         "  --prompt <text>            Single-shot CLI completion instead of HTTP server\n"
         "  --max-tokens <N>           Max tokens for --prompt (default 128)\n"
@@ -44,11 +46,12 @@ int main(int argc, char** argv) {
 
     std::string pack_hf, pack_out;
     std::string pack_vis_hf, pack_vis_out;
-    std::string model_path, tok_path;
+    std::string model_path, tok_path, lora_path;
     std::string prompt, image_path;
     inkling::ServerConfig scfg;
     int max_model_len = 262144;
     size_t host_kv_mb = 12288;
+    float lora_scale = 0.0f;
     int cli_max_tokens = 128;
     float cli_temp = 0.0f;
     double cli_effort = 0.9;
@@ -97,6 +100,10 @@ int main(int argc, char** argv) {
             host_kv_mb = static_cast<size_t>(std::strtoull(need("--host-kv-mb").c_str(), nullptr, 10));
         } else if (a == "--reasoning-budget") {
             scfg.default_reasoning_budget = std::atoi(need("--reasoning-budget").c_str());
+        } else if (a == "--lora") {
+            lora_path = need("--lora");
+        } else if (a == "--lora-scale") {
+            lora_scale = std::strtof(need("--lora-scale").c_str(), nullptr);
         } else if (a == "--no-dspark") {
             enable_dspark = false;
         } else if (a == "--prompt") {
@@ -140,7 +147,7 @@ int main(int argc, char** argv) {
     }
 
     inkling::InklingModel model;
-    if (!model.init(model_path, tok_path, max_model_len, enable_dspark, scfg.default_reasoning_budget, host_kv_mb)) {
+    if (!model.init(model_path, tok_path, max_model_len, enable_dspark, scfg.default_reasoning_budget, host_kv_mb, lora_path, lora_scale)) {
         std::fprintf(stderr, "Model initialization failed\n");
         return 1;
     }

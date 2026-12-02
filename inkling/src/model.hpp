@@ -63,7 +63,9 @@ public:
               int max_model_len = 262144,
               bool enable_dspark = true,
               int default_reasoning_budget = 4096,
-              size_t host_kv_budget_mb = 12288);
+              size_t host_kv_budget_mb = 12288,
+              const std::string& lora_path = "",
+              float lora_scale = 0.0f);
 
     // Run single-request generation (thread-safe serialized on GPU)
     // Callback returns false to abort generation early (e.g., client disconnect)

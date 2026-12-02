@@ -209,6 +209,9 @@ struct InklingWeights {
 
     // Load pre-packed .ibin directly into GPU + UVA pinned host arenas (~3-5s cold load)
     bool load_ibin(const std::string& ibin_path);
+
+    // Merge a PEFT LoRA adapter (directory or adapter_model.safetensors) into BF16 attention weights in-place on GPU
+    bool apply_lora(const std::string& lora_path, float scale_override = 0.0f);
 };
 
 }  // namespace inkling

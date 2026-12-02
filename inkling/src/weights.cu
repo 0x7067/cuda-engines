@@ -1,11 +1,17 @@
 #include "weights.hpp"
+#include "json.hpp"
 #include "safetensors.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <cuda_fp16.h>
 #include <fcntl.h>
+#include <filesystem>
+#include <fstream>
+#include <sstream>
 #include <stdexcept>
 #include <sys/stat.h>
 #include <thread>
@@ -832,6 +838,204 @@ bool InklingWeights::load_ibin(const std::string& ibin_path) {
         }
     }
 
+    return true;
+}
+
+namespace {
+
+__global__ void lora_merge_bf16_kernel(__nv_bfloat16* __restrict__ W,
+                                       const float* __restrict__ B,
+                                       const float* __restrict__ A,
+                                       int M, int K, int R, float scale) {
+    size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    size_t total = static_cast<size_t>(M) * K;
+    if (idx >= total) return;
+    int m = static_cast<int>(idx / K);
+    int k = static_cast<int>(idx % K);
+    float acc = 0.0f;
+    const float* b_row = B + static_cast<size_t>(m) * R;
+    for (int r = 0; r < R; ++r) {
+        acc = fmaf(b_row[r], A[static_cast<size_t>(r) * K + k], acc);
+    }
+    float w = __bfloat162float(W[idx]) + scale * acc;
+    W[idx] = __float2bfloat16_rn(w);
+}
+
+bool read_tensor_f32(const SafetensorsLoader& loader, const TensorMeta& meta, std::vector<float>& out) {
+    size_t nelems = 1;
+    for (int64_t d : meta.shape) nelems *= static_cast<size_t>(d);
+    out.resize(nelems);
+    if (meta.dtype == DType::F32) {
+        return loader.read_tensor_bytes(meta, out.data());
+    }
+    std::vector<uint8_t> raw(meta.byte_size);
+    if (!loader.read_tensor_bytes(meta, raw.data())) return false;
+    if (meta.dtype == DType::BF16) {
+        const uint16_t* src = reinterpret_cast<const uint16_t*>(raw.data());
+        for (size_t i = 0; i < nelems; ++i) out[i] = bf16_to_f32(src[i]);
+        return true;
+    }
+    if (meta.dtype == DType::F16) {
+        const __half* src = reinterpret_cast<const __half*>(raw.data());
+        for (size_t i = 0; i < nelems; ++i) out[i] = __half2float(src[i]);
+        return true;
+    }
+    std::fprintf(stderr, "[lora] Unsupported tensor dtype for %s\n", meta.name.c_str());
+    return false;
+}
+
+}  // namespace
+
+bool InklingWeights::apply_lora(const std::string& lora_path, float scale_override) {
+    namespace fs = std::filesystem;
+    auto t0 = std::chrono::steady_clock::now();
+
+    fs::path p(lora_path);
+    fs::path sf_path = fs::is_directory(p) ? (p / "adapter_model.safetensors") : p;
+    fs::path cfg_path = sf_path.parent_path() / "adapter_config.json";
+
+    if (!fs::exists(sf_path)) {
+        std::fprintf(stderr, "[lora] Adapter safetensors not found: %s\n", sf_path.c_str());
+        return false;
+    }
+
+    int cfg_r = 0;
+    double cfg_alpha = 0.0;
+    bool use_rslora = false;
+    if (fs::exists(cfg_path)) {
+        std::ifstream ifs(cfg_path);
+        std::stringstream ss;
+        ss << ifs.rdbuf();
+        try {
+            qwen::JsonValue j = qwen::parse_json(ss.str());
+            if (const auto* vr = j.get("r")) cfg_r = static_cast<int>(vr->as_int(0));
+            if (const auto* va = j.get("lora_alpha")) cfg_alpha = va->as_double(0.0);
+            if (const auto* vrs = j.get("use_rslora")) use_rslora = vrs->as_bool(false);
+        } catch (const std::exception& e) {
+            std::fprintf(stderr, "[lora] Failed to parse %s: %s\n", cfg_path.c_str(), e.what());
+            return false;
+        }
+    }
+
+    float scale = scale_override;
+    if (scale <= 0.0f) {
+        if (cfg_r > 0 && cfg_alpha > 0.0) {
+            scale = static_cast<float>(use_rslora ? (cfg_alpha / std::sqrt(static_cast<double>(cfg_r)))
+                                                  : (cfg_alpha / static_cast<double>(cfg_r)));
+        } else {
+            scale = 1.0f;
+        }
+    }
+
+    SafetensorsLoader loader;
+    if (!loader.open_single_file(sf_path.string())) {
+        std::fprintf(stderr, "[lora] Failed to open %s\n", sf_path.c_str());
+        return false;
+    }
+
+    struct ProjTarget {
+        const char* name;
+        int M;
+        int K;
+        size_t row_off;  // row offset into qkvr_weight, or 0 for wo_ud
+        bool is_wo;
+    };
+    const ProjTarget targets[4] = {
+        {"q_proj", InklingConfig::Q_DIM,  InklingConfig::HIDDEN, 0,                                                   false},
+        {"k_proj", InklingConfig::KV_DIM, InklingConfig::HIDDEN, static_cast<size_t>(InklingConfig::Q_SIDE_DIM),       false},
+        {"v_proj", InklingConfig::KV_DIM, InklingConfig::HIDDEN, static_cast<size_t>(InklingConfig::Q_SIDE_DIM + InklingConfig::KV_DIM), false},
+        {"o_proj", InklingConfig::HIDDEN, InklingConfig::Q_DIM,  0,                                                   true},
+    };
+
+    float* d_A = nullptr;
+    float* d_B = nullptr;
+    size_t cap_A = 0, cap_B = 0;
+    std::vector<float> h_A, h_B;
+    int merged_count = 0;
+
+    auto find_pair = [&](int layer_id, const char* proj,
+                         const TensorMeta*& meta_A, const TensorMeta*& meta_B) -> bool {
+        const std::string L = std::to_string(layer_id);
+        const std::string P(proj);
+        const std::string prefixes[4] = {
+            "base_model.model.model.language_model.layers." + L + ".self_attn." + P + ".linear.",
+            "base_model.model.model.language_model.layers." + L + ".self_attn." + P + ".",
+            "model.language_model.layers." + L + ".self_attn." + P + ".linear.",
+            "model.language_model.layers." + L + ".self_attn." + P + ".",
+        };
+        for (const auto& pfx : prefixes) {
+            const TensorMeta* a = loader.find(pfx + "lora_A.weight");
+            const TensorMeta* b = loader.find(pfx + "lora_B.weight");
+            if (a && b) {
+                meta_A = a;
+                meta_B = b;
+                return true;
+            }
+        }
+        return false;
+    };
+
+    for (int i = 0; i < InklingConfig::NUM_LAYERS; ++i) {
+        for (const auto& pt : targets) {
+            const TensorMeta* mA = nullptr;
+            const TensorMeta* mB = nullptr;
+            if (!find_pair(i, pt.name, mA, mB)) continue;
+            if (mA->shape.size() != 2 || mB->shape.size() != 2 ||
+                mA->shape[1] != pt.K || mB->shape[0] != pt.M || mA->shape[0] != mB->shape[1]) {
+                std::fprintf(stderr, "[lora] Shape mismatch for L%d.%s: A=[%lld,%lld] B=[%lld,%lld] expected M=%d K=%d\n",
+                             i, pt.name,
+                             mA->shape.size() > 0 ? (long long)mA->shape[0] : -1LL,
+                             mA->shape.size() > 1 ? (long long)mA->shape[1] : -1LL,
+                             mB->shape.size() > 0 ? (long long)mB->shape[0] : -1LL,
+                             mB->shape.size() > 1 ? (long long)mB->shape[1] : -1LL,
+                             pt.M, pt.K);
+                if (d_A) cudaFree(d_A);
+                if (d_B) cudaFree(d_B);
+                return false;
+            }
+            int R = static_cast<int>(mA->shape[0]);
+            if (!read_tensor_f32(loader, *mA, h_A) || !read_tensor_f32(loader, *mB, h_B)) {
+                if (d_A) cudaFree(d_A);
+                if (d_B) cudaFree(d_B);
+                return false;
+            }
+            size_t bytes_A = h_A.size() * sizeof(float);
+            size_t bytes_B = h_B.size() * sizeof(float);
+            if (bytes_A > cap_A) {
+                if (d_A) cudaFree(d_A);
+                if (cudaMalloc(&d_A, bytes_A) != cudaSuccess) { if (d_B) cudaFree(d_B); return false; }
+                cap_A = bytes_A;
+            }
+            if (bytes_B > cap_B) {
+                if (d_B) cudaFree(d_B);
+                if (cudaMalloc(&d_B, bytes_B) != cudaSuccess) { if (d_A) cudaFree(d_A); return false; }
+                cap_B = bytes_B;
+            }
+            cudaMemcpy(d_A, h_A.data(), bytes_A, cudaMemcpyHostToDevice);
+            cudaMemcpy(d_B, h_B.data(), bytes_B, cudaMemcpyHostToDevice);
+
+            __nv_bfloat16* W_dst = pt.is_wo
+                ? layers[i].wo_ud
+                : (layers[i].qkvr_weight + pt.row_off * static_cast<size_t>(pt.K));
+            size_t total = static_cast<size_t>(pt.M) * pt.K;
+            int blocks = static_cast<int>((total + 255) / 256);
+            lora_merge_bf16_kernel<<<blocks, 256>>>(W_dst, d_B, d_A, pt.M, pt.K, R, scale);
+            ++merged_count;
+        }
+    }
+
+    cudaDeviceSynchronize();
+    if (d_A) cudaFree(d_A);
+    if (d_B) cudaFree(d_B);
+
+    if (merged_count == 0) {
+        std::fprintf(stderr, "[lora] No matching LoRA attention tensors found in %s\n", sf_path.c_str());
+        return false;
+    }
+
+    double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    std::fprintf(stderr, "[lora] Merged %d attention projections from %s (r=%d, alpha=%.1f, scale=%.4f) in %.1f ms\n",
+                 merged_count, sf_path.c_str(), cfg_r, cfg_alpha, scale, ms);
     return true;
 }
 
