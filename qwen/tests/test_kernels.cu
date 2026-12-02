@@ -113,6 +113,105 @@ std::vector<__nv_bfloat16> cpu_ref_gqa(
     return out;
 }
 
+// Token t has energy only in rotary pair t. With that input the full
+// interleaved result (including quantized K and the WHT) must equal ordinary
+// RoPE evaluated at the one selected axis. Exercise all 32 pairs.
+bool test_mrope(cudaStream_t stream, int format) {
+    constexpr int T = 32;
+    using BF = __nv_bfloat16;
+    std::vector<BF> qg(T * 12288), kv(T * 1024);
+    for (int t = 0; t < T; ++t) {
+        for (int h = 0; h < 24; ++h) {
+            qg[t * 12288 + h * 512 + t] = __float2bfloat16(1.f);
+            qg[t * 12288 + h * 512 + t + 32] = __float2bfloat16(-2.f);
+        }
+        for (int h = 0; h < 4; ++h) {
+            kv[t * 1024 + h * 256 + t] = __float2bfloat16(1.f);
+            kv[t * 1024 + h * 256 + t + 32] = __float2bfloat16(-2.f);
+        }
+    }
+    std::vector<void*> allocations;
+    auto alloc = [&](size_t bytes) {
+        void* p;
+        CUDA_CHECK(cudaMalloc(&p, bytes));
+        allocations.push_back(p);
+        CUDA_CHECK(cudaMemset(p, 0, bytes));
+        return p;
+    };
+    auto* dq = static_cast<BF*>(alloc(qg.size() * 2));
+    auto* dk = static_cast<BF*>(alloc(kv.size() * 2));
+    auto* norm = static_cast<uint16_t*>(alloc(512));
+    auto* q = static_cast<BF*>(alloc(T * 6144 * 2));
+    auto* gate = static_cast<BF*>(alloc(T * 6144 * 2));
+    constexpr int capacity = 128;
+    size_t key_row = format == 0 ? 2048 : format == 1 ? 1024 : 512;
+    void* k = alloc(capacity * key_row);
+    void* v = alloc(capacity * key_row);
+    auto* ks = static_cast<uint16_t*>(alloc(capacity * 8));
+    auto* vs = static_cast<uint16_t*>(alloc(capacity * 8));
+    auto* dp = static_cast<int3*>(alloc(T * sizeof(int3)));
+    CUDA_CHECK(cudaMemcpy(dq, qg.data(), qg.size() * 2, cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(dk, kv.data(), kv.size() * 2, cudaMemcpyHostToDevice));
+    auto run = [&](int pos, const int3* xyz) {
+        if (format == 0)
+            qwen::launch_qk_norm_rope_split_gate(dq, dk, dk, norm, norm, nullptr, pos, T, q, gate, (BF*)k,
+                                                 (BF*)v, 1e7f, 1e-6f, stream, 12288, 1024, nullptr, xyz);
+        if (format == 1)
+            qwen::launch_qk_norm_rope_split_gate_kv8(dq, dk, dk, norm, norm, nullptr, pos, T, q, gate,
+                                                     (int8_t*)k, (int8_t*)v, ks, vs, 1e7f, 1e-6f, stream, 12288,
+                                                     1024, nullptr, xyz);
+        if (format == 2)
+            qwen::launch_qk_norm_rope_split_gate_wht4(dq, dk, dk, norm, norm, nullptr, pos, T, q, gate,
+                                                      (uint8_t*)k, (uint8_t*)v, ks, vs, 1e7f, 1e-6f, stream,
+                                                      12288, 1024, nullptr, xyz);
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+        std::vector<uint8_t> bytes(T * (12288 + key_row + 8));
+        CUDA_CHECK(cudaMemcpy(bytes.data(), q, T * 12288, cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaMemcpy(bytes.data() + T * 12288, (uint8_t*)k + pos * key_row, T * key_row,
+                              cudaMemcpyDeviceToHost));
+        CUDA_CHECK(
+            cudaMemcpy(bytes.data() + T * (12288 + key_row), ks + pos * 4, T * 8, cudaMemcpyDeviceToHost));
+        return bytes;
+    };
+    bool ok = true;
+    for (bool distinct : {false, true}) {
+        int offsets[3] = {2, distinct ? 41 : 2, distinct ? 89 : 2};
+        int3 coords[T];
+        for (int t = 0; t < T; ++t)
+            coords[t] = make_int3(offsets[0] + t, offsets[1] + t, offsets[2] + t);
+        CUDA_CHECK(cudaMemcpy(dp, coords, sizeof(coords), cudaMemcpyHostToDevice));
+        auto got = run(2, dp);
+        for (int axis = 0; axis < 3; ++axis) {
+            auto ref = run(offsets[axis], nullptr);
+            for (int t = axis; t < T; t += 3) {
+                auto same = [&](size_t base, size_t stride) {
+                    size_t off = base + t * stride;
+                    // Inactive pairs rotated by different angles can produce opposite
+                    // signed zeros. Preserve byte-exact checks for equal coordinates
+                    // and for every packed integer/scale.
+                    if (distinct && (base == 0 || (format == 0 && base == T * 12288))) {
+                        for (size_t i = off; i < off + stride; i += 2) {
+                            uint16_t a = ref[i] | (ref[i + 1] << 8), b = got[i] | (got[i + 1] << 8);
+                            if (a != b && ((a | b) & 0x7fff)) return false;
+                        }
+                        return true;
+                    }
+                    return std::equal(ref.begin() + off, ref.begin() + off + stride, got.begin() + off);
+                };
+                ok &= same(0, 12288) && same(T * 12288, key_row) && same(T * (12288 + key_row), 8);
+            }
+        }
+    }
+    for (void* p : allocations)
+        cudaFree(p);
+    std::printf("  interleaved M-RoPE %s, scalar and distinct coordinates: %s\n",
+                format == 0   ? "BF16"
+                : format == 1 ? "INT8"
+                              : "WHT4",
+                ok ? "PASS" : "FAIL");
+    return ok;
+}
+
 }  // namespace
 
 int main() {
@@ -120,6 +219,7 @@ int main() {
     CUDA_CHECK(cudaStreamCreate(&stream));
     uint32_t rng = 0x98765432u;
     int failures = 0;
+    for (int format = 0; format < 3; ++format) failures += !test_mrope(stream,format);
 
     // ------------------------------------------------------------------------
     // 1. Chunkwise Gated DeltaNet vs Recurrent Gated DeltaNet (up to T=1024)

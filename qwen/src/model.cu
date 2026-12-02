@@ -66,6 +66,48 @@ size_t common_prefix_len(const std::vector<int32_t>& a, const std::vector<int32_
     return i;
 }
 
+// Per-request layout. Cache keys only enter host-side prefix comparisons.
+// Device position pointers are relative to this request, including its decode tail.
+struct ImagePrefill : ImageTokenLayout {
+    int3* device_positions = nullptr;
+    std::vector<__nv_bfloat16*> embeddings;
+
+    ~ImagePrefill() {
+        for (auto* p : embeddings)
+            if (p) cudaFree(p);
+        if (device_positions) cudaFree(device_positions);
+    }
+
+    void upload(const VisionEncoder& vision, const std::vector<PreprocessedImage>* images, int cached,
+                cudaStream_t stream) {
+        CUDA_CHECK(cudaMalloc(&device_positions, positions.size() * sizeof(int3)));
+        CUDA_CHECK(cudaMemcpyAsync(device_positions, positions.data(), positions.size() * sizeof(int3),
+                                   cudaMemcpyHostToDevice, stream));
+        embeddings.resize(starts.size());
+        for (size_t i = 0; i < starts.size(); ++i) {
+            const auto& img = images->at(i);
+            if (starts[i] + img.num_tokens() <= cached) continue;
+            CUDA_CHECK(cudaMalloc(&embeddings[i], size_t(img.num_tokens()) * VisionConfig::TEXT_HIDDEN * 2));
+            if (!vision.encode_image(img, embeddings[i], stream))
+                throw std::runtime_error("Vision encoder failed");
+        }
+    }
+
+    const int3* at(int offset) const { return device_positions ? device_positions + offset : nullptr; }
+
+    void splice(__nv_bfloat16* dest, int offset, int count, const std::vector<PreprocessedImage>& images,
+                cudaStream_t stream) const {
+        for (size_t i = 0; i < starts.size(); ++i) {
+            int begin = std::max(offset, starts[i]);
+            int end = std::min(offset + count, starts[i] + images[i].num_tokens());
+            if (begin >= end) continue;
+            constexpr size_t d = VisionConfig::TEXT_HIDDEN;
+            CUDA_CHECK(cudaMemcpyAsync(dest + (begin - offset) * d, embeddings[i] + (begin - starts[i]) * d,
+                                       (end - begin) * d * 2, cudaMemcpyDeviceToDevice, stream));
+        }
+    }
+};
+
 }  // namespace
 
 QwenEngine::~QwenEngine() {
@@ -91,7 +133,7 @@ void QwenEngine::free_runtime_buffers() {
         if (g) { cudaGraphExecDestroy(g); g = nullptr; }
     };
     destroy_graph(graph_t1_);
-    graph_t1_captured_ = false;
+    destroy_graph(graph_t1_vision_);
     destroy_graph(graph_mtp_t1_);
     for (int i = 0; i <= MAX_T_VER; ++i) {
         destroy_graph(graph_ver_greedy_[i]);
@@ -472,7 +514,7 @@ bool QwenEngine::alloc_runtime_buffers(bool need_mtp_buffers) {
     // Scratch buffers
     bool need_unfused_attn_mlp = !w_.has_fused_qkv || (has_mtp && !w_.mtp.has_fused);
     d_tok_ids_ = static_cast<int32_t*>(alloc_dev(MAX_CHUNK * sizeof(int32_t)));
-    d_pos_ = static_cast<int32_t*>(alloc_dev(sizeof(int32_t)));
+    d_pos_ = static_cast<int32_t*>(alloc_dev(4*sizeof(int32_t))); // physical index followed by optional t,h,w
     d_x_ = static_cast<__nv_bfloat16*>(alloc_dev(MAX_CHUNK * 5120ULL * sizeof(__nv_bfloat16)));
     d_norm_ = static_cast<__nv_bfloat16*>(alloc_dev(MAX_CHUNK * 5120ULL * sizeof(__nv_bfloat16)));
     d_last_hid_ = static_cast<__nv_bfloat16*>(alloc_dev(MAX_CHUNK * 5120ULL * sizeof(__nv_bfloat16)));
@@ -979,6 +1021,7 @@ void QwenEngine::ensure_blocks_writable(int pos_start, int count, bool include_m
 }
 
 void QwenEngine::reset_state() {
+    live_rope_delta_ = 0;
     cur_pos_ = 0;
     mtp_pos_ = 0;
     mtp_kv_valid_len_ = 0;
@@ -1013,7 +1056,7 @@ void QwenEngine::sync_seen_tokens_from_prefix(const std::vector<int32_t>& prefix
         if (id >= 0 && id < ModelConfig::VOCAB_SIZE) seen_mask_[id] = 0;
     }
     unique_seen_toks_.clear();
-    for (int32_t id : prefix) mark_seen_token(id);
+    for (int32_t id : prefix) mark_seen_token(id < 0 ? VisionConfig::PAD : id);
 }
 
 void QwenEngine::upload_new_seen_tokens(int& uploaded_count) {
@@ -1224,7 +1267,7 @@ void QwenEngine::restore_prefix_checkpoint(uint64_t ckpt_id) {
     mtp_last_synced_tok_ = -1;
 }
 
-void QwenEngine::run_target_layers(int T, int pos_start, bool use_d_pos, bool save_compact) {
+void QwenEngine::run_target_layers(int T, int pos_start, bool use_d_pos, bool save_compact, const int3* positions) {
     const int32_t* d_pos_arg = use_d_pos ? d_pos_ : nullptr;
     int kv_hint = use_d_pos ? max_ctx_ : (pos_start + T);
 
@@ -1313,7 +1356,7 @@ void QwenEngine::run_target_layers(int T, int pos_start, bool use_d_pos, bool sa
                     reinterpret_cast<uint8_t*>(v_cache_i8_[full_idx]),
                     k_scale_[full_idx], v_scale_[full_idx],
                     ModelConfig::ROPE_THETA, ModelConfig::RMS_EPS, stream_,
-                    qg_stride, kv_stride, d_block_table_);
+                    qg_stride, kv_stride, d_block_table_, positions);
                 launch_gqa_attention_gated_wht4(
                     d_q_rot_, d_gate_rot_,
                     reinterpret_cast<const uint8_t*>(k_cache_i8_[full_idx]),
@@ -1327,7 +1370,7 @@ void QwenEngine::run_target_layers(int T, int pos_start, bool use_d_pos, bool sa
                     d_q_rot_, d_gate_rot_, k_cache_i8_[full_idx], v_cache_i8_[full_idx],
                     k_scale_[full_idx], v_scale_[full_idx],
                     ModelConfig::ROPE_THETA, ModelConfig::RMS_EPS, stream_,
-                    qg_stride, kv_stride, d_block_table_);
+                    qg_stride, kv_stride, d_block_table_, positions);
                 launch_gqa_attention_gated_kv8(
                     d_q_rot_, d_gate_rot_, k_cache_i8_[full_idx], v_cache_i8_[full_idx],
                     k_scale_[full_idx], v_scale_[full_idx],
@@ -1338,7 +1381,7 @@ void QwenEngine::run_target_layers(int T, int pos_start, bool use_d_pos, bool sa
                     qg_ptr, k_ptr, v_ptr, fa.q_norm_w, fa.k_norm_w, d_pos_arg, pos_start, T,
                     d_q_rot_, d_gate_rot_, k_cache_[full_idx], v_cache_[full_idx],
                     ModelConfig::ROPE_THETA, ModelConfig::RMS_EPS, stream_,
-                    qg_stride, kv_stride, d_block_table_);
+                    qg_stride, kv_stride, d_block_table_, positions);
                 launch_gqa_attention_gated(
                     d_q_rot_, d_gate_rot_, k_cache_[full_idx], v_cache_[full_idx],
                     d_pos_arg, pos_start, T, kv_hint, d_gqa_split_, d_attn_out_, stream_,
@@ -1366,22 +1409,22 @@ void QwenEngine::run_target_layers(int T, int pos_start, bool use_d_pos, bool sa
                                    T, 5120, ModelConfig::RMS_EPS, stream_);
 }
 
-void QwenEngine::run_target_t1_graph() {
-    if (!graph_t1_captured_) {
+void QwenEngine::run_target_t1_graph(bool vision_decode) {
+    auto& exec = vision_decode ? graph_t1_vision_ : graph_t1_;
+    if (!exec) {
         CUDA_CHECK(cudaStreamBeginCapture(stream_, cudaStreamCaptureModeGlobal));
         launch_embed_lookup_w8(d_tok_ids_, 1, w_.embed_tokens.packed, w_.embed_tokens.scale,
                                d_x_, stream_);
-        run_target_layers(1, 0, /*use_d_pos=*/true, /*save_compact=*/false);
+        run_target_layers(1, 0, true, false, vision_decode ? reinterpret_cast<int3*>(d_pos_+1) : nullptr);
         dispatch_w8a16(w_, w_.lm_head, d_last_hid_, d_logits_, 1, stream_);
         launch_argmax_bf16(d_logits_, 1, ModelConfig::VOCAB_SIZE, d_argmax_out_,
                            d_argmax_vals_, d_argmax_idxs_, stream_);
         cudaGraph_t graph = nullptr;
         CUDA_CHECK(cudaStreamEndCapture(stream_, &graph));
-        CUDA_CHECK(cudaGraphInstantiate(&graph_t1_, graph, nullptr, nullptr, 0));
+        CUDA_CHECK(cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0));
         cudaGraphDestroy(graph);
-        graph_t1_captured_ = true;
     }
-    CUDA_CHECK(cudaGraphLaunch(graph_t1_, stream_));
+    CUDA_CHECK(cudaGraphLaunch(exec, stream_));
 }
 
 void QwenEngine::run_target_ver_graph(int T_ver, bool greedy) {
@@ -1718,12 +1761,19 @@ TokenLogprob QwenEngine::compute_row_token_logprob(int row_idx, int32_t chosen_t
 }
 
 void QwenEngine::forward_tokens(const int32_t* h_tokens, int T, bool compute_last_logits,
-                                bool all_logits) {
+                                bool all_logits, const std::vector<PreprocessedImage>* images) {
     if (T <= 0) return;
     if (cur_pos_ + T > max_ctx_) {
         throw std::runtime_error("Context length exceeded max_ctx");
     }
 
+    ImagePrefill vision_input;
+    if (images && images->empty()) images = nullptr;
+    if (images || live_rope_delta_) {
+        if (images && !has_vision()) throw std::runtime_error("Images require --vision");
+        vision_input.layout(h_tokens,T,cur_pos_+live_rope_delta_,0,images,image_cache_ids_);
+        vision_input.upload(vision_,images,0,stream_);
+    }
     active_tokens_.resize(cur_pos_);
     ensure_blocks_writable(cur_pos_, T, w_.mtp.loaded);
 
@@ -1735,10 +1785,11 @@ void QwenEngine::forward_tokens(const int32_t* h_tokens, int T, bool compute_las
                                    c * sizeof(int32_t), cudaMemcpyHostToDevice, stream_));
         launch_embed_lookup_w8(d_tok_ids_, c, w_.embed_tokens.packed, w_.embed_tokens.scale,
                                d_x_, stream_);
-        run_target_layers(c, cur_pos_, /*use_d_pos=*/false, /*record_hist=*/false);
+        if (images) vision_input.splice(d_x_,offset,c,*images,stream_);
+        run_target_layers(c, cur_pos_, false, false, vision_input.at(offset));
         cur_pos_ += c;
         for (int i = 0; i < c; ++i) {
-            active_tokens_.push_back(h_tokens[offset + i]);
+            active_tokens_.push_back(images ? vision_input.keys[offset+i] : h_tokens[offset+i]);
             mark_seen_token(h_tokens[offset + i]);
         }
         CUDA_CHECK(cudaMemcpyAsync(d_cur_last_hid_,
@@ -1746,16 +1797,17 @@ void QwenEngine::forward_tokens(const int32_t* h_tokens, int T, bool compute_las
                                    5120ULL * sizeof(__nv_bfloat16), cudaMemcpyDeviceToDevice, stream_));
 
         if (is_last_chunk && compute_last_logits) {
-    if (all_logits && c <= MAX_T_VER) {
-        dispatch_w8a16(w_, w_.lm_head, d_last_hid_, d_logits_, c, stream_);
-    } else {
-        const __nv_bfloat16* last_row = d_last_hid_ + static_cast<int64_t>(c - 1) * 5120;
-        dispatch_w8a16(w_, w_.lm_head, last_row, d_logits_, 1, stream_);
+            if (all_logits && c <= MAX_T_VER) {
+                dispatch_w8a16(w_, w_.lm_head, d_last_hid_, d_logits_, c, stream_);
+            } else {
+                const auto* last_row = d_last_hid_ + static_cast<int64_t>(c - 1) * 5120;
+                dispatch_w8a16(w_, w_.lm_head, last_row, d_logits_, 1, stream_);
+            }
+        }
+        offset += c;
     }
-}
-offset += c;
-}
-CUDA_CHECK(cudaStreamSynchronize(stream_));
+    if (vision_input.device_positions) live_rope_delta_ = vision_input.next_position-cur_pos_;
+    CUDA_CHECK(cudaStreamSynchronize(stream_));
 }
 
 std::vector<std::pair<int32_t, float>> QwenEngine::top_logprobs(int k, int row_idx) {
@@ -1820,8 +1872,16 @@ GenStats QwenEngine::generate_internal(
         throw std::runtime_error("Prompt length exceeded max_ctx");
     }
 
-    int use_mtp = w_.mtp.loaded ? std::clamp(params.mtp_steps, 0, MAX_SPEC_K) : 0;
-    bool use_suffix = params.spec_suffix;
+    const auto* images = params.images && !params.images->empty() ? params.images : nullptr;
+    ImagePrefill vision_input;
+    if (images) {
+        if (!has_vision()) throw std::runtime_error("Images require --vision");
+        vision_input.layout(prompt_tokens.data(),N,0,std::min(max_ctx_-N,params.max_tokens),
+                            images,image_cache_ids_);
+    }
+    const auto& cache_keys = images ? vision_input.keys : prompt_tokens;
+    int use_mtp = !images && w_.mtp.loaded ? std::clamp(params.mtp_steps, 0, MAX_SPEC_K) : 0;
+    bool use_suffix = !images && params.spec_suffix;
     bool has_spec_mode = (use_mtp > 0 || use_suffix);
 
     // 1. Multi-session paged prefix cache resolution (compare live state + all checkpoints)
@@ -1829,7 +1889,7 @@ GenStats QwenEngine::generate_internal(
     prune_invalid_checkpoints();
     if (params.enable_prefix_cache) {
         m_prefix_queries_.fetch_add(1, std::memory_order_relaxed);
-        size_t live_lcp = common_prefix_len(active_tokens_, prompt_tokens);
+        size_t live_lcp = common_prefix_len(active_tokens_, cache_keys);
         if (live_lcp >= static_cast<size_t>(N)) live_lcp = static_cast<size_t>(N - 1);
         bool live_ok = (live_lcp > 0 && static_cast<int>(live_lcp) == cur_pos_ &&
                         (!use_mtp || mtp_kv_valid_len_ >= cur_pos_ - 1));
@@ -1838,7 +1898,7 @@ GenStats QwenEngine::generate_internal(
         size_t best_len = live_ok ? live_lcp : 0;
         for (const auto& ck : prefix_checkpoints_) {
             if (use_mtp && !ck.has_mtp_kv) continue;
-            size_t ck_lcp = common_prefix_len(ck.tokens, prompt_tokens);
+            size_t ck_lcp = common_prefix_len(ck.tokens, cache_keys);
             if (ck_lcp == ck.tokens.size() && ck_lcp < static_cast<size_t>(N) && ck_lcp > best_len) {
                 best_id = ck.id;
                 best_len = ck_lcp;
@@ -1861,6 +1921,8 @@ GenStats QwenEngine::generate_internal(
         cached = 0;
     }
 
+    if (images) vision_input.upload(vision_,images,cached,stream_);
+    live_rope_delta_ = images ? vision_input.next_position-N : 0;
     stats.cached_tokens = cached;
     active_tokens_.resize(cur_pos_);
     if (cur_pos_ == 0) {
@@ -1922,10 +1984,11 @@ GenStats QwenEngine::generate_internal(
                                    c * sizeof(int32_t), cudaMemcpyHostToDevice, stream_));
         launch_embed_lookup_w8(d_tok_ids_, c, w_.embed_tokens.packed, w_.embed_tokens.scale,
                                d_x_, stream_);
-        run_target_layers(c, chunk_pos, false, false);
+        if (images) vision_input.splice(d_x_,offset,c,*images,stream_);
+        run_target_layers(c, chunk_pos, false, false, vision_input.at(offset));
         cur_pos_ += c;
         for (int i = 0; i < c; ++i) {
-            active_tokens_.push_back(prompt_tokens[offset + i]);
+            active_tokens_.push_back(cache_keys[offset + i]);
             if (need_penalties) mark_seen_token(prompt_tokens[offset + i]);
         }
         CUDA_CHECK(cudaMemcpyAsync(d_cur_last_hid_,
@@ -2062,7 +2125,7 @@ GenStats QwenEngine::generate_internal(
                                    cudaMemcpyHostToDevice, stream_));
         launch_embed_lookup_w8(d_tok_ids_, feed_len, w_.embed_tokens.packed, w_.embed_tokens.scale,
                                d_x_, stream_);
-        run_target_layers(feed_len, prev_pos, false, false);
+        run_target_layers(feed_len, prev_pos, false, false, vision_input.at(prev_pos));
         cur_pos_ += feed_len;
         for (int32_t ft : feed) {
             active_tokens_.push_back(ft);
@@ -2158,9 +2221,14 @@ GenStats QwenEngine::generate_internal(
             ensure_blocks_writable(cur_pos_, 1, w_.mtp.loaded);
             CUDA_CHECK(cudaMemcpyAsync(d_tok_ids_, &next_tok, sizeof(int32_t),
                                        cudaMemcpyHostToDevice, stream_));
-            CUDA_CHECK(cudaMemcpyAsync(d_pos_, &cur_pos_, sizeof(int32_t),
-                                       cudaMemcpyHostToDevice, stream_));
-            run_target_t1_graph();
+            if (images) {
+                int p = cur_pos_ + live_rope_delta_;
+                int32_t decode_pos[4] = {cur_pos_,p,p,p};
+                CUDA_CHECK(cudaMemcpyAsync(d_pos_,decode_pos,sizeof(decode_pos),cudaMemcpyHostToDevice,stream_));
+            } else {
+                CUDA_CHECK(cudaMemcpyAsync(d_pos_,&cur_pos_,sizeof(cur_pos_),cudaMemcpyHostToDevice,stream_));
+            }
+            run_target_t1_graph(images != nullptr);
             active_tokens_.push_back(next_tok);
             cur_pos_ += 1;
             CUDA_CHECK(cudaMemcpyAsync(d_cur_last_hid_, d_last_hid_,
@@ -3556,6 +3624,7 @@ GenStats QwenEngine::generate_concurrent(
     ConcurrentReq req;
     req.prompt_tokens = &prompt_tokens;
     req.params = params;
+    if (req.params.images && req.params.images->empty()) req.params.images = nullptr;
     req.out_tokens = &out_tokens;
     req.on_piece = on_piece;
     req.on_admit = on_admit;
@@ -3648,7 +3717,7 @@ void QwenEngine::scheduler_loop() {
 
     auto pop_pending = [&]() -> ConcurrentReq* {
         std::lock_guard<std::mutex> lk(sched_mu_);
-        if (pending_reqs_.empty()) return nullptr;
+        if (pending_reqs_.empty() || pending_reqs_.front()->params.images) return nullptr;
         ConcurrentReq* r = pending_reqs_.front();
         pending_reqs_.pop_front();
         pending_count_.fetch_sub(1, std::memory_order_release);
@@ -3788,13 +3857,13 @@ void QwenEngine::scheduler_loop() {
 
             // Solo fast path: zero-overhead MTP-5 + suffix CUDA-graph decode on slot 0!
             // If a 2nd request arrives mid-generation, generate_internal hands off slot 0 cleanly.
-            if (!more_pending || num_batch_slots_ < 2) {
+            if (!more_pending || num_batch_slots_ < 2 || req->params.images) {
                 if (req->on_admit) req->on_admit();
                 SoloHandoff handoff;
                 try {
                     GenStats st = generate_internal(*req->prompt_tokens, req->params, *req->out_tokens,
                                                     req->on_piece,
-                                                    (num_batch_slots_ >= 2) ? &handoff : nullptr);
+                                                    (num_batch_slots_ >= 2 && !req->params.images) ? &handoff : nullptr);
                     if (!handoff.active) {
                         finish_req(req, st, nullptr);
                         continue;

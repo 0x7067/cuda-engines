@@ -20,6 +20,9 @@ void print_usage(const char* prog) {
         "  --model <dir>               Load safetensors model directory\n"
         "  --qbin <file>               Load pre-packed .qbin engine file\n"
         "  --pack <out.qbin>           Pack --model safetensors into .qbin v2 and exit\n"
+        "  --pack-vision <dir> <vbin>  Pack BF16 vision weights and exit\n"
+        "  --vision <vbin>             Load native image encoder\n"
+        "  --vision-max-pixels <N>     Smart-resize pixel ceiling (default 1048576)\n"
         "  --draft-vocab <file>        Optional mtp_draft_vocab_ids.pt when packing Cyber/custom models\n"
         "  --ctx <N>                   Max context tokens (default: 32768; e.g. 262144)\n"
         "  --kv-cache <bf16|int8|wht4> KV cache precision (default: wht4 if ctx>196608, int8 if ctx>98304, else bf16)\n"
@@ -279,7 +282,7 @@ int run_repl(qwen::QwenEngine& engine, int mtp_steps, bool spec_suffix, int reas
 int main(int argc, char** argv) {
     std::string model_dir;
     std::string qbin_path;
-    std::string pack_out;
+    std::string pack_out, vision_path;
     std::string draft_vocab_path;
     std::string prompt_text;
     qwen::ServerConfig srv_cfg;
@@ -315,6 +318,22 @@ int main(int argc, char** argv) {
         if (a == "--help" || a == "-h") { print_usage(argv[0]); return 0; }
         else if (a == "--model") model_dir = next_val("--model");
         else if (a == "--qbin") qbin_path = next_val("--qbin");
+        else if (a == "--pack-vision") {
+            auto dir = next_val("--pack-vision");
+            auto path = next_val("--pack-vision");
+            return qwen::VisionEncoder::pack_from_hf(dir,path) ? 0 : 1;
+        }
+        else if (a == "--vision") vision_path = next_val("--vision");
+        else if (a == "--vision-max-pixels") {
+            const auto arg = next_val("--vision-max-pixels");
+            char* end;
+            long n = std::strtol(arg.c_str(),&end,10);
+            if (*end || n < 65536 || n > 100000000) {
+                std::fprintf(stderr,"--vision-max-pixels must be between 65536 and 100000000\n");
+                return 1;
+            }
+            srv_cfg.vision_max_pixels = int(n);
+        }
         else if (a == "--pack") pack_out = next_val("--pack");
         else if (a == "--draft-vocab") draft_vocab_path = next_val("--draft-vocab");
         else if (a == "--ctx") ctx = std::atoi(next_val("--ctx").c_str());
@@ -381,6 +400,10 @@ int main(int argc, char** argv) {
     }
 
     qwen::QwenEngine engine;
+    if (!vision_path.empty() && !engine.load_vision(vision_path)) {
+        std::fprintf(stderr,"Could not load vision weights from %s\n",vision_path.c_str());
+        return 1;
+    }
     bool load_mtp = (mtp_steps > 0);
     auto t0 = std::chrono::steady_clock::now();
     bool ok = false;

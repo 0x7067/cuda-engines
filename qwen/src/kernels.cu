@@ -2079,6 +2079,15 @@ void launch_rmsnorm_gated_silu(
 // ============================================================================
 // 7. Full Attention: Split q_gate + GemmaRMSNorm(+1) + Partial NeoX RoPE + Paged KV Store
 // ============================================================================
+// Sections [11,11,10] select H pairs 1,4,...,31 and W pairs 2,5,...,29.
+template<bool Multimodal>
+__device__ __forceinline__ int rope_position(const int3* positions, int row, int pair, int physical) {
+    if constexpr (!Multimodal) return physical;
+    int3 p = positions[row];
+    return pair % 3 == 1 ? p.y : pair % 3 == 2 ? p.z : p.x;
+}
+
+template<bool Multimodal>
 __global__ void qk_norm_rope_split_gate_kernel(
     const __nv_bfloat16* __restrict__ q_gate_in,
     const __nv_bfloat16* __restrict__ k_in,
@@ -2093,7 +2102,7 @@ __global__ void qk_norm_rope_split_gate_kernel(
     __nv_bfloat16* __restrict__ gate_out,
     __nv_bfloat16* __restrict__ k_cache,
     __nv_bfloat16* __restrict__ v_cache,
-    float rope_theta, float eps) {
+    float rope_theta, float eps, const int3* positions) {
     int head_idx = blockIdx.x;
     int t = blockIdx.y;
     int pos = (d_pos_arr != nullptr ? d_pos_arr[0] : host_pos_start) + t;
@@ -2130,7 +2139,7 @@ __global__ void qk_norm_rope_split_gate_kernel(
 
         if (tid < 32) {
             float freq = 1.0f / powf(rope_theta, static_cast<float>(2 * tid) / 64.0f);
-            float ang = static_cast<float>(pos) * freq;
+            float ang = static_cast<float>(rope_position<Multimodal>(positions, t, tid, pos)) * freq;
             float c, s;
             __sincosf(ang, &s, &c);
             float x0 = sq[tid];
@@ -2169,7 +2178,7 @@ __global__ void qk_norm_rope_split_gate_kernel(
 
         if (tid < 32) {
             float freq = 1.0f / powf(rope_theta, static_cast<float>(2 * tid) / 64.0f);
-            float ang = static_cast<float>(pos) * freq;
+            float ang = static_cast<float>(rope_position<Multimodal>(positions, t, tid, pos)) * freq;
             float c, s;
             __sincosf(ang, &s, &c);
             float x0 = sk[tid];
@@ -2180,6 +2189,7 @@ __global__ void qk_norm_rope_split_gate_kernel(
     }
 }
 
+template<bool Multimodal>
 __global__ void qk_norm_rope_split_gate_kv8_kernel(
     const __nv_bfloat16* __restrict__ q_gate_in,
     const __nv_bfloat16* __restrict__ k_in,
@@ -2196,7 +2206,7 @@ __global__ void qk_norm_rope_split_gate_kv8_kernel(
     int8_t* __restrict__ v_cache_i8,
     uint16_t* __restrict__ k_scale,
     uint16_t* __restrict__ v_scale,
-    float rope_theta, float eps) {
+    float rope_theta, float eps, const int3* positions) {
     int head_idx = blockIdx.x;
     int t = blockIdx.y;
     int pos = (d_pos_arr != nullptr ? d_pos_arr[0] : host_pos_start) + t;
@@ -2230,7 +2240,7 @@ __global__ void qk_norm_rope_split_gate_kv8_kernel(
 
         if (tid < 32) {
             float freq = 1.0f / powf(rope_theta, static_cast<float>(2 * tid) / 64.0f);
-            float ang = static_cast<float>(pos) * freq;
+            float ang = static_cast<float>(rope_position<Multimodal>(positions, t, tid, pos)) * freq;
             float c, s;
             __sincosf(ang, &s, &c);
             float x0 = sq[tid];
@@ -2269,7 +2279,7 @@ __global__ void qk_norm_rope_split_gate_kv8_kernel(
         __syncthreads();
         if (tid < 32) {
             float freq = 1.0f / powf(rope_theta, static_cast<float>(2 * tid) / 64.0f);
-            float ang = static_cast<float>(pos) * freq;
+            float ang = static_cast<float>(rope_position<Multimodal>(positions, t, tid, pos)) * freq;
             float c, s;
             __sincosf(ang, &s, &c);
             float x0 = sk[tid];
@@ -2299,12 +2309,16 @@ void launch_qk_norm_rope_split_gate(
     __nv_bfloat16* q_out, __nv_bfloat16* gate_out,
     __nv_bfloat16* k_cache, __nv_bfloat16* v_cache,
     float rope_theta, float eps, cudaStream_t s,
-    int qg_stride, int kv_stride, const int32_t* block_table) {
+    int qg_stride, int kv_stride, const int32_t* block_table, const int3* positions) {
     dim3 grid(28, T);
-    qk_norm_rope_split_gate_kernel<<<grid, 128, 0, s>>>(
-        q_gate_in, k_in, v_in, q_norm_w, k_norm_w, d_pos_arr, host_pos_start,
-        qg_stride, kv_stride, block_table,
-        q_out, gate_out, k_cache, v_cache, rope_theta, eps);
+    auto launch = [&]<bool Multimodal>() {
+        qk_norm_rope_split_gate_kernel<Multimodal><<<grid, 128, 0, s>>>(
+            q_gate_in, k_in, v_in, q_norm_w, k_norm_w, d_pos_arr, host_pos_start,
+            qg_stride, kv_stride, block_table,
+            q_out, gate_out, k_cache, v_cache, rope_theta, eps, positions);
+    };
+    if (positions) launch.template operator()<true>();
+    else launch.template operator()<false>();
 }
 
 // ============================================================================
@@ -2389,6 +2403,7 @@ __device__ __forceinline__ uint32_t pack_wht4_8(const float y[8], float inv_scal
     return packed;
 }
 
+template<bool Multimodal>
 __global__ void qk_norm_rope_split_gate_wht4_kernel(
     const __nv_bfloat16* __restrict__ q_gate_in,
     const __nv_bfloat16* __restrict__ k_in,
@@ -2405,7 +2420,7 @@ __global__ void qk_norm_rope_split_gate_wht4_kernel(
     uint8_t* __restrict__ v_cache_wht4,
     uint16_t* __restrict__ k_scale,
     uint16_t* __restrict__ v_scale,
-    float rope_theta, float eps) {
+    float rope_theta, float eps, const int3* positions) {
     int head_idx = blockIdx.x;
     int t = blockIdx.y;
     int pos = (d_pos_arr != nullptr ? d_pos_arr[0] : host_pos_start) + t;
@@ -2435,7 +2450,7 @@ __global__ void qk_norm_rope_split_gate_wht4_kernel(
 
         if (tid < 32) {
             float freq = 1.0f / powf(rope_theta, static_cast<float>(2 * tid) / 64.0f);
-            float ang = static_cast<float>(pos) * freq;
+            float ang = static_cast<float>(rope_position<Multimodal>(positions, t, tid, pos)) * freq;
             float c, s;
             __sincosf(ang, &s, &c);
             float x0 = sm[tid];
@@ -2497,7 +2512,7 @@ __global__ void qk_norm_rope_split_gate_wht4_kernel(
 
         if (tid < 32) {
             float freq = 1.0f / powf(rope_theta, static_cast<float>(2 * tid) / 64.0f);
-            float ang = static_cast<float>(pos) * freq;
+            float ang = static_cast<float>(rope_position<Multimodal>(positions, t, tid, pos)) * freq;
             float c, s;
             __sincosf(ang, &s, &c);
             float x0 = sm[tid];
@@ -2535,12 +2550,16 @@ void launch_qk_norm_rope_split_gate_kv8(
     int8_t* k_cache_i8, int8_t* v_cache_i8,
     uint16_t* k_scale, uint16_t* v_scale,
     float rope_theta, float eps, cudaStream_t s,
-    int qg_stride, int kv_stride, const int32_t* block_table) {
+    int qg_stride, int kv_stride, const int32_t* block_table, const int3* positions) {
     dim3 grid(28, T);
-    qk_norm_rope_split_gate_kv8_kernel<<<grid, 128, 0, s>>>(
-        q_gate_in, k_in, v_in, q_norm_w, k_norm_w, d_pos_arr, host_pos_start,
-        qg_stride, kv_stride, block_table,
-        q_out, gate_out, k_cache_i8, v_cache_i8, k_scale, v_scale, rope_theta, eps);
+    auto launch = [&]<bool Multimodal>() {
+        qk_norm_rope_split_gate_kv8_kernel<Multimodal><<<grid, 128, 0, s>>>(
+            q_gate_in, k_in, v_in, q_norm_w, k_norm_w, d_pos_arr, host_pos_start,
+            qg_stride, kv_stride, block_table,
+            q_out, gate_out, k_cache_i8, v_cache_i8, k_scale, v_scale, rope_theta, eps, positions);
+    };
+    if (positions) launch.template operator()<true>();
+    else launch.template operator()<false>();
 }
 
 void launch_qk_norm_rope_split_gate_wht4(
@@ -2551,12 +2570,16 @@ void launch_qk_norm_rope_split_gate_wht4(
     uint8_t* k_cache_wht4, uint8_t* v_cache_wht4,
     uint16_t* k_scale, uint16_t* v_scale,
     float rope_theta, float eps, cudaStream_t s,
-    int qg_stride, int kv_stride, const int32_t* block_table) {
+    int qg_stride, int kv_stride, const int32_t* block_table, const int3* positions) {
     dim3 grid(28, T);
-    qk_norm_rope_split_gate_wht4_kernel<<<grid, 128, 0, s>>>(
-        q_gate_in, k_in, v_in, q_norm_w, k_norm_w, d_pos_arr, host_pos_start,
-        qg_stride, kv_stride, block_table,
-        q_out, gate_out, k_cache_wht4, v_cache_wht4, k_scale, v_scale, rope_theta, eps);
+    auto launch = [&]<bool Multimodal>() {
+        qk_norm_rope_split_gate_wht4_kernel<Multimodal><<<grid, 128, 0, s>>>(
+            q_gate_in, k_in, v_in, q_norm_w, k_norm_w, d_pos_arr, host_pos_start,
+            qg_stride, kv_stride, block_table,
+            q_out, gate_out, k_cache_wht4, v_cache_wht4, k_scale, v_scale, rope_theta, eps, positions);
+    };
+    if (positions) launch.template operator()<true>();
+    else launch.template operator()<false>();
 }
 
 // ============================================================================

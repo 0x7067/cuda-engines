@@ -41,6 +41,11 @@ public:
     bool read_tensor_bytes(const TensorMeta& meta, void* dst) const;
     std::vector<uint8_t> read_tensor_vec(const std::string& name) const;
 
+    size_t count_prefix(const std::string& prefix) const {
+        size_t count = 0;
+        for (const auto& entry : tensors_) count += entry.first.starts_with(prefix);
+        return count;
+    }
     size_t num_tensors() const { return tensors_.size(); }
     const std::string& model_dir() const { return model_dir_; }
 

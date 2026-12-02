@@ -222,13 +222,32 @@ void send_json_response(int fd, int status, const std::string& json_body) {
     send_response(fd, status, "application/json", json_body);
 }
 
-std::string extract_content_string(const JsonValue* cv) {
+std::string extract_content_string(const JsonValue* cv, std::vector<PreprocessedImage>& images,
+                                   bool has_vision, int max_pixels, int& remaining_tokens) {
     if (!cv || cv->is_null()) return {};
     if (cv->is_string()) return cv->str_val;
     if (cv->is_array()) {
         std::string out;
         for (const auto& part : cv->arr_val) {
             if (part.is_object()) {
+                const auto* type = part.get("type");
+                if (type && type->as_string() == "image_url") {
+                    if (!has_vision) throw std::runtime_error("Image input requires a vision encoder loaded with --vision");
+                    const auto* image_url = part.get("image_url");
+                    const auto* url = image_url ? image_url->get("url") : nullptr;
+                    if (!url || !url->is_string()) throw std::runtime_error("image_url.url must be a data URL");
+                    PreprocessedImage img;
+                    std::string err;
+                    if (!decode_and_preprocess_image_url(url->str_val,img,err,max_pixels))
+                        throw std::runtime_error(err);
+                    remaining_tokens -= img.num_tokens()+2;
+                    if (remaining_tokens <= 0) throw std::runtime_error("Image tokens exceed context length");
+                    out += "<|vision_start|>";
+                    for (int i = 0; i < img.num_tokens(); ++i) out += "<|image_pad|>";
+                    out += "<|vision_end|>";
+                    images.push_back(std::move(img));
+                    continue;
+                }
                 if (const auto* t = part.get("text")) out += t->as_string();
             } else if (part.is_string()) {
                 out += part.str_val;
@@ -584,6 +603,8 @@ int run_http_server(QwenEngine& engine, const ServerConfig& cfg) {
             }
             bool parse_tools = is_chat && !cf_opts.tools_json.empty();
 
+            int remaining_image_tokens = engine.max_ctx();
+            std::vector<PreprocessedImage> images;
             std::string prompt_str;
             if (is_chat) {
                 std::vector<ChatMessage> msgs;
@@ -591,7 +612,8 @@ int run_http_server(QwenEngine& engine, const ServerConfig& cfg) {
                 for (const auto& jm : jmsgs.arr_val) {
                     ChatMessage m;
                     m.role = jm.at("role").as_string();
-                    m.content = extract_content_string(jm.get("content"));
+                    m.content = extract_content_string(jm.get("content"),images,engine.has_vision(),
+                                                       cfg.vision_max_pixels,remaining_image_tokens);
                     if (const auto* rc = jm.get("reasoning_content"); rc && rc->is_string()) {
                         m.reasoning_content = rc->str_val;
                     }
@@ -626,6 +648,7 @@ int run_http_server(QwenEngine& engine, const ServerConfig& cfg) {
                 prompt_str = body.at("prompt").as_string();
             }
 
+            if (!images.empty()) gp.images = &images;
             int req_max_tok = cfg.default_max_tokens;
             if (const auto* mt = body.get("max_tokens")) req_max_tok = static_cast<int>(mt->as_int(cfg.default_max_tokens));
             else if (const auto* mct = body.get("max_completion_tokens")) req_max_tok = static_cast<int>(mct->as_int(cfg.default_max_tokens));

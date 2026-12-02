@@ -8,6 +8,7 @@ namespace qwen {
 
 struct ServerConfig {
     std::string host = "127.0.0.1";
+    int vision_max_pixels = VisionConfig::DEFAULT_MAX_PIXELS;
     int port = 8000;
     int default_mtp_steps = 4;
     bool default_spec_suffix = false;

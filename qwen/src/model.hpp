@@ -3,6 +3,7 @@
 #include "kernels.cuh"
 #include "tokenizer.hpp"
 #include "weights.hpp"
+#include "vision.hpp"
 
 #include <atomic>
 #include <chrono>
@@ -59,6 +60,7 @@ struct GenParams {
     bool stop_on_eos = true;
     std::vector<std::string> stop_sequences;
     bool enable_prefix_cache = true;
+    const std::vector<PreprocessedImage>* images = nullptr; // Borrowed through synchronous generate.
 };
 
 struct GenStats {
@@ -114,13 +116,15 @@ public:
                         int prefix_cache_slots = 16,
                         double host_kv_gb = 0.0);
 
+    bool load_vision(const std::string& path) { return vision_.load_vbin(path); }
+    bool has_vision() const { return vision_.loaded(); }
     void reset_state();
     void clear_prefix_cache();
 
     // Forward `tokens` starting at `cur_pos_`, advancing `cur_pos_` by tokens.size().
     // If `compute_logits` is true, computes logits for the LAST token (or all tokens if all_logits=true).
     void forward_tokens(const int32_t* h_tokens, int T, bool compute_last_logits,
-                        bool all_logits = false);
+                        bool all_logits = false, const std::vector<PreprocessedImage>* images = nullptr);
 
     GenStats generate(const std::vector<int32_t>& prompt_tokens,
                       const GenParams& params,
@@ -294,7 +298,7 @@ private:
     cudaEvent_t ckpt_ready_ev_ = nullptr;
     cudaEvent_t ckpt_done_ev_ = nullptr;
     bool ckpt_inflight_ = false;
-    bool graph_t1_captured_ = false;
+    cudaGraphExec_t graph_t1_vision_ = nullptr;
     cudaGraphExec_t graph_t1_ = nullptr;
     cudaGraphExec_t graph_ver_greedy_[MAX_T_VER + 1] = {};
     cudaGraphExec_t graph_ver_sample_[MAX_T_VER + 1] = {};
@@ -447,8 +451,12 @@ private:
     void sync_seen_tokens_from_prefix(const std::vector<int32_t>& prefix);
 
     // Internal forward helpers (T <= MAX_CHUNK, or T==1..8 with d_pos_ for CUDA graph)
-    void run_target_layers(int T, int pos_start, bool use_d_pos, bool save_compact);
-    void run_target_t1_graph();
+    VisionEncoder vision_;
+    std::unordered_map<uint64_t, int32_t> image_cache_ids_;
+    int live_rope_delta_ = 0;
+    void run_target_layers(int T, int pos_start, bool use_d_pos, bool save_compact,
+                           const int3* positions = nullptr);
+    void run_target_t1_graph(bool vision_decode = false);
     void run_target_ver_graph(int T_ver, bool greedy);
     void run_ver_reject_sample_graph(int T_ver, bool is_suffix, const GenParams& params);
     void emit_mtp_forward_ops(int T, const int32_t* d_toks, const __nv_bfloat16* d_prev_hids,
