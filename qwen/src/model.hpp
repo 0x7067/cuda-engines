@@ -225,6 +225,7 @@ private:
         std::vector<int32_t> block_ids;    // >= 0: VRAM block ID; < 0: -1 - host_slot_id
         std::vector<uint64_t> block_epochs;
         int64_t lru_tick = 0;
+        int rope_delta = 0;
         bool has_mtp_kv = false;
         bool pinned_keep = false;
         __nv_bfloat16* conv_host = nullptr;     // [48, 10240, 3] pinned host
@@ -298,7 +299,6 @@ private:
     cudaEvent_t ckpt_ready_ev_ = nullptr;
     cudaEvent_t ckpt_done_ev_ = nullptr;
     bool ckpt_inflight_ = false;
-    cudaGraphExec_t graph_t1_vision_ = nullptr;
     cudaGraphExec_t graph_t1_ = nullptr;
     cudaGraphExec_t graph_ver_greedy_[MAX_T_VER + 1] = {};
     cudaGraphExec_t graph_ver_sample_[MAX_T_VER + 1] = {};
@@ -453,14 +453,16 @@ private:
     // Internal forward helpers (T <= MAX_CHUNK, or T==1..8 with d_pos_ for CUDA graph)
     VisionEncoder vision_;
     std::unordered_map<uint64_t, int32_t> image_cache_ids_;
+    struct ImagePrefill;
+    int32_t* d_rope_delta_ = nullptr;
     int live_rope_delta_ = 0;
     void run_target_layers(int T, int pos_start, bool use_d_pos, bool save_compact,
                            const int3* positions = nullptr);
-    void run_target_t1_graph(bool vision_decode = false);
+    void run_target_t1_graph();
     void run_target_ver_graph(int T_ver, bool greedy);
     void run_ver_reject_sample_graph(int T_ver, bool is_suffix, const GenParams& params);
     void emit_mtp_forward_ops(int T, const int32_t* d_toks, const __nv_bfloat16* d_prev_hids,
-                              const int32_t* d_pos_arr, int host_pos_start);
+                              const int32_t* d_pos_arr, int host_pos_start, const ImagePrefill* vision_input = nullptr);
     void emit_mtp_t1_ops();
     void run_mtp_draft_greedy_graph(int K);
     void run_mtp_draft_sample_graph(int K, const GenParams& params);

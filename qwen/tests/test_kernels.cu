@@ -152,18 +152,18 @@ bool test_mrope(cudaStream_t stream, int format) {
     auto* dp = static_cast<int3*>(alloc(T * sizeof(int3)));
     CUDA_CHECK(cudaMemcpy(dq, qg.data(), qg.size() * 2, cudaMemcpyHostToDevice));
     CUDA_CHECK(cudaMemcpy(dk, kv.data(), kv.size() * 2, cudaMemcpyHostToDevice));
-    auto run = [&](int pos, const int3* xyz) {
+    auto run = [&](int pos, const int3* xyz, const int32_t* delta = nullptr) {
         if (format == 0)
             qwen::launch_qk_norm_rope_split_gate(dq, dk, dk, norm, norm, nullptr, pos, T, q, gate, (BF*)k,
-                                                 (BF*)v, 1e7f, 1e-6f, stream, 12288, 1024, nullptr, xyz);
+                                                 (BF*)v, 1e7f, 1e-6f, stream, 12288, 1024, nullptr, xyz, delta);
         if (format == 1)
             qwen::launch_qk_norm_rope_split_gate_kv8(dq, dk, dk, norm, norm, nullptr, pos, T, q, gate,
                                                      (int8_t*)k, (int8_t*)v, ks, vs, 1e7f, 1e-6f, stream, 12288,
-                                                     1024, nullptr, xyz);
+                                                     1024, nullptr, xyz, delta);
         if (format == 2)
             qwen::launch_qk_norm_rope_split_gate_wht4(dq, dk, dk, norm, norm, nullptr, pos, T, q, gate,
                                                       (uint8_t*)k, (uint8_t*)v, ks, vs, 1e7f, 1e-6f, stream,
-                                                      12288, 1024, nullptr, xyz);
+                                                      12288, 1024, nullptr, xyz, delta);
         CUDA_CHECK(cudaStreamSynchronize(stream));
         std::vector<uint8_t> bytes(T * (12288 + key_row + 8));
         CUDA_CHECK(cudaMemcpy(bytes.data(), q, T * 12288, cudaMemcpyDeviceToHost));
@@ -202,9 +202,33 @@ bool test_mrope(cudaStream_t stream, int format) {
             }
         }
     }
+    // Compare the graph-style delta with explicit equal axes. Clear both caches so
+    // a misplaced write cannot pass by reading the previous launch's result.
+    constexpr int physical = 64, delta = -39;
+    auto* device_delta = static_cast<int32_t*>(alloc(sizeof(delta)));
+    CUDA_CHECK(cudaMemcpy(device_delta, &delta, sizeof(delta), cudaMemcpyHostToDevice));
+    int3 equal_axes[T];
+    for (int t = 0; t < T; ++t) {
+        int p = physical + delta + t;
+        equal_axes[t] = make_int3(p, p, p);
+    }
+    CUDA_CHECK(cudaMemcpy(dp, equal_axes, sizeof(equal_axes), cudaMemcpyHostToDevice));
+    auto reference = run(physical, dp);
+    CUDA_CHECK(cudaMemset(k, 0, capacity * key_row));
+    CUDA_CHECK(cudaMemset(v, 0, capacity * key_row));
+    ok &= run(physical, nullptr, device_delta) == reference;
+    for (void* cache : {k, v}) {
+        std::vector<uint8_t> rows(capacity * key_row);
+        CUDA_CHECK(cudaMemcpy(rows.data(), cache, rows.size(), cudaMemcpyDeviceToHost));
+        for (int row = 0; row < capacity; ++row) {
+            auto begin = rows.begin() + row * key_row;
+            bool written = std::any_of(begin, begin + key_row, [](uint8_t b) { return b != 0; });
+            ok &= written == (row >= physical && row < physical + T);
+        }
+    }
     for (void* p : allocations)
         cudaFree(p);
-    std::printf("  interleaved M-RoPE %s, scalar and distinct coordinates: %s\n",
+    std::printf("  interleaved M-RoPE %s, scalar, distinct coordinates and decode delta: %s\n",
                 format == 0   ? "BF16"
                 : format == 1 ? "INT8"
                               : "WHT4",

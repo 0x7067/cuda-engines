@@ -2,6 +2,7 @@
 #include "json.hpp"
 #include "parsers.hpp"
 
+#include <algorithm>
 #include <arpa/inet.h>
 #include <atomic>
 #include <cctype>
@@ -12,6 +13,8 @@
 #include <cstring>
 #include <ctime>
 #include <fcntl.h>
+#include <list>
+#include <memory>
 #include <mutex>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
@@ -222,6 +225,45 @@ void send_json_response(int fd, int status, const std::string& json_body) {
     send_response(fd, status, "application/json", json_body);
 }
 
+class ImagePreprocessCache {
+public:
+    std::shared_ptr<const PreprocessedImage> get(const std::string& url, int max_pixels) {
+        const size_t hash = std::hash<std::string>{}(url);
+        auto lookup = [&]() -> std::shared_ptr<const PreprocessedImage> {
+            auto it = std::find_if(entries_.begin(), entries_.end(), [&](const Entry& entry) {
+                return entry.hash == hash && entry.max_pixels == max_pixels && entry.url == url;
+            });
+            if (it == entries_.end()) return {};
+            entries_.splice(entries_.begin(), entries_, it);
+            return it->image;
+        };
+        {
+            std::lock_guard lock(mutex_);
+            if (auto hit = lookup()) return hit;
+        }
+
+        auto image = std::make_shared<PreprocessedImage>();
+        std::string err;
+        if (!decode_and_preprocess_image_url(url, *image, err, max_pixels))
+            throw std::runtime_error(err);
+        std::lock_guard lock(mutex_);
+        if (auto hit = lookup()) return hit; // Another request may have filled the cache.
+        entries_.push_front({hash, max_pixels, url, image});
+        if (entries_.size() > 16) entries_.pop_back();
+        return image;
+    }
+
+private:
+    struct Entry {
+        size_t hash;
+        int max_pixels;
+        std::string url;
+        std::shared_ptr<const PreprocessedImage> image;
+    };
+    std::mutex mutex_;
+    std::list<Entry> entries_;
+};
+
 std::string extract_content_string(const JsonValue* cv, std::vector<PreprocessedImage>& images,
                                    bool has_vision, int max_pixels, int& remaining_tokens) {
     if (!cv || cv->is_null()) return {};
@@ -236,16 +278,14 @@ std::string extract_content_string(const JsonValue* cv, std::vector<Preprocessed
                     const auto* image_url = part.get("image_url");
                     const auto* url = image_url ? image_url->get("url") : nullptr;
                     if (!url || !url->is_string()) throw std::runtime_error("image_url.url must be a data URL");
-                    PreprocessedImage img;
-                    std::string err;
-                    if (!decode_and_preprocess_image_url(url->str_val,img,err,max_pixels))
-                        throw std::runtime_error(err);
-                    remaining_tokens -= img.num_tokens()+2;
+                    static ImagePreprocessCache cache;
+                    auto img = cache.get(url->str_val, max_pixels);
+                    remaining_tokens -= img->num_tokens()+2;
                     if (remaining_tokens <= 0) throw std::runtime_error("Image tokens exceed context length");
                     out += "<|vision_start|>";
-                    for (int i = 0; i < img.num_tokens(); ++i) out += "<|image_pad|>";
+                    for (int i = 0; i < img->num_tokens(); ++i) out += "<|image_pad|>";
                     out += "<|vision_end|>";
-                    images.push_back(std::move(img));
+                    images.push_back(*img);
                     continue;
                 }
                 if (const auto* t = part.get("text")) out += t->as_string();

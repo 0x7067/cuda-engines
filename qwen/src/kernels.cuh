@@ -125,7 +125,8 @@ void launch_qk_norm_rope_split_gate(
     __nv_bfloat16* v_cache,         // [max_seq, 4, 256]
     float rope_theta, float eps, cudaStream_t s,
     int qg_stride = 12288, int kv_stride = 1024,
-    const int32_t* block_table = nullptr, const int3* positions = nullptr);
+    const int32_t* block_table = nullptr, const int3* positions = nullptr,
+    const int32_t* d_rope_delta = nullptr);
 
 void launch_qk_norm_rope_split_gate_kv8(
     const __nv_bfloat16* q_gate_in, // [T, qg_stride]
@@ -144,7 +145,8 @@ void launch_qk_norm_rope_split_gate_kv8(
     uint16_t* v_scale,              // [max_seq, 4] FP16
     float rope_theta, float eps, cudaStream_t s,
     int qg_stride = 12288, int kv_stride = 1024,
-    const int32_t* block_table = nullptr, const int3* positions = nullptr);
+    const int32_t* block_table = nullptr, const int3* positions = nullptr,
+    const int32_t* d_rope_delta = nullptr);
 
 void launch_qk_norm_rope_split_gate_wht4(
     const __nv_bfloat16* q_gate_in, // [T, qg_stride]
@@ -163,7 +165,8 @@ void launch_qk_norm_rope_split_gate_wht4(
     uint16_t* v_scale,              // [max_seq, 4] FP16
     float rope_theta, float eps, cudaStream_t s,
     int qg_stride = 12288, int kv_stride = 1024,
-    const int32_t* block_table = nullptr, const int3* positions = nullptr);
+    const int32_t* block_table = nullptr, const int3* positions = nullptr,
+    const int32_t* d_rope_delta = nullptr);
 
 // Causal GQA attention (24 Q heads, 4 KV heads, head_dim=256) fused with * sigmoid(gate)
 void launch_gqa_attention_gated(
