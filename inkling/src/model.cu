@@ -41,15 +41,16 @@ void InklingModel::free_all() {
     if (graph_draft_exec_) { cudaGraphExecDestroy(graph_draft_exec_); graph_draft_exec_ = nullptr; }
     if (graph_dspark_step_exec_) { cudaGraphExecDestroy(graph_dspark_step_exec_); graph_dspark_step_exec_ = nullptr; }
     if (stream_) { cudaStreamDestroy(stream_); stream_ = nullptr; }
-    if (global_kv_pool_) { cudaFree(global_kv_pool_); global_kv_pool_ = nullptr; }
+    if (global_kv_data_pool_) { cudaFree(global_kv_data_pool_); global_kv_data_pool_ = nullptr; }
+    if (global_kv_scale_pool_) { cudaFree(global_kv_scale_pool_); global_kv_scale_pool_ = nullptr; }
     if (local_kv_pool_) { cudaFree(local_kv_pool_); local_kv_pool_ = nullptr; }
     if (hidden_conv_states_) { cudaFree(hidden_conv_states_); hidden_conv_states_ = nullptr; }
     if (kv_conv_states_) { cudaFree(kv_conv_states_); kv_conv_states_ = nullptr; }
     if (hidden_conv_hist_) { cudaFree(hidden_conv_hist_); hidden_conv_hist_ = nullptr; }
     if (kv_conv_hist_) { cudaFree(kv_conv_hist_); kv_conv_hist_ = nullptr; }
     if (draft_local_kv_pool_) { cudaFree(draft_local_kv_pool_); draft_local_kv_pool_ = nullptr; }
-    if (draft_global_k_) { cudaFree(draft_global_k_); draft_global_k_ = nullptr; }
-    if (draft_global_v_) { cudaFree(draft_global_v_); draft_global_v_ = nullptr; }
+    if (draft_global_k_fp8_) { cudaFree(draft_global_k_fp8_); draft_global_k_fp8_ = nullptr; }
+    if (draft_global_v_fp8_) { cudaFree(draft_global_v_fp8_); draft_global_v_fp8_ = nullptr; }
     if (d_page_table_) { cudaFree(d_page_table_); d_page_table_ = nullptr; }
     if (d_token_ids_) { cudaFree(d_token_ids_); d_token_ids_ = nullptr; }
     if (d_step_pos_) { cudaFree(d_step_pos_); d_step_pos_ = nullptr; }
@@ -62,6 +63,10 @@ void InklingModel::free_all() {
     if (h_argmax_pinned_) { cudaFreeHost(h_argmax_pinned_); h_argmax_pinned_ = nullptr; }
     if (h_spec_pinned_) { cudaFreeHost(h_spec_pinned_); h_spec_pinned_ = nullptr; }
     if (h_spec_probs_pinned_) { cudaFreeHost(h_spec_probs_pinned_); h_spec_probs_pinned_ = nullptr; }
+    if (h_stage_pinned_) { cudaFreeHost(h_stage_pinned_); h_stage_pinned_ = nullptr; }
+    for (int i = 0; i < STAGE_SLOTS; ++i) {
+        if (stage_events_[i]) { cudaEventDestroy(stage_events_[i]); stage_events_[i] = nullptr; }
+    }
 }
 
 bool InklingModel::init(const std::string& ibin_path,
@@ -139,13 +144,13 @@ bool InklingModel::allocate_kv_and_workspace() {
     constexpr int H = InklingConfig::HIDDEN;
     constexpr int V = InklingConfig::VOCAB_SIZE;
 
-    // 1. Local SWA-1024 ring buffers: 40 visits x 2 (K/V) x SWA_CAP x 8 x 128 x 1 byte (~89 MiB)
+    // 1. Local SWA-1024 ring buffers (exact BF16): 40 visits x 2 (K/V) x SWA_CAP x 8 x 128 x 2 bytes (~240 MiB)
     size_t local_one = static_cast<size_t>(SWA_CAP) * 8 * 128;
     size_t local_total = static_cast<size_t>(num_local_visits_) * 2 * local_one;
-    if (cudaMalloc(&local_kv_pool_, local_total) != cudaSuccess) return false;
+    if (cudaMalloc(&local_kv_pool_, local_total * sizeof(__nv_bfloat16)) != cudaSuccess) return false;
     for (int i = 0; i < num_local_visits_; ++i) {
-        local_k_fp8_[i] = local_kv_pool_ + static_cast<size_t>(2 * i) * local_one;
-        local_v_fp8_[i] = local_kv_pool_ + static_cast<size_t>(2 * i + 1) * local_one;
+        local_k_bf16_[i] = local_kv_pool_ + static_cast<size_t>(2 * i) * local_one;
+        local_v_bf16_[i] = local_kv_pool_ + static_cast<size_t>(2 * i + 1) * local_one;
     }
 
     // 2. Conv states (active + 11-slot verify histories for zero-cost DSpark rollback)
@@ -288,10 +293,10 @@ bool InklingModel::allocate_kv_and_workspace() {
     size_t avail = (free_bytes > headroom) ? (free_bytes - headroom) : 0;
 
     // Bytes per page:
-    //   target: 8 global visits * 2 (K/V) * PAGE_SIZE * 8 * 128 * 1 byte = 262,144 bytes (256 KiB)
-    //   draft (if enabled): 1 global layer * 2 (K/V) * PAGE_SIZE * 8 * 128 * 2 bytes = 65,536 bytes (64 KiB)
-    size_t target_page_bytes = static_cast<size_t>(num_global_visits_) * 2 * PAGE_SIZE * 8 * 128;
-    size_t draft_page_bytes  = dspark_enabled_ ? (2ull * PAGE_SIZE * 8 * 128 * sizeof(__nv_bfloat16)) : 0;
+    //   target (WHT-KV4): 8 global visits * 2 (K/V) * PAGE_SIZE * 8 * (64 + 2) bytes = 135,168 bytes (132 KiB)
+    //   draft (FP8, if enabled): 1 global layer * 2 (K/V) * PAGE_SIZE * 8 * 128 * 1 byte = 32,768 bytes (32 KiB)
+    size_t target_page_bytes = static_cast<size_t>(num_global_visits_) * 2 * PAGE_SIZE * 8 * (64 + sizeof(__half));
+    size_t draft_page_bytes  = dspark_enabled_ ? (2ull * PAGE_SIZE * 8 * 128) : 0;
     size_t bytes_per_page = target_page_bytes + draft_page_bytes;
 
     int max_needed_pages = (max_model_len_ + PAGE_SIZE - 1) / PAGE_SIZE + 4;
@@ -304,18 +309,24 @@ bool InklingModel::allocate_kv_and_workspace() {
     }
     max_model_len_ = std::min(max_model_len_, (total_pages_ - 2) * PAGE_SIZE);
 
-    size_t one_global_slot = static_cast<size_t>(total_pages_) * PAGE_SIZE * 8 * 128;
-    if (cudaMalloc(&global_kv_pool_, static_cast<size_t>(num_global_visits_) * 2 * one_global_slot) != cudaSuccess) {
+    size_t one_global_data = static_cast<size_t>(total_pages_) * PAGE_SIZE * 8 * 64;
+    size_t one_global_scale = static_cast<size_t>(total_pages_) * PAGE_SIZE * 8;
+    if (cudaMalloc(&global_kv_data_pool_, static_cast<size_t>(num_global_visits_) * 2 * one_global_data) != cudaSuccess) {
+        return false;
+    }
+    if (cudaMalloc(&global_kv_scale_pool_, static_cast<size_t>(num_global_visits_) * 2 * one_global_scale * sizeof(__half)) != cudaSuccess) {
         return false;
     }
     for (int g = 0; g < num_global_visits_; ++g) {
-        global_k_fp8_[g] = global_kv_pool_ + static_cast<size_t>(2 * g) * one_global_slot;
-        global_v_fp8_[g] = global_kv_pool_ + static_cast<size_t>(2 * g + 1) * one_global_slot;
+        global_k_data_[g]  = global_kv_data_pool_ + static_cast<size_t>(2 * g) * one_global_data;
+        global_v_data_[g]  = global_kv_data_pool_ + static_cast<size_t>(2 * g + 1) * one_global_data;
+        global_k_scale_[g] = global_kv_scale_pool_ + static_cast<size_t>(2 * g) * one_global_scale;
+        global_v_scale_[g] = global_kv_scale_pool_ + static_cast<size_t>(2 * g + 1) * one_global_scale;
     }
     if (dspark_enabled_) {
         size_t dg_elems = static_cast<size_t>(total_pages_) * PAGE_SIZE * 8 * 128;
-        if (cudaMalloc(&draft_global_k_, dg_elems * sizeof(__nv_bfloat16)) != cudaSuccess) return false;
-        if (cudaMalloc(&draft_global_v_, dg_elems * sizeof(__nv_bfloat16)) != cudaSuccess) return false;
+        if (cudaMalloc(&draft_global_k_fp8_, dg_elems) != cudaSuccess) return false;
+        if (cudaMalloc(&draft_global_v_fp8_, dg_elems) != cudaSuccess) return false;
     }
 
     if (cudaMalloc(&d_page_table_, total_pages_ * sizeof(int32_t)) != cudaSuccess) return false;
@@ -329,11 +340,22 @@ bool InklingModel::allocate_kv_and_workspace() {
     if (cudaHostAlloc(&h_argmax_pinned_, 8 * sizeof(int32_t), cudaHostAllocDefault) != cudaSuccess) return false;
     if (cudaHostAlloc(&h_spec_pinned_, 7 * sizeof(int32_t), cudaHostAllocDefault) != cudaSuccess) return false;
     if (cudaHostAlloc(&h_spec_probs_pinned_, 7 * sizeof(float), cudaHostAllocDefault) != cudaSuccess) return false;
+    if (host_kv_budget_bytes_ > 0) {
+        if (cudaHostAlloc(&h_stage_pinned_, static_cast<size_t>(STAGE_SLOTS) * STAGE_CHUNK_BYTES,
+                          cudaHostAllocDefault) != cudaSuccess) {
+            return false;
+        }
+        for (int i = 0; i < STAGE_SLOTS; ++i) {
+            if (cudaEventCreateWithFlags(&stage_events_[i], cudaEventDisableTiming) != cudaSuccess) {
+                return false;
+            }
+        }
+    }
     prealloc_markov_scratch();
 
     stats_.kv_pages_total.store(total_pages_);
     std::fprintf(stderr,
-                 "[model] Ready! KV pages=%d (max_ctx=%d tokens, global_kv=%.2f GiB, scratch=%.1f MiB)\n",
+                 "[model] Ready! KV pages=%d (max_ctx=%d tokens, global_kv=%.2f GiB WHT-KV4+FP8, local_swa=BF16, scratch=%.1f MiB)\n",
                  total_pages_, max_model_len_,
                  (static_cast<double>(total_pages_) * bytes_per_page) / (1024.0 * 1024.0 * 1024.0),
                  off / (1024.0 * 1024.0));
@@ -371,6 +393,70 @@ void InklingModel::commit_conv_verify(int commit_count) {
                             InklingConfig::NUM_VISITS, commit_count, stream_);
 }
 
+void InklingModel::copy_d2h_staged(void* dst_host, const void* src_dev, size_t bytes) {
+    if (bytes == 0) return;
+    if (!h_stage_pinned_) {
+        cudaMemcpyAsync(dst_host, src_dev, bytes, cudaMemcpyDeviceToHost, stream_);
+        cudaStreamSynchronize(stream_);
+        return;
+    }
+    auto* dst = static_cast<uint8_t*>(dst_host);
+    const auto* src = static_cast<const uint8_t*>(src_dev);
+    size_t nchunks = (bytes + STAGE_CHUNK_BYTES - 1) / STAGE_CHUNK_BYTES;
+    uint8_t* pending_dst[STAGE_SLOTS] = {};
+    size_t pending_len[STAGE_SLOTS] = {};
+
+    for (size_t k = 0; k < nchunks; ++k) {
+        int slot = static_cast<int>(k % STAGE_SLOTS);
+        uint8_t* stage = h_stage_pinned_ + static_cast<size_t>(slot) * STAGE_CHUNK_BYTES;
+        if (k >= static_cast<size_t>(STAGE_SLOTS)) {
+            cudaEventSynchronize(stage_events_[slot]);
+            std::memcpy(pending_dst[slot], stage, pending_len[slot]);
+        }
+        size_t off = k * STAGE_CHUNK_BYTES;
+        size_t len = std::min(STAGE_CHUNK_BYTES, bytes - off);
+        cudaMemcpyAsync(stage, src + off, len, cudaMemcpyDeviceToHost, stream_);
+        cudaEventRecord(stage_events_[slot], stream_);
+        pending_dst[slot] = dst + off;
+        pending_len[slot] = len;
+    }
+    size_t drain_start = (nchunks > static_cast<size_t>(STAGE_SLOTS)) ? (nchunks - STAGE_SLOTS) : 0;
+    for (size_t k = drain_start; k < nchunks; ++k) {
+        int slot = static_cast<int>(k % STAGE_SLOTS);
+        uint8_t* stage = h_stage_pinned_ + static_cast<size_t>(slot) * STAGE_CHUNK_BYTES;
+        cudaEventSynchronize(stage_events_[slot]);
+        std::memcpy(pending_dst[slot], stage, pending_len[slot]);
+    }
+}
+
+void InklingModel::copy_h2d_staged(void* dst_dev, const void* src_host, size_t bytes) {
+    if (bytes == 0) return;
+    if (!h_stage_pinned_) {
+        cudaMemcpyAsync(dst_dev, src_host, bytes, cudaMemcpyHostToDevice, stream_);
+        return;
+    }
+    auto* dst = static_cast<uint8_t*>(dst_dev);
+    const auto* src = static_cast<const uint8_t*>(src_host);
+    size_t nchunks = (bytes + STAGE_CHUNK_BYTES - 1) / STAGE_CHUNK_BYTES;
+    for (size_t k = 0; k < nchunks; ++k) {
+        int slot = static_cast<int>(k % STAGE_SLOTS);
+        uint8_t* stage = h_stage_pinned_ + static_cast<size_t>(slot) * STAGE_CHUNK_BYTES;
+        if (k >= static_cast<size_t>(STAGE_SLOTS)) {
+            cudaEventSynchronize(stage_events_[slot]);
+        }
+        size_t off = k * STAGE_CHUNK_BYTES;
+        size_t len = std::min(STAGE_CHUNK_BYTES, bytes - off);
+        std::memcpy(stage, src + off, len);
+        cudaMemcpyAsync(dst + off, stage, len, cudaMemcpyHostToDevice, stream_);
+        cudaEventRecord(stage_events_[slot], stream_);
+    }
+    size_t drain_start = (nchunks > static_cast<size_t>(STAGE_SLOTS)) ? (nchunks - STAGE_SLOTS) : 0;
+    for (size_t k = drain_start; k < nchunks; ++k) {
+        int slot = static_cast<int>(k % STAGE_SLOTS);
+        cudaEventSynchronize(stage_events_[slot]);
+    }
+}
+
 void InklingModel::save_current_session_to_host() {
     if (host_kv_budget_bytes_ == 0 || seq_.tokens.size() < 64) return;
 
@@ -382,19 +468,45 @@ void InklingModel::save_current_session_to_host() {
         }
     }
 
-    int npages = (static_cast<int>(seq_.tokens.size()) + PAGE_SIZE - 1) / PAGE_SIZE;
-    size_t page_elems = static_cast<size_t>(PAGE_SIZE) * 8 * 128;
-    size_t one_global_slot = static_cast<size_t>(total_pages_) * page_elems;
-    size_t copy_per_slot = static_cast<size_t>(npages) * page_elems;
-    size_t gkv_bytes = static_cast<size_t>(num_global_visits_) * 2 * copy_per_slot;
-    size_t dgkv_bytes = dspark_enabled_ ? (2ull * copy_per_slot * sizeof(__nv_bfloat16)) : 0;
-    size_t local_one = static_cast<size_t>(SWA_CAP) * 8 * 128;
-    size_t lkv_bytes = static_cast<size_t>(num_local_visits_) * 2 * local_one;
-    size_t dlkv_bytes = dspark_enabled_ ? (4ull * local_one * sizeof(__nv_bfloat16)) : 0;
+    int seq_len = static_cast<int>(seq_.tokens.size());
+    int npages = (seq_len + PAGE_SIZE - 1) / PAGE_SIZE;
+
+    // Global WHT-KV4 sizes (8.25 KiB/tok)
+    size_t one_global_data = static_cast<size_t>(total_pages_) * PAGE_SIZE * 8 * 64;
+    size_t copy_data_per_slot = static_cast<size_t>(npages) * PAGE_SIZE * 8 * 64;
+    size_t one_global_scale = static_cast<size_t>(total_pages_) * PAGE_SIZE * 8;
+    size_t copy_scale_per_slot = static_cast<size_t>(npages) * PAGE_SIZE * 8;
+    size_t gkv_data_bytes = static_cast<size_t>(num_global_visits_) * 2 * copy_data_per_slot;
+    size_t gkv_scale_bytes = static_cast<size_t>(num_global_visits_) * 2 * copy_scale_per_slot * sizeof(__half);
+
+    // Draft global FP8 (2.00 KiB/tok)
+    size_t dg_half_bytes = static_cast<size_t>(npages) * PAGE_SIZE * 8 * 128;
+    size_t dgkv_bytes = dspark_enabled_ ? (2ull * dg_half_bytes) : 0;
+
+    // Active-window-only local SWA BF16 (saves <= 1024 tokens instead of SWA_CAP=1536)
+    constexpr size_t tok_bf16_bytes = 8ull * 128 * sizeof(__nv_bfloat16);  // 2048 B/tok per slab
+    int swa_win = std::min(seq_len, InklingConfig::SLIDING_WINDOW);
+    int swa_lo = seq_len - swa_win;
+    int swa_ring_lo = swa_lo % SWA_CAP;
+    int swa_seg1 = std::min(swa_win, SWA_CAP - swa_ring_lo);
+    int swa_seg2 = swa_win - swa_seg1;
+    size_t lkv_slab_bytes = static_cast<size_t>(swa_win) * tok_bf16_bytes;
+    size_t lkv_bytes = static_cast<size_t>(num_local_visits_) * 2 * lkv_slab_bytes;
+
+    int dswa_cap_win = InklingConfig::SLIDING_WINDOW + InklingConfig::DRAFT_BLOCK_SIZE;
+    int dswa_win = std::min(seq_len, dswa_cap_win);
+    int dswa_lo = seq_len - dswa_win;
+    int dswa_ring_lo = dswa_lo % SWA_CAP;
+    int dswa_seg1 = std::min(dswa_win, SWA_CAP - dswa_ring_lo);
+    int dswa_seg2 = dswa_win - dswa_seg1;
+    size_t dlkv_slab_bytes = static_cast<size_t>(dswa_win) * tok_bf16_bytes;
+    size_t dlkv_bytes = dspark_enabled_ ? (4ull * dlkv_slab_bytes) : 0;
+
     size_t hconv_bytes = static_cast<size_t>(InklingConfig::NUM_VISITS) * 2 * 3 * InklingConfig::HIDDEN * sizeof(__nv_bfloat16);
     size_t kvconv_bytes = static_cast<size_t>(InklingConfig::NUM_VISITS) * 2 * 3 * 1024 * sizeof(__nv_bfloat16);
     size_t dflare_bytes = dspark_enabled_ ? (4ull * InklingConfig::HIDDEN * sizeof(__nv_bfloat16)) : 0;
-    size_t need_bytes = gkv_bytes + dgkv_bytes + lkv_bytes + dlkv_bytes + hconv_bytes + kvconv_bytes + dflare_bytes;
+    size_t need_bytes = gkv_data_bytes + gkv_scale_bytes + dgkv_bytes + lkv_bytes + dlkv_bytes +
+                        hconv_bytes + kvconv_bytes + dflare_bytes;
 
     if (need_bytes > host_kv_budget_bytes_) return;
 
@@ -412,37 +524,63 @@ void InklingModel::save_current_session_to_host() {
     s.tokens = seq_.tokens;
     s.num_pages = npages;
     s.lru_tick = ++host_lru_clock_;
-    s.global_kv.resize(gkv_bytes);
+
+    s.global_kv_data.resize(gkv_data_bytes);
     for (int slot = 0; slot < num_global_visits_ * 2; ++slot) {
-        cudaMemcpyAsync(s.global_kv.data() + static_cast<size_t>(slot) * copy_per_slot,
-                        global_kv_pool_ + static_cast<size_t>(slot) * one_global_slot,
-                        copy_per_slot, cudaMemcpyDeviceToHost, stream_);
+        copy_d2h_staged(s.global_kv_data.data() + static_cast<size_t>(slot) * copy_data_per_slot,
+                        global_kv_data_pool_ + static_cast<size_t>(slot) * one_global_data,
+                        copy_data_per_slot);
+    }
+    s.global_kv_scale.resize(gkv_scale_bytes);
+    for (int slot = 0; slot < num_global_visits_ * 2; ++slot) {
+        copy_d2h_staged(s.global_kv_scale.data() + static_cast<size_t>(slot) * copy_scale_per_slot * sizeof(__half),
+                        global_kv_scale_pool_ + static_cast<size_t>(slot) * one_global_scale,
+                        copy_scale_per_slot * sizeof(__half));
     }
     if (dspark_enabled_) {
         s.draft_gkv.resize(dgkv_bytes);
-        size_t half = copy_per_slot * sizeof(__nv_bfloat16);
-        cudaMemcpyAsync(s.draft_gkv.data(), draft_global_k_, half, cudaMemcpyDeviceToHost, stream_);
-        cudaMemcpyAsync(s.draft_gkv.data() + half, draft_global_v_, half, cudaMemcpyDeviceToHost, stream_);
+        copy_d2h_staged(s.draft_gkv.data(), draft_global_k_fp8_, dg_half_bytes);
+        copy_d2h_staged(s.draft_gkv.data() + dg_half_bytes, draft_global_v_fp8_, dg_half_bytes);
     }
+
+    // Batch active local SWA slabs into the pinned staging ring
     s.local_kv.resize(lkv_bytes);
-    cudaMemcpyAsync(s.local_kv.data(), local_kv_pool_, lkv_bytes, cudaMemcpyDeviceToHost, stream_);
+    size_t local_one_elems = static_cast<size_t>(SWA_CAP) * 8 * 128;
+    for (int slab = 0; slab < num_local_visits_ * 2; ++slab) {
+        const __nv_bfloat16* dev_slab = local_kv_pool_ + static_cast<size_t>(slab) * local_one_elems;
+        uint8_t* host_slab = s.local_kv.data() + static_cast<size_t>(slab) * lkv_slab_bytes;
+        size_t b1 = static_cast<size_t>(swa_seg1) * tok_bf16_bytes;
+        size_t b2 = static_cast<size_t>(swa_seg2) * tok_bf16_bytes;
+        copy_d2h_staged(host_slab, dev_slab + static_cast<size_t>(swa_ring_lo) * 8 * 128, b1);
+        if (b2 > 0) {
+            copy_d2h_staged(host_slab + b1, dev_slab, b2);
+        }
+    }
     if (dspark_enabled_) {
         s.draft_lkv.resize(dlkv_bytes);
-        cudaMemcpyAsync(s.draft_lkv.data(), draft_local_kv_pool_, dlkv_bytes, cudaMemcpyDeviceToHost, stream_);
+        for (int slab = 0; slab < 4; ++slab) {
+            const __nv_bfloat16* dev_slab = draft_local_kv_pool_ + static_cast<size_t>(slab) * local_one_elems;
+            uint8_t* host_slab = s.draft_lkv.data() + static_cast<size_t>(slab) * dlkv_slab_bytes;
+            size_t b1 = static_cast<size_t>(dswa_seg1) * tok_bf16_bytes;
+            size_t b2 = static_cast<size_t>(dswa_seg2) * tok_bf16_bytes;
+            copy_d2h_staged(host_slab, dev_slab + static_cast<size_t>(dswa_ring_lo) * 8 * 128, b1);
+            if (b2 > 0) {
+                copy_d2h_staged(host_slab + b1, dev_slab, b2);
+            }
+        }
     }
+
     s.hidden_conv.resize(hconv_bytes);
-    cudaMemcpyAsync(s.hidden_conv.data(), hidden_conv_states_, hconv_bytes, cudaMemcpyDeviceToHost, stream_);
+    copy_d2h_staged(s.hidden_conv.data(), hidden_conv_states_, hconv_bytes);
     s.kv_conv.resize(kvconv_bytes);
-    cudaMemcpyAsync(s.kv_conv.data(), kv_conv_states_, kvconv_bytes, cudaMemcpyDeviceToHost, stream_);
+    copy_d2h_staged(s.kv_conv.data(), kv_conv_states_, kvconv_bytes);
     if (dspark_enabled_) {
         s.last_dflare.resize(dflare_bytes);
         size_t tap_b = InklingConfig::HIDDEN * sizeof(__nv_bfloat16);
         for (int tap = 0; tap < 4; ++tap) {
-            cudaMemcpyAsync(s.last_dflare.data() + tap * tap_b, ws_dflare_taps_[tap],
-                            tap_b, cudaMemcpyDeviceToHost, stream_);
+            copy_d2h_staged(s.last_dflare.data() + tap * tap_b, ws_dflare_taps_[tap], tap_b);
         }
     }
-    cudaStreamSynchronize(stream_);
     host_kv_used_bytes_ += s.total_bytes();
     saved_sessions_.push_back(std::move(s));
 }
@@ -465,32 +603,73 @@ bool InklingModel::restore_best_session_from_host(const std::vector<int32_t>& pr
     s.lru_tick = ++host_lru_clock_;
     reset_sequence();
     seq_.tokens = s.tokens;
-    ensure_pages_for_len(static_cast<int>(s.tokens.size()));
+    int seq_len = static_cast<int>(s.tokens.size());
+    ensure_pages_for_len(seq_len);
 
-    size_t page_elems = static_cast<size_t>(PAGE_SIZE) * 8 * 128;
-    size_t one_global_slot = static_cast<size_t>(total_pages_) * page_elems;
-    size_t copy_per_slot = static_cast<size_t>(s.num_pages) * page_elems;
+    size_t one_global_data = static_cast<size_t>(total_pages_) * PAGE_SIZE * 8 * 64;
+    size_t copy_data_per_slot = static_cast<size_t>(s.num_pages) * PAGE_SIZE * 8 * 64;
+    size_t one_global_scale = static_cast<size_t>(total_pages_) * PAGE_SIZE * 8;
+    size_t copy_scale_per_slot = static_cast<size_t>(s.num_pages) * PAGE_SIZE * 8;
+
     for (int slot = 0; slot < num_global_visits_ * 2; ++slot) {
-        cudaMemcpyAsync(global_kv_pool_ + static_cast<size_t>(slot) * one_global_slot,
-                        s.global_kv.data() + static_cast<size_t>(slot) * copy_per_slot,
-                        copy_per_slot, cudaMemcpyHostToDevice, stream_);
+        copy_h2d_staged(global_kv_data_pool_ + static_cast<size_t>(slot) * one_global_data,
+                        s.global_kv_data.data() + static_cast<size_t>(slot) * copy_data_per_slot,
+                        copy_data_per_slot);
+    }
+    for (int slot = 0; slot < num_global_visits_ * 2; ++slot) {
+        copy_h2d_staged(global_kv_scale_pool_ + static_cast<size_t>(slot) * one_global_scale,
+                        s.global_kv_scale.data() + static_cast<size_t>(slot) * copy_scale_per_slot * sizeof(__half),
+                        copy_scale_per_slot * sizeof(__half));
     }
     if (dspark_enabled_ && !s.draft_gkv.empty()) {
-        size_t half = copy_per_slot * sizeof(__nv_bfloat16);
-        cudaMemcpyAsync(draft_global_k_, s.draft_gkv.data(), half, cudaMemcpyHostToDevice, stream_);
-        cudaMemcpyAsync(draft_global_v_, s.draft_gkv.data() + half, half, cudaMemcpyHostToDevice, stream_);
+        size_t dg_half_bytes = static_cast<size_t>(s.num_pages) * PAGE_SIZE * 8 * 128;
+        copy_h2d_staged(draft_global_k_fp8_, s.draft_gkv.data(), dg_half_bytes);
+        copy_h2d_staged(draft_global_v_fp8_, s.draft_gkv.data() + dg_half_bytes, dg_half_bytes);
     }
-    cudaMemcpyAsync(local_kv_pool_, s.local_kv.data(), s.local_kv.size(), cudaMemcpyHostToDevice, stream_);
+
+    constexpr size_t tok_bf16_bytes = 8ull * 128 * sizeof(__nv_bfloat16);
+    size_t local_one_elems = static_cast<size_t>(SWA_CAP) * 8 * 128;
+    int swa_win = std::min(seq_len, InklingConfig::SLIDING_WINDOW);
+    int swa_lo = seq_len - swa_win;
+    int swa_ring_lo = swa_lo % SWA_CAP;
+    int swa_seg1 = std::min(swa_win, SWA_CAP - swa_ring_lo);
+    int swa_seg2 = swa_win - swa_seg1;
+    size_t lkv_slab_bytes = static_cast<size_t>(swa_win) * tok_bf16_bytes;
+    for (int slab = 0; slab < num_local_visits_ * 2; ++slab) {
+        __nv_bfloat16* dev_slab = local_kv_pool_ + static_cast<size_t>(slab) * local_one_elems;
+        const uint8_t* host_slab = s.local_kv.data() + static_cast<size_t>(slab) * lkv_slab_bytes;
+        size_t b1 = static_cast<size_t>(swa_seg1) * tok_bf16_bytes;
+        size_t b2 = static_cast<size_t>(swa_seg2) * tok_bf16_bytes;
+        copy_h2d_staged(dev_slab + static_cast<size_t>(swa_ring_lo) * 8 * 128, host_slab, b1);
+        if (b2 > 0) {
+            copy_h2d_staged(dev_slab, host_slab + b1, b2);
+        }
+    }
     if (dspark_enabled_ && !s.draft_lkv.empty()) {
-        cudaMemcpyAsync(draft_local_kv_pool_, s.draft_lkv.data(), s.draft_lkv.size(), cudaMemcpyHostToDevice, stream_);
+        int dswa_cap_win = InklingConfig::SLIDING_WINDOW + InklingConfig::DRAFT_BLOCK_SIZE;
+        int dswa_win = std::min(seq_len, dswa_cap_win);
+        int dswa_lo = seq_len - dswa_win;
+        int dswa_ring_lo = dswa_lo % SWA_CAP;
+        int dswa_seg1 = std::min(dswa_win, SWA_CAP - dswa_ring_lo);
+        int dswa_seg2 = dswa_win - dswa_seg1;
+        size_t dlkv_slab_bytes = static_cast<size_t>(dswa_win) * tok_bf16_bytes;
+        for (int slab = 0; slab < 4; ++slab) {
+            __nv_bfloat16* dev_slab = draft_local_kv_pool_ + static_cast<size_t>(slab) * local_one_elems;
+            const uint8_t* host_slab = s.draft_lkv.data() + static_cast<size_t>(slab) * dlkv_slab_bytes;
+            size_t b1 = static_cast<size_t>(dswa_seg1) * tok_bf16_bytes;
+            size_t b2 = static_cast<size_t>(dswa_seg2) * tok_bf16_bytes;
+            copy_h2d_staged(dev_slab + static_cast<size_t>(dswa_ring_lo) * 8 * 128, host_slab, b1);
+            if (b2 > 0) {
+                copy_h2d_staged(dev_slab, host_slab + b1, b2);
+            }
+        }
     }
-    cudaMemcpyAsync(hidden_conv_states_, s.hidden_conv.data(), s.hidden_conv.size(), cudaMemcpyHostToDevice, stream_);
-    cudaMemcpyAsync(kv_conv_states_, s.kv_conv.data(), s.kv_conv.size(), cudaMemcpyHostToDevice, stream_);
+    copy_h2d_staged(hidden_conv_states_, s.hidden_conv.data(), s.hidden_conv.size());
+    copy_h2d_staged(kv_conv_states_, s.kv_conv.data(), s.kv_conv.size());
     if (dspark_enabled_ && !s.last_dflare.empty()) {
         size_t tap_b = InklingConfig::HIDDEN * sizeof(__nv_bfloat16);
         for (int tap = 0; tap < 4; ++tap) {
-            cudaMemcpyAsync(ws_dflare_taps_[tap], s.last_dflare.data() + tap * tap_b,
-                            tap_b, cudaMemcpyHostToDevice, stream_);
+            copy_h2d_staged(ws_dflare_taps_[tap], s.last_dflare.data() + tap * tap_b, tap_b);
         }
     }
     out_common = static_cast<int>(best_len);
@@ -690,8 +869,12 @@ void InklingModel::forward_target_body(int T, int start_pos, const int32_t* d_st
         __nv_bfloat16* visit_kv_conv = kv_conv_states_ + static_cast<size_t>(visit) * 2 * 3 * 1024;
         __nv_bfloat16* visit_kv_hist = record_verify_hist
             ? (kv_conv_hist_ + static_cast<size_t>(visit) * 2 * 11 * 1024) : nullptr;
-        uint8_t* kc = vi.is_local ? local_k_fp8_[vi.local_slot] : global_k_fp8_[vi.global_slot];
-        uint8_t* vc = vi.is_local ? local_v_fp8_[vi.local_slot] : global_v_fp8_[vi.global_slot];
+        void* kc = vi.is_local ? static_cast<void*>(local_k_bf16_[vi.local_slot])
+                               : static_cast<void*>(global_k_data_[vi.global_slot]);
+        void* vc = vi.is_local ? static_cast<void*>(local_v_bf16_[vi.local_slot])
+                               : static_cast<void*>(global_v_data_[vi.global_slot]);
+        __half* ks = vi.is_local ? nullptr : global_k_scale_[vi.global_slot];
+        __half* vs = vi.is_local ? nullptr : global_v_scale_[vi.global_slot];
 
         launch_attn_prologue(ws_qkvr_, k_in, v_in, ld_qkvr, ld_k, ld_v,
                              lw.q_scale, lw.r_scale,
@@ -699,7 +882,7 @@ void InklingModel::forward_target_body(int T, int start_pos, const int32_t* d_st
                              lw.is_local ? nullptr : ws_k_dyn_,
                              lw.is_local ? nullptr : ws_v_dyn_,
                              visit_kv_conv, visit_kv_hist, ws_q_clip_, ws_r_clip_,
-                             kc, vc, vi.is_local ? nullptr : d_page_table_,
+                             kc, ks, vc, vs, vi.is_local ? nullptr : d_page_table_,
                              PAGE_SIZE, SWA_CAP, vi.is_local, T, start_pos, stream_, d_start_pos);
 
         // Relative bias: [T * 24, 16] @ rel_logits_proj_T[1024, 16]^T -> [T * 24, 1024]
@@ -709,7 +892,7 @@ void InklingModel::forward_target_body(int T, int start_pos, const int32_t* d_st
 
         const __nv_bfloat16* gate_ptr = ws_qkvr_ + InklingConfig::Q_DIM + InklingConfig::R_DIM;
         const __nv_bfloat16* sink_ptr = gate_ptr + InklingConfig::Q_DIM;
-        launch_rel_attention(ws_q_clip_, kc, vc, ws_rel_bias_,
+        launch_rel_attention(ws_q_clip_, kc, ks, vc, vs, ws_rel_bias_,
                              gate_ptr, ld_qkvr, sink_ptr, ld_qkvr,
                              vi.is_local ? nullptr : d_page_table_,
                              PAGE_SIZE, SWA_CAP, vi.is_local, T, start_pos,
@@ -843,8 +1026,10 @@ void InklingModel::draft_store_context(int T, int start_pos) {
                            nullptr, ws_draft_kv_ctx_, nullptr, T, 2048, H, 0.0f, stream_);
         bool is_local = InklingConfig::is_draft_local_layer(l);
         int local_idx = (l == 0) ? 0 : 1;
-        __nv_bfloat16* kc = is_local ? draft_local_k_[local_idx] : draft_global_k_;
-        __nv_bfloat16* vc = is_local ? draft_local_v_[local_idx] : draft_global_v_;
+        void* kc = is_local ? static_cast<void*>(draft_local_k_[local_idx])
+                            : static_cast<void*>(draft_global_k_fp8_);
+        void* vc = is_local ? static_cast<void*>(draft_local_v_[local_idx])
+                            : static_cast<void*>(draft_global_v_fp8_);
         launch_draft_store_kv(ws_draft_kv_ctx_, dl.k_norm_ctx, kc, vc,
                               is_local ? nullptr : d_page_table_,
                               PAGE_SIZE, SWA_CAP, is_local, /*apply_norm_rope=*/true,
@@ -953,8 +1138,10 @@ void InklingModel::draft_propose_body() {
 
         bool is_local = InklingConfig::is_draft_local_layer(l);
         int local_idx = (l == 0) ? 0 : 1;
-        __nv_bfloat16* kc = is_local ? draft_local_k_[local_idx] : draft_global_k_;
-        __nv_bfloat16* vc = is_local ? draft_local_v_[local_idx] : draft_global_v_;
+        void* kc = is_local ? static_cast<void*>(draft_local_k_[local_idx])
+                            : static_cast<void*>(draft_global_k_fp8_);
+        void* vc = is_local ? static_cast<void*>(draft_local_v_[local_idx])
+                            : static_cast<void*>(draft_global_v_fp8_);
 
         // Temporarily write block K/V at [anchor_pos .. anchor_pos + 7]
         launch_draft_store_kv(ws_draft_qkv_, nullptr, kc, vc,

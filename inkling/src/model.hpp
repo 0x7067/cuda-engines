@@ -4,6 +4,7 @@
 #include "vision.hpp"
 #include "weights.hpp"
 
+#include <cuda_fp16.h>
 #include <atomic>
 #include <cstdint>
 #include <functional>
@@ -105,20 +106,24 @@ private:
     struct SavedSession {
         std::vector<int32_t> tokens;
         int num_pages = 0;
-        std::vector<uint8_t> global_kv;     // 8 * 2 * num_pages * PAGE_SIZE * 8 * 128 bytes
-        std::vector<uint8_t> draft_gkv;     // 2 * num_pages * PAGE_SIZE * 8 * 128 * 2 bytes (if dspark)
-        std::vector<uint8_t> local_kv;      // 40 * 2 * SWA_CAP * 8 * 128 bytes
-        std::vector<uint8_t> draft_lkv;     // 4 * SWA_CAP * 8 * 128 * 2 bytes (if dspark)
+        std::vector<uint8_t> global_kv_data;  // 8 * 2 * num_pages * PAGE_SIZE * 8 * 64 bytes (WHT-KV4)
+        std::vector<uint8_t> global_kv_scale; // 8 * 2 * num_pages * PAGE_SIZE * 8 * 2 bytes (FP16 scales)
+        std::vector<uint8_t> draft_gkv;       // 2 * num_pages * PAGE_SIZE * 8 * 128 bytes (FP8, if dspark)
+        std::vector<uint8_t> local_kv;        // 40 * 2 * active_swa * 8 * 128 * 2 bytes (BF16)
+        std::vector<uint8_t> draft_lkv;       // 4 * active_dswa * 8 * 128 * 2 bytes (BF16, if dspark)
         std::vector<uint8_t> hidden_conv;
         std::vector<uint8_t> kv_conv;
-        std::vector<uint8_t> last_dflare;   // 4 * 2304 * 2 bytes
+        std::vector<uint8_t> last_dflare;     // 4 * 2304 * 2 bytes
         uint64_t lru_tick = 0;
         size_t total_bytes() const {
-            return global_kv.size() + draft_gkv.size() + local_kv.size() +
-                   draft_lkv.size() + hidden_conv.size() + kv_conv.size() + last_dflare.size();
+            return global_kv_data.size() + global_kv_scale.size() + draft_gkv.size() +
+                   local_kv.size() + draft_lkv.size() + hidden_conv.size() +
+                   kv_conv.size() + last_dflare.size();
         }
     };
 
+    void copy_d2h_staged(void* dst_host, const void* src_dev, size_t bytes);
+    void copy_h2d_staged(void* dst_dev, const void* src_host, size_t bytes);
     void save_current_session_to_host();
     bool restore_best_session_from_host(const std::vector<int32_t>& prompt_ids, int& out_common);
 
@@ -179,19 +184,22 @@ private:
     int num_local_visits_ = 0;   // 40
     int num_global_visits_ = 0;  // 8
 
-    // Global paged KV cache (FP8 E4M3): [num_pages, 8_global_visits, 2(K/V), PAGE_SIZE, 8, 128]
+    // Global paged KV cache (Rademacher WHT-KV4: 64 B nibbles + 2 B FP16 scale per 128-dim vector = 8.25 KiB/tok)
     // Laid out per global_slot for contiguous access:
-    //   global_k_fp8_[g]: [num_pages, PAGE_SIZE, 8, 128]
-    //   global_v_fp8_[g]: [num_pages, PAGE_SIZE, 8, 128]
+    //   global_k_data_[g]:  [num_pages, PAGE_SIZE, 8, 64] uint8_t
+    //   global_k_scale_[g]: [num_pages, PAGE_SIZE, 8] __half
     int total_pages_ = 0;
-    uint8_t* global_kv_pool_ = nullptr;
-    uint8_t* global_k_fp8_[8] = {};
-    uint8_t* global_v_fp8_[8] = {};
+    uint8_t* global_kv_data_pool_ = nullptr;
+    __half* global_kv_scale_pool_ = nullptr;
+    uint8_t* global_k_data_[8] = {};
+    uint8_t* global_v_data_[8] = {};
+    __half* global_k_scale_[8] = {};
+    __half* global_v_scale_[8] = {};
 
-    // Local SWA-1024 ring KV cache (FP8 E4M3): [40_local_visits, 2(K/V), SWA_CAP, 8, 128] (~89 MiB)
-    uint8_t* local_kv_pool_ = nullptr;
-    uint8_t* local_k_fp8_[40] = {};
-    uint8_t* local_v_fp8_[40] = {};
+    // Local SWA-1024 ring KV cache (exact BF16): [40_local_visits, 2(K/V), SWA_CAP, 8, 128] (~240 MiB)
+    __nv_bfloat16* local_kv_pool_ = nullptr;
+    __nv_bfloat16* local_k_bf16_[40] = {};
+    __nv_bfloat16* local_v_bf16_[40] = {};
 
     // Conv states for all 48 visits:
     //   hidden conv states (attn_sconv, mlp_sconv): [48, 2, 3, 2304] BF16 (~1.3 MiB)
@@ -202,14 +210,14 @@ private:
     __nv_bfloat16* hidden_conv_hist_ = nullptr;
     __nv_bfloat16* kv_conv_hist_ = nullptr;
 
-    // DSpark draft KV caches (BF16):
-    //   draft layers 0, 2 (local): ring buffer [2, 2(K/V), SWA_CAP, 8, 128] BF16 (~9 MiB)
-    //   draft layer 1 (global): paged [num_pages, 2(K/V), PAGE_SIZE, 8, 128] BF16
+    // DSpark draft KV caches:
+    //   draft layers 0, 2 (local): ring buffer [2, 2(K/V), SWA_CAP, 8, 128] BF16 (~12 MiB)
+    //   draft layer 1 (global): paged [num_pages, 2(K/V), PAGE_SIZE, 8, 128] FP8 E4M3 (2.00 KiB/tok)
     __nv_bfloat16* draft_local_kv_pool_ = nullptr;
     __nv_bfloat16* draft_local_k_[2] = {};
     __nv_bfloat16* draft_local_v_[2] = {};
-    __nv_bfloat16* draft_global_k_ = nullptr;
-    __nv_bfloat16* draft_global_v_ = nullptr;
+    uint8_t* draft_global_k_fp8_ = nullptr;
+    uint8_t* draft_global_v_fp8_ = nullptr;
 
     // Device page table & dynamic step metadata for CUDA Graph replay
     int32_t* d_page_table_ = nullptr;
@@ -273,13 +281,17 @@ private:
     float* ws_draft_base_logits_ = nullptr;      // [7, VOCAB_SIZE]
     float* ws_logits_ = nullptr;                 // [8, VOCAB_SIZE]
 
-    // Pinned host staging for logits & tokens
+    // Pinned host staging for logits, tokens, and pipelined session save/restore (64 MiB ring)
+    static constexpr int STAGE_SLOTS = 4;
+    static constexpr size_t STAGE_CHUNK_BYTES = 16ull * 1024 * 1024;
     float* h_logits_ = nullptr;                  // [8, VOCAB_SIZE]
     int32_t* h_tokens_pinned_ = nullptr;         // [MAX_PREFILL_CHUNK]
     int32_t* h_step_pos_pinned_ = nullptr;       // [1]
     int32_t* h_argmax_pinned_ = nullptr;         // [8]
     int32_t* h_spec_pinned_ = nullptr;           // [7]
     float* h_spec_probs_pinned_ = nullptr;       // [7]
+    uint8_t* h_stage_pinned_ = nullptr;          // [STAGE_SLOTS * STAGE_CHUNK_BYTES]
+    cudaEvent_t stage_events_[STAGE_SLOTS] = {};
 
     SequenceState seq_;
     std::vector<SavedSession> saved_sessions_;

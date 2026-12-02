@@ -13,13 +13,13 @@ Zero-dependency native C++/CUDA inference engine for **Inkling-2-Mini-Unbound** 
     - Per-row symmetric INT8 `lm_head` (`442 MiB`)
     - DSpark 3-layer dense draft (per-row INT8) + FP64-folded Markov head (`fold_weight` INT8 + `fold_bias` FP32) + split `rnn_proj_step` / `rnn_proj_ctx`
   - **UVA pinned host arena (`981.6 MiB`, 0 VRAM)**: `embed.weight` (`883 MiB` BF16) + `markov_w1` (`98 MiB` BF16)
-  - **Free VRAM (`~7.0 GiB`)**: 40 local SWA-1024 FP8 ring buffers (`89 MiB`) + paged FP8 global KV cache for all 8 global visits + BF16 draft KV cache (fits full **262,144-token** context on GPU!).
+  - **Free VRAM (`~7.0 GiB`)**: 40 local SWA-1024 BF16 ring buffers (`240 MiB`) + paged Rademacher-signed WHT-KV4 global KV cache (`8.25 KiB/tok`) for all 8 global visits + FP8 global / BF16 local draft KV cache (`2.00 KiB/tok`) (fits full **524,288-token (512K)** context all-GPU!).
 - **Key kernels (`src/kernels.cu`)**:
   - SM86 Tensor Core `mma.sync.aligned.m16n8k16` BF16 GEMM (prefill) + vectorized 128-bit BF16 GEMV (decode)
   - Expert-grouped NVFP4 & MXFP8 MoE (`w13 + fused softcapped SiTU`, `w2 + top-8 combine`) sharing one weight load across up to 8 tokens per expert
-  - GQA-3-in-one-warp online FlashAttention with exact software E4M3 FP8 KV encode/decode, relative bias, split-K long-context decode, and fused `sigmoid(gate) * sigmoid(lse - sink)` epilogue
+  - GQA-3-in-one-warp online FlashAttention with Rademacher-signed WHT-128 + 16-level Lloyd-Max WHT-KV4 global KV, exact BF16 local SWA-1024 KV, relative bias, split-K long-context decode, and fused `sigmoid(gate) * sigmoid(lse - sink)` epilogue
   - Zero-cost exact conv-state verify history rollback for DSpark speculative decoding (supports both greedy and lossless probabilistic rejection sampling)
-  - Host-RAM LRU multi-session prefix cache (`--host-kv-mb 12288`) with prompt-end checkpointing
+  - Host-RAM LRU multi-session prefix cache (`--host-kv-mb 12288`) with 64 MiB pipelined pinned staging ring, active-window-only SWA saving, and prompt-end checkpointing
 
 ## Build & Usage
 
@@ -29,5 +29,5 @@ make -j8 all tests
 ./build/inkling-cuda --model /path/to/inkling-2-mini-unbound-v3.ibin \
   --tokenizer /path/to/tokenizer.json \
   --host 127.0.0.1 --port 5804 --model-name inkling-2-mini-unbound \
-  --max-model-len 262144 --reasoning-budget 4096 --host-kv-mb 12288
+  --max-model-len 524288 --reasoning-budget 4096 --host-kv-mb 12288
 ```

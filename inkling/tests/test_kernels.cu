@@ -4,6 +4,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cuda_bf16.h>
+#include <cuda_fp16.h>
 #include <cuda_runtime.h>
 #include <random>
 #include <vector>
@@ -409,17 +410,33 @@ bool test_rel_attention_mma() {
 
     std::mt19937 rng(123);
     std::uniform_real_distribution<float> dist(-0.5f, 0.5f);
-    std::uniform_int_distribution<int> fp8_dist(0, 255);
 
-    auto e4m3_cpu = [](uint8_t b) -> float {
-        int s = (b >> 7) & 1;
-        int e = (b >> 3) & 0xF;
-        int m = b & 0x7;
-        float val = 0.0f;
-        if (e == 15 && m == 7) val = 0.0f;
-        else if (e == 0) val = std::ldexp(static_cast<float>(m), -9);
-        else val = std::ldexp(static_cast<float>(8 + m), e - 10);
-        return s ? -val : val;
+    static constexpr float WHT4_LUT_CPU[16] = {
+        -2.7326f, -2.0690f, -1.6180f, -1.2562f,
+        -0.9424f, -0.6568f, -0.3881f, -0.1284f,
+         0.1284f,  0.3881f,  0.6568f,  0.9424f,
+         1.2562f,  1.6180f,  2.0690f,  2.7326f,
+    };
+    auto wht128_rademacher_cpu = [](float x[128]) {
+        constexpr uint64_t SIGN_LO = 0xd53a14921020e1cdull;
+        constexpr uint64_t SIGN_HI = 0x9327923f37b82f9bull;
+        auto sign_bit = [&](int i) -> float {
+            uint64_t w = (i < 64) ? SIGN_LO : SIGN_HI;
+            return ((w >> (i & 63)) & 1ull) ? -1.0f : 1.0f;
+        };
+        for (int i = 0; i < 128; ++i) x[i] *= sign_bit(i);
+        for (int len = 1; len < 128; len <<= 1) {
+            for (int i = 0; i < 128; i += len * 2) {
+                for (int j = 0; j < len; ++j) {
+                    float u = x[i + j];
+                    float v = x[i + j + len];
+                    x[i + j] = u + v;
+                    x[i + j + len] = u - v;
+                }
+            }
+        }
+        constexpr float inv_sqrt128 = 0.08838834764831845f;
+        for (int i = 0; i < 128; ++i) x[i] *= inv_sqrt128 * sign_bit(i);
     };
 
     std::vector<__nv_bfloat16> hQ(T * H * D);
@@ -431,47 +448,95 @@ bool test_rel_attention_mma() {
     for (auto& v : hGate) v = __float2bfloat16_rn(dist(rng));
     for (auto& v : hSink) v = __float2bfloat16_rn(dist(rng));
 
-    // Use well-behaved finite FP8 values (exp 3..9)
-    auto rand_fp8 = [&]() -> uint8_t {
-        int s = rng() & 1;
-        int e = 4 + (rng() % 5);
-        int m = rng() & 7;
-        return static_cast<uint8_t>((s << 7) | (e << 3) | m);
-    };
+    // Local BF16 cache
+    std::vector<__nv_bfloat16> hK_bf16(SWA_CAP * KVH * D), hV_bf16(SWA_CAP * KVH * D);
+    for (auto& v : hK_bf16) v = __float2bfloat16_rn(dist(rng));
+    for (auto& v : hV_bf16) v = __float2bfloat16_rn(dist(rng));
 
-    std::vector<uint8_t> hK(SWA_CAP * KVH * D), hV(SWA_CAP * KVH * D);
-    for (auto& b : hK) b = rand_fp8();
-    for (auto& b : hV) b = rand_fp8();
+    // Global WHT-KV4 cache (64 B nibbles + 2 B FP16 scale per vector)
+    size_t total_vecs = static_cast<size_t>(NUM_PAGES) * PAGE_SIZE * KVH;
+    std::vector<uint8_t> hK_wht4(total_vecs * 64), hV_wht4(total_vecs * 64);
+    std::vector<__half> hK_scale(total_vecs), hV_scale(total_vecs);
+    std::uniform_int_distribution<int> byte_dist(0, 255);
+    std::uniform_real_distribution<float> sc_dist(0.05f, 0.4f);
+    for (auto& b : hK_wht4) b = static_cast<uint8_t>(byte_dist(rng));
+    for (auto& b : hV_wht4) b = static_cast<uint8_t>(byte_dist(rng));
+    for (auto& s : hK_scale) s = __float2half_rn(sc_dist(rng));
+    for (auto& s : hV_scale) s = __float2half_rn(sc_dist(rng));
+
     std::vector<int32_t> hPT(NUM_PAGES);
     for (int i = 0; i < NUM_PAGES; ++i) hPT[i] = NUM_PAGES - 1 - i;
 
-    __nv_bfloat16 *dQ, *dRB, *dGate, *dSink, *dOut;
-    uint8_t *dK, *dV;
+    __nv_bfloat16 *dQ, *dRB, *dGate, *dSink, *dOut, *dK_bf16, *dV_bf16;
+    uint8_t *dK_wht4, *dV_wht4;
+    __half *dK_scale, *dV_scale;
+    float *dSplitOut, *dSplitLse;
     int32_t *dPT;
     cudaMalloc(&dQ, hQ.size() * 2);
     cudaMalloc(&dRB, hRB.size() * 2);
     cudaMalloc(&dGate, hGate.size() * 2);
     cudaMalloc(&dSink, hSink.size() * 2);
     cudaMalloc(&dOut, hQ.size() * 2);
-    cudaMalloc(&dK, hK.size());
-    cudaMalloc(&dV, hV.size());
+    cudaMalloc(&dK_bf16, hK_bf16.size() * 2);
+    cudaMalloc(&dV_bf16, hV_bf16.size() * 2);
+    cudaMalloc(&dK_wht4, hK_wht4.size());
+    cudaMalloc(&dV_wht4, hV_wht4.size());
+    cudaMalloc(&dK_scale, hK_scale.size() * sizeof(__half));
+    cudaMalloc(&dV_scale, hV_scale.size() * sizeof(__half));
+    cudaMalloc(&dSplitOut, 8ull * H * 32 * D * sizeof(float));
+    cudaMalloc(&dSplitLse, 8ull * H * 32 * sizeof(float));
     cudaMalloc(&dPT, hPT.size() * 4);
     cudaMemcpy(dQ, hQ.data(), hQ.size() * 2, cudaMemcpyHostToDevice);
     cudaMemcpy(dRB, hRB.data(), hRB.size() * 2, cudaMemcpyHostToDevice);
     cudaMemcpy(dGate, hGate.data(), hGate.size() * 2, cudaMemcpyHostToDevice);
     cudaMemcpy(dSink, hSink.data(), hSink.size() * 2, cudaMemcpyHostToDevice);
-    cudaMemcpy(dK, hK.data(), hK.size(), cudaMemcpyHostToDevice);
-    cudaMemcpy(dV, hV.data(), hV.size(), cudaMemcpyHostToDevice);
+    cudaMemcpy(dK_bf16, hK_bf16.data(), hK_bf16.size() * 2, cudaMemcpyHostToDevice);
+    cudaMemcpy(dV_bf16, hV_bf16.data(), hV_bf16.size() * 2, cudaMemcpyHostToDevice);
+    cudaMemcpy(dK_wht4, hK_wht4.data(), hK_wht4.size(), cudaMemcpyHostToDevice);
+    cudaMemcpy(dV_wht4, hV_wht4.data(), hV_wht4.size(), cudaMemcpyHostToDevice);
+    cudaMemcpy(dK_scale, hK_scale.data(), hK_scale.size() * sizeof(__half), cudaMemcpyHostToDevice);
+    cudaMemcpy(dV_scale, hV_scale.data(), hV_scale.size() * sizeof(__half), cudaMemcpyHostToDevice);
     cudaMemcpy(dPT, hPT.data(), hPT.size() * 4, cudaMemcpyHostToDevice);
 
     float max_err = 0.0f;
     for (int is_local = 0; is_local <= 1; ++is_local) {
-        inkling::launch_rel_attention(dQ, dK, dV, dRB, dGate, H * D, dSink, H,
+        // Test MMA prefill (T=74)
+        inkling::launch_rel_attention(dQ,
+                                      is_local ? static_cast<void*>(dK_bf16) : static_cast<void*>(dK_wht4),
+                                      is_local ? nullptr : dK_scale,
+                                      is_local ? static_cast<void*>(dV_bf16) : static_cast<void*>(dV_wht4),
+                                      is_local ? nullptr : dV_scale,
+                                      dRB, dGate, H * D, dSink, H,
                                       dPT, PAGE_SIZE, SWA_CAP, is_local != 0,
                                       T, START_POS, dOut, nullptr, nullptr, 0);
         cudaDeviceSynchronize();
         std::vector<__nv_bfloat16> hOut(hQ.size());
         cudaMemcpy(hOut.data(), dOut, hOut.size() * 2, cudaMemcpyDeviceToHost);
+
+        // Also test split-K decode (T=1 at START_POS) and warp decode (T=1, split_out=nullptr)
+        inkling::launch_rel_attention(dQ,
+                                      is_local ? static_cast<void*>(dK_bf16) : static_cast<void*>(dK_wht4),
+                                      is_local ? nullptr : dK_scale,
+                                      is_local ? static_cast<void*>(dV_bf16) : static_cast<void*>(dV_wht4),
+                                      is_local ? nullptr : dV_scale,
+                                      dRB, dGate, H * D, dSink, H,
+                                      dPT, PAGE_SIZE, SWA_CAP, is_local != 0,
+                                      1, START_POS, dOut, dSplitOut, dSplitLse, 0);
+        cudaDeviceSynchronize();
+        std::vector<__nv_bfloat16> hOutSplit(H * D);
+        cudaMemcpy(hOutSplit.data(), dOut, hOutSplit.size() * 2, cudaMemcpyDeviceToHost);
+
+        inkling::launch_rel_attention(dQ,
+                                      is_local ? static_cast<void*>(dK_bf16) : static_cast<void*>(dK_wht4),
+                                      is_local ? nullptr : dK_scale,
+                                      is_local ? static_cast<void*>(dV_bf16) : static_cast<void*>(dV_wht4),
+                                      is_local ? nullptr : dV_scale,
+                                      dRB, dGate, H * D, dSink, H,
+                                      dPT, PAGE_SIZE, SWA_CAP, is_local != 0,
+                                      1, START_POS, dOut, nullptr, nullptr, 0);
+        cudaDeviceSynchronize();
+        std::vector<__nv_bfloat16> hOutWarp(H * D);
+        cudaMemcpy(hOutWarp.data(), dOut, hOutWarp.size() * 2, cudaMemcpyDeviceToHost);
 
         // Spot-check several (t, h) pairs against exact FP32 reference
         const float qk_scale = 1.0f / std::sqrt(128.0f);
@@ -483,12 +548,20 @@ bool test_rel_attention_mma() {
                 std::vector<float> scores(pos - k_lo + 1);
                 float mx = -1e30f;
                 for (int kp = k_lo; kp <= pos; ++kp) {
-                    size_t kv_base = is_local
-                        ? (static_cast<size_t>(kp % SWA_CAP) * KVH + kvh) * D
-                        : ((static_cast<size_t>(hPT[kp / PAGE_SIZE]) * PAGE_SIZE + (kp % PAGE_SIZE)) * KVH + kvh) * D;
                     float dot = 0.0f;
-                    for (int d = 0; d < D; ++d) {
-                        dot += __bfloat162float(hQ[(t * H + h) * D + d]) * e4m3_cpu(hK[kv_base + d]);
+                    if (is_local) {
+                        size_t kv_base = (static_cast<size_t>(kp % SWA_CAP) * KVH + kvh) * D;
+                        for (int d = 0; d < D; ++d) {
+                            dot += __bfloat162float(hQ[(t * H + h) * D + d]) * __bfloat162float(hK_bf16[kv_base + d]);
+                        }
+                    } else {
+                        size_t vec_idx = (static_cast<size_t>(hPT[kp / PAGE_SIZE]) * PAGE_SIZE + (kp % PAGE_SIZE)) * KVH + kvh;
+                        float ks = __half2float(hK_scale[vec_idx]);
+                        for (int d = 0; d < D; ++d) {
+                            uint8_t byte = hK_wht4[vec_idx * 64 + (d >> 1)];
+                            uint8_t nib = (d & 1) ? (byte >> 4) : (byte & 0xFu);
+                            dot += __bfloat162float(hQ[(t * H + h) * D + d]) * (WHT4_LUT_CPU[nib] * ks);
+                        }
                     }
                     dot *= qk_scale;
                     if (pos - kp < 1024) dot += __bfloat162float(hRB[(t * H + h) * 1024 + (pos - kp)]);
@@ -496,33 +569,51 @@ bool test_rel_attention_mma() {
                     mx = std::max(mx, dot);
                 }
                 float lsum = 0.0f;
-                std::vector<float> acc(D, 0.0f);
+                float acc[D] = {};
                 for (int kp = k_lo; kp <= pos; ++kp) {
                     float p = std::exp(scores[kp - k_lo] - mx);
                     lsum += p;
-                    size_t kv_base = is_local
-                        ? (static_cast<size_t>(kp % SWA_CAP) * KVH + kvh) * D
-                        : ((static_cast<size_t>(hPT[kp / PAGE_SIZE]) * PAGE_SIZE + (kp % PAGE_SIZE)) * KVH + kvh) * D;
-                    for (int d = 0; d < D; ++d) acc[d] += p * e4m3_cpu(hV[kv_base + d]);
+                    if (is_local) {
+                        size_t kv_base = (static_cast<size_t>(kp % SWA_CAP) * KVH + kvh) * D;
+                        for (int d = 0; d < D; ++d) acc[d] += p * __bfloat162float(hV_bf16[kv_base + d]);
+                    } else {
+                        size_t vec_idx = (static_cast<size_t>(hPT[kp / PAGE_SIZE]) * PAGE_SIZE + (kp % PAGE_SIZE)) * KVH + kvh;
+                        float vs = __half2float(hV_scale[vec_idx]);
+                        for (int d = 0; d < D; ++d) {
+                            uint8_t byte = hV_wht4[vec_idx * 64 + (d >> 1)];
+                            uint8_t nib = (d & 1) ? (byte >> 4) : (byte & 0xFu);
+                            acc[d] += p * (WHT4_LUT_CPU[nib] * vs);
+                        }
+                    }
                 }
+                for (int d = 0; d < D; ++d) acc[d] /= lsum;
+                if (!is_local) wht128_rademacher_cpu(acc);
                 float lse = mx + std::log(lsum);
                 float sgate = 1.0f / (1.0f + std::exp(-(lse - __bfloat162float(hSink[t * H + h]))));
                 for (int d = 0; d < D; ++d) {
                     float gv = 1.0f / (1.0f + std::exp(-__bfloat162float(hGate[(t * H + h) * D + d])));
-                    float ref = (acc[d] / lsum) * gv * sgate;
+                    float ref = acc[d] * gv * sgate;
                     float got = __bfloat162float(hOut[(t * H + h) * D + d]);
                     max_err = std::max(max_err, std::fabs(ref - got));
+                    if (t == 0) {
+                        max_err = std::max(max_err, std::fabs(ref - __bfloat162float(hOutSplit[h * D + d])));
+                        max_err = std::max(max_err, std::fabs(ref - __bfloat162float(hOutWarp[h * D + d])));
+                    }
                 }
             }
         }
     }
     cudaFree(dQ); cudaFree(dRB); cudaFree(dGate); cudaFree(dSink); cudaFree(dOut);
-    cudaFree(dK); cudaFree(dV); cudaFree(dPT);
+    cudaFree(dK_bf16); cudaFree(dV_bf16);
+    cudaFree(dK_wht4); cudaFree(dV_wht4);
+    cudaFree(dK_scale); cudaFree(dV_scale);
+    cudaFree(dSplitOut); cudaFree(dSplitLse);
+    cudaFree(dPT);
     if (max_err > 1.5e-2f) {
         std::fprintf(stderr, "REL ATTN MMA FAIL max_err=%g\n", max_err);
         return false;
     }
-    std::printf("test_rel_attention_mma PASS (max_err=%g)\n", max_err);
+    std::printf("test_rel_attention_mma (BF16 local + WHT-KV4 global, MMA+SplitK+Warp) PASS (max_err=%g)\n", max_err);
     return true;
 }
 

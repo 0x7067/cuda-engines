@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cuda_bf16.h>
+#include <cuda_fp16.h>
 #include <cuda_runtime.h>
 #include <cstdint>
 
@@ -108,7 +109,10 @@ void launch_hidden_sconv(const __nv_bfloat16* x,
                          cudaStream_t stream,
                          const int32_t* d_start_pos = nullptr);
 
-// Attention prologue (same optional `kv_verify_hist [2, 11, 1024]` for zero-cost rollback)
+// Attention prologue (same optional `kv_verify_hist [2, 11, 1024]` for zero-cost rollback).
+// Local layers (`is_local == true`): k_cache/v_cache are BF16 [SWA_CAP, 8, 128]; k_scale/v_scale unused (nullptr).
+// Global layers (`is_local == false`): Q is Rademacher-WHT128 rotated in q_out; K/V are rotated and quantized
+// to WHT-KV4: k_cache/v_cache are uint8_t [num_pages, PAGE, 8, 64] and k_scale/v_scale are __half [num_pages, PAGE, 8].
 void launch_attn_prologue(const __nv_bfloat16* qkvr,      // [T, ld_qkvr] (q, r, gate, sink, k, v) or separate k,v
                           const __nv_bfloat16* k_in,      // [T, ld_k]
                           const __nv_bfloat16* v_in,      // [T, ld_v]
@@ -123,8 +127,10 @@ void launch_attn_prologue(const __nv_bfloat16* qkvr,      // [T, ld_qkvr] (q, r,
                           __nv_bfloat16* kv_verify_hist,  // optional [2, 11, 1024]
                           __nv_bfloat16* q_out,           // [T, 24, 128]
                           __nv_bfloat16* r_out,           // [T, 24, 16]
-                          uint8_t* k_cache_fp8,           // local: [SWA_CAP, 8, 128]; global: [num_pages, PAGE, 8, 128]
-                          uint8_t* v_cache_fp8,
+                          void* k_cache,
+                          __half* k_scale,
+                          void* v_cache,
+                          __half* v_scale,
                           const int32_t* page_table,      // nullptr for local ring buffer
                           int page_size, int swa_cap,
                           bool is_local,
@@ -140,14 +146,15 @@ void launch_commit_conv_hist(const __nv_bfloat16* hidden_hist,  // [48, 2, 11, 2
                              int num_visits, int commit_count,
                              cudaStream_t stream);
 
-// Relative-bias FP8-KV GQA attention with fused gate * sigmoid(lse - sink) epilogue!
-// rel_bias: [T, 24, 1024] BF16 (rel_bias[t, h, dist] for 0 <= dist < 1024)
-// gate: [T, 3072] BF16 (strided by ld_gate)
-// sink: [T, 24] BF16 (strided by ld_sink)
-// out:  [T, 3072] BF16
+// Relative-bias GQA attention with fused gate * sigmoid(lse - sink) epilogue!
+// Local layers (`is_local == true`): k_cache/v_cache are BF16; k_scale/v_scale unused.
+// Global layers (`is_local == false`): k_cache/v_cache are WHT-KV4 uint8_t + __half scales, q is WHT-rotated,
+// and output is inverse-WHT rotated before gate * sigmoid(lse - sink).
 void launch_rel_attention(const __nv_bfloat16* q,
-                          const uint8_t* k_cache_fp8,
-                          const uint8_t* v_cache_fp8,
+                          const void* k_cache,
+                          const __half* k_scale,
+                          const void* v_cache,
+                          const __half* v_scale,
                           const __nv_bfloat16* rel_bias,
                           const __nv_bfloat16* gate, int ld_gate,
                           const __nv_bfloat16* sink, int ld_sink,
@@ -264,11 +271,12 @@ void launch_draft_qk_norm_rope(__nv_bfloat16* qkv,
                                cudaStream_t stream,
                                const int32_t* d_start_pos = nullptr);
 
-// Draft context K/V store: k_norm_ctx + NeoX RoPE on K, then store K,V to draft FP8/BF16 cache
+// Draft context K/V store: k_norm_ctx + NeoX RoPE on K, then store K,V
+// Local (`is_local == true`): BF16 cache; Global (`is_local == false`): FP8 E4M3 cache
 void launch_draft_store_kv(const __nv_bfloat16* kv_in,   // [T, 2048] (k[1024], v[1024])
                            const __nv_bfloat16* k_norm_w, // nullptr if already normed (block self KV)
-                           __nv_bfloat16* k_cache,
-                           __nv_bfloat16* v_cache,
+                           void* k_cache,
+                           void* v_cache,
                            const int32_t* page_table,
                            int page_size, int swa_cap,
                            bool is_local, bool apply_norm_rope,
@@ -278,9 +286,10 @@ void launch_draft_store_kv(const __nv_bfloat16* kv_in,   // [T, 2048] (k[1024], 
                            const int32_t* d_start_pos = nullptr);
 
 // Draft bidirectional block attention (all 8 tokens in block attend to [window_lo..end_pos])
+// Local (`is_local == true`): BF16 cache; Global (`is_local == false`): FP8 E4M3 cache
 void launch_draft_block_attention(const __nv_bfloat16* q,       // [8, 24, 128]
-                                  const __nv_bfloat16* k_cache,
-                                  const __nv_bfloat16* v_cache,
+                                  const void* k_cache,
+                                  const void* v_cache,
                                   const int32_t* page_table,
                                   int page_size, int swa_cap,
                                   bool is_local,
