@@ -857,6 +857,77 @@ int main() {
         std::printf("  wht4 prefill vs bf16: cos=%.6f | dec1 vs pre max_abs=%.6g | dec32 vs pre max_abs=%.6g | spill=%s -> %s\n",
                     st_pre.cos_sim, st_d1.max_abs, st_d32.max_abs, ok_spill ? "PASS" : "FAIL", ok_w4 ? "PASS" : "FAIL");
 
+        // Performance regression guard: 16K decode WHT-KV4 must not be slower than INT8
+        // (catches __constant__ WHT4_LUT warp serialization regressions immediately).
+        {
+            constexpr int KV16K = 16384;
+            constexpr int T_DEC = 6;
+            uint8_t *d_kw4_16, *d_vw4_16;
+            int8_t *d_ki8_16, *d_vi8_16;
+            uint16_t *d_ks_16, *d_vs_16;
+            __nv_bfloat16 *d_q6, *d_g6, *d_o6;
+            float* d_sp6;
+            CUDA_CHECK(cudaMalloc(&d_kw4_16, static_cast<size_t>(KV16K) * 4 * 128));
+            CUDA_CHECK(cudaMalloc(&d_vw4_16, static_cast<size_t>(KV16K) * 4 * 128));
+            CUDA_CHECK(cudaMalloc(&d_ki8_16, static_cast<size_t>(KV16K) * 4 * 256));
+            CUDA_CHECK(cudaMalloc(&d_vi8_16, static_cast<size_t>(KV16K) * 4 * 256));
+            CUDA_CHECK(cudaMalloc(&d_ks_16, static_cast<size_t>(KV16K) * 4 * 2));
+            CUDA_CHECK(cudaMalloc(&d_vs_16, static_cast<size_t>(KV16K) * 4 * 2));
+            CUDA_CHECK(cudaMalloc(&d_q6, static_cast<size_t>(T_DEC) * 6144 * 2));
+            CUDA_CHECK(cudaMalloc(&d_g6, static_cast<size_t>(T_DEC) * 6144 * 2));
+            CUDA_CHECK(cudaMalloc(&d_o6, static_cast<size_t>(T_DEC) * 6144 * 2));
+            CUDA_CHECK(cudaMalloc(&d_sp6, static_cast<size_t>(T_DEC) * 24 * 32 * 258 * sizeof(float)));
+            CUDA_CHECK(cudaMemset(d_kw4_16, 0x5A, static_cast<size_t>(KV16K) * 4 * 128));
+            CUDA_CHECK(cudaMemset(d_vw4_16, 0xA5, static_cast<size_t>(KV16K) * 4 * 128));
+            CUDA_CHECK(cudaMemset(d_ki8_16, 0x11, static_cast<size_t>(KV16K) * 4 * 256));
+            CUDA_CHECK(cudaMemset(d_vi8_16, 0x11, static_cast<size_t>(KV16K) * 4 * 256));
+            CUDA_CHECK(cudaMemset(d_ks_16, 0x3C, static_cast<size_t>(KV16K) * 4 * 2));
+            CUDA_CHECK(cudaMemset(d_vs_16, 0x3C, static_cast<size_t>(KV16K) * 4 * 2));
+            CUDA_CHECK(cudaMemset(d_q6, 0x3F, static_cast<size_t>(T_DEC) * 6144 * 2));
+            CUDA_CHECK(cudaMemset(d_g6, 0x3F, static_cast<size_t>(T_DEC) * 6144 * 2));
+
+            cudaEvent_t ev0, ev1;
+            CUDA_CHECK(cudaEventCreate(&ev0));
+            CUDA_CHECK(cudaEventCreate(&ev1));
+            for (int i = 0; i < 10; ++i) {
+                qwen::launch_gqa_attention_gated_wht4(d_q6, d_g6, d_kw4_16, d_vw4_16, d_ks_16, d_vs_16,
+                                                      nullptr, KV16K - T_DEC, T_DEC, KV16K, d_sp6, d_o6, stream);
+                qwen::launch_gqa_attention_gated_kv8(d_q6, d_g6, d_ki8_16, d_vi8_16, d_ks_16, d_vs_16,
+                                                     nullptr, KV16K - T_DEC, T_DEC, KV16K, d_sp6, d_o6, stream);
+            }
+            CUDA_CHECK(cudaStreamSynchronize(stream));
+            constexpr int ITERS = 40;
+            CUDA_CHECK(cudaEventRecord(ev0, stream));
+            for (int i = 0; i < ITERS; ++i) {
+                qwen::launch_gqa_attention_gated_wht4(d_q6, d_g6, d_kw4_16, d_vw4_16, d_ks_16, d_vs_16,
+                                                      nullptr, KV16K - T_DEC, T_DEC, KV16K, d_sp6, d_o6, stream);
+            }
+            CUDA_CHECK(cudaEventRecord(ev1, stream));
+            CUDA_CHECK(cudaEventSynchronize(ev1));
+            float ms_w4 = 0.0f;
+            CUDA_CHECK(cudaEventElapsedTime(&ms_w4, ev0, ev1));
+            ms_w4 /= ITERS;
+
+            CUDA_CHECK(cudaEventRecord(ev0, stream));
+            for (int i = 0; i < ITERS; ++i) {
+                qwen::launch_gqa_attention_gated_kv8(d_q6, d_g6, d_ki8_16, d_vi8_16, d_ks_16, d_vs_16,
+                                                     nullptr, KV16K - T_DEC, T_DEC, KV16K, d_sp6, d_o6, stream);
+            }
+            CUDA_CHECK(cudaEventRecord(ev1, stream));
+            CUDA_CHECK(cudaEventSynchronize(ev1));
+            float ms_i8 = 0.0f;
+            CUDA_CHECK(cudaEventElapsedTime(&ms_i8, ev0, ev1));
+            ms_i8 /= ITERS;
+
+            bool ok_perf = (ms_w4 <= ms_i8 * 1.25f);
+            if (!ok_perf) ++failures;
+            std::printf("  wht4 16K T=6 decode perf: wht4=%.3f ms vs kv8=%.3f ms (ratio=%.2fx) -> %s\n",
+                        ms_w4, ms_i8, ms_w4 / ms_i8, ok_perf ? "PASS" : "FAIL");
+            cudaEventDestroy(ev0); cudaEventDestroy(ev1);
+            cudaFree(d_kw4_16); cudaFree(d_vw4_16); cudaFree(d_ki8_16); cudaFree(d_vi8_16);
+            cudaFree(d_ks_16); cudaFree(d_vs_16); cudaFree(d_q6); cudaFree(d_g6); cudaFree(d_o6); cudaFree(d_sp6);
+        }
+
         cudaFree(d_qg); cudaFree(d_kin); cudaFree(d_vin); cudaFree(d_q); cudaFree(d_g);
         cudaFree(d_kbf); cudaFree(d_vbf); cudaFree(d_kw4); cudaFree(d_vw4);
         cudaFree(d_ks); cudaFree(d_vs); cudaFree(d_qn); cudaFree(d_kn);

@@ -617,6 +617,78 @@ bool test_rel_attention_mma() {
     return true;
 }
 
+bool test_wht4_16k_decode_perf() {
+    constexpr int KV16K = 16384;
+    constexpr int PAGE_SIZE = 16;
+    constexpr int NUM_PAGES = KV16K / PAGE_SIZE;
+    constexpr int H = 24, KVH = 8, D = 128;
+    constexpr int SPLIT_MAX = 64;
+
+    __nv_bfloat16 *dQ, *dRB, *dGate, *dSink, *dOut;
+    uint8_t *dK, *dV;
+    __half *dKs, *dVs;
+    float *dSplitOut, *dSplitLse;
+    int32_t *dPT;
+    cudaMalloc(&dQ, H * D * 2);
+    cudaMalloc(&dRB, H * 1024 * 2);
+    cudaMalloc(&dGate, H * D * 2);
+    cudaMalloc(&dSink, H * 2);
+    cudaMalloc(&dOut, H * D * 2);
+    cudaMalloc(&dK, static_cast<size_t>(KV16K) * KVH * 64);
+    cudaMalloc(&dV, static_cast<size_t>(KV16K) * KVH * 64);
+    cudaMalloc(&dKs, static_cast<size_t>(KV16K) * KVH * 2);
+    cudaMalloc(&dVs, static_cast<size_t>(KV16K) * KVH * 2);
+    cudaMalloc(&dSplitOut, static_cast<size_t>(SPLIT_MAX) * H * D * sizeof(float));
+    cudaMalloc(&dSplitLse, static_cast<size_t>(SPLIT_MAX) * H * sizeof(float));
+    cudaMalloc(&dPT, NUM_PAGES * sizeof(int32_t));
+    std::vector<int32_t> hPT(NUM_PAGES);
+    for (int i = 0; i < NUM_PAGES; ++i) hPT[i] = i;
+    cudaMemcpy(dPT, hPT.data(), NUM_PAGES * sizeof(int32_t), cudaMemcpyHostToDevice);
+    cudaMemset(dK, 0x5A, static_cast<size_t>(KV16K) * KVH * 64);
+    cudaMemset(dV, 0xA5, static_cast<size_t>(KV16K) * KVH * 64);
+    cudaMemset(dKs, 0x3C, static_cast<size_t>(KV16K) * KVH * 2);
+    cudaMemset(dVs, 0x3C, static_cast<size_t>(KV16K) * KVH * 2);
+    cudaMemset(dQ, 0x3F, H * D * 2);
+    cudaMemset(dRB, 0, H * 1024 * 2);
+    cudaMemset(dGate, 0x3F, H * D * 2);
+    cudaMemset(dSink, 0, H * 2);
+
+    cudaEvent_t ev0, ev1;
+    cudaEventCreate(&ev0);
+    cudaEventCreate(&ev1);
+    for (int i = 0; i < 10; ++i) {
+        inkling::launch_rel_attention(dQ, dK, dKs, dV, dVs, dRB, dGate, H * D, dSink, H,
+                                      dPT, PAGE_SIZE, 1024, false, 1, KV16K - 1, dOut,
+                                      dSplitOut, dSplitLse, 0);
+    }
+    cudaDeviceSynchronize();
+    constexpr int ITERS = 40;
+    cudaEventRecord(ev0);
+    for (int i = 0; i < ITERS; ++i) {
+        inkling::launch_rel_attention(dQ, dK, dKs, dV, dVs, dRB, dGate, H * D, dSink, H,
+                                      dPT, PAGE_SIZE, 1024, false, 1, KV16K - 1, dOut,
+                                      dSplitOut, dSplitLse, 0);
+    }
+    cudaEventRecord(ev1);
+    cudaEventSynchronize(ev1);
+    float ms = 0.0f;
+    cudaEventElapsedTime(&ms, ev0, ev1);
+    ms /= ITERS;
+
+    cudaEventDestroy(ev0); cudaEventDestroy(ev1);
+    cudaFree(dQ); cudaFree(dRB); cudaFree(dGate); cudaFree(dSink); cudaFree(dOut);
+    cudaFree(dK); cudaFree(dV); cudaFree(dKs); cudaFree(dVs);
+    cudaFree(dSplitOut); cudaFree(dSplitLse); cudaFree(dPT);
+
+    // Guards against __constant__ WHT4_LUT warp serialization (~0.45 ms expected on RTX 3090).
+    if (ms > 0.75f) {
+        std::fprintf(stderr, "WHT4 16K DECODE PERF FAIL: %.3f ms (> 0.75 ms)\n", ms);
+        return false;
+    }
+    std::printf("test_wht4_16k_decode_perf PASS (%.3f ms / layer @ 16K)\n", ms);
+    return true;
+}
+
 }  // namespace
 
 int main() {
@@ -626,6 +698,7 @@ int main() {
     if (!test_int8_linear_mma()) return 1;
     if (!test_spec_verify_sample()) return 1;
     if (!test_rel_attention_mma()) return 1;
+    if (!test_wht4_16k_decode_perf()) return 1;
     std::printf("ALL GPU KERNEL TESTS PASS\n");
     return 0;
 }

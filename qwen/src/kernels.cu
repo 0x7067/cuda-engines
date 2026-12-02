@@ -1,10 +1,17 @@
 #include "kernels.cuh"
+#include "../../common/wht4.cuh"
 
 #include <cmath>
 #include <cstdio>
 #include <mma.h>
 
 namespace qwen {
+
+using cuda_engines::pack_wht4_8;
+using cuda_engines::quant_wht4_scalar;
+using cuda_engines::wht256_rademacher_warp;
+using cuda_engines::wht4_dequant_nibble;
+using cuda_engines::wht4_load_lut_reg;
 
 namespace {
 
@@ -2324,85 +2331,8 @@ void launch_qk_norm_rope_split_gate(
 
 // ============================================================================
 // 7b. Rademacher-signed 256-point WHT & WHT-KV4 Lloyd-Max 4-bit codec
+//     (shared single source of truth in ../../common/wht4.cuh)
 // ============================================================================
-
-__device__ __constant__ float WHT4_LUT[16] = {
-    -2.7326f, -2.0690f, -1.6180f, -1.2562f,
-    -0.9424f, -0.6568f, -0.3881f, -0.1284f,
-     0.1284f,  0.3881f,  0.6568f,  0.9424f,
-     1.2562f,  1.6180f,  2.0690f,  2.7326f,
-};
-
-// Orthonormal Rademacher-signed 256-point Walsh-Hadamard transform:
-//   T(x) = D * H_256 * D * x,  D = diag(+-1),  T = T^T = T^-1.
-// 1 warp (32 lanes), lane l holds contiguous elements 8*l .. 8*l+7.
-__device__ __forceinline__ void wht256_rademacher_warp(float x[8], int lane) {
-    constexpr uint64_t S0 = 0xd53a14921020e1cdull;
-    constexpr uint64_t S1 = 0x9327923f37b82f9bull;
-    constexpr uint64_t S2 = 0x6c8e9cf570932bd5ull;
-    constexpr uint64_t S3 = 0xa54ff53a5f1d36f1ull;
-    const uint64_t word = (lane < 8) ? S0 : (lane < 16) ? S1 : (lane < 24) ? S2 : S3;
-    const unsigned int sm = static_cast<unsigned int>((word >> (8 * (lane & 7))) & 0xFFu);
-
-#pragma unroll
-    for (int i = 0; i < 8; ++i) {
-        if (sm & (1u << i)) x[i] = -x[i];
-    }
-
-    // In-register butterflies: strides 1, 2, 4
-    {
-        float a0 = x[0] + x[1], b0 = x[0] - x[1];
-        float a1 = x[2] + x[3], b1 = x[2] - x[3];
-        float a2 = x[4] + x[5], b2 = x[4] - x[5];
-        float a3 = x[6] + x[7], b3 = x[6] - x[7];
-
-        float c0 = a0 + a1, c1 = b0 + b1, c2 = a0 - a1, c3 = b0 - b1;
-        float c4 = a2 + a3, c5 = b2 + b3, c6 = a2 - a3, c7 = b2 - b3;
-
-        x[0] = c0 + c4; x[1] = c1 + c5; x[2] = c2 + c6; x[3] = c3 + c7;
-        x[4] = c0 - c4; x[5] = c1 - c5; x[6] = c2 - c6; x[7] = c3 - c7;
-    }
-
-    // Cross-lane butterflies: strides 8, 16, 32, 64, 128
-#pragma unroll
-    for (int off = 1; off < 32; off <<= 1) {
-        const bool lo = (lane & off) == 0;
-#pragma unroll
-        for (int i = 0; i < 8; ++i) {
-            float p = __shfl_xor_sync(0xFFFFFFFFu, x[i], off);
-            x[i] = lo ? (x[i] + p) : (p - x[i]);
-        }
-    }
-
-    // 1 / sqrt(256) == 0.0625f (exact)
-#pragma unroll
-    for (int i = 0; i < 8; ++i) {
-        float v = x[i] * 0.0625f;
-        if (sm & (1u << i)) v = -v;
-        x[i] = v;
-    }
-}
-
-__device__ __forceinline__ uint32_t quant_wht4_scalar(float u) {
-    float a = fabsf(u);
-    uint32_t mag = static_cast<uint32_t>(a >= 0.25825f) +
-                   static_cast<uint32_t>(a >= 0.52245f) +
-                   static_cast<uint32_t>(a >= 0.79960f) +
-                   static_cast<uint32_t>(a >= 1.09930f) +
-                   static_cast<uint32_t>(a >= 1.43710f) +
-                   static_cast<uint32_t>(a >= 1.84350f) +
-                   static_cast<uint32_t>(a >= 2.40080f);
-    return (u >= 0.0f) ? (8u + mag) : (7u - mag);
-}
-
-__device__ __forceinline__ uint32_t pack_wht4_8(const float y[8], float inv_scale) {
-    uint32_t packed = 0u;
-#pragma unroll
-    for (int i = 0; i < 8; ++i) {
-        packed |= (quant_wht4_scalar(y[i] * inv_scale) << (i * 4));
-    }
-    return packed;
-}
 
 template<bool Multimodal>
 __global__ void qk_norm_rope_split_gate_wht4_kernel(
@@ -2975,7 +2905,7 @@ __global__ void gqa6_decode_split_wht4_kernel(
     float l_w = 0.0f;
     float acc8[8] = {0, 0, 0, 0, 0, 0, 0, 0};
     const float scale = 0.0625f;
-    const float wht4_lut_reg = WHT4_LUT[lane & 15];
+    const float wht4_lut_reg = wht4_load_lut_reg(lane);
     const __half* ks_ptr = reinterpret_cast<const __half*>(k_scale);
     const __half* vs_ptr = reinterpret_cast<const __half*>(v_scale);
 
@@ -3003,7 +2933,7 @@ __global__ void gqa6_decode_split_wht4_kernel(
             float dot = 0.0f;
 #pragma unroll
             for (int i = 0; i < 8; ++i) {
-                float kv_val = __shfl_sync(0xffffffffu, wht4_lut_reg, (kw >> (i * 4)) & 0xFu);
+                float kv_val = wht4_dequant_nibble(wht4_lut_reg, kw >> (i * 4));
                 dot = fmaf(q8[i], kv_val, dot);
             }
             dot = warp_reduce_sum(dot) * (s_ks[j] * scale);
@@ -3014,7 +2944,7 @@ __global__ void gqa6_decode_split_wht4_kernel(
             l_w = l_w * alpha + beta;
 #pragma unroll
             for (int i = 0; i < 8; ++i) {
-                float vv_val = __shfl_sync(0xffffffffu, wht4_lut_reg, (vw >> (i * 4)) & 0xFu);
+                float vv_val = wht4_dequant_nibble(wht4_lut_reg, vw >> (i * 4));
                 acc8[i] = acc8[i] * alpha + beta_v * vv_val;
             }
             m_w = m_new;
@@ -3083,7 +3013,7 @@ __global__ void gqa_prefill_flash_paged_kernel(
     int warp_d = warp & 3;   // 0..3
     int m0 = warp_m * 16;
     int d_base = warp_d * 64;
-    const float wht4_lut_reg = (KV_MODE == 2) ? WHT4_LUT[lane & 15] : 0.0f;
+    const float wht4_lut_reg = (KV_MODE == 2) ? wht4_load_lut_reg(lane) : 0.0f;
 
     alignas(16) __shared__ __nv_bfloat16 s_Q[48][264];
     alignas(16) __shared__ __nv_bfloat16 s_P[48][36];
@@ -3154,7 +3084,7 @@ __global__ void gqa_prefill_flash_paged_kernel(
                     uint32_t kw = *reinterpret_cast<const uint32_t*>(k_w4 + s_idx * 128 + (d8 >> 1));
 #pragma unroll
                     for (int j = 0; j < 8; ++j) {
-                        float kv_val = __shfl_sync(0xffffffffu, wht4_lut_reg, (kw >> (j * 4)) & 0xFu);
+                        float kv_val = wht4_dequant_nibble(wht4_lut_reg, kw >> (j * 4));
                         u.K[r][d8 + j] = __float2bfloat16(kv_val * ks);
                     }
                 } else {
@@ -3274,7 +3204,7 @@ __global__ void gqa_prefill_flash_paged_kernel(
                     uint32_t vw = *reinterpret_cast<const uint32_t*>(v_w4 + s_idx * 128 + (d8 >> 1));
 #pragma unroll
                     for (int j = 0; j < 8; ++j) {
-                        float vv_val = __shfl_sync(0xffffffffu, wht4_lut_reg, (vw >> (j * 4)) & 0xFu);
+                        float vv_val = wht4_dequant_nibble(wht4_lut_reg, vw >> (j * 4));
                         u.VT[d8 + j][r] = __float2bfloat16(vv_val * vs);
                     }
                 } else {

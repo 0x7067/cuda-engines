@@ -29,7 +29,7 @@ $(BUILD_DIR)/safetensors.o: src/safetensors.cpp src/safetensors.hpp src/json.hpp
 $(BUILD_DIR)/http_server.o: src/http_server.cpp src/http_server.hpp src/json.hpp src/parsers.hpp src/model.hpp src/tokenizer.hpp src/vision.hpp | $(BUILD_DIR)
 	$(CXX) $(CXXFLAGS) -I$(CUDA_ROOT)/targets/x86_64-linux/include -c $< -o $@
 
-$(BUILD_DIR)/kernels.o: src/kernels.cu src/kernels.cuh | $(BUILD_DIR)
+$(BUILD_DIR)/kernels.o: src/kernels.cu src/kernels.cuh ../common/wht4.cuh | $(BUILD_DIR)
 	$(NVCC) $(NVCCFLAGS) -c $< -o $@
 
 $(BUILD_DIR)/vision.o: src/vision.cu src/vision.hpp src/kernels.cuh src/safetensors.hpp | $(BUILD_DIR)

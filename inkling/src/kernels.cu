@@ -1,5 +1,6 @@
 #include "kernels.cuh"
 #include "weights.hpp"
+#include "../../common/wht4.cuh"
 
 #include <cmath>
 #include <cstdint>
@@ -8,6 +9,12 @@
 #include <cuda_runtime.h>
 
 namespace inkling {
+
+using cuda_engines::pack_wht4_4;
+using cuda_engines::quant_wht4_scalar;
+using cuda_engines::wht128_rademacher_warp;
+using cuda_engines::wht4_dequant_nibble;
+using cuda_engines::wht4_load_lut_reg;
 
 namespace {
 
@@ -899,76 +906,8 @@ __global__ void hidden_sconv_kernel(const __nv_bfloat16* __restrict__ x,
 
 // ============================================================================
 // 4b. Rademacher-signed 128-point WHT & WHT-KV4 Lloyd-Max 4-bit codec
+//     (shared single source of truth in ../../common/wht4.cuh)
 // ============================================================================
-
-// Unit-Gaussian 16-level symmetric Lloyd-Max codebook (from construct-llama-hive / Eris)
-__device__ __constant__ float WHT4_LUT[16] = {
-    -2.7326f, -2.0690f, -1.6180f, -1.2562f,
-    -0.9424f, -0.6568f, -0.3881f, -0.1284f,
-     0.1284f,  0.3881f,  0.6568f,  0.9424f,
-     1.2562f,  1.6180f,  2.0690f,  2.7326f,
-};
-
-// Orthonormal Rademacher-signed 128-point Walsh-Hadamard transform:
-//   T(x) = D * H * D * x,  D = diag(+-1),  T = T^T = T^-1.
-// 1 warp (32 lanes), lane l holds contiguous elements 4*l .. 4*l+3.
-__device__ __forceinline__ void wht128_rademacher_warp(
-    float& x0, float& x1, float& x2, float& x3, int lane) {
-    constexpr uint64_t SIGN_LO = 0xd53a14921020e1cdull;
-    constexpr uint64_t SIGN_HI = 0x9327923f37b82f9bull;
-    const uint64_t word = (lane < 16) ? SIGN_LO : SIGN_HI;
-    const unsigned int sm = static_cast<unsigned int>((word >> (4 * (lane & 15))) & 0xFu);
-    if (sm & 1u) x0 = -x0;
-    if (sm & 2u) x1 = -x1;
-    if (sm & 4u) x2 = -x2;
-    if (sm & 8u) x3 = -x3;
-
-    // In-register butterflies: strides 1 and 2
-    const float a = x0 + x1, b = x0 - x1, c = x2 + x3, e = x2 - x3;
-    x0 = a + c; x1 = b + e; x2 = a - c; x3 = b - e;
-
-    // Cross-lane butterflies: strides 4, 8, 16, 32, 64
-    #pragma unroll
-    for (int off = 1; off < 32; off <<= 1) {
-        const bool lo = (lane & off) == 0;
-        const float p0 = __shfl_xor_sync(0xFFFFFFFFu, x0, off);
-        const float p1 = __shfl_xor_sync(0xFFFFFFFFu, x1, off);
-        const float p2 = __shfl_xor_sync(0xFFFFFFFFu, x2, off);
-        const float p3 = __shfl_xor_sync(0xFFFFFFFFu, x3, off);
-        x0 = lo ? (x0 + p0) : (p0 - x0);
-        x1 = lo ? (x1 + p1) : (p1 - x1);
-        x2 = lo ? (x2 + p2) : (p2 - x2);
-        x3 = lo ? (x3 + p3) : (p3 - x3);
-    }
-
-    constexpr float inv_sqrt128 = 0.08838834764831845f;
-    x0 *= inv_sqrt128; x1 *= inv_sqrt128; x2 *= inv_sqrt128; x3 *= inv_sqrt128;
-    if (sm & 1u) x0 = -x0;
-    if (sm & 2u) x1 = -x1;
-    if (sm & 4u) x2 = -x2;
-    if (sm & 8u) x3 = -x3;
-}
-
-__device__ __forceinline__ uint32_t quant_wht4_scalar(float u) {
-    float a = fabsf(u);
-    uint32_t mag = static_cast<uint32_t>(a >= 0.25825f) +
-                   static_cast<uint32_t>(a >= 0.52245f) +
-                   static_cast<uint32_t>(a >= 0.79960f) +
-                   static_cast<uint32_t>(a >= 1.09930f) +
-                   static_cast<uint32_t>(a >= 1.43710f) +
-                   static_cast<uint32_t>(a >= 1.84350f) +
-                   static_cast<uint32_t>(a >= 2.40080f);
-    return (u >= 0.0f) ? (8u + mag) : (7u - mag);
-}
-
-__device__ __forceinline__ uint16_t pack_wht4_4(
-    float y0, float y1, float y2, float y3, float inv_scale) {
-    uint32_t c0 = quant_wht4_scalar(y0 * inv_scale);
-    uint32_t c1 = quant_wht4_scalar(y1 * inv_scale);
-    uint32_t c2 = quant_wht4_scalar(y2 * inv_scale);
-    uint32_t c3 = quant_wht4_scalar(y3 * inv_scale);
-    return static_cast<uint16_t>(c0 | (c1 << 4) | (c2 << 8) | (c3 << 12));
-}
 
 // Q and R L2-clipping + optional global log-scaling tau + Rademacher-WHT128 rotation on global Q
 // Grid: (T, NUM_HEADS=24), Block: 32 (1 warp, 4 Q dims per lane)
@@ -1260,6 +1199,7 @@ __global__ void rel_attention_warp_kernel(
     int start_pos = d_start_pos ? *d_start_pos : start_pos_imm;
     int pos = start_pos + t;
     const float qk_scale = rsqrt_approx(128.0f);
+    const float wht4_lut_reg = IS_LOCAL ? 0.0f : wht4_load_lut_reg(lane);
 
     float qv[G][4];
     const __nv_bfloat16* rb_ptr[G];
@@ -1306,14 +1246,14 @@ __global__ void rel_attention_warp_kernel(
             uint16_t vp16 = *reinterpret_cast<const uint16_t*>(v_data + vec_idx * 64 + lane * 2);
             ks = __half2float(k_scale_ptr[vec_idx]) * qk_scale;
             vs = __half2float(v_scale_ptr[vec_idx]);
-            kf0 = WHT4_LUT[ kp16        & 0xFu];
-            kf1 = WHT4_LUT[(kp16 >>  4) & 0xFu];
-            kf2 = WHT4_LUT[(kp16 >>  8) & 0xFu];
-            kf3 = WHT4_LUT[(kp16 >> 12) & 0xFu];
-            vf0 = WHT4_LUT[ vp16        & 0xFu];
-            vf1 = WHT4_LUT[(vp16 >>  4) & 0xFu];
-            vf2 = WHT4_LUT[(vp16 >>  8) & 0xFu];
-            vf3 = WHT4_LUT[(vp16 >> 12) & 0xFu];
+            kf0 = wht4_dequant_nibble(wht4_lut_reg, kp16);
+            kf1 = wht4_dequant_nibble(wht4_lut_reg, kp16 >>  4);
+            kf2 = wht4_dequant_nibble(wht4_lut_reg, kp16 >>  8);
+            kf3 = wht4_dequant_nibble(wht4_lut_reg, kp16 >> 12);
+            vf0 = wht4_dequant_nibble(wht4_lut_reg, vp16);
+            vf1 = wht4_dequant_nibble(wht4_lut_reg, vp16 >>  4);
+            vf2 = wht4_dequant_nibble(wht4_lut_reg, vp16 >>  8);
+            vf3 = wht4_dequant_nibble(wht4_lut_reg, vp16 >> 12);
         }
 
         int dist = pos - kp;
@@ -1460,13 +1400,14 @@ __global__ void rel_attention_prefill_mma_kernel(
     // Cooperative K/V loader: 128 threads = 32 KV rows x 4 segments (32 dims/thread)
     int ld_row = tid >> 2;          // 0..31
     int ld_d0 = (tid & 3) << 5;     // 0, 32, 64, 96
+    const float wht4_lut_reg = IS_LOCAL ? 0.0f : wht4_load_lut_reg(tid & 31);
 
     for (int kp_base = k_lo; kp_base <= k_hi; kp_base += BKV) {
         int tile_len = min(BKV, k_hi - kp_base + 1);
-        if (ld_row < tile_len) {
-            int kp = kp_base + ld_row;
-            __nv_bfloat16* smK_dst = smK + ld_row * QK_STRIDE + ld_d0;
-            if constexpr (IS_LOCAL) {
+        __nv_bfloat16* smK_dst = smK + ld_row * QK_STRIDE + ld_d0;
+        if constexpr (IS_LOCAL) {
+            if (ld_row < tile_len) {
+                int kp = kp_base + ld_row;
                 const __nv_bfloat16* k_bf16 = static_cast<const __nv_bfloat16*>(k_cache_raw);
                 const __nv_bfloat16* v_bf16 = static_cast<const __nv_bfloat16*>(v_cache_raw);
                 size_t kv_base = (static_cast<size_t>(kp % swa_cap) * 8 + kv_h) * D + ld_d0;
@@ -1481,35 +1422,43 @@ __global__ void rel_attention_prefill_mma_kernel(
                     smVT[(ld_d0 + u) * VT_STRIDE + ld_row] = vp[u];
                 }
             } else {
+                const __nv_bfloat16 zero_bf = __float2bfloat16_rn(0.0f);
+                #pragma unroll
+                for (int u = 0; u < 32; ++u) {
+                    smK_dst[u] = zero_bf;
+                    smVT[(ld_d0 + u) * VT_STRIDE + ld_row] = zero_bf;
+                }
+            }
+        } else {
+            uint4 k16 = make_uint4(0, 0, 0, 0);
+            uint4 v16 = make_uint4(0, 0, 0, 0);
+            float ks = 0.0f;
+            float vs = 0.0f;
+            if (ld_row < tile_len) {
+                int kp = kp_base + ld_row;
                 const uint8_t* k_data = static_cast<const uint8_t*>(k_cache_raw);
                 const uint8_t* v_data = static_cast<const uint8_t*>(v_cache_raw);
                 int pg = page_table[kp / page_size];
                 size_t vec_idx = (static_cast<size_t>(pg) * page_size + (kp % page_size)) * 8 + kv_h;
-                float ks = __half2float(k_scale_ptr[vec_idx]);
-                float vs = __half2float(v_scale_ptr[vec_idx]);
-                uint4 k16 = *reinterpret_cast<const uint4*>(k_data + vec_idx * 64 + (ld_d0 >> 1));
-                uint4 v16 = *reinterpret_cast<const uint4*>(v_data + vec_idx * 64 + (ld_d0 >> 1));
-                uint32_t kw[4] = {k16.x, k16.y, k16.z, k16.w};
-                uint32_t vw[4] = {v16.x, v16.y, v16.z, v16.w};
-                #pragma unroll
-                for (int u = 0; u < 4; ++u) {
-                    uint32_t kword = kw[u];
-                    uint32_t vword = vw[u];
-                    int d_base = ld_d0 + u * 8;
-                    #pragma unroll
-                    for (int n = 0; n < 8; ++n) {
-                        smK_dst[u * 8 + n] = __float2bfloat16_rn(WHT4_LUT[(kword >> (n * 4)) & 0xFu] * ks);
-                        smVT[(d_base + n) * VT_STRIDE + ld_row] = __float2bfloat16_rn(WHT4_LUT[(vword >> (n * 4)) & 0xFu] * vs);
-                    }
-                }
+                ks = __half2float(k_scale_ptr[vec_idx]);
+                vs = __half2float(v_scale_ptr[vec_idx]);
+                k16 = *reinterpret_cast<const uint4*>(k_data + vec_idx * 64 + (ld_d0 >> 1));
+                v16 = *reinterpret_cast<const uint4*>(v_data + vec_idx * 64 + (ld_d0 >> 1));
             }
-        } else {
-            __nv_bfloat16* smK_dst = smK + ld_row * QK_STRIDE + ld_d0;
-            const __nv_bfloat16 zero_bf = __float2bfloat16_rn(0.0f);
+            uint32_t kw[4] = {k16.x, k16.y, k16.z, k16.w};
+            uint32_t vw[4] = {v16.x, v16.y, v16.z, v16.w};
             #pragma unroll
-            for (int u = 0; u < 32; ++u) {
-                smK_dst[u] = zero_bf;
-                smVT[(ld_d0 + u) * VT_STRIDE + ld_row] = zero_bf;
+            for (int u = 0; u < 4; ++u) {
+                uint32_t kword = kw[u];
+                uint32_t vword = vw[u];
+                int d_base = ld_d0 + u * 8;
+                #pragma unroll
+                for (int n = 0; n < 8; ++n) {
+                    float kf = wht4_dequant_nibble(wht4_lut_reg, kword >> (n * 4));
+                    float vf = wht4_dequant_nibble(wht4_lut_reg, vword >> (n * 4));
+                    smK_dst[u * 8 + n] = __float2bfloat16_rn(kf * ks);
+                    smVT[(d_base + n) * VT_STRIDE + ld_row] = __float2bfloat16_rn(vf * vs);
+                }
             }
         }
         __syncthreads();
@@ -1803,6 +1752,7 @@ __global__ void rel_attention_splitk_kernel(
 
     if (k_lo <= k_hi) {
         const float qk_scale = rsqrt_approx(128.0f);
+        const float wht4_lut_reg = IS_LOCAL ? 0.0f : wht4_load_lut_reg(lane);
         float qv[G][4];
         const __nv_bfloat16* rb_ptr[G];
         #pragma unroll
@@ -1841,14 +1791,14 @@ __global__ void rel_attention_splitk_kernel(
                 uint16_t vp16 = *reinterpret_cast<const uint16_t*>(v_data + vec_idx * 64 + lane * 2);
                 ks = __half2float(k_scale_ptr[vec_idx]) * qk_scale;
                 vs = __half2float(v_scale_ptr[vec_idx]);
-                kf0 = WHT4_LUT[ kp16        & 0xFu];
-                kf1 = WHT4_LUT[(kp16 >>  4) & 0xFu];
-                kf2 = WHT4_LUT[(kp16 >>  8) & 0xFu];
-                kf3 = WHT4_LUT[(kp16 >> 12) & 0xFu];
-                vf0 = WHT4_LUT[ vp16        & 0xFu];
-                vf1 = WHT4_LUT[(vp16 >>  4) & 0xFu];
-                vf2 = WHT4_LUT[(vp16 >>  8) & 0xFu];
-                vf3 = WHT4_LUT[(vp16 >> 12) & 0xFu];
+                kf0 = wht4_dequant_nibble(wht4_lut_reg, kp16);
+                kf1 = wht4_dequant_nibble(wht4_lut_reg, kp16 >>  4);
+                kf2 = wht4_dequant_nibble(wht4_lut_reg, kp16 >>  8);
+                kf3 = wht4_dequant_nibble(wht4_lut_reg, kp16 >> 12);
+                vf0 = wht4_dequant_nibble(wht4_lut_reg, vp16);
+                vf1 = wht4_dequant_nibble(wht4_lut_reg, vp16 >>  4);
+                vf2 = wht4_dequant_nibble(wht4_lut_reg, vp16 >>  8);
+                vf3 = wht4_dequant_nibble(wht4_lut_reg, vp16 >> 12);
             }
 
             int dist = pos - kp;
