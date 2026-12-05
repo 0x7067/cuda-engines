@@ -244,11 +244,15 @@ bool Qwen4Model::init(const ModelWeights& weights, int max_seq_len, int max_chun
     d_idx_scores_ = reinterpret_cast<float*>(alloc_scratch(C * static_cast<size_t>(state_.max_blocks) * 4));
     d_idx_sel_    = reinterpret_cast<int32_t*>(alloc_scratch(C * ModelConfig::IDX_MAX_SELECTED * 4));
     d_idx_nsel_   = reinterpret_cast<int32_t*>(alloc_scratch(C * 4));
+    d_qsa_split_  = reinterpret_cast<float*>(alloc_scratch(static_cast<size_t>(MAX_MTP_VERIFY) * ModelConfig::ATTN_Q_HEADS * 32 * 260 * sizeof(float)));
 
     d_router_logits_ = reinterpret_cast<float*>(alloc_scratch(C * ModelConfig::NUM_EXPERTS * sizeof(float)));
     d_moe_ids_    = reinterpret_cast<int32_t*>(alloc_scratch(C * ModelConfig::TOP_K * 4));
     d_moe_wts_    = reinterpret_cast<float*>(alloc_scratch(C * ModelConfig::TOP_K * 4));
     d_moe_interm_ = reinterpret_cast<__nv_bfloat16*>(alloc_scratch(C * ModelConfig::TOP_K * ModelConfig::MOE_INTERM_SIZE * 2));
+    d_moe_exp_offsets_ = reinterpret_cast<int32_t*>(alloc_scratch((ModelConfig::NUM_EXPERTS + 1) * sizeof(int32_t)));
+    d_moe_sorted_tk_ = reinterpret_cast<int32_t*>(alloc_scratch(C * ModelConfig::TOP_K * sizeof(int32_t)));
+    d_moe_accum_ = reinterpret_cast<float*>(alloc_scratch(C * ModelConfig::TOP_K * ModelConfig::HIDDEN_SIZE * sizeof(float)));
     d_sh_gu_      = reinterpret_cast<__nv_bfloat16*>(alloc_scratch(C * 2 * ModelConfig::SHARED_INTERM_SIZE * 2));
     d_sh_act_     = reinterpret_cast<__nv_bfloat16*>(alloc_scratch(C * ModelConfig::SHARED_INTERM_SIZE * 2));
     d_sh_out_     = reinterpret_cast<__nv_bfloat16*>(alloc_scratch(C * ModelConfig::HIDDEN_SIZE * 2));
@@ -408,15 +412,15 @@ void Qwen4Model::run_layer(const LayerWeights& lw, int layer_idx, int lin_idx, i
         if (state_.kv_mode == KvCacheMode::BF16) {
             launch_qsa_sparse_gqa_bf16(
                 d_q_, d_gate_, reinterpret_cast<const __nv_bfloat16*>(kc_base), reinterpret_cast<const __nv_bfloat16*>(vc_base),
-                d_idx_sel_, d_idx_nsel_, T, ModelConfig::IDX_MAX_SELECTED, d_attn_out_, stream_);
+                d_idx_sel_, d_idx_nsel_, T, ModelConfig::IDX_MAX_SELECTED, d_attn_out_, stream_, nullptr, d_qsa_split_);
         } else if (state_.kv_mode == KvCacheMode::INT8) {
             launch_qsa_sparse_gqa_kv8(
                 d_q_, d_gate_, reinterpret_cast<const int8_t*>(kc_base), reinterpret_cast<const int8_t*>(vc_base),
-                ks_base, vs_base, d_idx_sel_, d_idx_nsel_, T, ModelConfig::IDX_MAX_SELECTED, d_attn_out_, stream_);
+                ks_base, vs_base, d_idx_sel_, d_idx_nsel_, T, ModelConfig::IDX_MAX_SELECTED, d_attn_out_, stream_, nullptr, d_qsa_split_);
         } else {
             launch_qsa_sparse_gqa_wht4(
                 d_q_, d_gate_, kc_base, vc_base, ks_base, vs_base,
-                d_idx_sel_, d_idx_nsel_, T, ModelConfig::IDX_MAX_SELECTED, d_attn_out_, stream_);
+                d_idx_sel_, d_idx_nsel_, T, ModelConfig::IDX_MAX_SELECTED, d_attn_out_, stream_, nullptr, d_qsa_split_);
         }
 
         launch_w4a16_linear(d_attn_out_, lw.full.o_proj.packed, lw.full.o_proj.scale,
@@ -439,22 +443,14 @@ void Qwen4Model::run_layer(const LayerWeights& lw, int layer_idx, int lin_idx, i
         d_x_in_, d_moe_ids_, d_moe_wts_,
         lw.moe.experts_gate_up_packed, lw.moe.experts_gate_up_scale,
         lw.moe.experts_down_packed, lw.moe.experts_down_scale,
-        d_moe_interm_, d_blk_out_, T, ModelConfig::HIDDEN_SIZE, ModelConfig::MOE_INTERM_SIZE, ModelConfig::TOP_K, stream_);
+        d_moe_interm_, d_blk_out_, T, ModelConfig::HIDDEN_SIZE, ModelConfig::MOE_INTERM_SIZE, ModelConfig::TOP_K, stream_,
+        lw.moe.num_experts, d_moe_exp_offsets_, d_moe_sorted_tk_, d_moe_accum_);
 
-    // Shared expert: gate_proj & up_proj -> swiglu -> down_proj -> sigmoid(shared_gate) * shared_out + routed_out
-    // Note: gate_proj and up_proj are separate [512, 2048]; store gate in first 512, up in second 512 of d_sh_gu_ (per token, T<=max_chunk).
-    // For clean strided layout, compute gate -> d_sh_act_ (temp?) better: for T tokens, write gate to d_sh_gu_[0..T*512], up to d_sh_gu_[T*512..], or loop/use two buffers:
-    // Actually d_sh_gu_ has [T, 1024]; if T==1 it's contiguous [gate(512), up(512)]. For T>1, launch per-token or pack:
-    // Even simpler: compute gate into d_sh_act_ and up into d_sh_gu_ (using first T*512), or let's launch gate into d_sh_gu_ with T=1..max_chunk?
-    // Wait: launch_w4a16_linear writes contiguous [T, 512]! So let's write gate into d_sh_gu_ [0 .. T*512] and up into d_sh_gu_ + T*512,
-    // and when T==1 that's identical to [T, 1024]! For T>1, let's do a simple per-token loop or write gate+up into [t, 0..511] and [t, 512..1023].
-    for (int t = 0; t < T; ++t) {
-        launch_w4a16_linear(d_x_in_ + t * ModelConfig::HIDDEN_SIZE, lw.moe.shared_gate_proj.packed, lw.moe.shared_gate_proj.scale,
-                            d_sh_gu_ + t * (2 * ModelConfig::SHARED_INTERM_SIZE), 1, ModelConfig::SHARED_INTERM_SIZE, ModelConfig::HIDDEN_SIZE, stream_);
-        launch_w4a16_linear(d_x_in_ + t * ModelConfig::HIDDEN_SIZE, lw.moe.shared_up_proj.packed, lw.moe.shared_up_proj.scale,
-                            d_sh_gu_ + t * (2 * ModelConfig::SHARED_INTERM_SIZE) + ModelConfig::SHARED_INTERM_SIZE, 1, ModelConfig::SHARED_INTERM_SIZE, ModelConfig::HIDDEN_SIZE, stream_);
-    }
-    launch_swiglu_split(d_sh_gu_, d_sh_act_, T, ModelConfig::SHARED_INTERM_SIZE, stream_);
+    // Shared expert: fused gate_proj & up_proj + swiglu -> down_proj -> sigmoid(shared_gate) * shared_out + routed_out
+    launch_moe_shared_gate_up_swiglu_w4a16(
+        d_x_in_, lw.moe.shared_gate_proj.packed, lw.moe.shared_gate_proj.scale,
+        lw.moe.shared_up_proj.packed, lw.moe.shared_up_proj.scale,
+        d_sh_gu_, d_sh_act_, T, ModelConfig::HIDDEN_SIZE, ModelConfig::SHARED_INTERM_SIZE, stream_);
     launch_w4a16_linear(d_sh_act_, lw.moe.shared_down_proj.packed, lw.moe.shared_down_proj.scale,
                         d_sh_out_, T, ModelConfig::HIDDEN_SIZE, ModelConfig::SHARED_INTERM_SIZE, stream_);
     launch_moe_shared_gate_add(d_blk_out_, d_sh_out_, d_x_in_, lw.moe.shared_expert_gate, T, ModelConfig::HIDDEN_SIZE, stream_);
@@ -979,13 +975,13 @@ void Qwen4Model::profile_breakdown(int long_ctx_pos) {
                 t_qsa_attn += timed([&] {
                     if (state_.kv_mode == KvCacheMode::BF16)
                         launch_qsa_sparse_gqa_bf16(d_q_, d_gate_, reinterpret_cast<const __nv_bfloat16*>(kc_base), reinterpret_cast<const __nv_bfloat16*>(vc_base),
-                                                   d_idx_sel_, d_idx_nsel_, T, ModelConfig::IDX_MAX_SELECTED, d_attn_out_, stream_);
+                                                   d_idx_sel_, d_idx_nsel_, T, ModelConfig::IDX_MAX_SELECTED, d_attn_out_, stream_, nullptr, d_qsa_split_);
                     else if (state_.kv_mode == KvCacheMode::INT8)
                         launch_qsa_sparse_gqa_kv8(d_q_, d_gate_, reinterpret_cast<const int8_t*>(kc_base), reinterpret_cast<const int8_t*>(vc_base),
-                                                  ks_base, vs_base, d_idx_sel_, d_idx_nsel_, T, ModelConfig::IDX_MAX_SELECTED, d_attn_out_, stream_);
+                                                  ks_base, vs_base, d_idx_sel_, d_idx_nsel_, T, ModelConfig::IDX_MAX_SELECTED, d_attn_out_, stream_, nullptr, d_qsa_split_);
                     else
                         launch_qsa_sparse_gqa_wht4(d_q_, d_gate_, kc_base, vc_base, ks_base, vs_base,
-                                                   d_idx_sel_, d_idx_nsel_, T, ModelConfig::IDX_MAX_SELECTED, d_attn_out_, stream_);
+                                                   d_idx_sel_, d_idx_nsel_, T, ModelConfig::IDX_MAX_SELECTED, d_attn_out_, stream_, nullptr, d_qsa_split_);
                 });
                 t_qsa_o += timed([&] {
                     launch_w4a16_linear(d_attn_out_, lw.full.o_proj.packed, lw.full.o_proj.scale,
@@ -1011,16 +1007,14 @@ void Qwen4Model::profile_breakdown(int long_ctx_pos) {
                 launch_moe_experts_w4a16(d_x_in_, d_moe_ids_, d_moe_wts_,
                                          lw.moe.experts_gate_up_packed, lw.moe.experts_gate_up_scale,
                                          lw.moe.experts_down_packed, lw.moe.experts_down_scale,
-                                         d_moe_interm_, d_blk_out_, T, ModelConfig::HIDDEN_SIZE, ModelConfig::MOE_INTERM_SIZE, ModelConfig::TOP_K, stream_);
+                                         d_moe_interm_, d_blk_out_, T, ModelConfig::HIDDEN_SIZE, ModelConfig::MOE_INTERM_SIZE, ModelConfig::TOP_K, stream_,
+                                         lw.moe.num_experts, d_moe_exp_offsets_, d_moe_sorted_tk_, d_moe_accum_);
             });
             t_moe_shared += timed([&] {
-                for (int t = 0; t < T; ++t) {
-                    launch_w4a16_linear(d_x_in_ + t * ModelConfig::HIDDEN_SIZE, lw.moe.shared_gate_proj.packed, lw.moe.shared_gate_proj.scale,
-                                        d_sh_gu_ + t * (2 * ModelConfig::SHARED_INTERM_SIZE), 1, ModelConfig::SHARED_INTERM_SIZE, ModelConfig::HIDDEN_SIZE, stream_);
-                    launch_w4a16_linear(d_x_in_ + t * ModelConfig::HIDDEN_SIZE, lw.moe.shared_up_proj.packed, lw.moe.shared_up_proj.scale,
-                                        d_sh_gu_ + t * (2 * ModelConfig::SHARED_INTERM_SIZE) + ModelConfig::SHARED_INTERM_SIZE, 1, ModelConfig::SHARED_INTERM_SIZE, ModelConfig::HIDDEN_SIZE, stream_);
-                }
-                launch_swiglu_split(d_sh_gu_, d_sh_act_, T, ModelConfig::SHARED_INTERM_SIZE, stream_);
+                launch_moe_shared_gate_up_swiglu_w4a16(
+                    d_x_in_, lw.moe.shared_gate_proj.packed, lw.moe.shared_gate_proj.scale,
+                    lw.moe.shared_up_proj.packed, lw.moe.shared_up_proj.scale,
+                    d_sh_gu_, d_sh_act_, T, ModelConfig::HIDDEN_SIZE, ModelConfig::SHARED_INTERM_SIZE, stream_);
                 launch_w4a16_linear(d_sh_act_, lw.moe.shared_down_proj.packed, lw.moe.shared_down_proj.scale,
                                     d_sh_out_, T, ModelConfig::HIDDEN_SIZE, ModelConfig::SHARED_INTERM_SIZE, stream_);
                 launch_moe_shared_gate_add(d_blk_out_, d_sh_out_, d_x_in_, lw.moe.shared_expert_gate, T, ModelConfig::HIDDEN_SIZE, stream_);
@@ -1082,6 +1076,9 @@ void Qwen4Model::profile_breakdown(int long_ctx_pos) {
     }
     run_profile_case("verify_T4", 4, 64);
     run_profile_case("prefill_T64", std::min(64, max_chunk_), 0);
+    if (max_chunk_ >= 256) {
+        run_profile_case("prefill_T256", 256, 0);
+    }
 
     if (w_->mtp.loaded) {
         double t_mtp = timed([&] { mtp_step(100, 64); });

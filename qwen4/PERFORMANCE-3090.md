@@ -9,6 +9,51 @@ Qwen4 → Pi → Qwen4 switching passed. See `strata/README.md` for the
 production-compatible binary, committed checksums and raw deployment evidence.
 The sections below preserve the original pre-deployment experiment record.
 
+## Optimization campaign: SM86 WMMA prefill, fused HC, split-K GQA, grouped MoE (2026-12-05)
+
+Same RTX 3090 24 GiB (300 W limit, driver 595.91.07, CUDA 13.2), same
+`qwen4-35b-a3b-w4.qbin`, INT8 KV, `--ctx 8192`, greedy decoding.
+
+| Benchmark | Pre-campaign (`main`) | Optimized | Speedup |
+|---|---:|---:|---:|
+| Prefill `pp=128` | 420.3 tok/s | 1,121.2 tok/s | 2.67x |
+| Prefill `pp=1024` | 415.7 tok/s | 1,236.0 tok/s | 2.97x |
+| Prefill `pp=4096` | 393.4 tok/s | 1,134.3 tok/s | 2.88x |
+| Decode `ctx=128` (`mtp=0`) | 133.5 tok/s (7.49 ms/tok) | 178.8 tok/s (5.59 ms/tok) | 1.34x |
+| Decode `ctx=4096` (`mtp=0`) | 103.1 tok/s (9.70 ms/tok) | 161.3 tok/s (6.20 ms/tok) | 1.56x |
+| Short chat / code / math (`mtp=0`) | 135.0 / 134.8 / 134.4 tok/s | 181.4 / 180.7 / 180.4 tok/s | 1.34x |
+| Verify `T=4` (isolated profile) | 17.29 ms | 12.56 ms | 1.38x |
+
+VRAM increased by ~60 MiB (17.40 → 17.46 GiB) for `max_chunk=256`, GQA split-K
+scratch, and deterministic grouped-MoE partial buffers.
+
+Key changes (`qwen4/src/kernels.cu`, `model.cu`, `model.hpp`, `main.cpp`):
+- **SM86 BF16 WMMA GEMM for W4A16 & W8A16** (`M >= 16`): `w4a16_gemm_wmma_kernel`
+  (with `0x6400` FP16/BF16 bit-hack dequantization and `mma`/WMMA `16×16×16`
+  tensor cores) and `w8a16_gemm_wmma_kernel` (with grid-size guard so narrow
+  long-K projections like HC `W_down` keep full SM utilization).
+- **Half-warp short-K W4A16 & W8A16 decode** (`16` threads/row, 0 idle lanes
+  for `K <= 512` W4 and `K <= 256` W8) + fused `moe_shared_gate_up_swiglu_w4a16`
+  for `T < 16`.
+- **Fused Hyper-Connections (`T < 16`)**: vectorized `uint4` grouped Gemma
+  RMSNorm and `hc_inject_add`, fused `hc_down_silu_inject_w8_kernel`, and fused
+  `hc_up_sigmoid_mix_w8_kernel` (eliminates `d_up[T, 8192]` global write/read).
+- **GQA-grouped split-K QSA sparse attention** (`T <= 8`, 32 splits × 2 KV
+  heads = 64 blocks): loads each selected token's K/V into shared memory once
+  for all 8 Q heads in the GQA group (8x lower KV DRAM traffic); isolated
+  `qsa_attn` at `pos=3000` dropped from 2.64 ms to 0.72 ms.
+- **Deterministic grouped MoE prefill (`T >= 16`) + `max_chunk=256`**: GPU
+  counting-sort by expert ID, register-unrolled 8-token batched `gate_up`
+  SwiGLU, half-warp `down` projection writing conflict-free FP32 partials with
+  fixed-order `k=0..7` reduction, and parallel warp/block reductions in
+  `moe_router_topk8_kernel`.
+
+Verified with `test_decode_reductions` (including split-K GQA vs serial
+reference across BF16/INT8/WHT4, paged & unpaged), `test_kernels`,
+`test_parsers`, `test_vision`, `--self-test` (`max_logit_diff` 0.00000 BF16 /
+0.00781 INT8 / 0.00000 WHT4), all 15/15 `--bench-suite` MTP parity checks
+(`EXACT`), and the `17 * 23 = 391` real-model smoke test.
+
 ## Measured local engine changes (2026-12-05)
 
 RTX 3090 24 GiB, existing 300 W limit, driver 595.91.07, CUDA 13.2.

@@ -164,12 +164,16 @@ private:
     float* d_idx_scores_ = nullptr;            // [max_chunk, max_blocks]
     int32_t* d_idx_sel_ = nullptr;             // [max_chunk, IDX_MAX_SELECTED]
     int32_t* d_idx_nsel_ = nullptr;            // [max_chunk]
+    float* d_qsa_split_ = nullptr;             // [MAX_MTP_VERIFY, 16, 32, 260] split-K GQA scratch
 
     // MoE scratch
     float* d_router_logits_ = nullptr;       // [max_chunk, NUM_EXPERTS]
     int32_t* d_moe_ids_ = nullptr;             // [max_chunk, 8]
     float* d_moe_wts_ = nullptr;               // [max_chunk, 8]
     __nv_bfloat16* d_moe_interm_ = nullptr;    // [max_chunk, 8, 512]
+    int32_t* d_moe_exp_offsets_ = nullptr;     // [NUM_EXPERTS + 1]
+    int32_t* d_moe_sorted_tk_ = nullptr;       // [max_chunk * TOP_K]
+    float* d_moe_accum_ = nullptr;             // [max_chunk * HIDDEN_SIZE]
     __nv_bfloat16* d_sh_gu_ = nullptr;         // [max_chunk, 1024]
     __nv_bfloat16* d_sh_act_ = nullptr;        // [max_chunk, 512]
     __nv_bfloat16* d_sh_out_ = nullptr;        // [max_chunk, 2048]

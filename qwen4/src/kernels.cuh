@@ -301,7 +301,8 @@ void launch_qsa_sparse_gqa_bf16(
     int T, int max_sel_stride,
     __nv_bfloat16* out,                  // [T, 16, 256]
     cudaStream_t s,
-    const int32_t* block_table = nullptr);
+    const int32_t* block_table = nullptr,
+    float* split_scratch = nullptr);
 
 void launch_qsa_sparse_gqa_kv8(
     const __nv_bfloat16* q, const __nv_bfloat16* gate,
@@ -310,7 +311,8 @@ void launch_qsa_sparse_gqa_kv8(
     const int32_t* selected_indices, const int32_t* num_selected,
     int T, int max_sel_stride,
     __nv_bfloat16* out, cudaStream_t s,
-    const int32_t* block_table = nullptr);
+    const int32_t* block_table = nullptr,
+    float* split_scratch = nullptr);
 
 void launch_qsa_sparse_gqa_wht4(
     const __nv_bfloat16* q, const __nv_bfloat16* gate,
@@ -319,7 +321,8 @@ void launch_qsa_sparse_gqa_wht4(
     const int32_t* selected_indices, const int32_t* num_selected,
     int T, int max_sel_stride,
     __nv_bfloat16* out, cudaStream_t s,
-    const int32_t* block_table = nullptr);
+    const int32_t* block_table = nullptr,
+    float* split_scratch = nullptr);
 
 // ============================================================================
 // Sparse MoE (256 experts, top_k=8, norm_topk_prob=true, interm=512 + shared expert)
@@ -351,7 +354,11 @@ void launch_moe_experts_w4a16(
     const uint16_t* down_scale,
     __nv_bfloat16* d_interm_buf,         // [T, top_k, interm]
     __nv_bfloat16* out,                  // [T, hidden]
-    int T, int hidden, int interm, int top_k, cudaStream_t s);
+    int T, int hidden, int interm, int top_k, cudaStream_t s,
+    int num_experts = 0,
+    int32_t* d_exp_offsets = nullptr,    // optional [num_experts + 1]
+    int32_t* d_sorted_tk = nullptr,      // optional [T * top_k]
+    float* d_down_partial = nullptr);    // optional [T * top_k * hidden] deterministic partial buffer
 
 // BF16 routed experts (reference / unquantized).
 void launch_moe_experts_bf16(
@@ -363,6 +370,18 @@ void launch_moe_experts_bf16(
     __nv_bfloat16* d_interm_buf,         // [T, top_k, interm]
     __nv_bfloat16* out,                  // [T, hidden]
     int T, int hidden, int interm, int top_k, cudaStream_t s);
+
+// Fused shared expert gate_proj + up_proj + SwiGLU -> out[T, interm]
+// d_gu_scratch must hold [T, 2 * interm] BF16 (used on the batched WMMA path for T > 8).
+void launch_moe_shared_gate_up_swiglu_w4a16(
+    const __nv_bfloat16* x,              // [T, hidden]
+    const uint32_t* gate_packed,
+    const uint16_t* gate_scale,
+    const uint32_t* up_packed,
+    const uint16_t* up_scale,
+    __nv_bfloat16* d_gu_scratch,         // [T, 2 * interm]
+    __nv_bfloat16* out,                  // [T, interm]
+    int T, int hidden, int interm, cudaStream_t s);
 
 // Shared expert gate + add: out[t, d] += sigmoid(dot(x[t], shared_gate_w)) * shared_out[t, d]
 void launch_moe_shared_gate_add(

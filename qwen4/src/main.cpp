@@ -225,7 +225,7 @@ int main(int argc, char** argv) {
         const bool load_mtp = do_profile || do_bench_suite || (mtp_steps > 0 && (serve || !prompt_text.empty()));
         if (!w.load_from_qbin(qbin_path, load_mtp)) return 1;
         Qwen4Model model;
-        if (!model.init(w, ctx, /*max_chunk=*/64, kv_mode)) return 1;
+        if (!model.init(w, ctx, /*max_chunk=*/256, kv_mode)) return 1;
 
         VisionEncoder vision;
         const VisionEncoder* vision_ptr = nullptr;

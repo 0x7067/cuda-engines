@@ -131,6 +131,7 @@ template<int MODE> static void test_attention(std::mt19937& rng) {
     Buffer<__nv_bfloat16> dq(q.size()), dg(gate.size()), dk(kv.size()), tuned(T*H), ref(T*H);
     Buffer<uint8_t> dc(codes.size()); Buffer<uint16_t> ds(scales.size());
     Buffer<int32_t> dns(T), dsel(sel.size()), dt(table.size());
+    Buffer<float> dsplit(T * 16 * 32 * 260);
     dq.put(q); dg.put(gate); dk.put(kv); dc.put(codes); ds.put(scales); dns.put(ns); dsel.put(sel); dt.put(table);
     const void* cache = MODE == 0 ? static_cast<void*>(dk.p) : static_cast<void*>(dc.p);
     for (bool paged : {false, true}) {
@@ -138,6 +139,9 @@ template<int MODE> static void test_attention(std::mt19937& rng) {
         qsa_sparse_gqa_kernel<MODE,8><<<dim3(16,T),256>>>(dq.p,dg.p,cache,cache,ds.p,ds.p,dsel.p,dns.p,T,S,tuned.p,bt);
         qsa_sparse_gqa_kernel<MODE,1><<<dim3(16,T),32>>>(dq.p,dg.p,cache,cache,ds.p,ds.p,dsel.p,dns.p,T,S,ref.p,bt);
         CHECK(cudaDeviceSynchronize()); compare("striped QSA vs serial reference", tuned, ref, T*H);
+        qsa_sparse_gqa_splitk_kernel<MODE,32><<<dim3(2,32,T),256>>>(dq.p,cache,cache,ds.p,ds.p,dsel.p,dns.p,T,S,dsplit.p,bt);
+        qsa_sparse_gqa_splitk_merge_kernel<MODE,32><<<dim3(16,T),32>>>(dsplit.p,dg.p,T,tuned.p);
+        CHECK(cudaDeviceSynchronize()); compare("split-K GQA QSA vs serial reference", tuned, ref, T*H);
     }
 }
 
