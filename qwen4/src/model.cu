@@ -14,11 +14,20 @@ int32_t sample_logits_cpu(std::vector<float>& logits, const SamplingParams& p,
     int V = static_cast<int>(logits.size());
     if (V <= 0) return 0;
 
-    if (p.repetition_penalty != 1.0f && p.repetition_penalty > 0.0f) {
-        for (int32_t tid : history) {
+    if (!history.empty() &&
+        ((p.repetition_penalty != 1.0f && p.repetition_penalty > 0.0f) || p.presence_penalty != 0.0f)) {
+        std::vector<int32_t> uniq = history;
+        std::sort(uniq.begin(), uniq.end());
+        uniq.erase(std::unique(uniq.begin(), uniq.end()), uniq.end());
+        for (int32_t tid : uniq) {
             if (tid >= 0 && tid < V) {
                 float& v = logits[tid];
-                v = (v > 0.0f) ? (v / p.repetition_penalty) : (v * p.repetition_penalty);
+                if (p.repetition_penalty != 1.0f && p.repetition_penalty > 0.0f) {
+                    v = (v > 0.0f) ? (v / p.repetition_penalty) : (v * p.repetition_penalty);
+                }
+                if (p.presence_penalty != 0.0f) {
+                    v -= p.presence_penalty;
+                }
             }
         }
     }
@@ -51,11 +60,19 @@ int32_t sample_logits_cpu(std::vector<float>& logits, const SamplingParams& p,
     float inv_sum = (sum_p > 0.0f) ? (1.0f / sum_p) : 1.0f;
     for (int i = 0; i < k; ++i) probs[i] *= inv_sum;
 
-    // Top-p nucleus cutoff
+    // Min-p cutoff (relative to top token probability)
     int keep = k;
+    if (p.min_p > 0.0f && p.min_p < 1.0f && keep > 1) {
+        float thresh = p.min_p * probs[0];
+        int mp_keep = 1;
+        while (mp_keep < keep && probs[mp_keep] >= thresh) ++mp_keep;
+        keep = mp_keep;
+    }
+
+    // Top-p nucleus cutoff
     if (p.top_p > 0.0f && p.top_p < 1.0f) {
         float cum = 0.0f;
-        for (int i = 0; i < k; ++i) {
+        for (int i = 0; i < keep; ++i) {
             cum += probs[i];
             if (cum >= p.top_p) { keep = i + 1; break; }
         }

@@ -244,17 +244,43 @@ void handle_chat_completions(int fd, ServerState& st, const std::string& body) {
     bool stream = false;
     if (const auto* sv = req.get("stream"); sv && sv->is_bool()) stream = sv->bool_val;
 
-    int max_tokens = 2048;
-    if (const auto* mt = req.get("max_tokens"); mt && mt->is_number()) max_tokens = static_cast<int>(mt->as_int(2048));
-    if (const auto* mct = req.get("max_completion_tokens"); mct && mct->is_number()) max_tokens = static_cast<int>(mct->as_int(2048));
+    int max_tokens = 32768;
+    if (const auto* mt = req.get("max_tokens"); mt && mt->is_number()) max_tokens = static_cast<int>(mt->as_int(32768));
+    if (const auto* mct = req.get("max_completion_tokens"); mct && mct->is_number()) max_tokens = static_cast<int>(mct->as_int(32768));
     if (max_tokens < 1) max_tokens = 1;
 
+    const std::string eff = Tokenizer::normalize_reasoning_effort(fmt);
+    const bool start_in_thinking = (eff != "off");
+
+    // Official Qwen4 / Unsloth recommended sampling defaults:
+    //   Thinking (effort != off): temp=1.0, top_p=0.95, top_k=20, min_p=0.0, presence_penalty=0.0
+    //   Non-thinking (effort=off): temp=0.7, top_p=0.80, top_k=20, min_p=0.0, presence_penalty=1.5
     SamplingParams sp;
-    if (const auto* t = req.get("temperature"); t && t->is_number()) sp.temperature = static_cast<float>(t->as_double(0.0));
-    if (const auto* tp = req.get("top_p"); tp && tp->is_number()) sp.top_p = static_cast<float>(tp->as_double(0.95));
-    if (const auto* tk = req.get("top_k"); tk && tk->is_number()) sp.top_k = static_cast<int>(tk->as_int(20));
+    if (start_in_thinking) {
+        sp.temperature = 1.0f;
+        sp.top_p = 0.95f;
+        sp.top_k = 20;
+        sp.min_p = 0.0f;
+        sp.presence_penalty = 0.0f;
+    } else {
+        sp.temperature = 0.7f;
+        sp.top_p = 0.80f;
+        sp.top_k = 20;
+        sp.min_p = 0.0f;
+        sp.presence_penalty = 1.5f;
+    }
+    sp.repetition_penalty = 1.0f;
+    bool has_seed = false;
+    if (const auto* t = req.get("temperature"); t && t->is_number()) sp.temperature = static_cast<float>(t->as_double(sp.temperature));
+    if (const auto* tp = req.get("top_p"); tp && tp->is_number()) sp.top_p = static_cast<float>(tp->as_double(sp.top_p));
+    if (const auto* tk = req.get("top_k"); tk && tk->is_number()) sp.top_k = static_cast<int>(tk->as_int(sp.top_k));
+    if (const auto* mp = req.get("min_p"); mp && mp->is_number()) sp.min_p = static_cast<float>(mp->as_double(sp.min_p));
+    if (const auto* pp = req.get("presence_penalty"); pp && pp->is_number()) sp.presence_penalty = static_cast<float>(pp->as_double(sp.presence_penalty));
     if (const auto* rp = req.get("repetition_penalty"); rp && rp->is_number()) sp.repetition_penalty = static_cast<float>(rp->as_double(1.0));
-    if (const auto* sd = req.get("seed"); sd && sd->is_number()) sp.seed = static_cast<uint64_t>(sd->as_int(42));
+    if (const auto* sd = req.get("seed"); sd && sd->is_number()) {
+        sp.seed = static_cast<uint64_t>(sd->as_int(42));
+        has_seed = true;
+    }
 
     std::vector<std::string> stops;
     if (const auto* stv = req.get("stop")) {
@@ -276,8 +302,6 @@ void handle_chat_completions(int fd, ServerState& st, const std::string& body) {
         prompt_ids = st.tokenizer.encode(flat, /*parse_special=*/true);
     }
 
-    const std::string eff = Tokenizer::normalize_reasoning_effort(fmt);
-    const bool start_in_thinking = (eff != "off");
     const uint64_t req_id_num = st.req_counter.fetch_add(1);
     const std::string req_id = "chatcmpl-qwen4-" + std::to_string(req_id_num);
     const int64_t created = std::chrono::duration_cast<std::chrono::seconds>(
@@ -307,6 +331,8 @@ void handle_chat_completions(int fd, ServerState& st, const std::string& body) {
     }
     st.live_prefix.clear();
 
+    const bool needs_sampling = (sp.temperature > 1e-5f || sp.repetition_penalty != 1.0f || sp.presence_penalty != 0.0f);
+
     std::vector<float> logits;
     int32_t cur_tok = 0;
     if (!images.empty() && st.vision && st.vision->loaded()) {
@@ -317,16 +343,19 @@ void handle_chat_completions(int fd, ServerState& st, const std::string& body) {
         cur_tok = st.model.forward_multimodal(
             prompt_ids.data(), static_cast<int>(prompt_ids.size()),
             layout.positions.data(), &images, &layout.starts, st.vision, decode_delta,
-            (sp.temperature > 1e-5f || sp.repetition_penalty != 1.0f) ? &logits : nullptr);
+            needs_sampling ? &logits : nullptr);
     } else {
         cur_tok = st.model.forward_tokens(
             prompt_ids.data() + cached, static_cast<int>(prompt_ids.size() - cached),
-            (sp.temperature > 1e-5f || sp.repetition_penalty != 1.0f) ? &logits : nullptr);
+            needs_sampling ? &logits : nullptr);
     }
 
-    uint64_t rng = sp.seed ^ (req_id_num * 0x9E3779B97F4A7C15ULL);
+    const uint64_t seed_base = has_seed
+        ? sp.seed
+        : static_cast<uint64_t>(std::chrono::steady_clock::now().time_since_epoch().count());
+    uint64_t rng = seed_base ^ (req_id_num * 0x9E3779B97F4A7C15ULL);
     std::vector<int32_t> gen_history;
-    if (sp.temperature > 1e-5f || sp.repetition_penalty != 1.0f) {
+    if (needs_sampling) {
         cur_tok = sample_logits_cpu(logits, sp, gen_history, rng);
     }
 
@@ -384,7 +413,7 @@ void handle_chat_completions(int fd, ServerState& st, const std::string& body) {
         }
     };
 
-    const bool use_mtp = (sp.temperature <= 1e-5f && sp.repetition_penalty == 1.0f &&
+    const bool use_mtp = (!needs_sampling &&
                           st.cfg.default_mtp_steps > 0 && st.model.state().has_mtp);
 
     while (completion_tokens < max_tokens && !stopped) {
@@ -410,7 +439,7 @@ void handle_chat_completions(int fd, ServerState& st, const std::string& body) {
                 emit_text_piece(utf8.push_token(st.tokenizer, emitted[i], /*skip_special=*/false));
             }
             cur_tok = emitted.back();
-        } else if (sp.temperature > 1e-5f || sp.repetition_penalty != 1.0f) {
+        } else if (needs_sampling) {
             st.model.forward_tokens(&cur_tok, 1, &logits);
             cur_tok = sample_logits_cpu(logits, sp, gen_history, rng);
         } else {

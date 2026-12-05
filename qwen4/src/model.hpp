@@ -15,7 +15,9 @@ struct SamplingParams {
     float temperature = 0.0f;
     float top_p = 0.95f;
     int top_k = 20;
+    float min_p = 0.0f;
     float repetition_penalty = 1.0f;
+    float presence_penalty = 0.0f;
     uint64_t seed = 42;
 };
 
