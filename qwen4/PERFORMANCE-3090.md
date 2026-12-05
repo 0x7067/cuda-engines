@@ -1,0 +1,160 @@
+# Qwen4 on RTX 3090: measured tuning and DFlash 2 research
+
+## Measured local engine changes (2026-12-05)
+
+RTX 3090 24 GiB, existing 300 W limit, driver 595.91.07, CUDA 13.2.
+Same `qwen4-35b-a3b-w4.qbin`, INT8 KV, context allocation 8192, greedy
+decoding. No overclock, new quantization, or live-service replacement.
+
+| Test | Original | Tuned | Improvement |
+|---|---:|---:|---:|
+| Short chat, MTP off | 91.3 tok/s | 134.7 tok/s | 1.48x |
+| Short code, MTP off | 90.6 | 134.5 | 1.48x |
+| Short math, MTP off | 90.5 | 134.1 | 1.48x |
+| Decode after 4096 synthetic prompt tokens | 40.4 | 102.5 | 2.54x |
+| 4096-token synthetic prefill | 384.9 | 393.1 | 1.02x |
+
+These are single-run 128-token measurements, not statistical estimates or a
+comparison against Basalt on the same prompts. Chat timing includes the first
+token already computed by prefill, as in the existing benchmark.
+
+Changes in `src/kernels.cu`:
+- Parallel MoE top-k, then an optional model-owned FP32 logits buffer enabling
+  multi-SM router matrix-vector products for up to 8 tokens. Router weights and
+  expert IDs match the fused reference bit-for-bit in the regression test.
+- Multi-block argmax with deterministic lowest-index ties, no extra scratch,
+  and graph-replay, NaN, and infinity tests.
+- Eight-warp sparse-attention stripes with online-softmax merge.
+- Block-per-row W8 reductions for the narrow, long HC down projection.
+
+The isolated profiler (not end-to-end throughput) reduced routing from about
+3.4 to 0.6–0.7 ms, and attention at position 3000 from 15.4 to 2.6 ms.
+Full-vocabulary argmax fell from about 0.3 to 0.01 ms.
+
+### Correctness and limits
+
+Passed kernel, parser, vision, synthetic end-to-end tests for BF16/INT8/WHT4,
+and `test_decode_reductions` (long W8 rows, paged/unpaged attention, empty and
+irregular selections, router ties, argmax graph replay). The latest reference
+attention test had maximum absolute output differences at or below 0.000123.
+The earlier random seed also exercised a BF16 rounding difference of 0.000977.
+
+All 15 real-model benchmark combinations (chat/code/math, MTP depth 0–4)
+matched their **new-build** non-speculative token sequence exactly. Parallel
+floating-point reductions change some sequences relative to the old binary;
+this is not a claim of bit-identical cross-build output or a full quality eval.
+The real-model arithmetic smoke test returned 391 for 17 × 23.
+
+After tuning, MTP off was fastest on these three short tests. Deeper MTP is
+not a free speedup: draft acceptance was only about 1.7–2.3 tokens/window.
+Prefill remains mostly untuned. This W4 custom engine did not reach 300 tok/s;
+the separate IQ3 Strata experiment below did.
+
+### Reproduce
+
+```sh
+make -C qwen4 -j4 tests
+qwen4/build/test_decode_reductions
+qwen4/build/test_kernels
+qwen4/build/qwen4-cuda --self-test
+qwen4/build/qwen4-cuda \
+  --qbin /data/development/model-cache/qwen4/qwen4-35b-a3b-w4.qbin \
+  --tokenizer /data/sunrise_8tb/models/Qwen4-35B-A3B/tokenizer-compat/tokenizer.json \
+  --ctx 8192 --profile --bench-suite
+```
+
+Use an otherwise idle GPU; do not run two model-sized engines together.
+`--bench-suite` now exits nonzero on token-parity failure or a supplied tokenizer
+that cannot load, rather than printing a failure and returning success.
+Raw runs: BB thread storage `baseline-8192.txt`, `tuned-8192.txt`,
+`final-8192.txt`; original binary preserved under `baseline/qwen4-cuda`.
+
+## Research: what is portable from the Reddit result?
+
+[Basalt Qwen4 documentation](https://github.com/jesdga95/basalt/blob/d4c6739dfa01abfd8663980681583a088d72e601/docs/models/qwen4-35b-a3b.md)
+and the corresponding DFlash 2 source were inspected. Native NVFP4 tensor
+instructions are Blackwell-specific, but the DFlash 2 algorithm is not.
+
+The BF16 drafter is about 0.8 GB, has five layers, reads five target-layer
+block-input taps, and proposes seven tokens with a candidate-path selector.
+It needs sliding-window attention, grouped dynamic convolutions, tap capture,
+and commit/rollback integration—not just an MTP flag. Basalt reports 7.4
+tokens/window on structured output versus 2.7 on conversation; its headline
+speed is workload-dependent. These are upstream claims, not local measurements.
+
+Next custom-engine bottlenecks are HC mixing and batched dense/expert
+verification. The existing `qwen/` engine already has SM86 Marlin/WMMA
+implementations and split attention; reuse them where layouts and arithmetic
+contracts permit rather than assuming missing hardware is the only obstacle.
+
+## More direct experiment: Strata + DFlash 2 on SM86
+
+[ezra-ch/qwen4-35b-strata-rtx3090](https://github.com/ezra-ch/qwen4-35b-strata-rtx3090)
+reports ~401 tok/s on counting and 132–182 tok/s on prose at varying context,
+using Unsloth UD-IQ3_XXS and DFlash 2. This is lower precision than our W4
+baseline; do not present it as an equal-quality speed comparison.
+
+The recipe pins Strata `781d7d55abe30e99eb9394a8601f68536cf99f6c`.
+Its patch initially fails `git apply --check` on that exact commit: an
+identical remove/add `#include <cstdio>` hunk is rejected. Removing just that
+verified no-op hunk produces a patch that applies cleanly. Both the original
+and fixed patches are preserved in BB thread storage.
+
+### Local Strata results
+
+Successfully built for SM86 and ran on this 3090, at the existing 300 W limit.
+Same recipe commit `9e6df5f313087adbb4f4c4102e2fd30ed31488d8`, INT8 KV,
+all experts resident, DFlash 2 `--spec 6`, native draft head.
+
+| Workload | Decode tok/s | Notes |
+|---|---:|---|
+| Validated visible counting, 800 tokens, three runs | 446.7 / 462.3 / 461.7 | median 461.7; reasoning off |
+| Python sorted-list merge function | 380.1 | 125 tokens, syntax checked, complete answer |
+| Prose after 588 prompt tokens | 195.3 | 512 output tokens |
+| Prose after 6,766 prompt tokens | 181.8 | 512 output tokens |
+| Prose after 31,547 prompt tokens | 155.2 | 512 output tokens |
+
+Visible counting validated 226 complete consecutive numbers on every run;
+generation ends at the 800-token cap. No reasoning tokens were generated.
+The last two runs reused 39 prompt tokens. Wall times including prefill were
+1.930, 1.752, and 1.753 seconds; these are not just a synthetic kernel metric.
+The original recipe peak script also measured 418–436 tok/s, but generated
+hidden reasoning rather than a final answer, so use the visible-count result.
+
+Counting, arithmetic (391), and the complete code response matched exactly
+with DFlash disabled. That reference still has Strata suffix lookup fallback
+(some proposals and two accepted code tokens); it is not strictly zero-spec.
+Its short count/code runs measured 167/172 tok/s versus 413/380 with DFlash.
+These are smoke tests, not a broad quality evaluation or proof of universal
+lossless parity. IQ3_XXS quality is not equivalent to the custom W4 model.
+
+The selected upstream Python suite is **not fully green**: 17 passed, 9 failed
+in `strata_control/test_drafting_q4_lite.py` (custom-pack selection/config
+variants). The explicit recipe config and runtime smoke tests work. This
+remains an experimental backend, not a production replacement.
+
+### Installed experiment and artifacts
+
+Durable runtime: `/data/development/shared/qwen4-strata/` (`run.sh`, config,
+patched binary, Python runtime, benchmark scripts/results). Its relocated
+launcher was tested with the three visible-count runs. Models consume ~45 GiB
+under `/data/development/model-cache/qwen4-strata/`. CUDA libraries are resolved
+from the existing CUDA 13.2 runtime under `llama-serving/inkling-2-mini/`.
+Original source/build and engine logs remain in BB thread storage `strata/`.
+
+`run.sh` binds to loopback port 9017, unauthenticated; do not expose it publicly.
+Only launch when llama-swap has unloaded its model: both engines cannot share
+the GPU at these sizes. No live service configuration was changed.
+
+Persistent evidence: `bench/peak-visible-results.json`, `strata-context.jsonl`,
+and `strata-smoke-{dflash,nodraft}.json` inside that runtime. Custom-engine patch
+against the original uncommitted checkout: thread storage
+`qwen4-3090-tuning.patch`; the original checkout was not overwritten.
+
+## Faster investigation next time
+
+Search for current **model + GPU + drafter** recipes before hand-porting an
+engine: the compatible Strata recipe was found late in this investigation.
+Use the small kernel reference tests to reject numerical regressions before
+loading the 28 GB pack (14–17 seconds per load), then run the single-load
+profile/benchmark suite. Keep progress visible for model downloads and builds.

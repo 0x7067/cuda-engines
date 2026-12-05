@@ -1,0 +1,431 @@
+#include "http_server.hpp"
+#include "model.hpp"
+#include "tokenizer.hpp"
+#include "vision.hpp"
+#include "weights.hpp"
+
+#include <chrono>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <string>
+#include <vector>
+
+using namespace qwen4;
+
+static int run_self_test() {
+    printf("=== Qwen4-35B-A3B End-to-End Self-Test ===\n");
+    ModelWeights w;
+    if (!w.init_synthetic(/*num_layers=*/4, /*num_experts=*/16, /*vocab_size=*/4096,
+                          /*ple_rows_per_head=*/64, /*load_mtp=*/true)) {
+        fprintf(stderr, "Failed to init synthetic weights\n");
+        return 1;
+    }
+    printf("Synthetic weights: VRAM=%.1f MiB, Host UVA=%.1f MiB\n",
+           static_cast<double>(w.vram_bytes) / (1024.0 * 1024.0),
+           static_cast<double>(w.host_uva_bytes) / (1024.0 * 1024.0));
+
+    const std::vector<int32_t> prompt = {12, 34, 56, 78, 90, 123, 234, 345, 456};
+    const char* mode_names[3] = {"bf16", "int8", "wht4"};
+    const KvCacheMode modes[3] = {KvCacheMode::BF16, KvCacheMode::INT8, KvCacheMode::WHT4};
+
+    for (int m = 0; m < 3; ++m) {
+        Qwen4Model model;
+        if (!model.init(w, /*max_seq=*/256, /*max_chunk=*/32, modes[m])) {
+            fprintf(stderr, "Model init failed for kv_mode=%s\n", mode_names[m]);
+            return 1;
+        }
+
+        // 1. Single-shot prefill of all 9 tokens
+        std::vector<float> logits_prefill;
+        int32_t tok_prefill = model.forward_tokens(prompt.data(), static_cast<int>(prompt.size()), &logits_prefill);
+
+        // 2. Token-by-token streaming decode of the same 9 tokens
+        model.reset_state();
+        std::vector<float> logits_stream;
+        int32_t tok_stream = -1;
+        for (size_t i = 0; i < prompt.size(); ++i) {
+            tok_stream = model.forward_tokens(&prompt[i], 1, (i + 1 == prompt.size()) ? &logits_stream : nullptr);
+        }
+
+        float max_diff = 0.0f;
+        for (size_t i = 0; i < logits_prefill.size(); ++i) {
+            if (!std::isfinite(logits_prefill[i]) || !std::isfinite(logits_stream[i])) {
+                fprintf(stderr, "FAIL: non-finite logit at %zu for kv_mode=%s\n", i, mode_names[m]);
+                return 1;
+            }
+            max_diff = std::max(max_diff, std::fabs(logits_prefill[i] - logits_stream[i]));
+        }
+
+        // 3. Bit-exact MTP=0 vs MTP=3 speculative decode (12 tokens, exercising rollback of GDN/PLE/QSA!)
+        model.reset_state();
+        int32_t t0 = model.forward_tokens(prompt.data(), static_cast<int>(prompt.size()));
+        std::vector<int32_t> seq_base = {t0};
+        for (int s = 1; s < 12; ++s) {
+            t0 = model.forward_tokens(&t0, 1);
+            seq_base.push_back(t0);
+        }
+
+        model.reset_state();
+        int32_t tm = model.forward_tokens(prompt.data(), static_cast<int>(prompt.size()));
+        std::vector<int32_t> seq_mtp = {tm};
+        while (seq_mtp.size() < 12) {
+            auto emitted = model.decode_step_mtp_greedy(tm, /*num_draft=*/3);
+            for (int32_t tok : emitted) {
+                if (seq_mtp.size() < 12) seq_mtp.push_back(tok);
+            }
+            tm = emitted.back();
+        }
+        bool mtp_exact = (seq_base == seq_mtp);
+
+        printf("  [kv=%-4s] prefill_tok=%4d stream_tok=%4d max_logit_diff=%.5f mtp3_12tok=%s ",
+               mode_names[m], tok_prefill, tok_stream, max_diff, mtp_exact ? "EXACT" : "MISMATCH");
+        if (tok_prefill != tok_stream || max_diff > 0.05f || !mtp_exact) {
+            printf("FAIL\n");
+            if (!mtp_exact) {
+                for (size_t i = 0; i < seq_base.size(); ++i) {
+                    if (seq_base[i] != seq_mtp[i]) {
+                        fprintf(stderr, "    first mismatch at step %zu: base=%d mtp=%d\n", i, seq_base[i], seq_mtp[i]);
+                        break;
+                    }
+                }
+            }
+            return 1;
+        }
+        printf("PASS\n");
+    }
+
+    printf("QWEN4 SELF-TEST PASSED!\n");
+    return 0;
+}
+
+static void print_usage(const char* prog) {
+    printf("Usage: %s [options]\n"
+           "  --self-test                 Run synthetic 4-layer end-to-end verification (BF16/INT8/WHT4 + MTP)\n"
+           "  --model <dir> --pack <out>  Pack Qwen/Qwen4-35B-A3B BF16 safetensors to .qbin v1\n"
+           "  --model <dir> --pack-vision <out.vbin>  Pack Qwen4 ViT weights to .vbin\n"
+           "  --ple-quant <w4|w8>         PLE n-gram table quantization for --pack (default: w4 = 9.8 GiB)\n"
+           "  --qbin <path>               Load packed .qbin v1 weights\n"
+           "  --vision <path.vbin>        Load packed .vbin vision encoder weights\n"
+           "  --tokenizer <path>          Load tokenizer.json (from tokenizer-compat/tokenizer.json)\n"
+           "  --serve                     Run OpenAI-compatible HTTP/SSE server (/v1/chat/completions)\n"
+           "  --reuse-prefix              Reuse last text chat state (--serve --mtp 0; single-user only)\n"
+           "  --host <addr>               Server bind host (default: 0.0.0.0)\n"
+           "  --port <port>               Server port (default: 8080)\n"
+           "  --prompt <text>             Generate response for a user prompt (uses Qwen4 chat encoder)\n"
+           "  --effort <xhigh|high|low|off>  Reasoning effort (default: high)\n"
+           "  --mtp <0..7>                Number of MTP speculative draft steps (default: 1)\n"
+           "  --max-tokens <N>            Max generated tokens (default: 512)\n"
+           "  --ctx <N>                   Max context length (default: 32768)\n"
+           "  --kv-cache <bf16|int8|wht4> KV cache format (default: int8)\n"
+           "  --bench <N>                 Run N decode steps benchmark on loaded model\n"
+           "  --profile                   Run CUDA-event per-component profiling breakdown\n"
+           "  --bench-suite               Run single-load full benchmark suite (prefill, decode, MTP 0..4)\n",
+           prog);
+}
+
+int main(int argc, char** argv) {
+    bool self_test = false;
+    bool ple_w4 = true;
+    bool serve = false;
+    bool reuse_prefix = false;
+    bool do_profile = false;
+    bool do_bench_suite = false;
+    std::string model_dir, pack_out, pack_vision_out, qbin_path, vision_path, tokenizer_path, prompt_text;
+    std::string effort = "high";
+    std::string host = "0.0.0.0";
+    int port = 8080;
+    int ctx = 32768;
+    int bench_steps = 0;
+    int mtp_steps = ServerConfig{}.default_mtp_steps;
+    int max_tokens = 512;
+    KvCacheMode kv_mode = KvCacheMode::INT8;
+
+    for (int i = 1; i < argc; ++i) {
+        std::string arg = argv[i];
+        if (arg == "--self-test") {
+            self_test = true;
+        } else if (arg == "--serve") {
+            serve = true;
+        } else if (arg == "--reuse-prefix") {
+            reuse_prefix = true;
+        } else if (arg == "--host" && i + 1 < argc) {
+            host = argv[++i];
+        } else if (arg == "--port" && i + 1 < argc) {
+            port = std::atoi(argv[++i]);
+        } else if (arg == "--vision" && i + 1 < argc) {
+            vision_path = argv[++i];
+        } else if (arg == "--model" && i + 1 < argc) {
+            model_dir = argv[++i];
+        } else if (arg == "--pack" && i + 1 < argc) {
+            pack_out = argv[++i];
+        } else if (arg == "--pack-vision" && i + 1 < argc) {
+            pack_vision_out = argv[++i];
+        } else if (arg == "--ple-quant" && i + 1 < argc) {
+            std::string q = argv[++i];
+            if (q == "w4") ple_w4 = true;
+            else if (q == "w8") ple_w4 = false;
+            else { fprintf(stderr, "Unknown --ple-quant: %s\n", q.c_str()); return 1; }
+        } else if (arg == "--qbin" && i + 1 < argc) {
+            qbin_path = argv[++i];
+        } else if (arg == "--tokenizer" && i + 1 < argc) {
+            tokenizer_path = argv[++i];
+        } else if (arg == "--prompt" && i + 1 < argc) {
+            prompt_text = argv[++i];
+        } else if (arg == "--effort" && i + 1 < argc) {
+            effort = argv[++i];
+        } else if (arg == "--mtp" && i + 1 < argc) {
+            mtp_steps = std::atoi(argv[++i]);
+        } else if (arg == "--max-tokens" && i + 1 < argc) {
+            max_tokens = std::atoi(argv[++i]);
+        } else if (arg == "--ctx" && i + 1 < argc) {
+            ctx = std::atoi(argv[++i]);
+        } else if (arg == "--kv-cache" && i + 1 < argc) {
+            std::string m = argv[++i];
+            if (m == "bf16") kv_mode = KvCacheMode::BF16;
+            else if (m == "int8") kv_mode = KvCacheMode::INT8;
+            else if (m == "wht4") kv_mode = KvCacheMode::WHT4;
+            else { fprintf(stderr, "Unknown --kv-cache: %s\n", m.c_str()); return 1; }
+        } else if (arg == "--bench" && i + 1 < argc) {
+            bench_steps = std::atoi(argv[++i]);
+        } else if (arg == "--profile") {
+            do_profile = true;
+        } else if (arg == "--bench-suite") {
+            do_bench_suite = true;
+        } else if (arg == "-h" || arg == "--help") {
+            print_usage(argv[0]);
+            return 0;
+        } else {
+            fprintf(stderr, "Unknown argument: %s\n", arg.c_str());
+            print_usage(argv[0]);
+            return 1;
+        }
+    }
+
+    if (reuse_prefix && (!serve || mtp_steps != 0)) {
+        fprintf(stderr, "--reuse-prefix requires --serve --mtp 0\n");
+        return 1;
+    }
+    if (self_test) {
+        return run_self_test();
+    }
+
+    if (!model_dir.empty() && !pack_vision_out.empty()) {
+        return VisionEncoder::pack_from_hf(model_dir, pack_vision_out) ? 0 : 1;
+    }
+
+    if (!model_dir.empty() && !pack_out.empty()) {
+        return ModelWeights::pack_to_qbin(model_dir, pack_out, ple_w4) ? 0 : 1;
+    }
+
+    if (!qbin_path.empty()) {
+        ModelWeights w;
+        // Both CLI generation and HTTP serving use the process-wide draft depth.
+        const bool load_mtp = do_profile || do_bench_suite || (mtp_steps > 0 && (serve || !prompt_text.empty()));
+        if (!w.load_from_qbin(qbin_path, load_mtp)) return 1;
+        Qwen4Model model;
+        if (!model.init(w, ctx, /*max_chunk=*/64, kv_mode)) return 1;
+
+        VisionEncoder vision;
+        const VisionEncoder* vision_ptr = nullptr;
+        if (!vision_path.empty()) {
+            if (!vision.load_vbin(vision_path)) {
+                fprintf(stderr, "Failed to load vision weights from %s\n", vision_path.c_str());
+                return 1;
+            }
+            vision_ptr = &vision;
+        }
+
+        if (serve) {
+            if (tokenizer_path.empty()) {
+                fprintf(stderr, "--serve requires --tokenizer <path/to/tokenizer.json>\n");
+                return 1;
+            }
+            Tokenizer tok;
+            if (!tok.load_from_json_file(tokenizer_path)) {
+                fprintf(stderr, "Failed to load tokenizer from %s\n", tokenizer_path.c_str());
+                return 1;
+            }
+            ServerConfig scfg;
+            scfg.host = host;
+            scfg.port = port;
+            scfg.default_mtp_steps = mtp_steps;
+            scfg.reuse_prefix = reuse_prefix;
+            return run_http_server(model, tok, vision_ptr, scfg) ? 0 : 1;
+        }
+
+        if (!prompt_text.empty()) {
+            if (tokenizer_path.empty()) {
+                fprintf(stderr, "--prompt requires --tokenizer <path/to/tokenizer.json>\n");
+                return 1;
+            }
+            Tokenizer tok;
+            if (!tok.load_from_json_file(tokenizer_path)) {
+                fprintf(stderr, "Failed to load tokenizer from %s\n", tokenizer_path.c_str());
+                return 1;
+            }
+            ChatFormatOptions opts;
+            opts.reasoning_effort = effort;
+            opts.add_generation_prompt = true;
+            auto prompt_ids = tok.encode_chat_tokens({{"user", prompt_text}}, opts);
+
+            auto t_prefill0 = std::chrono::steady_clock::now();
+            int32_t cur = model.forward_tokens(prompt_ids.data(), static_cast<int>(prompt_ids.size()));
+            auto t_prefill1 = std::chrono::steady_clock::now();
+
+            StreamUtf8Decoder utf8;
+            int generated = 0;
+            int steps = 0;
+            auto t_gen0 = std::chrono::steady_clock::now();
+            while (generated < max_tokens && !tok.is_eos(cur)) {
+                std::string piece = utf8.push_token(tok, cur, /*skip_special=*/false);
+                if (!piece.empty()) { fwrite(piece.data(), 1, piece.size(), stdout); fflush(stdout); }
+                ++generated;
+                if (generated >= max_tokens) break;
+                if (mtp_steps > 0 && w.mtp.loaded) {
+                    auto emitted = model.decode_step_mtp_greedy(cur, mtp_steps);
+                    ++steps;
+                    for (size_t i = 0; i + 1 < emitted.size() && generated < max_tokens; ++i) {
+                        if (tok.is_eos(emitted[i])) { cur = emitted[i]; break; }
+                        std::string p2 = utf8.push_token(tok, emitted[i], /*skip_special=*/false);
+                        if (!p2.empty()) { fwrite(p2.data(), 1, p2.size(), stdout); fflush(stdout); }
+                        ++generated;
+                    }
+                    cur = emitted.back();
+                } else {
+                    cur = model.forward_tokens(&cur, 1);
+                    ++steps;
+                }
+            }
+            std::string tail = utf8.flush();
+            if (!tail.empty()) fwrite(tail.data(), 1, tail.size(), stdout);
+            printf("\n");
+            auto t_gen1 = std::chrono::steady_clock::now();
+            double pre_ms = std::chrono::duration<double, std::milli>(t_prefill1 - t_prefill0).count();
+            double gen_s = std::chrono::duration<double>(t_gen1 - t_gen0).count();
+            fprintf(stderr, "[prefill: %zu tok in %.1f ms (%.1f tok/s) | decode: %d tok in %.2f s (%.1f tok/s, %.2f tok/step)]\n",
+                    prompt_ids.size(), pre_ms, 1000.0 * prompt_ids.size() / std::max(pre_ms, 1e-3),
+                    generated, gen_s, generated / std::max(gen_s, 1e-6),
+                    steps > 0 ? static_cast<double>(generated) / steps : 1.0);
+            return 0;
+        }
+
+        if (do_profile) {
+            model.profile_breakdown(std::min(3000, ctx - 16));
+        }
+
+        if (do_bench_suite) {
+            bool suite_ok = true;
+            printf("\n================ QWEN4 BENCHMARK SUITE ================\n");
+            // 1. Prefill benchmarks
+            for (int pp : {128, 1024, 4096}) {
+                if (pp + 16 >= ctx) continue;
+                std::vector<int32_t> ptoks(pp);
+                for (int i = 0; i < pp; ++i) ptoks[i] = 1000 + (i % 5000);
+                model.reset_state();
+                // Warmup 16 tokens if pp==128
+                if (pp == 128) {
+                    model.forward_tokens(ptoks.data(), 16);
+                    model.reset_state();
+                }
+                auto t0 = std::chrono::steady_clock::now();
+                int32_t last = model.forward_tokens(ptoks.data(), pp);
+                auto t1 = std::chrono::steady_clock::now();
+                double ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+                printf("  PREFILL pp=%-4d : %8.2f ms (%8.1f tok/s) [tok=%d]\n",
+                       pp, ms, 1000.0 * pp / std::max(ms, 1e-3), last);
+
+                if (pp == 128 || pp == 4096) {
+                    int tg = 128;
+                    int32_t cur = last;
+                    cur = model.forward_tokens(&cur, 1);  // warmup decode graph
+                    auto d0 = std::chrono::steady_clock::now();
+                    for (int s = 0; s < tg; ++s) cur = model.forward_tokens(&cur, 1);
+                    auto d1 = std::chrono::steady_clock::now();
+                    double dms = std::chrono::duration<double, std::milli>(d1 - d0).count();
+                    printf("  DECODE  ctx=%-4d tg=%d (mtp=0) : %7.2f ms (%6.2f ms/tok, %6.1f tok/s) [tok=%d]\n",
+                           pp, tg, dms, dms / tg, 1000.0 * tg / std::max(dms, 1e-3), cur);
+                }
+            }
+
+            // 2. Real prompt MTP sweep (0..4) with exact greedy token parity check
+            if (!tokenizer_path.empty()) {
+                Tokenizer tok;
+                if (tok.load_from_json_file(tokenizer_path)) {
+                    const char* names[3] = {"chat", "code", "math"};
+                    const char* prompts[3] = {
+                        "Explain in two sentences why MoE transformers are fast at inference.",
+                        "Write a Python function that merges two sorted lists without modifying either input. Explain its time complexity.",
+                        "What is the sum of the first 75 positive odd numbers? Prove the formula you use."
+                    };
+                    ChatFormatOptions opts;
+                    opts.reasoning_effort = effort;
+                    opts.add_generation_prompt = true;
+                    for (int pi = 0; pi < 3; ++pi) {
+                        auto pids = tok.encode_chat_tokens({{"user", prompts[pi]}}, opts);
+                        std::vector<int32_t> base_out;
+                        for (int depth = 0; depth <= 4; ++depth) {
+                            if (depth > 0 && !w.mtp.loaded) break;
+                            model.reset_state();
+                            int32_t cur = model.forward_tokens(pids.data(), static_cast<int>(pids.size()));
+                            std::vector<int32_t> seq;
+                            int steps = 0;
+                            auto g0 = std::chrono::steady_clock::now();
+                            while (static_cast<int>(seq.size()) < 128 && !tok.is_eos(cur)) {
+                                seq.push_back(cur);
+                                if (static_cast<int>(seq.size()) >= 128) break;
+                                if (depth > 0) {
+                                    auto em = model.decode_step_mtp_greedy(cur, depth);
+                                    ++steps;
+                                    for (size_t k = 0; k + 1 < em.size() && static_cast<int>(seq.size()) < 128; ++k) {
+                                        if (tok.is_eos(em[k])) { cur = em[k]; break; }
+                                        seq.push_back(em[k]);
+                                    }
+                                    cur = em.back();
+                                } else {
+                                    cur = model.forward_tokens(&cur, 1);
+                                    ++steps;
+                                }
+                            }
+                            auto g1 = std::chrono::steady_clock::now();
+                            double gs = std::chrono::duration<double>(g1 - g0).count();
+                            bool exact = true;
+                            if (depth == 0) base_out = seq;
+                            else exact = (seq == base_out);
+                            suite_ok = suite_ok && exact;
+                            uint64_t h = 14695981039346656037ULL;
+                            for (int32_t id : seq) { h ^= static_cast<uint64_t>(id); h *= 1099511628211ULL; }
+                            printf("  MTP %-4s depth=%d : %3zu tok in %5.2fs (%6.1f tok/s, %4.2f tok/step) parity=%s hash=%016llx\n",
+                                   names[pi], depth, seq.size(), gs, seq.size() / std::max(gs, 1e-6),
+                                   steps > 0 ? static_cast<double>(seq.size()) / steps : 1.0,
+                                   exact ? "EXACT" : "MISMATCH!", static_cast<unsigned long long>(h));
+                        }
+                    }
+                } else {
+                    fprintf(stderr, "Failed to load benchmark tokenizer: %s\n", tokenizer_path.c_str());
+                    suite_ok = false;
+                }
+            }
+            printf("=======================================================\n");
+            return suite_ok ? 0 : 1;
+        }
+
+        if (bench_steps > 0) {
+            int32_t tok = ModelConfig::BOS_TOKEN_ID;
+            tok = model.forward_tokens(&tok, 1);
+            auto t0 = std::chrono::steady_clock::now();
+            for (int s = 0; s < bench_steps; ++s) {
+                tok = model.forward_tokens(&tok, 1);
+            }
+            auto t1 = std::chrono::steady_clock::now();
+            double sec = std::chrono::duration<double>(t1 - t0).count();
+            printf("Bench: %d decode steps in %.3f s (%.2f tok/s, %.2f ms/tok, last_tok=%d)\n",
+                   bench_steps, sec, bench_steps / sec, 1000.0 * sec / bench_steps, tok);
+        }
+        return 0;
+    }
+
+    print_usage(argv[0]);
+    return 0;
+}

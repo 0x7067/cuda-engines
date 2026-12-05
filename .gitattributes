@@ -1,0 +1,2 @@
+# Patch context lines intentionally contain a single space. Preserve upstream bytes.
+qwen4/strata/*.patch -whitespace

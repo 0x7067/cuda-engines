@@ -1,0 +1,26 @@
+#pragma once
+
+#include "model.hpp"
+#include "tokenizer.hpp"
+#include "vision.hpp"
+
+#include <string>
+
+namespace qwen4 {
+
+struct ServerConfig {
+    std::string host = "0.0.0.0";
+    int port = 8080;
+    std::string model_name = "Qwen4-35B-A3B";
+    int default_mtp_steps = 1;
+    bool reuse_prefix = false;
+};
+
+// Blocking OpenAI-compatible HTTP/1.1 + SSE server:
+//   GET  /health
+//   GET  /v1/models
+//   POST /v1/chat/completions (streaming SSE + non-streaming, tools, reasoning_effort, vision)
+bool run_http_server(Qwen4Model& model, const Tokenizer& tokenizer,
+                     const VisionEncoder* vision, const ServerConfig& cfg);
+
+}  // namespace qwen4

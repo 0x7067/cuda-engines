@@ -1,0 +1,5 @@
+{"event": "calibration", "records": 160, "prompt_tokens": 9473, "tokens_per_record": 58.41, "overhead_tokens": 128}
+{"event": "warmup", "decode_tps": 209.9, "prompt_tokens": 29, "completion_tokens": 38}
+{"event": "bench", "target_context_tokens": 1024, "records": 9, "prompt_tokens": 588, "completion_tokens": 512, "decode_tps": 195.3, "prefill_tps": 1330.9, "wall_seconds": 3.067, "draft_accepted": 207, "draft_total": 309, "finish_reason": "length"}
+{"event": "bench", "target_context_tokens": 8192, "records": 114, "prompt_tokens": 6766, "completion_tokens": 512, "decode_tps": 181.8, "prefill_tps": 1980.7, "wall_seconds": 6.239, "draft_accepted": 187, "draft_total": 285, "finish_reason": "length"}
+{"event": "bench", "target_context_tokens": 32768, "records": 535, "prompt_tokens": 31547, "completion_tokens": 512, "decode_tps": 155.2, "prefill_tps": 2104.3, "wall_seconds": 18.317, "draft_accepted": 172, "draft_total": 259, "finish_reason": "length"}

@@ -1,0 +1,200 @@
+#pragma once
+
+#include "config.hpp"
+#include "vision.hpp"
+#include "weights.hpp"
+
+#include <cstdint>
+#include <cuda_bf16.h>
+#include <cuda_runtime.h>
+#include <vector>
+
+namespace qwen4 {
+
+struct SamplingParams {
+    float temperature = 0.0f;
+    float top_p = 0.95f;
+    int top_k = 20;
+    float repetition_penalty = 1.0f;
+    uint64_t seed = 42;
+};
+
+int32_t sample_logits_cpu(std::vector<float>& logits, const SamplingParams& p,
+                          const std::vector<int32_t>& history, uint64_t& rng_state);
+
+enum class KvCacheMode : uint8_t {
+    BF16 = 0,
+    INT8 = 1,
+    WHT4 = 2,
+};
+
+struct Qwen4State {
+    int max_seq = 0;
+    int max_blocks = 0;  // ceil(max_seq / 4) for QSA compressed keys
+    int cur_pos = 0;
+    int num_linear = 0;
+    int num_full = 0;
+    bool has_mtp = false;
+    KvCacheMode kv_mode = KvCacheMode::INT8;
+
+    // GDN states (per linear layer)
+    __nv_bfloat16* gdn_conv_state = nullptr;   // [num_linear, 8192, 3]
+    float* gdn_ssm_state = nullptr;            // [num_linear, 32, 128, 128] FP32
+
+    // PLE states (layer 1 only)
+    int32_t* ple_ctx_ids = nullptr;            // [2] device (prev 2 tokens, init EOS)
+    __nv_bfloat16* ple_conv_state = nullptr;   // [8192, 9]
+
+    // QSA KV caches (per full layer + optional 1 MTP layer at index num_full)
+    void* k_cache = nullptr;
+    void* v_cache = nullptr;
+    uint16_t* k_scale = nullptr;               // [total_full, max_seq, 2] FP16 (INT8/WHT4)
+    uint16_t* v_scale = nullptr;
+
+    // QSA Indexer caches (per full layer + optional 1 MTP layer)
+    __nv_bfloat16* idx_compressed_k = nullptr; // [total_full, max_blocks, 128]
+    __nv_bfloat16* idx_tail_k = nullptr;       // [total_full, 4, 128]
+    int3* idx_tail_pos = nullptr;              // [total_full, 4]
+
+    // Last 4-stream HC hidden state [HC_HIDDEN_SIZE] (for MTP input!)
+    __nv_bfloat16* last_hc_hidden = nullptr;
+
+    void allocate(int n_linear, int n_full, int max_seq_len, KvCacheMode mode, bool with_mtp);
+    void reset(cudaStream_t s = 0);
+    void free_all();
+    ~Qwen4State() { free_all(); }
+
+    size_t kv_layer_bytes_k = 0;
+    size_t kv_layer_bytes_v = 0;
+    size_t kv_layer_scale_elems = 0;
+};
+
+class Qwen4Model {
+public:
+    ~Qwen4Model();
+
+    bool init(const ModelWeights& weights, int max_seq_len, int max_chunk = 64,
+              KvCacheMode kv_mode = KvCacheMode::INT8);
+    void free_all();
+
+    void reset_state();
+
+    // Run forward pass on `tokens` [T], updating KV/GDN/PLE states, returning greedy next token ID
+    // (and writing last-token logits to `out_logits_host` if non-null).
+    int32_t forward_tokens(const int32_t* tokens, int T, std::vector<float>* out_logits_host = nullptr);
+
+    // Multimodal prefill: encodes `images` with `vision`, splices image embeddings at TOK_IMAGE_PAD
+    // positions, and uses 3D M-RoPE coordinates `pos_3d` (if non-null) for QSA + Indexer.
+    int32_t forward_multimodal(const int32_t* tokens, int T,
+                               const int3* pos_3d,
+                               const std::vector<PreprocessedImage>* images,
+                               const std::vector<int>* image_starts,
+                               const VisionEncoder* vision,
+                               int decode_rope_delta,
+                               std::vector<float>* out_logits_host = nullptr);
+
+    // Run 1-step MTP draft given next_token_id + previous 4-stream HC hidden state (in state.last_hc_hidden),
+    // at causal position `mtp_pos`. Updates MTP KV/indexer cache and state.last_hc_hidden (chained for multi-step).
+    int32_t mtp_step(int32_t next_token_id, int mtp_pos, std::vector<float>* out_logits_host = nullptr);
+
+    // Run 1 speculative greedy decode step with up to `num_draft` (1..7) MTP draft tokens.
+    // Input: `cur_token` (the already-sampled token to feed at `state_.cur_pos`).
+    // Returns all accepted tokens produced in this step (length 1 .. num_draft+1), where the last
+    // element is the new `cur_token` for the next step. Bit-exact with `forward_tokens(..., 1)`!
+    std::vector<int32_t> decode_step_mtp_greedy(int32_t cur_token, int num_draft);
+
+    // Run detailed CUDA-event per-component profiling for T=1, T=4 (verify+MTP), and T=64 (prefill).
+    void profile_breakdown(int long_ctx_pos = 3000);
+
+    const Qwen4State& state() const { return state_; }
+    Qwen4State& state() { return state_; }
+
+private:
+    static constexpr int MAX_MTP_VERIFY = 8;  // 1 base + up to 7 draft tokens
+
+    const ModelWeights* w_ = nullptr;
+    Qwen4State state_;
+    int max_chunk_ = 64;
+    int rope_delta_ = 0;  // 3D M-RoPE decode offset after multimodal prefill
+    cudaStream_t stream_ = nullptr;
+    int32_t ple_ctx_host_[2] = {ModelConfig::EOS_TOKEN_ID, ModelConfig::EOS_TOKEN_ID};
+
+    // Reusable activation scratch buffers (sized for max_chunk_)
+    int32_t* d_tok_ids_ = nullptr;
+    int32_t* d_cur_pos_ = nullptr;
+    int3* d_pos_3d_ = nullptr;
+    int32_t* d_rope_delta_ = nullptr;
+    cudaGraph_t decode_graph_ = nullptr;
+    cudaGraphExec_t decode_graph_exec_ = nullptr;
+    int32_t* d_argmax_ = nullptr;
+    __nv_bfloat16* d_embed_ = nullptr;         // [max_chunk, 2048]
+    __nv_bfloat16* d_H_ = nullptr;             // [max_chunk, 8192]
+    __nv_bfloat16* d_H_norm_ = nullptr;        // [max_chunk, 8192]
+    __nv_bfloat16* d_hc_mid_ = nullptr;        // [max_chunk, 256]
+    __nv_bfloat16* d_hc_up_ = nullptr;         // [max_chunk, 8192]
+    __nv_bfloat16* d_x_in_ = nullptr;          // [max_chunk, 2048]
+    __nv_bfloat16* d_blk_out_ = nullptr;       // [max_chunk, 2048]
+    float* d_inject_w_ = nullptr;              // [max_chunk, 4]
+
+    // PLE scratch
+    int64_t* d_ple_rows_ = nullptr;            // [max_chunk, 16]
+    __nv_bfloat16* d_ple_emb_ = nullptr;       // [max_chunk, 2048]
+    __nv_bfloat16* d_ple_k_ = nullptr;         // [max_chunk, 8192]
+    __nv_bfloat16* d_ple_v_ = nullptr;         // [max_chunk, 2048]
+    __nv_bfloat16* d_ple_g_ = nullptr;         // [max_chunk, 8192]
+    __nv_bfloat16* d_ple_gn_ = nullptr;        // [max_chunk, 8192]
+
+    // GDN scratch
+    __nv_bfloat16* d_gdn_qkv_ = nullptr;       // [max_chunk, 8192]
+    __nv_bfloat16* d_gdn_z_ = nullptr;         // [max_chunk, 4096]
+    __nv_bfloat16* d_gdn_a_ = nullptr;         // [max_chunk, 32]
+    __nv_bfloat16* d_gdn_b_ = nullptr;         // [max_chunk, 32]
+    __nv_bfloat16* d_gdn_core_ = nullptr;      // [max_chunk, 4096]
+    __nv_bfloat16* d_gdn_norm_ = nullptr;      // [max_chunk, 4096]
+
+    // QSA scratch
+    __nv_bfloat16* d_q_gate_ = nullptr;        // [max_chunk, 8192]
+    __nv_bfloat16* d_k_in_ = nullptr;          // [max_chunk, 512]
+    __nv_bfloat16* d_v_in_ = nullptr;          // [max_chunk, 512]
+    __nv_bfloat16* d_q_ = nullptr;             // [max_chunk, 4096]
+    __nv_bfloat16* d_gate_ = nullptr;          // [max_chunk, 4096]
+    __nv_bfloat16* d_attn_out_ = nullptr;      // [max_chunk, 4096]
+    __nv_bfloat16* d_idx_qk_ = nullptr;        // [max_chunk, 640]
+    __nv_bfloat16* d_idx_q_ = nullptr;         // [max_chunk, 512]
+    float* d_idx_scores_ = nullptr;            // [max_chunk, max_blocks]
+    int32_t* d_idx_sel_ = nullptr;             // [max_chunk, IDX_MAX_SELECTED]
+    int32_t* d_idx_nsel_ = nullptr;            // [max_chunk]
+
+    // MoE scratch
+    float* d_router_logits_ = nullptr;       // [max_chunk, NUM_EXPERTS]
+    int32_t* d_moe_ids_ = nullptr;             // [max_chunk, 8]
+    float* d_moe_wts_ = nullptr;               // [max_chunk, 8]
+    __nv_bfloat16* d_moe_interm_ = nullptr;    // [max_chunk, 8, 512]
+    __nv_bfloat16* d_sh_gu_ = nullptr;         // [max_chunk, 1024]
+    __nv_bfloat16* d_sh_act_ = nullptr;        // [max_chunk, 512]
+    __nv_bfloat16* d_sh_out_ = nullptr;        // [max_chunk, 2048]
+
+    // Logits & MTP scratch
+    __nv_bfloat16* d_logits_ = nullptr;        // [MAX_MTP_VERIFY, vocab_size]
+    __nv_bfloat16* d_mtp_H_ = nullptr;         // [HC_HIDDEN_SIZE]
+
+    // Speculative verification rollback buffers (compact GDN + PLE + QSA indexer)
+    __nv_bfloat16* d_gdn_conv_raw_ = nullptr;  // [num_linear, MAX_MTP_VERIFY, 8192]
+    float* d_gdn_c_decay_ = nullptr;           // [num_linear, MAX_MTP_VERIFY, 32]
+    float* d_gdn_c_knorm_ = nullptr;           // [num_linear, MAX_MTP_VERIFY, 16, 128]
+    float* d_gdn_c_delta_ = nullptr;           // [num_linear, MAX_MTP_VERIFY, 32, 128]
+    __nv_bfloat16* d_ple_conv_bak_ = nullptr;  // [8192, 9]
+    __nv_bfloat16* d_ple_conv_raw_ = nullptr;  // [MAX_MTP_VERIFY, 8192]
+    __nv_bfloat16* d_idx_tk_bak_ = nullptr;    // [num_full + 1, 4, 128]
+    int3* d_idx_tp_bak_ = nullptr;             // [num_full + 1, 4]
+    __nv_bfloat16* d_idx_qk_raw_ = nullptr;    // [num_full, MAX_MTP_VERIFY, 640]
+
+    std::vector<void*> scratch_allocs_;
+    void* alloc_scratch(size_t bytes);
+
+    void run_layer(const LayerWeights& lw, int layer_idx, int lin_idx, int full_idx,
+                   int T, int pos_start, bool capture_verify = false, const int3* d_pos_3d = nullptr,
+                   const int32_t* d_pos_start = nullptr);
+};
+
+}  // namespace qwen4

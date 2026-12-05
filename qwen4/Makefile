@@ -1,0 +1,61 @@
+CUDA_ROOT := /data/development/llama-serving/inkling-2-mini/vllm-ampere-runtime/6e9d1cce3ead-f8b29fab4/usr/local/cuda-13.2
+NVCC      := $(CUDA_ROOT)/bin/nvcc
+CXX       := g++
+
+BUILD_DIR := build
+
+CXXFLAGS  := -O3 -std=c++20 -Wall -Wextra -Wno-unused-function -pthread
+NVCCFLAGS := -O3 -std=c++20 -arch=sm_86 -cudart static \
+             -Xcompiler "-O3 -Wall -Wextra -Wno-unused-function -pthread"
+LDFLAGS   := -ldl -lpthread -lrt
+
+.PHONY: all tests clean
+
+all: $(BUILD_DIR)/qwen4-cuda
+
+tests: $(BUILD_DIR)/test_kernels $(BUILD_DIR)/test_decode_reductions $(BUILD_DIR)/test_parsers $(BUILD_DIR)/test_vision $(BUILD_DIR)/qwen4-cuda
+
+$(BUILD_DIR):
+	mkdir -p $(BUILD_DIR)
+
+$(BUILD_DIR)/safetensors.o: src/safetensors.cpp src/safetensors.hpp src/json.hpp | $(BUILD_DIR)
+	$(CXX) $(CXXFLAGS) -c "$<" -o "$@"
+
+$(BUILD_DIR)/tokenizer.o: src/tokenizer.cpp src/tokenizer.hpp src/json.hpp | $(BUILD_DIR)
+	$(CXX) $(CXXFLAGS) -c "$<" -o "$@"
+
+$(BUILD_DIR)/kernels.o: src/kernels.cu src/kernels.cuh src/config.hpp ../common/wht4.cuh | $(BUILD_DIR)
+	$(NVCC) $(NVCCFLAGS) -c "$<" -o "$@"
+
+$(BUILD_DIR)/vision.o: src/vision.cu src/vision.hpp src/safetensors.hpp | $(BUILD_DIR)
+	$(NVCC) $(NVCCFLAGS) -c "$<" -o "$@"
+
+$(BUILD_DIR)/weights.o: src/weights.cu src/weights.hpp src/config.hpp src/safetensors.hpp | $(BUILD_DIR)
+	$(NVCC) $(NVCCFLAGS) -c "$<" -o "$@"
+
+$(BUILD_DIR)/model.o: src/model.cu src/model.hpp src/config.hpp src/weights.hpp src/kernels.cuh | $(BUILD_DIR)
+	$(NVCC) $(NVCCFLAGS) -c "$<" -o "$@"
+
+$(BUILD_DIR)/http_server.o: src/http_server.cpp src/http_server.hpp src/model.hpp src/tokenizer.hpp src/vision.hpp src/parsers.hpp src/json.hpp | $(BUILD_DIR)
+	$(CXX) $(CXXFLAGS) -I$(CUDA_ROOT)/targets/x86_64-linux/include -c "$<" -o "$@"
+
+$(BUILD_DIR)/main.o: src/main.cpp src/http_server.hpp src/model.hpp src/weights.hpp src/config.hpp src/tokenizer.hpp src/vision.hpp | $(BUILD_DIR)
+	$(CXX) $(CXXFLAGS) -I$(CUDA_ROOT)/targets/x86_64-linux/include -c "$<" -o "$@"
+
+$(BUILD_DIR)/qwen4-cuda: $(BUILD_DIR)/main.o $(BUILD_DIR)/http_server.o $(BUILD_DIR)/model.o $(BUILD_DIR)/weights.o $(BUILD_DIR)/kernels.o $(BUILD_DIR)/vision.o $(BUILD_DIR)/safetensors.o $(BUILD_DIR)/tokenizer.o | $(BUILD_DIR)
+	$(NVCC) -arch=sm_86 -cudart static $^ -o "$@" $(LDFLAGS)
+
+$(BUILD_DIR)/test_kernels: tests/test_kernels.cu $(BUILD_DIR)/kernels.o | $(BUILD_DIR)
+	$(NVCC) $(NVCCFLAGS) -Isrc $^ -o "$@" $(LDFLAGS)
+
+$(BUILD_DIR)/test_decode_reductions: tests/test_decode_reductions.cu src/kernels.cu src/kernels.cuh src/config.hpp ../common/wht4.cuh | $(BUILD_DIR)
+	$(NVCC) $(NVCCFLAGS) -Isrc $< -o "$@" $(LDFLAGS)
+
+$(BUILD_DIR)/test_parsers: tests/test_parsers.cpp $(BUILD_DIR)/tokenizer.o | $(BUILD_DIR)
+	$(CXX) $(CXXFLAGS) -Isrc $^ -o "$@" $(LDFLAGS)
+
+$(BUILD_DIR)/test_vision: tests/test_vision.cu $(BUILD_DIR)/vision.o $(BUILD_DIR)/safetensors.o | $(BUILD_DIR)
+	$(NVCC) $(NVCCFLAGS) -Isrc $^ -o "$@" $(LDFLAGS)
+
+clean:
+	rm -rf $(BUILD_DIR)
