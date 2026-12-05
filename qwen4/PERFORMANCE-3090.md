@@ -1,5 +1,14 @@
 # Qwen4 on RTX 3090: measured tuning and DFlash 2 research
 
+**Deployment update:** the user subsequently requested commit and deployment.
+The tuned custom engine is now committed on `main` in `qwen4/` (the temporary
+worktree was removed after verifying every source file matched the commit).
+Strata is served through authenticated llama-swap as `qwen4-35b-a3b` / `qwen4`.
+Live counting measured 449–460 tok/s; arithmetic, aliases, auth and
+Qwen4 → Pi → Qwen4 switching passed. See `strata/README.md` for the
+production-compatible binary, committed checksums and raw deployment evidence.
+The sections below preserve the original pre-deployment experiment record.
+
 ## Measured local engine changes (2026-12-05)
 
 RTX 3090 24 GiB, existing 300 W limit, driver 595.91.07, CUDA 13.2.
