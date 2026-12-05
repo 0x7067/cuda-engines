@@ -11,7 +11,14 @@ Build: CUDA 13.2, CMake Release, CUDA arch 86, `STRATA_GEOMETRY=q4_lite`,
 `STRATA_BUILD_TESTS=OFF`; build target `strata`.
 `runtime-sha256-manifest.json` identifies the staged binary and Python tree.
 
-Runtime staged at `/data/development/shared/qwen4-strata/releases/f29f05f5e5ef`.
+Runtime staged at `/data/development/shared/qwen4-strata/releases/bc5fda2b3c4b`.
+The production binary relinks the original CUDA objects against the pinned
+production image libm (glibc 2.39), not the build host glibc 2.43. Copy
+`/lib/x86_64-linux-gnu/libm.so.6` from that image into a temporary link directory,
+symlink `libm.so` to it, and insert `-L<directory>` first in CMake
+`CMakeFiles/strata.dir/link.txt` before running that link command. This resolves
+`sqrtf@GLIBC_2.2.5` instead of requiring `GLIBC_2.43`; no math library is bundled.
+Verify `ldd` in the target container, not only on the build host.
 The docker-services repository owns the live deployment, mounts, model
 catalog, and configuration under `k8s/workloads/apps/llama/qwen4-strata/`.
 
