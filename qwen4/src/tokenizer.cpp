@@ -628,7 +628,8 @@ bool ends_with_sv(std::string_view s, std::string_view p) {
 
 std::string Tokenizer::normalize_reasoning_effort(const ChatFormatOptions& opts) {
     std::string eff = opts.reasoning_effort;
-    if (eff == "minimal") eff = "low";
+    if (eff == "none" || eff == "disabled") eff = "off";
+    else if (eff == "minimal") eff = "low";
     else if (eff == "medium") eff = "high";
     else if (eff == "max") eff = "xhigh";
 
