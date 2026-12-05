@@ -177,6 +177,7 @@ private:
     __nv_bfloat16* d_sh_gu_ = nullptr;         // [max_chunk, 1024]
     __nv_bfloat16* d_sh_act_ = nullptr;        // [max_chunk, 512]
     __nv_bfloat16* d_sh_out_ = nullptr;        // [max_chunk, 2048]
+    float* d_sh_gate_scalar_ = nullptr;        // [max_chunk]
 
     // Logits & MTP scratch
     __nv_bfloat16* d_logits_ = nullptr;        // [MAX_MTP_VERIFY, vocab_size]

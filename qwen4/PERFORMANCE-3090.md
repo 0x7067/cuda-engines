@@ -14,20 +14,25 @@ The sections below preserve the original pre-deployment experiment record.
 Same RTX 3090 24 GiB (300 W limit, driver 595.91.07, CUDA 13.2), same
 `qwen4-35b-a3b-w4.qbin`, INT8 KV, `--ctx 8192`, greedy decoding.
 
-| Benchmark | Pre-campaign (`main`) | Optimized | Speedup |
-|---|---:|---:|---:|
-| Prefill `pp=128` | 420.3 tok/s | 1,121.2 tok/s | 2.67x |
-| Prefill `pp=1024` | 415.7 tok/s | 1,236.0 tok/s | 2.97x |
-| Prefill `pp=4096` | 393.4 tok/s | 1,134.3 tok/s | 2.88x |
-| Decode `ctx=128` (`mtp=0`) | 133.5 tok/s (7.49 ms/tok) | 178.8 tok/s (5.59 ms/tok) | 1.34x |
-| Decode `ctx=4096` (`mtp=0`) | 103.1 tok/s (9.70 ms/tok) | 161.3 tok/s (6.20 ms/tok) | 1.56x |
-| Short chat / code / math (`mtp=0`) | 135.0 / 134.8 / 134.4 tok/s | 181.4 / 180.7 / 180.4 tok/s | 1.34x |
-| Verify `T=4` (isolated profile) | 17.29 ms | 12.56 ms | 1.38x |
+| Benchmark | Pre-campaign (`743931d`) | Round 1 (`260bb9b`) | Round 2 (current) | Total speedup |
+|---|---:|---:|---:|---:|
+| Prefill `pp=128` | 420.3 tok/s | 1,121.2 tok/s | **1,167.3 tok/s** | **2.78x** |
+| Prefill `pp=1024` | 415.7 tok/s | 1,236.0 tok/s | **1,399.4 tok/s** | **3.37x** |
+| Prefill `pp=4096` | 393.4 tok/s | 1,134.3 tok/s | **1,274.4 tok/s** | **3.24x** |
+| Decode `ctx=128` (`mtp=0`) | 133.5 tok/s (7.49 ms/tok) | 178.8 tok/s (5.59 ms/tok) | **199.6 tok/s (5.01 ms/tok)** | **1.50x** |
+| Decode `ctx=4096` (`mtp=0`) | 103.1 tok/s (9.70 ms/tok) | 161.3 tok/s (6.20 ms/tok) | **180.1 tok/s (5.55 ms/tok)** | **1.75x** |
+| Short chat / code / math (`mtp=0`) | 135.0 / 134.8 / 134.4 tok/s | 181.4 / 180.7 / 180.4 tok/s | **201.7 / 200.8 / 201.1 tok/s** | **1.49x** |
+| Verify `T=4` (isolated profile) | 17.29 ms | 12.56 ms | **12.46 ms** | **1.39x** |
 
-VRAM increased by ~60 MiB (17.40 → 17.46 GiB) for `max_chunk=256`, GQA split-K
-scratch, and deterministic grouped-MoE partial buffers.
+Round 2 additions (`qwen4/src/kernels.cu`, `kernels.cuh`, `model.cu`, `model.hpp`, `main.cpp`):
+- **238 fewer decode kernel launches/token**: fused GDN input projections (`qkv` + `z` + `a` + `b`, 30×3 = 90 fewer), fused QSA input + indexer projections (`q` + `k` + `v` + `idx_qk`, 10×3 = 30 fewer), fused `hc_inject_and_gemma_rmsnorm` (40× attn→MLP + 38× cross-layer MLP→next-attn = 78 fewer), and fused `moe_shared_down_gate_add_w4a16` (40×1 = 40 fewer).
+- **Bit-exact 1-warp register-only router** (`moe_router_topk8_warp256_kernel`, 0 `__syncthreads()`) + 128-block (2-warp) `moe_router_logits_kernel` + WMMA router logits for `T >= 128`.
+- **40-split double-buffered GQA QSA** (`80` blocks saturating 82 SMs, 1 `__syncthreads()`/token; isolated `pos=3000` `qsa_attn` 0.72 → 0.62 ms).
+- **Zero-spill K2×V4 GDN prefill recurrence** (`gated_deltanet_recurrent_k2_v4_kernel`, `T >= 16`, 128 blocks × 64 threads, `s_reg[64]` in registers; isolated `T=256` `gdn_recur` 27.02 → 19.98 ms).
+- **Narrow-N `w8a16_gemm_wmma<16>`** (`N <= 512`, `T >= 64` for HC `W_down` prefill) + `max_chunk = 512` for 2× higher expert reuse during prefill.
+- All 5 unit suites (`test_decode_reductions`, `test_kernels`, `test_parsers`, `test_vision`, `--self-test`) and all 15/15 MTP depth 0–4 parity checks (`EXACT`) pass.
 
-Key changes (`qwen4/src/kernels.cu`, `model.cu`, `model.hpp`, `main.cpp`):
+Round 1 changes (`260bb9b`, `qwen4/src/kernels.cu`, `model.cu`, `model.hpp`, `main.cpp`):
 - **SM86 BF16 WMMA GEMM for W4A16 & W8A16** (`M >= 16`): `w4a16_gemm_wmma_kernel`
   (with `0x6400` FP16/BF16 bit-hack dequantization and `mma`/WMMA `16×16×16`
   tensor cores) and `w8a16_gemm_wmma_kernel` (with grid-size guard so narrow

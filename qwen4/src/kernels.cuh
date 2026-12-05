@@ -96,6 +96,33 @@ void launch_hc_inject_add(
     const float* inject_w,               // [T, hc_count]
     int T, int hc_count, int hidden, cudaStream_t s);
 
+// Fused H[t, s, d] += inject_w[t, s] * block_out[t, d] + grouped Gemma RMSNorm -> H_norm_out
+void launch_hc_inject_and_gemma_rmsnorm(
+    __nv_bfloat16* H,
+    const __nv_bfloat16* block_out,
+    const float* inject_w,
+    const uint16_t* hc_norm_bf16,
+    __nv_bfloat16* H_norm_out,
+    int T, int hc_count, int hidden, float eps, cudaStream_t s);
+
+// Fused GDN input projections (T <= 8): qkv (W4) + z (W4) + a (BF16) + b (BF16) in 1 launch.
+void launch_gdn_in_proj_fused(
+    const __nv_bfloat16* x,
+    const uint32_t* qkv_packed, const uint16_t* qkv_scale, __nv_bfloat16* out_qkv, int n_qkv,
+    const uint32_t* z_packed, const uint16_t* z_scale, __nv_bfloat16* out_z, int n_z,
+    const uint16_t* a_bf16, __nv_bfloat16* out_a, int n_a,
+    const uint16_t* b_bf16, __nv_bfloat16* out_b, int n_b,
+    int T, int K, cudaStream_t s);
+
+// Fused QSA input projections (T <= 8): q (W4) + k (W4) + v (W4) + idx_qk (W8) in 1 launch.
+void launch_qsa_qkv_idx_fused(
+    const __nv_bfloat16* x,
+    const uint32_t* q_packed, const uint16_t* q_scale, __nv_bfloat16* out_q, int n_q,
+    const uint32_t* k_packed, const uint16_t* k_scale, __nv_bfloat16* out_k, int n_k,
+    const uint32_t* v_packed, const uint16_t* v_scale, __nv_bfloat16* out_v, int n_v,
+    const uint32_t* idx_packed, const uint16_t* idx_scale, __nv_bfloat16* out_idx, int n_idx,
+    int T, int K, cudaStream_t s);
+
 // ============================================================================
 // PLE / N-gram Embeddings (layer 1)
 // ============================================================================
@@ -381,6 +408,15 @@ void launch_moe_shared_gate_up_swiglu_w4a16(
     const uint16_t* up_scale,
     __nv_bfloat16* d_gu_scratch,         // [T, 2 * interm]
     __nv_bfloat16* out,                  // [T, interm]
+    int T, int hidden, int interm, cudaStream_t s,
+    const uint16_t* shared_gate_w = nullptr,
+    float* d_shared_gate_scalar = nullptr);
+
+void launch_moe_shared_down_gate_add_w4a16(
+    __nv_bfloat16* out,
+    const __nv_bfloat16* act,
+    const uint32_t* down_packed, const uint16_t* down_scale,
+    const float* shared_gate_scalar,
     int T, int hidden, int interm, cudaStream_t s);
 
 // Shared expert gate + add: out[t, d] += sigmoid(dot(x[t], shared_gate_w)) * shared_out[t, d]

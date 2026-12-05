@@ -244,7 +244,7 @@ bool Qwen4Model::init(const ModelWeights& weights, int max_seq_len, int max_chun
     d_idx_scores_ = reinterpret_cast<float*>(alloc_scratch(C * static_cast<size_t>(state_.max_blocks) * 4));
     d_idx_sel_    = reinterpret_cast<int32_t*>(alloc_scratch(C * ModelConfig::IDX_MAX_SELECTED * 4));
     d_idx_nsel_   = reinterpret_cast<int32_t*>(alloc_scratch(C * 4));
-    d_qsa_split_  = reinterpret_cast<float*>(alloc_scratch(static_cast<size_t>(MAX_MTP_VERIFY) * ModelConfig::ATTN_Q_HEADS * 32 * 260 * sizeof(float)));
+    d_qsa_split_  = reinterpret_cast<float*>(alloc_scratch(static_cast<size_t>(MAX_MTP_VERIFY) * ModelConfig::ATTN_Q_HEADS * 40 * 260 * sizeof(float)));
 
     d_router_logits_ = reinterpret_cast<float*>(alloc_scratch(C * ModelConfig::NUM_EXPERTS * sizeof(float)));
     d_moe_ids_    = reinterpret_cast<int32_t*>(alloc_scratch(C * ModelConfig::TOP_K * 4));
@@ -256,6 +256,7 @@ bool Qwen4Model::init(const ModelWeights& weights, int max_seq_len, int max_chun
     d_sh_gu_      = reinterpret_cast<__nv_bfloat16*>(alloc_scratch(C * 2 * ModelConfig::SHARED_INTERM_SIZE * 2));
     d_sh_act_     = reinterpret_cast<__nv_bfloat16*>(alloc_scratch(C * ModelConfig::SHARED_INTERM_SIZE * 2));
     d_sh_out_     = reinterpret_cast<__nv_bfloat16*>(alloc_scratch(C * ModelConfig::HIDDEN_SIZE * 2));
+    d_sh_gate_scalar_ = reinterpret_cast<float*>(alloc_scratch(C * sizeof(float)));
 
     d_logits_     = reinterpret_cast<__nv_bfloat16*>(alloc_scratch(static_cast<size_t>(MAX_MTP_VERIFY) * w_->vocab_size * 2));
     d_mtp_H_      = reinterpret_cast<__nv_bfloat16*>(alloc_scratch(ModelConfig::HC_HIDDEN_SIZE * 2));
@@ -323,8 +324,11 @@ void Qwen4Model::run_layer(const LayerWeights& lw, int layer_idx, int lin_idx, i
                                          T, ModelConfig::HC_HIDDEN_SIZE, ModelConfig::PLE_CONV_K, ModelConfig::PLE_CONV_DILATION, true, stream_);
     }
 
-    // 2. Attention Hyper-Connection mix
-    launch_grouped_gemma_rmsnorm(d_H_, lw.attn_hc.hc_norm, d_H_norm_, T, ModelConfig::HC_COUNT, ModelConfig::HIDDEN_SIZE, ModelConfig::RMS_EPS, stream_);
+    // 2. Attention Hyper-Connection mix (skip norm if fused into previous layer's MLP inject)
+    bool skip_attn_norm = (layer_idx > 0 && !lw.ple.present);
+    if (!skip_attn_norm) {
+        launch_grouped_gemma_rmsnorm(d_H_, lw.attn_hc.hc_norm, d_H_norm_, T, ModelConfig::HC_COUNT, ModelConfig::HIDDEN_SIZE, ModelConfig::RMS_EPS, stream_);
+    }
     launch_hc_mix_and_inject_w8(
         d_H_norm_, lw.attn_hc.down.packed, lw.attn_hc.down.scale, lw.attn_hc.up.packed, lw.attn_hc.up.scale,
         lw.attn_hc.block_inject, d_hc_mid_, d_hc_up_, d_x_in_, d_inject_w_,
@@ -332,12 +336,13 @@ void Qwen4Model::run_layer(const LayerWeights& lw, int layer_idx, int lin_idx, i
 
     // 3. Linear Attention (GDN) OR Full Sparse Attention (QSA)
     if (!lw.is_full) {
-        launch_w4a16_linear(d_x_in_, lw.lin.in_proj_qkv.packed, lw.lin.in_proj_qkv.scale,
-                            d_gdn_qkv_, T, ModelConfig::LIN_QKV_DIM, ModelConfig::HIDDEN_SIZE, stream_);
-        launch_w4a16_linear(d_x_in_, lw.lin.in_proj_z.packed, lw.lin.in_proj_z.scale,
-                            d_gdn_z_, T, ModelConfig::LIN_VAL_DIM, ModelConfig::HIDDEN_SIZE, stream_);
-        launch_bf16_linear(d_x_in_, lw.lin.in_proj_a, d_gdn_a_, T, ModelConfig::LIN_V_HEADS, ModelConfig::HIDDEN_SIZE, stream_);
-        launch_bf16_linear(d_x_in_, lw.lin.in_proj_b, d_gdn_b_, T, ModelConfig::LIN_V_HEADS, ModelConfig::HIDDEN_SIZE, stream_);
+        launch_gdn_in_proj_fused(
+            d_x_in_,
+            lw.lin.in_proj_qkv.packed, lw.lin.in_proj_qkv.scale, d_gdn_qkv_, ModelConfig::LIN_QKV_DIM,
+            lw.lin.in_proj_z.packed, lw.lin.in_proj_z.scale, d_gdn_z_, ModelConfig::LIN_VAL_DIM,
+            lw.lin.in_proj_a, d_gdn_a_, ModelConfig::LIN_V_HEADS,
+            lw.lin.in_proj_b, d_gdn_b_, ModelConfig::LIN_V_HEADS,
+            T, ModelConfig::HIDDEN_SIZE, stream_);
 
         __nv_bfloat16* conv_st = state_.gdn_conv_state + static_cast<size_t>(lin_idx) * ModelConfig::LIN_QKV_DIM * 3;
         float* ssm_st = state_.gdn_ssm_state + static_cast<size_t>(lin_idx) * ModelConfig::LIN_V_HEADS * 128 * 128;
@@ -358,12 +363,13 @@ void Qwen4Model::run_layer(const LayerWeights& lw, int layer_idx, int lin_idx, i
         launch_w4a16_linear(d_gdn_norm_, lw.lin.out_proj.packed, lw.lin.out_proj.scale,
                             d_blk_out_, T, ModelConfig::HIDDEN_SIZE, ModelConfig::LIN_VAL_DIM, stream_);
     } else {
-        launch_w4a16_linear(d_x_in_, lw.full.q_proj.packed, lw.full.q_proj.scale,
-                            d_q_gate_, T, ModelConfig::ATTN_Q_GATE_DIM, ModelConfig::HIDDEN_SIZE, stream_);
-        launch_w4a16_linear(d_x_in_, lw.full.k_proj.packed, lw.full.k_proj.scale,
-                            d_k_in_, T, ModelConfig::ATTN_KV_DIM, ModelConfig::HIDDEN_SIZE, stream_);
-        launch_w4a16_linear(d_x_in_, lw.full.v_proj.packed, lw.full.v_proj.scale,
-                            d_v_in_, T, ModelConfig::ATTN_KV_DIM, ModelConfig::HIDDEN_SIZE, stream_);
+        launch_qsa_qkv_idx_fused(
+            d_x_in_,
+            lw.full.q_proj.packed, lw.full.q_proj.scale, d_q_gate_, ModelConfig::ATTN_Q_GATE_DIM,
+            lw.full.k_proj.packed, lw.full.k_proj.scale, d_k_in_, ModelConfig::ATTN_KV_DIM,
+            lw.full.v_proj.packed, lw.full.v_proj.scale, d_v_in_, ModelConfig::ATTN_KV_DIM,
+            lw.full.indexer.index_qk_proj.packed, lw.full.indexer.index_qk_proj.scale, d_idx_qk_, ModelConfig::IDX_QK_DIM,
+            T, ModelConfig::HIDDEN_SIZE, stream_);
 
         uint8_t* kc_base = reinterpret_cast<uint8_t*>(state_.k_cache) + static_cast<size_t>(full_idx) * state_.kv_layer_bytes_k;
         uint8_t* vc_base = reinterpret_cast<uint8_t*>(state_.v_cache) + static_cast<size_t>(full_idx) * state_.kv_layer_bytes_v;
@@ -390,13 +396,11 @@ void Qwen4Model::run_layer(const LayerWeights& lw, int layer_idx, int lin_idx, i
                 kc_base, vc_base, ks_base, vs_base, ModelConfig::ROPE_THETA, ModelConfig::RMS_EPS, stream_, nullptr, d_pos_3d, delta_ptr);
         }
 
-        // QSA Indexer
+        // QSA Indexer (index_qk_proj already fused into launch_qsa_qkv_idx_fused above)
         __nv_bfloat16* idx_ck = state_.idx_compressed_k + static_cast<size_t>(full_idx) * state_.max_blocks * ModelConfig::IDX_HEAD_DIM;
         __nv_bfloat16* idx_tk = state_.idx_tail_k + static_cast<size_t>(full_idx) * ModelConfig::IDX_COMPRESS_RATIO * ModelConfig::IDX_HEAD_DIM;
         int3* idx_tp = state_.idx_tail_pos + static_cast<size_t>(full_idx) * ModelConfig::IDX_COMPRESS_RATIO;
 
-        launch_w8a16_linear(d_x_in_, lw.full.indexer.index_qk_proj.packed, lw.full.indexer.index_qk_proj.scale,
-                            d_idx_qk_, T, ModelConfig::IDX_QK_DIM, ModelConfig::HIDDEN_SIZE, stream_);
         if (capture_verify && full_idx < state_.num_full) {
             cudaMemcpyAsync(d_idx_qk_raw_ + static_cast<size_t>(full_idx) * MAX_MTP_VERIFY * ModelConfig::IDX_QK_DIM,
                             d_idx_qk_, static_cast<size_t>(T) * ModelConfig::IDX_QK_DIM * 2, cudaMemcpyDeviceToDevice, stream_);
@@ -427,11 +431,10 @@ void Qwen4Model::run_layer(const LayerWeights& lw, int layer_idx, int lin_idx, i
                             d_blk_out_, T, ModelConfig::HIDDEN_SIZE, ModelConfig::ATTN_Q_DIM, stream_);
     }
 
-    // 4. Inject attention output back into 4-stream H
-    launch_hc_inject_add(d_H_, d_blk_out_, d_inject_w_, T, ModelConfig::HC_COUNT, ModelConfig::HIDDEN_SIZE, stream_);
-
-    // 5. MLP Hyper-Connection mix
-    launch_grouped_gemma_rmsnorm(d_H_, lw.mlp_hc.hc_norm, d_H_norm_, T, ModelConfig::HC_COUNT, ModelConfig::HIDDEN_SIZE, ModelConfig::RMS_EPS, stream_);
+    // 4 & 5. Fused inject attention output into 4-stream H + MLP Hyper-Connection norm
+    launch_hc_inject_and_gemma_rmsnorm(
+        d_H_, d_blk_out_, d_inject_w_, lw.mlp_hc.hc_norm, d_H_norm_,
+        T, ModelConfig::HC_COUNT, ModelConfig::HIDDEN_SIZE, ModelConfig::RMS_EPS, stream_);
     launch_hc_mix_and_inject_w8(
         d_H_norm_, lw.mlp_hc.down.packed, lw.mlp_hc.down.scale, lw.mlp_hc.up.packed, lw.mlp_hc.up.scale,
         lw.mlp_hc.block_inject, d_hc_mid_, d_hc_up_, d_x_in_, d_inject_w_,
@@ -446,17 +449,34 @@ void Qwen4Model::run_layer(const LayerWeights& lw, int layer_idx, int lin_idx, i
         d_moe_interm_, d_blk_out_, T, ModelConfig::HIDDEN_SIZE, ModelConfig::MOE_INTERM_SIZE, ModelConfig::TOP_K, stream_,
         lw.moe.num_experts, d_moe_exp_offsets_, d_moe_sorted_tk_, d_moe_accum_);
 
-    // Shared expert: fused gate_proj & up_proj + swiglu -> down_proj -> sigmoid(shared_gate) * shared_out + routed_out
-    launch_moe_shared_gate_up_swiglu_w4a16(
-        d_x_in_, lw.moe.shared_gate_proj.packed, lw.moe.shared_gate_proj.scale,
-        lw.moe.shared_up_proj.packed, lw.moe.shared_up_proj.scale,
-        d_sh_gu_, d_sh_act_, T, ModelConfig::HIDDEN_SIZE, ModelConfig::SHARED_INTERM_SIZE, stream_);
-    launch_w4a16_linear(d_sh_act_, lw.moe.shared_down_proj.packed, lw.moe.shared_down_proj.scale,
-                        d_sh_out_, T, ModelConfig::HIDDEN_SIZE, ModelConfig::SHARED_INTERM_SIZE, stream_);
-    launch_moe_shared_gate_add(d_blk_out_, d_sh_out_, d_x_in_, lw.moe.shared_expert_gate, T, ModelConfig::HIDDEN_SIZE, stream_);
+    // Shared expert: fused gate_up+swiglu(+gate_scalar) -> fused down_proj+gate_add (for T < 16)
+    if (T < 16) {
+        launch_moe_shared_gate_up_swiglu_w4a16(
+            d_x_in_, lw.moe.shared_gate_proj.packed, lw.moe.shared_gate_proj.scale,
+            lw.moe.shared_up_proj.packed, lw.moe.shared_up_proj.scale,
+            d_sh_gu_, d_sh_act_, T, ModelConfig::HIDDEN_SIZE, ModelConfig::SHARED_INTERM_SIZE, stream_,
+            lw.moe.shared_expert_gate, d_sh_gate_scalar_);
+        launch_moe_shared_down_gate_add_w4a16(
+            d_blk_out_, d_sh_act_, lw.moe.shared_down_proj.packed, lw.moe.shared_down_proj.scale,
+            d_sh_gate_scalar_, T, ModelConfig::HIDDEN_SIZE, ModelConfig::SHARED_INTERM_SIZE, stream_);
+    } else {
+        launch_moe_shared_gate_up_swiglu_w4a16(
+            d_x_in_, lw.moe.shared_gate_proj.packed, lw.moe.shared_gate_proj.scale,
+            lw.moe.shared_up_proj.packed, lw.moe.shared_up_proj.scale,
+            d_sh_gu_, d_sh_act_, T, ModelConfig::HIDDEN_SIZE, ModelConfig::SHARED_INTERM_SIZE, stream_);
+        launch_w4a16_linear(d_sh_act_, lw.moe.shared_down_proj.packed, lw.moe.shared_down_proj.scale,
+                            d_sh_out_, T, ModelConfig::HIDDEN_SIZE, ModelConfig::SHARED_INTERM_SIZE, stream_);
+        launch_moe_shared_gate_add(d_blk_out_, d_sh_out_, d_x_in_, lw.moe.shared_expert_gate, T, ModelConfig::HIDDEN_SIZE, stream_);
+    }
 
-    // 7. Inject MoE output back into 4-stream H
-    launch_hc_inject_add(d_H_, d_blk_out_, d_inject_w_, T, ModelConfig::HC_COUNT, ModelConfig::HIDDEN_SIZE, stream_);
+    // 7. Inject MoE output back into 4-stream H (fused with next layer's attn HC norm when possible)
+    if (layer_idx >= 0 && layer_idx + 1 < static_cast<int>(w_->layers.size()) && !w_->layers[layer_idx + 1].ple.present) {
+        launch_hc_inject_and_gemma_rmsnorm(
+            d_H_, d_blk_out_, d_inject_w_, w_->layers[layer_idx + 1].attn_hc.hc_norm, d_H_norm_,
+            T, ModelConfig::HC_COUNT, ModelConfig::HIDDEN_SIZE, ModelConfig::RMS_EPS, stream_);
+    } else {
+        launch_hc_inject_add(d_H_, d_blk_out_, d_inject_w_, T, ModelConfig::HC_COUNT, ModelConfig::HIDDEN_SIZE, stream_);
+    }
 }
 
 int32_t Qwen4Model::forward_tokens(const int32_t* tokens, int T, std::vector<float>* out_logits_host) {
