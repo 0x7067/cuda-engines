@@ -361,6 +361,9 @@ int main(int argc, char** argv) {
         else if (a == "--served-model-name") srv_cfg.served_model_name = next_val("--served-model-name");
         else if (a == "--default-temp") srv_cfg.default_temp = std::strtof(next_val("--default-temp").c_str(), nullptr);
         else if (a == "--default-top-p") srv_cfg.default_top_p = std::strtof(next_val("--default-top-p").c_str(), nullptr);
+        else if (a == "--default-top-k") srv_cfg.default_top_k = std::atoi(next_val("--default-top-k").c_str());
+        else if (a == "--default-min-p") srv_cfg.default_min_p = std::strtof(next_val("--default-min-p").c_str(), nullptr);
+        else if (a == "--default-presence-penalty") srv_cfg.default_presence_penalty = std::strtof(next_val("--default-presence-penalty").c_str(), nullptr);
         else if (a == "--default-max-tokens") srv_cfg.default_max_tokens = std::atoi(next_val("--default-max-tokens").c_str());
         else if (a == "--api-key") srv_cfg.api_key = next_val("--api-key");
         else if (a == "--verify-golden") do_verify = true;

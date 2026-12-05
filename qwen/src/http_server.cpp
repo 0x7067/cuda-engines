@@ -532,14 +532,19 @@ int run_http_server(QwenEngine& engine, const ServerConfig& cfg) {
             gp.top_p = body.get("top_p")
                 ? static_cast<float>(body.get("top_p")->as_double(cfg.default_top_p))
                 : cfg.default_top_p;
-            gp.top_k = body.get("top_k") ? static_cast<int>(body.get("top_k")->as_int(-1)) : -1;
+            gp.top_k = body.get("top_k")
+                ? static_cast<int>(body.get("top_k")->as_int(cfg.default_top_k))
+                : cfg.default_top_k;
             gp.min_p = body.get("min_p")
                 ? static_cast<float>(body.get("min_p")->as_double(0.0))
-                : ((gp.top_p >= 0.9999f && gp.top_k <= 0) ? 0.01f : 0.0f);
+                : (cfg.default_min_p >= 0.0f
+                    ? cfg.default_min_p
+                    : ((gp.top_p >= 0.9999f && gp.top_k <= 0) ? 0.01f : 0.0f));
             gp.repetition_penalty = body.get("repetition_penalty")
                 ? static_cast<float>(body.get("repetition_penalty")->as_double(1.0)) : 1.0f;
             gp.presence_penalty = body.get("presence_penalty")
-                ? static_cast<float>(body.get("presence_penalty")->as_double(0.0)) : 0.0f;
+                ? static_cast<float>(body.get("presence_penalty")->as_double(cfg.default_presence_penalty))
+                : cfg.default_presence_penalty;
             gp.seed = body.get("seed")
                 ? static_cast<uint64_t>(body.get("seed")->as_int(42))
                 : static_cast<uint64_t>(std::chrono::steady_clock::now().time_since_epoch().count());

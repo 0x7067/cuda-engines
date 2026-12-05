@@ -4,9 +4,9 @@ CXX       := g++
 
 BUILD_DIR := build
 
-CXXFLAGS  := -O3 -std=c++20 -Wall -Wextra -Wno-unused-function -pthread
+CXXFLAGS  := -O3 -fno-math-errno -std=c++20 -Wall -Wextra -Wno-unused-function -pthread
 NVCCFLAGS := -O3 -std=c++20 -arch=sm_86 -cudart static \
-             -Xcompiler "-O3 -Wall -Wextra -Wno-unused-function -pthread"
+             -Xcompiler "-O3 -fno-math-errno -Wall -Wextra -Wno-unused-function -pthread"
 LDFLAGS   := -ldl -lpthread -lrt
 
 .PHONY: all tests cpu-tests clean

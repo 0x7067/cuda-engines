@@ -15,7 +15,7 @@
 namespace inkling {
 
 struct GenerateParams {
-    int max_tokens = 2048;
+    int max_tokens = 32768;
     int reasoning_budget = 4096;   // Inkling-2-Mini-Unbound v3 card: 4096 thinking tokens; <=0 disables
     float temperature = 0.6f;      // v3 card recommendation
     float top_p = 1.0f;
