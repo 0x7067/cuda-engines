@@ -12,6 +12,8 @@
 
 namespace qwen4 {
 
+struct GpuSampleCandBuf;
+
 struct SamplingParams {
     float temperature = 0.0f;
     float top_p = 0.95f;
@@ -85,6 +87,16 @@ public:
     // Run forward pass on `tokens` [T], updating KV/GDN/PLE states, returning greedy next token ID
     // (and writing last-token logits to `out_logits_host` if non-null).
     int32_t forward_tokens(const int32_t* tokens, int T, std::vector<float>* out_logits_host = nullptr);
+
+    // Fast GPU Top-K sampling helpers (exact match to sample_logits_cpu without 500 KB D2H copy).
+    void reset_sampling_seen();
+    void mark_sampling_seen(int32_t token_id);
+    int32_t sample_last_logits_gpu(const SamplingParams& sp,
+                                   const std::vector<int32_t>& gen_history,
+                                   uint64_t& rng_state);
+    int32_t forward_token_and_sample(int32_t token, const SamplingParams& sp,
+                                     const std::vector<int32_t>& gen_history,
+                                     uint64_t& rng_state);
 
     // Multimodal prefill: encodes `images` with `vision`, splices image embeddings at TOK_IMAGE_PAD
     // positions, and uses 3D M-RoPE coordinates `pos_3d` (if non-null) for QSA + Indexer.
@@ -187,6 +199,7 @@ private:
 
     // MoE scratch
     float* d_router_logits_ = nullptr;       // [max_chunk, NUM_EXPERTS]
+    int32_t* d_router_done_ = nullptr;         // [1] atomic counter for fused T==1 router
     int32_t* d_moe_ids_ = nullptr;             // [max_chunk, 8]
     float* d_moe_wts_ = nullptr;               // [max_chunk, 8]
     __nv_bfloat16* d_moe_interm_ = nullptr;    // [max_chunk, 8, 512]
@@ -202,6 +215,13 @@ private:
     __nv_bfloat16* d_logits_ = nullptr;        // [MAX_MTP_VERIFY, vocab_size]
     __nv_bfloat16* d_mtp_H_ = nullptr;         // [HC_HIDDEN_SIZE]
     __nv_bfloat16* d_df_taps_ = nullptr;       // [max_chunk, 5, HIDDEN_SIZE]
+
+    // GPU sampling scratch
+    uint8_t* d_seen_mask_ = nullptr;           // [vocab_size]
+    int32_t* d_sample_hist_ = nullptr;         // [4096]
+    int32_t* d_sample_meta_ = nullptr;         // [4]
+    GpuSampleCandBuf* d_sample_buf_ = nullptr;
+    GpuSampleCandBuf* h_sample_buf_ = nullptr; // pinned host memory
 
     // Speculative verification rollback buffers (compact GDN + PLE + QSA indexer)
     __nv_bfloat16* d_gdn_conv_raw_ = nullptr;  // [num_linear, MAX_MTP_VERIFY, 8192]

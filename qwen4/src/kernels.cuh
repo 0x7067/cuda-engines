@@ -112,7 +112,8 @@ void launch_gdn_in_proj_fused(
     const uint32_t* z_packed, const uint16_t* z_scale, __nv_bfloat16* out_z, int n_z,
     const uint16_t* a_bf16, __nv_bfloat16* out_a, int n_a,
     const uint16_t* b_bf16, __nv_bfloat16* out_b, int n_b,
-    int T, int K, cudaStream_t s);
+    int T, int K, cudaStream_t s,
+    __nv_bfloat16* conv_state = nullptr, const uint16_t* conv_w = nullptr);
 
 // Fused QSA input projections (T <= 8): q (W4) + k (W4) + v (W4) + idx_qk (W8) in 1 launch.
 void launch_qsa_qkv_idx_fused(
@@ -221,6 +222,19 @@ void launch_gated_deltanet_recurrent(
     float* compact_delta,                // nullable
     cudaStream_t s, int qkv_stride = 8192);
 
+// Fused T==1 zero-spill GDN recurrence + gated sigmoid RMSNorm (eliminates s_reg[128] spill & norm launch)
+void launch_gated_deltanet_recurrent_m1_norm(
+    const __nv_bfloat16* qkv_conv,       // [1, qkv_stride]
+    const __nv_bfloat16* z_in,           // [1, n_v_heads * 128]
+    const __nv_bfloat16* a,              // [1, 32]
+    const __nv_bfloat16* b,              // [1, 32]
+    const float* A_log,                  // [32]
+    const float* dt_bias,                // [32]
+    const uint16_t* norm_w,              // [128]
+    float* ssm_state,                    // [32, 128, 128] FP32
+    __nv_bfloat16* norm_out,             // [1, 32, 128]
+    int n_k_heads, int n_v_heads, int head_dim, float rms_eps,
+    cudaStream_t s, int qkv_stride = 8192);
 // Qwen4 GDN output norm uses SIGMOID(z) (NOT SiLU!), with bare weight (NO +1).
 void launch_rmsnorm_gated_sigmoid(
     const __nv_bfloat16* x,              // [T, n_heads, head_dim]
@@ -362,7 +376,8 @@ void launch_moe_router_topk8(
     int32_t* topk_ids,                   // [T, top_k]
     float* topk_weights,                 // [T, top_k]
     int T, int hidden, int num_experts, int top_k, cudaStream_t s,
-    float* logits_scratch = nullptr);     // optional [T, num_experts], enables multi-SM decode
+    float* logits_scratch = nullptr,     // optional [T, num_experts], enables multi-SM decode
+    int32_t* done_counter = nullptr);    // optional 1-int device counter (initialized to 0) for fused T==1 topk
 
 // Routed experts (W4A16 g128):
 //   gate_up_packed: [num_experts, 2*interm, hidden/8] uint32
@@ -426,6 +441,47 @@ void launch_moe_shared_gate_add(
     const __nv_bfloat16* x,              // [T, hidden]
     const uint16_t* shared_gate_w,       // [1, hidden] BF16
     int T, int hidden, cudaStream_t s);
+
+// Fused T==1 routed + shared MoE (2 kernels instead of 4; bit-exact with unfused path)
+void launch_moe_routed_and_shared_w4a16_m1(
+    const __nv_bfloat16* x,              // [1, hidden]
+    const int32_t* topk_ids,             // [top_k]
+    const float* topk_weights,           // [top_k]
+    const uint32_t* gate_up_packed,
+    const uint16_t* gate_up_scale,
+    const uint32_t* down_packed,
+    const uint16_t* down_scale,
+    const uint32_t* shared_gate_packed,
+    const uint16_t* shared_gate_scale,
+    const uint32_t* shared_up_packed,
+    const uint16_t* shared_up_scale,
+    const uint32_t* shared_down_packed,
+    const uint16_t* shared_down_scale,
+    const uint16_t* shared_gate_w,
+    __nv_bfloat16* d_interm_buf,         // [top_k, interm]
+    __nv_bfloat16* d_sh_act,             // [interm]
+    float* d_sh_gate_scalar,             // [1]
+    __nv_bfloat16* out,                  // [1, hidden]
+    int hidden, int interm, int top_k, cudaStream_t s);
+
+// GPU Top-K sampling candidate extraction (12-bit order-preserving radix histogram).
+struct GpuSampleCandBuf {
+    static constexpr int MAX_CAND = 1024;
+    int32_t total_cand;
+    int32_t cand_count;
+    int32_t ids[MAX_CAND];
+    float vals[MAX_CAND];
+};
+
+void launch_sample_candidates_bf16(
+    const __nv_bfloat16* d_logits,       // [vocab_size]
+    const uint8_t* d_seen_mask,          // optional [vocab_size]
+    int vocab_size, int top_k,
+    float repetition_penalty, float presence_penalty,
+    int32_t* d_hist_4096,                // [4096]
+    int32_t* d_meta_4,                   // [4]
+    GpuSampleCandBuf* d_out_buf,
+    cudaStream_t s);
 
 // ============================================================================
 // MTP 4-stream HC Input Fusion

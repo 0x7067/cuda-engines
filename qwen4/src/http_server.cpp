@@ -332,8 +332,10 @@ void handle_chat_completions(int fd, ServerState& st, const std::string& body) {
     st.live_prefix.clear();
 
     const bool needs_sampling = (sp.temperature > 1e-5f || sp.repetition_penalty != 1.0f || sp.presence_penalty != 0.0f);
+    if (needs_sampling) {
+        st.model.reset_sampling_seen();
+    }
 
-    std::vector<float> logits;
     int32_t cur_tok = 0;
     if (!images.empty() && st.vision && st.vision->loaded()) {
         ImageTokenLayout layout;
@@ -342,21 +344,19 @@ void handle_chat_completions(int fd, ServerState& st, const std::string& body) {
         int decode_delta = layout.next_position - static_cast<int>(prompt_ids.size());
         cur_tok = st.model.forward_multimodal(
             prompt_ids.data(), static_cast<int>(prompt_ids.size()),
-            layout.positions.data(), &images, &layout.starts, st.vision, decode_delta,
-            needs_sampling ? &logits : nullptr);
+            layout.positions.data(), &images, &layout.starts, st.vision, decode_delta, nullptr);
     } else {
         cur_tok = st.model.forward_tokens(
-            prompt_ids.data() + cached, static_cast<int>(prompt_ids.size() - cached),
-            needs_sampling ? &logits : nullptr);
+            prompt_ids.data() + cached, static_cast<int>(prompt_ids.size() - cached), nullptr);
     }
 
     const uint64_t seed_base = has_seed
         ? sp.seed
         : static_cast<uint64_t>(std::chrono::steady_clock::now().time_since_epoch().count());
-    uint64_t rng = seed_base ^ (req_id_num * 0x9E3779B97F4A7C15ULL);
+    uint64_t rng = has_seed ? seed_base : (seed_base ^ (req_id_num * 0x9E3779B97F4A7C15ULL));
     std::vector<int32_t> gen_history;
     if (needs_sampling) {
-        cur_tok = sample_logits_cpu(logits, sp, gen_history, rng);
+        cur_tok = st.model.sample_last_logits_gpu(sp, gen_history, rng);
     }
 
     StreamUtf8Decoder utf8;
@@ -427,6 +427,7 @@ void handle_chat_completions(int fd, ServerState& st, const std::string& body) {
             break;
         }
         gen_history.push_back(cur_tok);
+        if (needs_sampling) st.model.mark_sampling_seen(cur_tok);
         ++completion_tokens;
         emit_text_piece(utf8.push_token(st.tokenizer, cur_tok, /*skip_special=*/false));
         if (stopped || completion_tokens >= max_tokens) break;
@@ -446,6 +447,7 @@ void handle_chat_completions(int fd, ServerState& st, const std::string& body) {
                     break;
                 }
                 gen_history.push_back(emitted[i]);
+                if (needs_sampling) st.model.mark_sampling_seen(emitted[i]);
                 ++completion_tokens;
                 emit_text_piece(utf8.push_token(st.tokenizer, emitted[i], /*skip_special=*/false));
             }
@@ -465,8 +467,7 @@ void handle_chat_completions(int fd, ServerState& st, const std::string& body) {
             cur_tok = emitted.back();
         } else if (needs_sampling) {
             if (df2_cooldown > 0) --df2_cooldown;
-            st.model.forward_tokens(&cur_tok, 1, &logits);
-            cur_tok = sample_logits_cpu(logits, sp, gen_history, rng);
+            cur_tok = st.model.forward_token_and_sample(cur_tok, sp, gen_history, rng);
         } else {
             if (df2_cooldown > 0) --df2_cooldown;
             cur_tok = st.model.forward_tokens(&cur_tok, 1);
