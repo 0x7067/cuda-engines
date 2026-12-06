@@ -413,8 +413,13 @@ void handle_chat_completions(int fd, ServerState& st, const std::string& body) {
         }
     };
 
-    const bool use_mtp = (!needs_sampling &&
+    const bool use_dflash2 = (st.cfg.dflash2_drafts > 0 && (st.model.dflash2() != nullptr && st.model.dflash2()->loaded()));
+    const bool use_mtp = (!use_dflash2 && !needs_sampling &&
                           st.cfg.default_mtp_steps > 0 && st.model.state().has_mtp);
+    // Adaptive DFlash 2 gate: stay on DFlash 2 when acceptance >= 3.0 tok/step (code/math/structured),
+    // bypass to single-token CUDA-graphed decode for 16 tokens on high-entropy prose, then re-probe.
+    float df2_ema = 4.0f;
+    int df2_cooldown = 0;
 
     while (completion_tokens < max_tokens && !stopped) {
         if (st.tokenizer.is_eos(cur_tok)) {
@@ -426,7 +431,26 @@ void handle_chat_completions(int fd, ServerState& st, const std::string& body) {
         emit_text_piece(utf8.push_token(st.tokenizer, cur_tok, /*skip_special=*/false));
         if (stopped || completion_tokens >= max_tokens) break;
 
-        if (use_mtp) {
+        if (use_dflash2 && df2_cooldown == 0) {
+            auto emitted = needs_sampling
+                ? st.model.decode_step_dflash2_sampled(cur_tok, st.cfg.dflash2_drafts, sp, gen_history, rng)
+                : st.model.decode_step_dflash2_greedy(cur_tok, st.cfg.dflash2_drafts);
+            df2_ema = 0.6f * df2_ema + 0.4f * static_cast<float>(emitted.size());
+            if (df2_ema < 3.0f && emitted.size() < 3) {
+                df2_cooldown = 16;
+            }
+            for (size_t i = 0; i + 1 < emitted.size() && completion_tokens < max_tokens && !stopped; ++i) {
+                if (st.tokenizer.is_eos(emitted[i])) {
+                    finish_reason = "stop";
+                    stopped = true;
+                    break;
+                }
+                gen_history.push_back(emitted[i]);
+                ++completion_tokens;
+                emit_text_piece(utf8.push_token(st.tokenizer, emitted[i], /*skip_special=*/false));
+            }
+            cur_tok = emitted.back();
+        } else if (use_mtp) {
             auto emitted = st.model.decode_step_mtp_greedy(cur_tok, st.cfg.default_mtp_steps);
             for (size_t i = 0; i + 1 < emitted.size() && completion_tokens < max_tokens && !stopped; ++i) {
                 if (st.tokenizer.is_eos(emitted[i])) {
@@ -440,9 +464,11 @@ void handle_chat_completions(int fd, ServerState& st, const std::string& body) {
             }
             cur_tok = emitted.back();
         } else if (needs_sampling) {
+            if (df2_cooldown > 0) --df2_cooldown;
             st.model.forward_tokens(&cur_tok, 1, &logits);
             cur_tok = sample_logits_cpu(logits, sp, gen_history, rng);
         } else {
+            if (df2_cooldown > 0) --df2_cooldown;
             cur_tok = st.model.forward_tokens(&cur_tok, 1);
         }
     }

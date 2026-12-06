@@ -1,6 +1,7 @@
 #pragma once
 
 #include "config.hpp"
+#include "dflash2.hpp"
 #include "vision.hpp"
 #include "weights.hpp"
 
@@ -105,6 +106,18 @@ public:
     // element is the new `cur_token` for the next step. Bit-exact with `forward_tokens(..., 1)`!
     std::vector<int32_t> decode_step_mtp_greedy(int32_t cur_token, int num_draft);
 
+    // Attach an initialized DFlash 2 drafter (non-owning pointer)
+    void attach_dflash2(DFlash2Drafter* df) { dflash2_ = df; }
+    DFlash2Drafter* dflash2() const { return dflash2_; }
+
+    // Run 1 speculative greedy decode step using DFlash 2 (num_draft in 1..7).
+    // Bit-exact with forward_tokens(..., 1)!
+    std::vector<int32_t> decode_step_dflash2_greedy(int32_t cur_token, int num_draft = 4);
+    std::vector<int32_t> decode_step_dflash2_sampled(int32_t cur_token, int num_draft,
+                                                      const SamplingParams& sp,
+                                                      const std::vector<int32_t>& gen_history,
+                                                      uint64_t& rng);
+
     // Run detailed CUDA-event per-component profiling for T=1, T=4 (verify+MTP), and T=64 (prefill).
     void profile_breakdown(int long_ctx_pos = 3000);
 
@@ -115,6 +128,7 @@ private:
     static constexpr int MAX_MTP_VERIFY = 8;  // 1 base + up to 7 draft tokens
 
     const ModelWeights* w_ = nullptr;
+    DFlash2Drafter* dflash2_ = nullptr;
     Qwen4State state_;
     int max_chunk_ = 64;
     int rope_delta_ = 0;  // 3D M-RoPE decode offset after multimodal prefill
@@ -128,6 +142,9 @@ private:
     int32_t* d_rope_delta_ = nullptr;
     cudaGraph_t decode_graph_ = nullptr;
     cudaGraphExec_t decode_graph_exec_ = nullptr;
+    cudaGraph_t verify_graph_[MAX_MTP_VERIFY + 1] = {};
+    cudaGraphExec_t verify_graph_exec_[MAX_MTP_VERIFY + 1] = {};
+    int32_t* d_argmax_batch_ = nullptr;
     int32_t* d_argmax_ = nullptr;
     __nv_bfloat16* d_embed_ = nullptr;         // [max_chunk, 2048]
     __nv_bfloat16* d_H_ = nullptr;             // [max_chunk, 8192]
@@ -184,6 +201,7 @@ private:
     // Logits & MTP scratch
     __nv_bfloat16* d_logits_ = nullptr;        // [MAX_MTP_VERIFY, vocab_size]
     __nv_bfloat16* d_mtp_H_ = nullptr;         // [HC_HIDDEN_SIZE]
+    __nv_bfloat16* d_df_taps_ = nullptr;       // [max_chunk, 5, HIDDEN_SIZE]
 
     // Speculative verification rollback buffers (compact GDN + PLE + QSA indexer)
     __nv_bfloat16* d_gdn_conv_raw_ = nullptr;  // [num_linear, MAX_MTP_VERIFY, 8192]
@@ -198,6 +216,11 @@ private:
 
     std::vector<void*> scratch_allocs_;
     void* alloc_scratch(size_t bytes);
+
+    std::vector<int32_t> decode_step_dflash2_impl(int32_t cur_token, int num_draft,
+                                                   const SamplingParams* sp,
+                                                   const std::vector<int32_t>* gen_history,
+                                                   uint64_t& rng);
 
     void run_layer(const LayerWeights& lw, int layer_idx, int lin_idx, int full_idx,
                    int T, int pos_start, bool capture_verify = false, const int3* d_pos_3d = nullptr,

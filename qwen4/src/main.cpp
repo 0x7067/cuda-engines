@@ -116,6 +116,8 @@ static void print_usage(const char* prog) {
            "  --prompt <text>             Generate response for a user prompt (uses Qwen4 chat encoder)\n"
            "  --effort <xhigh|high|low|off>  Reasoning effort (default: high)\n"
            "  --mtp <0..7>                Number of MTP speculative draft steps (default: 1)\n"
+           "  --dflash2 <dir>             Load DFlash 2 drafter dir (config.json + model.safetensors)\n"
+           "  --dflash2-drafts <1..7>     Number of DFlash 2 parallel draft tokens (default: 7)\n"
            "  --max-tokens <N>            Max generated tokens (default: 512)\n"
            "  --ctx <N>                   Max context length (default: 32768)\n"
            "  --kv-cache <bf16|int8|wht4> KV cache format (default: int8)\n"
@@ -132,13 +134,14 @@ int main(int argc, char** argv) {
     bool reuse_prefix = false;
     bool do_profile = false;
     bool do_bench_suite = false;
-    std::string model_dir, pack_out, pack_vision_out, qbin_path, vision_path, tokenizer_path, prompt_text;
+    std::string model_dir, pack_out, pack_vision_out, qbin_path, vision_path, tokenizer_path, prompt_text, dflash2_dir;
     std::string effort = "high";
     std::string host = "0.0.0.0";
     int port = 8080;
     int ctx = 32768;
     int bench_steps = 0;
     int mtp_steps = ServerConfig{}.default_mtp_steps;
+    int dflash2_drafts = 7;
     int max_tokens = 512;
     KvCacheMode kv_mode = KvCacheMode::INT8;
 
@@ -177,6 +180,10 @@ int main(int argc, char** argv) {
             effort = argv[++i];
         } else if (arg == "--mtp" && i + 1 < argc) {
             mtp_steps = std::atoi(argv[++i]);
+        } else if (arg == "--dflash2" && i + 1 < argc) {
+            dflash2_dir = argv[++i];
+        } else if (arg == "--dflash2-drafts" && i + 1 < argc) {
+            dflash2_drafts = std::atoi(argv[++i]);
         } else if (arg == "--max-tokens" && i + 1 < argc) {
             max_tokens = std::atoi(argv[++i]);
         } else if (arg == "--ctx" && i + 1 < argc) {
@@ -226,6 +233,15 @@ int main(int argc, char** argv) {
         if (!w.load_from_qbin(qbin_path, load_mtp)) return 1;
         Qwen4Model model;
         if (!model.init(w, ctx, /*max_chunk=*/512, kv_mode)) return 1;
+
+        DFlash2Drafter dflash2;
+        if (!dflash2_dir.empty()) {
+            if (!dflash2.load(dflash2_dir, /*max_commit_chunk=*/512)) {
+                fprintf(stderr, "Failed to load DFlash 2 drafter from %s\n", dflash2_dir.c_str());
+                return 1;
+            }
+            model.attach_dflash2(&dflash2);
+        }
 
         VisionEncoder vision;
         const VisionEncoder* vision_ptr = nullptr;
@@ -283,7 +299,17 @@ int main(int argc, char** argv) {
                 if (!piece.empty()) { fwrite(piece.data(), 1, piece.size(), stdout); fflush(stdout); }
                 ++generated;
                 if (generated >= max_tokens) break;
-                if (mtp_steps > 0 && w.mtp.loaded) {
+                if (dflash2.loaded() && dflash2_drafts > 0) {
+                    auto emitted = model.decode_step_dflash2_greedy(cur, dflash2_drafts);
+                    ++steps;
+                    for (size_t i = 0; i + 1 < emitted.size() && generated < max_tokens; ++i) {
+                        if (tok.is_eos(emitted[i])) { cur = emitted[i]; break; }
+                        std::string p2 = utf8.push_token(tok, emitted[i], /*skip_special=*/false);
+                        if (!p2.empty()) { fwrite(p2.data(), 1, p2.size(), stdout); fflush(stdout); }
+                        ++generated;
+                    }
+                    cur = emitted.back();
+                } else if (mtp_steps > 0 && w.mtp.loaded) {
                     auto emitted = model.decode_step_mtp_greedy(cur, mtp_steps);
                     ++steps;
                     for (size_t i = 0; i + 1 < emitted.size() && generated < max_tokens; ++i) {
@@ -400,6 +426,36 @@ int main(int argc, char** argv) {
                                    names[pi], depth, seq.size(), gs, seq.size() / std::max(gs, 1e-6),
                                    steps > 0 ? static_cast<double>(seq.size()) / steps : 1.0,
                                    exact ? "EXACT" : "MISMATCH!", static_cast<unsigned long long>(h));
+                        }
+                        if (dflash2.loaded()) {
+                            for (int df_d : {4, 7}) {
+                                model.reset_state();
+                                int32_t cur = model.forward_tokens(pids.data(), static_cast<int>(pids.size()));
+                                std::vector<int32_t> seq;
+                                int steps = 0;
+                                auto g0 = std::chrono::steady_clock::now();
+                                while (static_cast<int>(seq.size()) < 128 && !tok.is_eos(cur)) {
+                                    seq.push_back(cur);
+                                    if (static_cast<int>(seq.size()) >= 128) break;
+                                    auto em = model.decode_step_dflash2_greedy(cur, df_d);
+                                    ++steps;
+                                    for (size_t k = 0; k + 1 < em.size() && static_cast<int>(seq.size()) < 128; ++k) {
+                                        if (tok.is_eos(em[k])) { cur = em[k]; break; }
+                                        seq.push_back(em[k]);
+                                    }
+                                    cur = em.back();
+                                }
+                                auto g1 = std::chrono::steady_clock::now();
+                                double gs = std::chrono::duration<double>(g1 - g0).count();
+                                bool exact = (seq == base_out);
+                                suite_ok = suite_ok && exact;
+                                uint64_t h = 14695981039346656037ULL;
+                                for (int32_t id : seq) { h ^= static_cast<uint64_t>(id); h *= 1099511628211ULL; }
+                                printf("  DF2 %-4s draft=%d : %3zu tok in %5.2fs (%6.1f tok/s, %4.2f tok/step) parity=%s hash=%016llx\n",
+                                       names[pi], df_d, seq.size(), gs, seq.size() / std::max(gs, 1e-6),
+                                       steps > 0 ? static_cast<double>(seq.size()) / steps : 1.0,
+                                       exact ? "EXACT" : "MISMATCH!", static_cast<unsigned long long>(h));
+                            }
                         }
                     }
                 } else {

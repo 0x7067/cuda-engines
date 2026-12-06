@@ -13,6 +13,7 @@ struct ServerConfig {
     int port = 8080;
     std::string model_name = "Qwen4-35B-A3B";
     int default_mtp_steps = 1;
+    int dflash2_drafts = 4;
     bool reuse_prefix = false;
 };
 
