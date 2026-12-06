@@ -13,6 +13,7 @@
 namespace qwen4 {
 
 struct GpuSampleCandBuf;
+struct GpuSampleParams;
 
 struct SamplingParams {
     float temperature = 0.0f;
@@ -74,6 +75,36 @@ struct Qwen4State {
     size_t kv_layer_scale_elems = 0;
 };
 
+// Complete host-RAM snapshot of Qwen4State up to 'cur_pos' tokens (GDN + PLE + QSA KV/indexer).
+// Used for multi-slot LRU prefix caching (~88 MB for 4K WHT4 tokens, ~7 ms save/restore).
+struct Qwen4StateSnapshot {
+    int cur_pos = 0;
+    int rope_delta = 0;
+    int num_linear = 0;
+    int total_full = 0;
+    KvCacheMode kv_mode = KvCacheMode::INT8;
+    int32_t ple_ctx_host[2] = {ModelConfig::EOS_TOKEN_ID, ModelConfig::EOS_TOKEN_ID};
+
+    std::vector<uint8_t> gdn_conv;
+    std::vector<uint8_t> gdn_ssm;
+    std::vector<uint8_t> ple_conv;
+    std::vector<uint8_t> k_cache;
+    std::vector<uint8_t> v_cache;
+    std::vector<uint8_t> k_scale;
+    std::vector<uint8_t> v_scale;
+    std::vector<uint8_t> idx_compressed_k;
+    std::vector<uint8_t> idx_tail_k;
+    std::vector<uint8_t> idx_tail_pos;
+    std::vector<uint8_t> last_hc_hidden;
+
+    size_t total_bytes() const {
+        return gdn_conv.size() + gdn_ssm.size() + ple_conv.size() +
+               k_cache.size() + v_cache.size() + k_scale.size() + v_scale.size() +
+               idx_compressed_k.size() + idx_tail_k.size() + idx_tail_pos.size() +
+               last_hc_hidden.size();
+    }
+};
+
 class Qwen4Model {
 public:
     ~Qwen4Model();
@@ -83,6 +114,8 @@ public:
     void free_all();
 
     void reset_state();
+    bool capture_state_snapshot(Qwen4StateSnapshot& out) const;
+    bool restore_state_snapshot(const Qwen4StateSnapshot& snap);
 
     // Run forward pass on `tokens` [T], updating KV/GDN/PLE states, returning greedy next token ID
     // (and writing last-token logits to `out_logits_host` if non-null).
@@ -154,6 +187,8 @@ private:
     int32_t* d_rope_delta_ = nullptr;
     cudaGraph_t decode_graph_ = nullptr;
     cudaGraphExec_t decode_graph_exec_ = nullptr;
+    cudaGraph_t decode_sample_graph_ = nullptr;
+    cudaGraphExec_t decode_sample_graph_exec_ = nullptr;
     cudaGraph_t verify_graph_[MAX_MTP_VERIFY + 1] = {};
     cudaGraphExec_t verify_graph_exec_[MAX_MTP_VERIFY + 1] = {};
     int32_t* d_argmax_batch_ = nullptr;
@@ -220,6 +255,7 @@ private:
     uint8_t* d_seen_mask_ = nullptr;           // [vocab_size]
     int32_t* d_sample_hist_ = nullptr;         // [4096]
     int32_t* d_sample_meta_ = nullptr;         // [4]
+    GpuSampleParams* d_sample_params_ = nullptr;
     GpuSampleCandBuf* d_sample_buf_ = nullptr;
     GpuSampleCandBuf* h_sample_buf_ = nullptr; // pinned host memory
 
@@ -236,6 +272,10 @@ private:
 
     std::vector<void*> scratch_allocs_;
     void* alloc_scratch(size_t bytes);
+    void enqueue_decode_m1_body();
+    int32_t finish_sample_from_host_buf(const SamplingParams& p, int k,
+                                        const std::vector<int32_t>& gen_history,
+                                        uint64_t& rng_state);
 
     std::vector<int32_t> decode_step_dflash2_impl(int32_t cur_token, int num_draft,
                                                    const SamplingParams* sp,

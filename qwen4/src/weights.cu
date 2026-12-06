@@ -12,6 +12,7 @@
 #include <cstring>
 #include <fcntl.h>
 #include <random>
+#include <sys/mman.h>
 #include <thread>
 #include <unistd.h>
 
@@ -177,8 +178,13 @@ ModelWeights::~ModelWeights() { free_all(); }
 void ModelWeights::free_all() {
     for (void* p : device_allocs_) cudaFree(p);
     for (void* p : host_pinned_allocs_) cudaFreeHost(p);
+    for (auto& m : host_mmap_allocs_) {
+        cudaHostUnregister(m.first);
+        munmap(m.first, m.second);
+    }
     device_allocs_.clear();
     host_pinned_allocs_.clear();
+    host_mmap_allocs_.clear();
     layers.clear();
     vram_bytes = 0;
     host_uva_bytes = 0;
@@ -545,103 +551,72 @@ bool ModelWeights::load_from_qbin(const std::string& qbin_path, bool load_mtp) {
     }
 
     uint8_t* gpu_pool = gpu_total ? reinterpret_cast<uint8_t*>(alloc_device(gpu_total)) : nullptr;
-    void* uva_dev_void = nullptr;
-    uint8_t* uva_host = uva_total ? reinterpret_cast<uint8_t*>(alloc_uva_pinned(uva_total, &uva_dev_void)) : nullptr;
-    uint8_t* uva_dev = reinterpret_cast<uint8_t*>(uva_dev_void);
-    if ((gpu_total && !gpu_pool) || (uva_total && (!uva_host || !uva_dev))) {
+    if (gpu_total && !gpu_pool) {
         ::close(fd);
         free_all();
         return false;
     }
 
-    std::unordered_map<std::string, const void*> ptr_map;
-    ptr_map.reserve(gpu_plan.size() + uva_plan.size());
-    for (const auto& p : gpu_plan) ptr_map[p.e.name] = gpu_pool + p.pool_off;
-    for (const auto& p : uva_plan) ptr_map[p.e.name] = uva_dev + p.pool_off;
+    // Allocate Host UVA backing via mmap + THP (populated in parallel BEFORE cudaHostRegister,
+    // avoiding multi-second single-threaded 4KB page-pinning inside cudaHostAlloc).
+    uint8_t* uva_host = nullptr;
+    uint8_t* uva_dev = nullptr;
+    size_t uva_mmap_len = 0;
+    bool uva_is_mmap = false;
+    if (uva_total > 0) {
+        uva_mmap_len = (uva_total + 4095ULL) & ~4095ULL;
+        void* m = mmap(nullptr, uva_mmap_len, PROT_READ | PROT_WRITE,
+                       MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (m != MAP_FAILED) {
+            uva_host = reinterpret_cast<uint8_t*>(m);
+            uva_is_mmap = true;
+        } else {
+            void* dev_p = nullptr;
+            uva_host = reinterpret_cast<uint8_t*>(alloc_uva_pinned(uva_total, &dev_p));
+            uva_dev = reinterpret_cast<uint8_t*>(dev_p);
+            if (!uva_host || !uva_dev) {
+                ::close(fd);
+                free_all();
+                return false;
+            }
+        }
+    }
 
-    // 1. Parallel 8-thread pread directly into Host UVA pinned pool (16 MiB chunks)
+    posix_fadvise(fd, 0, 0, POSIX_FADV_SEQUENTIAL);
+
     std::atomic<bool> io_ok{true};
+    struct UvaChunk { uint64_t file_off; uint8_t* dst; size_t len; };
+    std::vector<UvaChunk> uva_chunks;
     if (!uva_plan.empty()) {
-        struct ReadChunk { uint64_t file_off; uint8_t* dst; size_t len; };
-        std::vector<ReadChunk> chunks;
         constexpr size_t CHUNK = 16ULL * 1024 * 1024;
         for (const auto& p : uva_plan) {
             for (size_t off = 0; off < p.e.size; off += CHUNK) {
-                chunks.push_back({p.e.offset + off, uva_host + p.pool_off + off, std::min(CHUNK, static_cast<size_t>(p.e.size - off))});
+                uva_chunks.push_back({p.e.offset + off, uva_host + p.pool_off + off,
+                                      std::min(CHUNK, static_cast<size_t>(p.e.size - off))});
             }
         }
-        std::atomic<size_t> next_idx{0};
-        int nthreads = std::min<int>(8, static_cast<int>(chunks.size()));
-        std::vector<std::thread> workers;
-        workers.reserve(nthreads);
-        for (int t = 0; t < nthreads; ++t) {
-            workers.emplace_back([&]() {
-                while (true) {
-                    size_t i = next_idx.fetch_add(1);
-                    if (i >= chunks.size()) break;
-                    if (!pread_all(fd, chunks[i].dst, chunks[i].len, chunks[i].file_off)) {
-                        io_ok.store(false);
-                        break;
-                    }
-                }
-            });
-        }
-        for (auto& w : workers) w.join();
     }
 
-    // 2. Parallel 8-thread pread into 64 MiB pinned staging buffer -> GPU pool via H2D DMA
-    if (io_ok.load() && !gpu_plan.empty()) {
-        constexpr size_t STAGE_BYTES = 64ULL * 1024 * 1024;
-        uint8_t* stage = nullptr;
-        if (cudaHostAlloc(&stage, STAGE_BYTES, cudaHostAllocDefault) != cudaSuccess) {
-            ::close(fd);
-            free_all();
-            return false;
-        }
-        auto upload = [&](size_t pool_off, size_t bytes) {
-            cudaError_t err = cudaMemcpy(gpu_pool + pool_off, stage, bytes, cudaMemcpyHostToDevice);
-            if (err != cudaSuccess) {
-                fprintf(stderr, "Failed to upload qbin weights at pool offset %zu: %s\n",
-                        pool_off, cudaGetErrorString(err));
-                io_ok.store(false);
-            }
-        };
+    constexpr size_t STAGE_BYTES = 32ULL * 1024 * 1024;
+    struct GpuPiece { uint64_t file_off; size_t stg_off; size_t len; };
+    struct GpuBatch { size_t pool_off; size_t total_len; std::vector<GpuPiece> pieces; };
+    std::vector<GpuBatch> gpu_batches;
+    if (!gpu_plan.empty()) {
         size_t idx = 0;
-        while (idx < gpu_plan.size() && io_ok.load()) {
-            // Single oversized entry (> STAGE_BYTES): stream in STAGE_BYTES chunks
+        while (idx < gpu_plan.size()) {
             if (gpu_plan[idx].e.size > STAGE_BYTES) {
                 const auto& p = gpu_plan[idx];
-                for (size_t off = 0; off < p.e.size && io_ok.load(); off += STAGE_BYTES) {
+                for (size_t off = 0; off < p.e.size; off += STAGE_BYTES) {
                     size_t len = std::min(STAGE_BYTES, static_cast<size_t>(p.e.size - off));
-                    constexpr size_t SUB = 8ULL * 1024 * 1024;
-                    size_t nsub = (len + SUB - 1) / SUB;
-                    std::atomic<size_t> next_s{0};
-                    int nt = std::min<int>(8, static_cast<int>(nsub));
-                    std::vector<std::thread> ws;
-                    for (int t = 0; t < nt; ++t) {
-                        ws.emplace_back([&]() {
-                            while (true) {
-                                size_t s = next_s.fetch_add(1);
-                                if (s >= nsub) break;
-                                size_t so = s * SUB;
-                                size_t sl = std::min(SUB, len - so);
-                                if (!pread_all(fd, stage + so, sl, p.e.offset + off + so)) {
-                                    io_ok.store(false);
-                                    break;
-                                }
-                            }
-                        });
-                    }
-                    for (auto& w : ws) w.join();
-                    if (io_ok.load()) {
-                        upload(p.pool_off + off, len);
-                    }
+                    GpuBatch b;
+                    b.pool_off = p.pool_off + off;
+                    b.total_len = len;
+                    b.pieces.push_back({p.e.offset + off, 0, len});
+                    gpu_batches.push_back(std::move(b));
                 }
                 ++idx;
                 continue;
             }
-
-            // Batch consecutive small/medium entries into one contiguous GPU pool range <= STAGE_BYTES
             size_t batch_start = idx;
             size_t base_pool = gpu_plan[batch_start].pool_off;
             size_t batch_end_pool = base_pool;
@@ -651,29 +626,140 @@ bool ModelWeights::load_from_qbin(const std::string& qbin_path, bool load_mtp) {
                 batch_end_pool = end_p;
                 ++idx;
             }
-            size_t count = idx - batch_start;
-            std::atomic<size_t> next_e{0};
-            int nt = std::min<int>(8, static_cast<int>(count));
-            std::vector<std::thread> ws;
-            for (int t = 0; t < nt; ++t) {
-                ws.emplace_back([&]() {
-                    while (true) {
-                        size_t j = next_e.fetch_add(1);
-                        if (j >= count) break;
-                        const auto& p = gpu_plan[batch_start + j];
-                        if (!pread_all(fd, stage + (p.pool_off - base_pool), p.e.size, p.e.offset)) {
+            GpuBatch b;
+            b.pool_off = base_pool;
+            b.total_len = batch_end_pool - base_pool;
+            b.pieces.reserve(idx - batch_start);
+            for (size_t j = batch_start; j < idx; ++j) {
+                const auto& p = gpu_plan[j];
+                b.pieces.push_back({p.e.offset, p.pool_off - base_pool, static_cast<size_t>(p.e.size)});
+            }
+            gpu_batches.push_back(std::move(b));
+        }
+    }
+
+    std::atomic<size_t> next_uva{0};
+    std::atomic<size_t> next_gpu{0};
+    int n_uva_workers = uva_chunks.empty() ? 0 : std::min<int>(4, static_cast<int>(uva_chunks.size()));
+    int n_gpu_workers = gpu_batches.empty() ? 0 : std::min<int>(4, static_cast<int>(gpu_batches.size()));
+
+    struct GpuWorkerRes {
+        uint8_t* stg[2] = {nullptr, nullptr};
+        cudaStream_t stream = nullptr;
+    };
+    std::vector<GpuWorkerRes> gpu_res(n_gpu_workers);
+    for (int w = 0; w < n_gpu_workers; ++w) {
+        if (cudaHostAlloc(&gpu_res[w].stg[0], STAGE_BYTES, cudaHostAllocDefault) != cudaSuccess ||
+            cudaHostAlloc(&gpu_res[w].stg[1], STAGE_BYTES, cudaHostAllocDefault) != cudaSuccess ||
+            cudaStreamCreateWithFlags(&gpu_res[w].stream, cudaStreamNonBlocking) != cudaSuccess) {
+            io_ok.store(false);
+            break;
+        }
+    }
+
+    if (io_ok.load()) {
+        std::vector<std::thread> threads;
+        // Phase 1: Sequential 4-thread Host-UVA read (keeps NVMe sequential without seeking)
+        if (n_uva_workers > 0) {
+            for (int t = 0; t < n_uva_workers; ++t) {
+                threads.emplace_back([&]() {
+                    while (io_ok.load()) {
+                        size_t i = next_uva.fetch_add(1);
+                        if (i >= uva_chunks.size()) break;
+                        if (!pread_all(fd, uva_chunks[i].dst, uva_chunks[i].len, uva_chunks[i].file_off)) {
+                            io_ok.store(false);
+                            break;
+                        }
+                        // UVA data now lives in uva_host; drop duplicate file page-cache pages so
+                        // the 17.5 GiB GPU weights stay cached across model swaps.
+                        posix_fadvise(fd, static_cast<off_t>(uva_chunks[i].file_off),
+                                      static_cast<off_t>(uva_chunks[i].len), POSIX_FADV_DONTNEED);
+                    }
+                });
+            }
+            for (auto& th : threads) th.join();
+            threads.clear();
+        }
+
+        // Overlap cudaHostRegister(uva_host) with Phase 2 GPU upload!
+        std::thread reg_thread;
+        cudaError_t reg_err = cudaSuccess;
+        void* reg_dev_p = nullptr;
+        if (io_ok.load() && uva_is_mmap && uva_total > 0) {
+            reg_thread = std::thread([&]() {
+                reg_err = cudaHostRegister(uva_host, uva_mmap_len, cudaHostRegisterMapped);
+                if (reg_err == cudaSuccess) {
+                    reg_err = cudaHostGetDevicePointer(&reg_dev_p, uva_host, 0);
+                }
+            });
+        }
+
+        // Phase 2: Sequential 4-thread double-buffered async GPU upload
+        for (int w = 0; w < n_gpu_workers; ++w) {
+            threads.emplace_back([&, w]() {
+                auto& res = gpu_res[w];
+                int iter = 0;
+                while (io_ok.load()) {
+                    size_t bi = next_gpu.fetch_add(1);
+                    if (bi >= gpu_batches.size()) break;
+                    const auto& b = gpu_batches[bi];
+                    uint8_t* buf = res.stg[iter & 1];
+                    for (const auto& pc : b.pieces) {
+                        if (!pread_all(fd, buf + pc.stg_off, pc.len, pc.file_off)) {
                             io_ok.store(false);
                             break;
                         }
                     }
-                });
-            }
-            for (auto& w : ws) w.join();
-            if (io_ok.load()) {
-                upload(base_pool, batch_end_pool - base_pool);
+                    if (!io_ok.load()) break;
+                    if (iter > 0 && cudaStreamSynchronize(res.stream) != cudaSuccess) {
+                        io_ok.store(false);
+                        break;
+                    }
+                    if (cudaMemcpyAsync(gpu_pool + b.pool_off, buf, b.total_len,
+                                        cudaMemcpyHostToDevice, res.stream) != cudaSuccess) {
+                        io_ok.store(false);
+                        break;
+                    }
+                    ++iter;
+                }
+                if (cudaStreamSynchronize(res.stream) != cudaSuccess) {
+                    io_ok.store(false);
+                }
+            });
+        }
+
+        for (auto& th : threads) th.join();
+        if (reg_thread.joinable()) reg_thread.join();
+        if (io_ok.load() && uva_is_mmap && uva_total > 0) {
+            if (reg_err == cudaSuccess && reg_dev_p != nullptr) {
+                uva_dev = reinterpret_cast<uint8_t*>(reg_dev_p);
+                host_mmap_allocs_.push_back({uva_host, uva_mmap_len});
+                host_uva_bytes += uva_total;
+            } else {
+                cudaHostUnregister(uva_host);
+                void* fb_dev = nullptr;
+                uint8_t* fb_host = reinterpret_cast<uint8_t*>(alloc_uva_pinned(uva_total, &fb_dev));
+                if (!fb_host || !fb_dev) {
+                    munmap(uva_host, uva_mmap_len);
+                    io_ok.store(false);
+                } else {
+                    memcpy(fb_host, uva_host, uva_total);
+                    munmap(uva_host, uva_mmap_len);
+                    uva_host = fb_host;
+                    uva_dev = reinterpret_cast<uint8_t*>(fb_dev);
+                }
             }
         }
-        cudaFreeHost(stage);
+    }
+
+    for (auto& r : gpu_res) {
+        if (r.stream) cudaStreamDestroy(r.stream);
+        if (r.stg[0]) cudaFreeHost(r.stg[0]);
+        if (r.stg[1]) cudaFreeHost(r.stg[1]);
+    }
+
+    if (!io_ok.load() && uva_is_mmap && uva_host && uva_dev == nullptr) {
+        munmap(uva_host, uva_mmap_len);
     }
 
     if (!io_ok.load()) {
@@ -682,6 +768,11 @@ bool ModelWeights::load_from_qbin(const std::string& qbin_path, bool load_mtp) {
         free_all();
         return false;
     }
+
+    std::unordered_map<std::string, const void*> ptr_map;
+    ptr_map.reserve(gpu_plan.size() + uva_plan.size());
+    for (const auto& p : gpu_plan) ptr_map[p.e.name] = gpu_pool + p.pool_off;
+    for (const auto& p : uva_plan) ptr_map[p.e.name] = uva_dev + p.pool_off;
 
     num_layers = static_cast<int>(hdr.num_layers);
     num_experts = static_cast<int>(hdr.num_experts);

@@ -202,6 +202,8 @@ void* Qwen4Model::alloc_scratch(size_t bytes) {
 void Qwen4Model::free_all() {
     if (decode_graph_exec_) { cudaGraphExecDestroy(decode_graph_exec_); decode_graph_exec_ = nullptr; }
     if (decode_graph_) { cudaGraphDestroy(decode_graph_); decode_graph_ = nullptr; }
+    if (decode_sample_graph_exec_) { cudaGraphExecDestroy(decode_sample_graph_exec_); decode_sample_graph_exec_ = nullptr; }
+    if (decode_sample_graph_) { cudaGraphDestroy(decode_sample_graph_); decode_sample_graph_ = nullptr; }
     for (int i = 0; i <= MAX_MTP_VERIFY; ++i) {
         if (verify_graph_exec_[i]) { cudaGraphExecDestroy(verify_graph_exec_[i]); verify_graph_exec_[i] = nullptr; }
         if (verify_graph_[i]) { cudaGraphDestroy(verify_graph_[i]); verify_graph_[i] = nullptr; }
@@ -290,6 +292,7 @@ bool Qwen4Model::init(const ModelWeights& weights, int max_seq_len, int max_chun
     d_seen_mask_  = reinterpret_cast<uint8_t*>(alloc_scratch(static_cast<size_t>(w_->vocab_size)));
     d_sample_hist_ = reinterpret_cast<int32_t*>(alloc_scratch(4096 * sizeof(int32_t)));
     d_sample_meta_ = reinterpret_cast<int32_t*>(alloc_scratch(4 * sizeof(int32_t)));
+    d_sample_params_ = reinterpret_cast<GpuSampleParams*>(alloc_scratch(sizeof(GpuSampleParams)));
     d_sample_buf_ = reinterpret_cast<GpuSampleCandBuf*>(alloc_scratch(sizeof(GpuSampleCandBuf)));
     cudaHostAlloc(&h_sample_buf_, sizeof(GpuSampleCandBuf), cudaHostAllocDefault);
     cudaMemsetAsync(d_seen_mask_, 0, static_cast<size_t>(w_->vocab_size), stream_);
@@ -328,6 +331,164 @@ void Qwen4Model::reset_state() {
     ple_ctx_host_[1] = ModelConfig::EOS_TOKEN_ID;
 }
 
+bool Qwen4Model::capture_state_snapshot(Qwen4StateSnapshot& out) const {
+    if (!w_ || state_.cur_pos <= 0 || state_.cur_pos > state_.max_seq) return false;
+    const int pos = state_.cur_pos;
+    const int n_lin = state_.num_linear;
+    const int total_full = state_.num_full + (state_.has_mtp ? 1 : 0);
+    const int n_blocks = (pos + ModelConfig::IDX_COMPRESS_RATIO - 1) / ModelConfig::IDX_COMPRESS_RATIO;
+
+    out.cur_pos = pos;
+    out.rope_delta = rope_delta_;
+    out.num_linear = n_lin;
+    out.total_full = total_full;
+    out.kv_mode = state_.kv_mode;
+
+    if (n_lin > 0) {
+        size_t conv_b = static_cast<size_t>(n_lin) * ModelConfig::LIN_QKV_DIM * 3 * sizeof(__nv_bfloat16);
+        size_t ssm_b = static_cast<size_t>(n_lin) * ModelConfig::LIN_V_HEADS * 128 * 128 * sizeof(float);
+        out.gdn_conv.resize(conv_b);
+        out.gdn_ssm.resize(ssm_b);
+        cudaMemcpyAsync(out.gdn_conv.data(), state_.gdn_conv_state, conv_b, cudaMemcpyDeviceToHost, stream_);
+        cudaMemcpyAsync(out.gdn_ssm.data(), state_.gdn_ssm_state, ssm_b, cudaMemcpyDeviceToHost, stream_);
+    } else {
+        out.gdn_conv.clear();
+        out.gdn_ssm.clear();
+    }
+
+    cudaMemcpyAsync(out.ple_ctx_host, state_.ple_ctx_ids, 2 * sizeof(int32_t), cudaMemcpyDeviceToHost, stream_);
+    size_t ple_b = static_cast<size_t>(ModelConfig::HC_HIDDEN_SIZE) * ModelConfig::PLE_CONV_STATE_LEN * sizeof(__nv_bfloat16);
+    out.ple_conv.resize(ple_b);
+    cudaMemcpyAsync(out.ple_conv.data(), state_.ple_conv_state, ple_b, cudaMemcpyDeviceToHost, stream_);
+
+    if (total_full > 0) {
+        const size_t tok_k_b = state_.kv_layer_bytes_k / static_cast<size_t>(state_.max_seq);
+        const size_t tok_v_b = state_.kv_layer_bytes_v / static_cast<size_t>(state_.max_seq);
+        const size_t row_k_b = static_cast<size_t>(pos) * tok_k_b;
+        const size_t row_v_b = static_cast<size_t>(pos) * tok_v_b;
+        out.k_cache.resize(static_cast<size_t>(total_full) * row_k_b);
+        out.v_cache.resize(static_cast<size_t>(total_full) * row_v_b);
+        cudaMemcpy2DAsync(out.k_cache.data(), row_k_b,
+                          state_.k_cache, state_.kv_layer_bytes_k,
+                          row_k_b, static_cast<size_t>(total_full),
+                          cudaMemcpyDeviceToHost, stream_);
+        cudaMemcpy2DAsync(out.v_cache.data(), row_v_b,
+                          state_.v_cache, state_.kv_layer_bytes_v,
+                          row_v_b, static_cast<size_t>(total_full),
+                          cudaMemcpyDeviceToHost, stream_);
+        if (state_.kv_layer_scale_elems > 0) {
+            const size_t sc_pitch = state_.kv_layer_scale_elems * sizeof(uint16_t);
+            const size_t sc_row = static_cast<size_t>(pos) * ModelConfig::ATTN_KV_HEADS * sizeof(uint16_t);
+            out.k_scale.resize(static_cast<size_t>(total_full) * sc_row);
+            out.v_scale.resize(static_cast<size_t>(total_full) * sc_row);
+            cudaMemcpy2DAsync(out.k_scale.data(), sc_row,
+                              state_.k_scale, sc_pitch,
+                              sc_row, static_cast<size_t>(total_full),
+                              cudaMemcpyDeviceToHost, stream_);
+            cudaMemcpy2DAsync(out.v_scale.data(), sc_row,
+                              state_.v_scale, sc_pitch,
+                              sc_row, static_cast<size_t>(total_full),
+                              cudaMemcpyDeviceToHost, stream_);
+        } else {
+            out.k_scale.clear();
+            out.v_scale.clear();
+        }
+
+        const size_t idx_pitch = static_cast<size_t>(state_.max_blocks) * ModelConfig::IDX_HEAD_DIM * sizeof(__nv_bfloat16);
+        const size_t idx_row = static_cast<size_t>(n_blocks) * ModelConfig::IDX_HEAD_DIM * sizeof(__nv_bfloat16);
+        out.idx_compressed_k.resize(static_cast<size_t>(total_full) * idx_row);
+        if (idx_row > 0) {
+            cudaMemcpy2DAsync(out.idx_compressed_k.data(), idx_row,
+                              state_.idx_compressed_k, idx_pitch,
+                              idx_row, static_cast<size_t>(total_full),
+                              cudaMemcpyDeviceToHost, stream_);
+        }
+        size_t tk_b = static_cast<size_t>(total_full) * ModelConfig::IDX_COMPRESS_RATIO * ModelConfig::IDX_HEAD_DIM * sizeof(__nv_bfloat16);
+        size_t tp_b = static_cast<size_t>(total_full) * ModelConfig::IDX_COMPRESS_RATIO * sizeof(int3);
+        out.idx_tail_k.resize(tk_b);
+        out.idx_tail_pos.resize(tp_b);
+        cudaMemcpyAsync(out.idx_tail_k.data(), state_.idx_tail_k, tk_b, cudaMemcpyDeviceToHost, stream_);
+        cudaMemcpyAsync(out.idx_tail_pos.data(), state_.idx_tail_pos, tp_b, cudaMemcpyDeviceToHost, stream_);
+    } else {
+        out.k_cache.clear();
+        out.v_cache.clear();
+        out.k_scale.clear();
+        out.v_scale.clear();
+        out.idx_compressed_k.clear();
+        out.idx_tail_k.clear();
+        out.idx_tail_pos.clear();
+    }
+
+    size_t hc_b = static_cast<size_t>(ModelConfig::HC_HIDDEN_SIZE) * sizeof(__nv_bfloat16);
+    out.last_hc_hidden.resize(hc_b);
+    cudaMemcpyAsync(out.last_hc_hidden.data(), state_.last_hc_hidden, hc_b, cudaMemcpyDeviceToHost, stream_);
+    return cudaStreamSynchronize(stream_) == cudaSuccess;
+}
+
+bool Qwen4Model::restore_state_snapshot(const Qwen4StateSnapshot& snap) {
+    const int total_full = state_.num_full + (state_.has_mtp ? 1 : 0);
+    if (!w_ || snap.cur_pos <= 0 || snap.cur_pos > state_.max_seq ||
+        snap.num_linear != state_.num_linear || snap.total_full != total_full ||
+        snap.kv_mode != state_.kv_mode) {
+        return false;
+    }
+    const int pos = snap.cur_pos;
+    const int n_blocks = (pos + ModelConfig::IDX_COMPRESS_RATIO - 1) / ModelConfig::IDX_COMPRESS_RATIO;
+
+    if (state_.num_linear > 0) {
+        cudaMemcpyAsync(state_.gdn_conv_state, snap.gdn_conv.data(), snap.gdn_conv.size(), cudaMemcpyHostToDevice, stream_);
+        cudaMemcpyAsync(state_.gdn_ssm_state, snap.gdn_ssm.data(), snap.gdn_ssm.size(), cudaMemcpyHostToDevice, stream_);
+    }
+    cudaMemcpyAsync(state_.ple_ctx_ids, snap.ple_ctx_host, 2 * sizeof(int32_t), cudaMemcpyHostToDevice, stream_);
+    cudaMemcpyAsync(state_.ple_conv_state, snap.ple_conv.data(), snap.ple_conv.size(), cudaMemcpyHostToDevice, stream_);
+
+    if (total_full > 0) {
+        const size_t tok_k_b = state_.kv_layer_bytes_k / static_cast<size_t>(state_.max_seq);
+        const size_t tok_v_b = state_.kv_layer_bytes_v / static_cast<size_t>(state_.max_seq);
+        const size_t row_k_b = static_cast<size_t>(pos) * tok_k_b;
+        const size_t row_v_b = static_cast<size_t>(pos) * tok_v_b;
+        cudaMemcpy2DAsync(state_.k_cache, state_.kv_layer_bytes_k,
+                          snap.k_cache.data(), row_k_b,
+                          row_k_b, static_cast<size_t>(total_full),
+                          cudaMemcpyHostToDevice, stream_);
+        cudaMemcpy2DAsync(state_.v_cache, state_.kv_layer_bytes_v,
+                          snap.v_cache.data(), row_v_b,
+                          row_v_b, static_cast<size_t>(total_full),
+                          cudaMemcpyHostToDevice, stream_);
+        if (state_.kv_layer_scale_elems > 0) {
+            const size_t sc_pitch = state_.kv_layer_scale_elems * sizeof(uint16_t);
+            const size_t sc_row = static_cast<size_t>(pos) * ModelConfig::ATTN_KV_HEADS * sizeof(uint16_t);
+            cudaMemcpy2DAsync(state_.k_scale, sc_pitch,
+                              snap.k_scale.data(), sc_row,
+                              sc_row, static_cast<size_t>(total_full),
+                              cudaMemcpyHostToDevice, stream_);
+            cudaMemcpy2DAsync(state_.v_scale, sc_pitch,
+                              snap.v_scale.data(), sc_row,
+                              sc_row, static_cast<size_t>(total_full),
+                              cudaMemcpyHostToDevice, stream_);
+        }
+        const size_t idx_pitch = static_cast<size_t>(state_.max_blocks) * ModelConfig::IDX_HEAD_DIM * sizeof(__nv_bfloat16);
+        const size_t idx_row = static_cast<size_t>(n_blocks) * ModelConfig::IDX_HEAD_DIM * sizeof(__nv_bfloat16);
+        if (idx_row > 0) {
+            cudaMemcpy2DAsync(state_.idx_compressed_k, idx_pitch,
+                              snap.idx_compressed_k.data(), idx_row,
+                              idx_row, static_cast<size_t>(total_full),
+                              cudaMemcpyHostToDevice, stream_);
+        }
+        cudaMemcpyAsync(state_.idx_tail_k, snap.idx_tail_k.data(), snap.idx_tail_k.size(), cudaMemcpyHostToDevice, stream_);
+        cudaMemcpyAsync(state_.idx_tail_pos, snap.idx_tail_pos.data(), snap.idx_tail_pos.size(), cudaMemcpyHostToDevice, stream_);
+    }
+
+    cudaMemcpyAsync(state_.last_hc_hidden, snap.last_hc_hidden.data(), snap.last_hc_hidden.size(), cudaMemcpyHostToDevice, stream_);
+    rope_delta_ = snap.rope_delta;
+    int32_t dval = rope_delta_;
+    cudaMemcpyAsync(d_rope_delta_, &dval, sizeof(int32_t), cudaMemcpyHostToDevice, stream_);
+    ple_ctx_host_[0] = snap.ple_ctx_host[0];
+    ple_ctx_host_[1] = snap.ple_ctx_host[1];
+    state_.cur_pos = pos;
+    if (dflash2_ && dflash2_->loaded()) dflash2_->reset(stream_);
+    return cudaStreamSynchronize(stream_) == cudaSuccess;
+}
 void Qwen4Model::run_layer(const LayerWeights& lw, int layer_idx, int lin_idx, int full_idx,
                            int T, int pos_start, bool capture_verify, const int3* d_pos_3d,
                            const int32_t* d_pos_start) {
@@ -360,13 +521,27 @@ void Qwen4Model::run_layer(const LayerWeights& lw, int layer_idx, int lin_idx, i
 
     // 2. Attention Hyper-Connection mix (skip norm if fused into previous layer's MLP inject)
     bool skip_attn_norm = (layer_idx > 0 && !lw.ple.present);
-    if (!skip_attn_norm) {
-        launch_grouped_gemma_rmsnorm(d_H_, lw.attn_hc.hc_norm, d_H_norm_, T, ModelConfig::HC_COUNT, ModelConfig::HIDDEN_SIZE, ModelConfig::RMS_EPS, stream_);
+    if (T == 1) {
+        launch_hc_full_m1_coop(
+            d_H_,
+            skip_attn_norm ? d_blk_out_ : nullptr,
+            skip_attn_norm ? d_inject_w_ : nullptr,
+            lw.attn_hc.hc_norm, d_H_norm_,
+            lw.attn_hc.down.packed, lw.attn_hc.down.scale,
+            lw.attn_hc.up.packed, lw.attn_hc.up.scale,
+            lw.attn_hc.block_inject,
+            d_hc_mid_, d_hc_up_, d_x_in_, d_inject_w_,
+            ModelConfig::HC_COUNT, ModelConfig::HIDDEN_SIZE, ModelConfig::HC_LOWRANK,
+            ModelConfig::RMS_EPS, stream_);
+    } else {
+        if (!skip_attn_norm) {
+            launch_grouped_gemma_rmsnorm(d_H_, lw.attn_hc.hc_norm, d_H_norm_, T, ModelConfig::HC_COUNT, ModelConfig::HIDDEN_SIZE, ModelConfig::RMS_EPS, stream_);
+        }
+        launch_hc_mix_and_inject_w8(
+            d_H_norm_, lw.attn_hc.down.packed, lw.attn_hc.down.scale, lw.attn_hc.up.packed, lw.attn_hc.up.scale,
+            lw.attn_hc.block_inject, d_hc_mid_, d_hc_up_, d_x_in_, d_inject_w_,
+            T, ModelConfig::HC_COUNT, ModelConfig::HIDDEN_SIZE, ModelConfig::HC_LOWRANK, stream_);
     }
-    launch_hc_mix_and_inject_w8(
-        d_H_norm_, lw.attn_hc.down.packed, lw.attn_hc.down.scale, lw.attn_hc.up.packed, lw.attn_hc.up.scale,
-        lw.attn_hc.block_inject, d_hc_mid_, d_hc_up_, d_x_in_, d_inject_w_,
-        T, ModelConfig::HC_COUNT, ModelConfig::HIDDEN_SIZE, ModelConfig::HC_LOWRANK, stream_);
 
     if (dflash2_ && dflash2_->loaded()) {
         int tap_slot = dflash2_->tap_slot_for_layer(layer_idx);
@@ -495,13 +670,25 @@ void Qwen4Model::run_layer(const LayerWeights& lw, int layer_idx, int lin_idx, i
     }
 
     // 4 & 5. Fused inject attention output into 4-stream H + MLP Hyper-Connection norm
-    launch_hc_inject_and_gemma_rmsnorm(
-        d_H_, d_blk_out_, d_inject_w_, lw.mlp_hc.hc_norm, d_H_norm_,
-        T, ModelConfig::HC_COUNT, ModelConfig::HIDDEN_SIZE, ModelConfig::RMS_EPS, stream_);
-    launch_hc_mix_and_inject_w8(
-        d_H_norm_, lw.mlp_hc.down.packed, lw.mlp_hc.down.scale, lw.mlp_hc.up.packed, lw.mlp_hc.up.scale,
-        lw.mlp_hc.block_inject, d_hc_mid_, d_hc_up_, d_x_in_, d_inject_w_,
-        T, ModelConfig::HC_COUNT, ModelConfig::HIDDEN_SIZE, ModelConfig::HC_LOWRANK, stream_);
+    if (T == 1) {
+        launch_hc_full_m1_coop(
+            d_H_, d_blk_out_, d_inject_w_,
+            lw.mlp_hc.hc_norm, d_H_norm_,
+            lw.mlp_hc.down.packed, lw.mlp_hc.down.scale,
+            lw.mlp_hc.up.packed, lw.mlp_hc.up.scale,
+            lw.mlp_hc.block_inject,
+            d_hc_mid_, d_hc_up_, d_x_in_, d_inject_w_,
+            ModelConfig::HC_COUNT, ModelConfig::HIDDEN_SIZE, ModelConfig::HC_LOWRANK,
+            ModelConfig::RMS_EPS, stream_);
+    } else {
+        launch_hc_inject_and_gemma_rmsnorm(
+            d_H_, d_blk_out_, d_inject_w_, lw.mlp_hc.hc_norm, d_H_norm_,
+            T, ModelConfig::HC_COUNT, ModelConfig::HIDDEN_SIZE, ModelConfig::RMS_EPS, stream_);
+        launch_hc_mix_and_inject_w8(
+            d_H_norm_, lw.mlp_hc.down.packed, lw.mlp_hc.down.scale, lw.mlp_hc.up.packed, lw.mlp_hc.up.scale,
+            lw.mlp_hc.block_inject, d_hc_mid_, d_hc_up_, d_x_in_, d_inject_w_,
+            T, ModelConfig::HC_COUNT, ModelConfig::HIDDEN_SIZE, ModelConfig::HC_LOWRANK, stream_);
+    }
 
     // 6. Sparse MoE (256->top8 routed + 1 gated shared expert)
     launch_moe_router_topk8(d_x_in_, lw.moe.gate_w, d_moe_ids_, d_moe_wts_, T, ModelConfig::HIDDEN_SIZE, lw.moe.num_experts, ModelConfig::TOP_K, stream_, d_router_logits_, d_router_done_);
@@ -546,9 +733,11 @@ void Qwen4Model::run_layer(const LayerWeights& lw, int layer_idx, int lin_idx, i
 
     // 7. Inject MoE output back into 4-stream H (fused with next layer's attn HC norm when possible)
     if (layer_idx >= 0 && layer_idx + 1 < static_cast<int>(w_->layers.size()) && !w_->layers[layer_idx + 1].ple.present) {
-        launch_hc_inject_and_gemma_rmsnorm(
-            d_H_, d_blk_out_, d_inject_w_, w_->layers[layer_idx + 1].attn_hc.hc_norm, d_H_norm_,
-            T, ModelConfig::HC_COUNT, ModelConfig::HIDDEN_SIZE, ModelConfig::RMS_EPS, stream_);
+        if (T > 1) {
+            launch_hc_inject_and_gemma_rmsnorm(
+                d_H_, d_blk_out_, d_inject_w_, w_->layers[layer_idx + 1].attn_hc.hc_norm, d_H_norm_,
+                T, ModelConfig::HC_COUNT, ModelConfig::HIDDEN_SIZE, ModelConfig::RMS_EPS, stream_);
+        }
     } else {
         launch_hc_inject_add(d_H_, d_blk_out_, d_inject_w_, T, ModelConfig::HC_COUNT, ModelConfig::HIDDEN_SIZE, stream_);
     }
@@ -570,30 +759,33 @@ void Qwen4Model::mark_sampling_seen(int32_t token_id) {
     }
 }
 
-int32_t Qwen4Model::sample_last_logits_gpu(
-    const SamplingParams& p, const std::vector<int32_t>& gen_history, uint64_t& rng_state) {
-    const int V = w_->vocab_size;
-    const bool use_pen = !gen_history.empty() &&
-        ((p.repetition_penalty != 1.0f && p.repetition_penalty > 0.0f) || p.presence_penalty != 0.0f);
-    const int k = (p.temperature <= 1e-5f)
-        ? 1
-        : ((p.top_k > 0 && p.top_k < V) ? p.top_k : std::min(V, 256));
-    if (k > 256) {
-        std::vector<uint16_t> tmp(V);
-        cudaMemcpyAsync(tmp.data(), d_logits_, static_cast<size_t>(V) * 2, cudaMemcpyDeviceToHost, stream_);
-        cudaStreamSynchronize(stream_);
-        std::vector<float> logits(V);
-        for (int i = 0; i < V; ++i) logits[i] = __bfloat162float(__ushort_as_bfloat16(tmp[i]));
-        return sample_logits_cpu(logits, p, gen_history, rng_state);
+void Qwen4Model::enqueue_decode_m1_body() {
+    launch_embed_lookup_w8(d_tok_ids_, 1, w_->embed_tokens.packed, w_->embed_tokens.scale,
+                           d_embed_, ModelConfig::HIDDEN_SIZE, stream_);
+    launch_hc_expand(d_embed_, d_H_, 1, ModelConfig::HC_COUNT, ModelConfig::HIDDEN_SIZE, stream_);
+    int lin_idx = 0, full_idx = 0;
+    for (int l = 0; l < w_->num_layers; ++l) {
+        run_layer(w_->layers[l], l, lin_idx, full_idx, 1, 0, false, nullptr, d_cur_pos_);
+        if (w_->layers[l].is_full) ++full_idx;
+        else ++lin_idx;
     }
+    cudaMemcpyAsync(state_.last_hc_hidden, d_H_,
+                    ModelConfig::HC_HIDDEN_SIZE * sizeof(__nv_bfloat16), cudaMemcpyDeviceToDevice, stream_);
+    launch_hc_full_m1_coop(
+        state_.last_hc_hidden, nullptr, nullptr,
+        w_->hc_mixer.hc_norm, d_H_norm_,
+        w_->hc_mixer.down.packed, w_->hc_mixer.down.scale,
+        w_->hc_mixer.up.packed, w_->hc_mixer.up.scale,
+        nullptr, d_hc_mid_, d_hc_up_, d_x_in_, nullptr,
+        ModelConfig::HC_COUNT, ModelConfig::HIDDEN_SIZE, ModelConfig::HC_LOWRANK,
+        ModelConfig::RMS_EPS, stream_);
+    launch_w8a16_linear(d_x_in_, w_->lm_head.packed, w_->lm_head.scale, d_logits_, 1, w_->vocab_size, ModelConfig::HIDDEN_SIZE, stream_);
+}
 
-    launch_sample_candidates_bf16(
-        d_logits_, use_pen ? d_seen_mask_ : nullptr, V, k,
-        p.repetition_penalty, p.presence_penalty,
-        d_sample_hist_, d_sample_meta_, d_sample_buf_, stream_);
-    cudaMemcpyAsync(h_sample_buf_, d_sample_buf_, sizeof(GpuSampleCandBuf), cudaMemcpyDeviceToHost, stream_);
-    cudaStreamSynchronize(stream_);
-
+int32_t Qwen4Model::finish_sample_from_host_buf(
+    const SamplingParams& p, int k,
+    const std::vector<int32_t>& gen_history, uint64_t& rng_state) {
+    const int V = w_->vocab_size;
     if (h_sample_buf_->total_cand > GpuSampleCandBuf::MAX_CAND || h_sample_buf_->cand_count < k) {
         std::vector<uint16_t> tmp(V);
         cudaMemcpyAsync(tmp.data(), d_logits_, static_cast<size_t>(V) * 2, cudaMemcpyDeviceToHost, stream_);
@@ -673,19 +865,65 @@ int32_t Qwen4Model::sample_last_logits_gpu(
     return h_sample_buf_->ids[ord[keep - 1]];
 }
 
+int32_t Qwen4Model::sample_last_logits_gpu(
+    const SamplingParams& p, const std::vector<int32_t>& gen_history, uint64_t& rng_state) {
+    const int V = w_->vocab_size;
+    const bool use_pen = !gen_history.empty() &&
+        ((p.repetition_penalty != 1.0f && p.repetition_penalty > 0.0f) || p.presence_penalty != 0.0f);
+    const int k = (p.temperature <= 1e-5f)
+        ? 1
+        : ((p.top_k > 0 && p.top_k < V) ? p.top_k : std::min(V, 256));
+    if (k > 256) {
+        std::vector<uint16_t> tmp(V);
+        cudaMemcpyAsync(tmp.data(), d_logits_, static_cast<size_t>(V) * 2, cudaMemcpyDeviceToHost, stream_);
+        cudaStreamSynchronize(stream_);
+        std::vector<float> logits(V);
+        for (int i = 0; i < V; ++i) logits[i] = __bfloat162float(__ushort_as_bfloat16(tmp[i]));
+        return sample_logits_cpu(logits, p, gen_history, rng_state);
+    }
+
+    launch_sample_candidates_bf16(
+        d_logits_, use_pen ? d_seen_mask_ : nullptr, V, k,
+        p.repetition_penalty, p.presence_penalty,
+        d_sample_hist_, d_sample_meta_, d_sample_buf_, stream_);
+    cudaMemcpyAsync(h_sample_buf_, d_sample_buf_, sizeof(GpuSampleCandBuf), cudaMemcpyDeviceToHost, stream_);
+    cudaStreamSynchronize(stream_);
+    return finish_sample_from_host_buf(p, k, gen_history, rng_state);
+}
+
 int32_t Qwen4Model::forward_token_and_sample(
     int32_t token, const SamplingParams& sp,
     const std::vector<int32_t>& gen_history, uint64_t& rng_state) {
-    cudaMemcpyAsync(d_tok_ids_, &token, sizeof(int32_t), cudaMemcpyHostToDevice, stream_);
-    int32_t cur_pos_val = state_.cur_pos;
-    cudaMemcpyAsync(d_cur_pos_, &cur_pos_val, sizeof(int32_t), cudaMemcpyHostToDevice, stream_);
-
-    if (!decode_graph_exec_) {
+    const int V = w_->vocab_size;
+    const int k = (sp.temperature <= 1e-5f)
+        ? 1
+        : ((sp.top_k > 0 && sp.top_k < V) ? sp.top_k : std::min(V, 256));
+    if (k > 256) {
         forward_tokens(&token, 1, nullptr);
         return sample_last_logits_gpu(sp, gen_history, rng_state);
     }
 
-    cudaGraphLaunch(decode_graph_exec_, stream_);
+    const bool use_pen = !gen_history.empty() &&
+        ((sp.repetition_penalty != 1.0f && sp.repetition_penalty > 0.0f) || sp.presence_penalty != 0.0f);
+    GpuSampleParams gsp{k, use_pen ? 1 : 0, sp.repetition_penalty, sp.presence_penalty};
+    cudaMemcpyAsync(d_tok_ids_, &token, sizeof(int32_t), cudaMemcpyHostToDevice, stream_);
+    int32_t cur_pos_val = state_.cur_pos;
+    cudaMemcpyAsync(d_cur_pos_, &cur_pos_val, sizeof(int32_t), cudaMemcpyHostToDevice, stream_);
+    cudaMemcpyAsync(d_sample_params_, &gsp, sizeof(GpuSampleParams), cudaMemcpyHostToDevice, stream_);
+
+    if (!decode_sample_graph_exec_) {
+        cudaStreamBeginCapture(stream_, cudaStreamCaptureModeThreadLocal);
+        enqueue_decode_m1_body();
+        launch_sample_candidates_bf16_dyn(
+            d_logits_, d_seen_mask_, V, d_sample_params_,
+            d_sample_hist_, d_sample_meta_, d_sample_buf_, stream_);
+        cudaMemcpyAsync(h_sample_buf_, d_sample_buf_, sizeof(GpuSampleCandBuf),
+                        cudaMemcpyDeviceToHost, stream_);
+        cudaStreamEndCapture(stream_, &decode_sample_graph_);
+        cudaGraphInstantiate(&decode_sample_graph_exec_, decode_sample_graph_, nullptr, nullptr, 0);
+    }
+
+    cudaGraphLaunch(decode_sample_graph_exec_, stream_);
     if (dflash2_ && dflash2_->loaded()) {
         dflash2_->commit_taps(d_df_taps_, 1, state_.cur_pos, stream_);
     }
@@ -697,7 +935,8 @@ int32_t Qwen4Model::forward_token_and_sample(
         ple_ctx_host_[0] = ple_ctx_host_[1];
         ple_ctx_host_[1] = token;
     }
-    return sample_last_logits_gpu(sp, gen_history, rng_state);
+    cudaStreamSynchronize(stream_);
+    return finish_sample_from_host_buf(sp, k, gen_history, rng_state);
 }
 
 int32_t Qwen4Model::forward_multimodal(
@@ -721,24 +960,7 @@ int32_t Qwen4Model::forward_multimodal(
 
         if (!decode_graph_exec_) {
             cudaStreamBeginCapture(stream_, cudaStreamCaptureModeThreadLocal);
-            launch_embed_lookup_w8(d_tok_ids_, 1, w_->embed_tokens.packed, w_->embed_tokens.scale,
-                                   d_embed_, ModelConfig::HIDDEN_SIZE, stream_);
-            launch_hc_expand(d_embed_, d_H_, 1, ModelConfig::HC_COUNT, ModelConfig::HIDDEN_SIZE, stream_);
-            int lin_idx = 0, full_idx = 0;
-            for (int l = 0; l < w_->num_layers; ++l) {
-                run_layer(w_->layers[l], l, lin_idx, full_idx, 1, 0, false, nullptr, d_cur_pos_);
-                if (w_->layers[l].is_full) ++full_idx;
-                else ++lin_idx;
-            }
-            cudaMemcpyAsync(state_.last_hc_hidden, d_H_,
-                            ModelConfig::HC_HIDDEN_SIZE * sizeof(__nv_bfloat16), cudaMemcpyDeviceToDevice, stream_);
-            launch_grouped_gemma_rmsnorm(state_.last_hc_hidden, w_->hc_mixer.hc_norm, d_H_norm_, 1,
-                                         ModelConfig::HC_COUNT, ModelConfig::HIDDEN_SIZE, ModelConfig::RMS_EPS, stream_);
-            launch_hc_mix_and_inject_w8(
-                d_H_norm_, w_->hc_mixer.down.packed, w_->hc_mixer.down.scale, w_->hc_mixer.up.packed, w_->hc_mixer.up.scale,
-                nullptr, d_hc_mid_, d_hc_up_, d_x_in_, nullptr,
-                1, ModelConfig::HC_COUNT, ModelConfig::HIDDEN_SIZE, ModelConfig::HC_LOWRANK, stream_);
-            launch_w8a16_linear(d_x_in_, w_->lm_head.packed, w_->lm_head.scale, d_logits_, 1, w_->vocab_size, ModelConfig::HIDDEN_SIZE, stream_);
+            enqueue_decode_m1_body();
             launch_argmax_bf16(d_logits_, w_->vocab_size, d_argmax_, stream_);
             cudaStreamEndCapture(stream_, &decode_graph_);
             cudaGraphInstantiate(&decode_graph_exec_, decode_graph_, nullptr, nullptr, 0);

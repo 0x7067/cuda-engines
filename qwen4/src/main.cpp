@@ -79,9 +79,28 @@ static int run_self_test() {
         }
         bool mtp_exact = (seq_base == seq_mtp);
 
-        printf("  [kv=%-4s] prefill_tok=%4d stream_tok=%4d max_logit_diff=%.5f mtp3_12tok=%s ",
-               mode_names[m], tok_prefill, tok_stream, max_diff, mtp_exact ? "EXACT" : "MISMATCH");
-        if (tok_prefill != tok_stream || max_diff > 0.05f || !mtp_exact) {
+        // 4. Bit-exact prefix state snapshot save/restore round-trip
+        model.reset_state();
+        model.forward_tokens(prompt.data(), 5);
+        Qwen4StateSnapshot snap;
+        bool snap_ok = model.capture_state_snapshot(snap);
+        model.reset_state();
+        snap_ok = snap_ok && model.restore_state_snapshot(snap);
+        std::vector<float> logits_snap;
+        int32_t tok_snap = model.forward_tokens(prompt.data() + 5, static_cast<int>(prompt.size() - 5), &logits_snap);
+        float snap_diff = 0.0f;
+        if (snap_ok && logits_snap.size() == logits_prefill.size()) {
+            for (size_t i = 0; i < logits_snap.size(); ++i) {
+                snap_diff = std::max(snap_diff, std::fabs(logits_snap[i] - logits_prefill[i]));
+            }
+        } else {
+            snap_ok = false;
+        }
+        bool snap_exact = snap_ok && (tok_snap == tok_prefill) && (snap_diff <= 0.02f);
+
+        printf("  [kv=%-4s] prefill_tok=%4d stream_tok=%4d max_logit_diff=%.5f mtp3_12tok=%s snap_diff=%.5f ",
+               mode_names[m], tok_prefill, tok_stream, max_diff, mtp_exact ? "EXACT" : "MISMATCH", snap_diff);
+        if (tok_prefill != tok_stream || max_diff > 0.05f || !mtp_exact || !snap_exact) {
             printf("FAIL\n");
             if (!mtp_exact) {
                 for (size_t i = 0; i < seq_base.size(); ++i) {
@@ -110,7 +129,9 @@ static void print_usage(const char* prog) {
            "  --vision <path.vbin>        Load packed .vbin vision encoder weights\n"
            "  --tokenizer <path>          Load tokenizer.json (from tokenizer-compat/tokenizer.json)\n"
            "  --serve                     Run OpenAI-compatible HTTP/SSE server (/v1/chat/completions)\n"
-           "  --reuse-prefix              Reuse last text chat state (--serve --mtp 0; single-user only)\n"
+           "  --reuse-prefix              Enable multi-slot LRU prefix cache (--serve --mtp 0)\n"
+           "  --prefix-cache-slots <N>    Max host-RAM prefix snapshot slots (default: 16)\n"
+           "  --prefix-cache-mb <MB>      Max host-RAM prefix cache budget in MiB (default: 2048)\n"
            "  --host <addr>               Server bind host (default: 0.0.0.0)\n"
            "  --port <port>               Server port (default: 8080)\n"
            "  --prompt <text>             Generate response for a user prompt (uses Qwen4 chat encoder)\n"
@@ -143,6 +164,8 @@ int main(int argc, char** argv) {
     int mtp_steps = ServerConfig{}.default_mtp_steps;
     int dflash2_drafts = 7;
     int max_tokens = 512;
+    int prefix_cache_slots = 16;
+    size_t prefix_cache_max_mb = 2048;
     KvCacheMode kv_mode = KvCacheMode::INT8;
 
     for (int i = 1; i < argc; ++i) {
@@ -153,6 +176,10 @@ int main(int argc, char** argv) {
             serve = true;
         } else if (arg == "--reuse-prefix") {
             reuse_prefix = true;
+        } else if (arg == "--prefix-cache-slots" && i + 1 < argc) {
+            prefix_cache_slots = std::atoi(argv[++i]);
+        } else if (arg == "--prefix-cache-mb" && i + 1 < argc) {
+            prefix_cache_max_mb = static_cast<size_t>(std::strtoull(argv[++i], nullptr, 10));
         } else if (arg == "--host" && i + 1 < argc) {
             host = argv[++i];
         } else if (arg == "--port" && i + 1 < argc) {
@@ -268,6 +295,8 @@ int main(int argc, char** argv) {
             scfg.port = port;
             scfg.default_mtp_steps = mtp_steps;
             scfg.reuse_prefix = reuse_prefix;
+            scfg.prefix_cache_slots = prefix_cache_slots;
+            scfg.prefix_cache_max_mb = prefix_cache_max_mb;
             return run_http_server(model, tok, vision_ptr, scfg) ? 0 : 1;
         }
 

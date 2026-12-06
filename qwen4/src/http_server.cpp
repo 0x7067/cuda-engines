@@ -130,6 +130,12 @@ std::string make_sse_chunk(const std::string& id, int64_t created, const std::st
     return s;
 }
 
+struct PrefixCacheSlot {
+    std::vector<int32_t> tokens;
+    Qwen4StateSnapshot snap;
+    uint64_t lru_tick = 0;
+};
+
 struct ServerState {
     Qwen4Model& model;
     const Tokenizer& tokenizer;
@@ -138,6 +144,10 @@ struct ServerState {
     std::mutex gpu_mu;
     std::atomic<uint64_t> req_counter{1};
     std::vector<int32_t> live_prefix;  // under gpu_mu; IDs already consumed by the model
+    std::vector<PrefixCacheSlot> prefix_pool;  // under gpu_mu; LRU host-RAM snapshots
+    size_t prefix_pool_bytes = 0;
+    uint64_t prefix_lru_clock = 0;
+    int32_t im_end_id = -1;
 };
 
 void handle_chat_completions(int fd, ServerState& st, const std::string& body) {
@@ -320,14 +330,63 @@ void handle_chat_completions(int fd, ServerState& st, const std::string& body) {
     }
 
     std::lock_guard<std::mutex> lk(st.gpu_mu);
-    const bool cacheable = st.cfg.reuse_prefix && images.empty();
+    const bool cacheable = st.cfg.reuse_prefix && images.empty() &&
+                           !(st.model.dflash2() && st.model.dflash2()->loaded());
+    const size_t max_pool_bytes = st.cfg.prefix_cache_max_mb * 1024ULL * 1024ULL;
+
+    auto save_current_to_pool = [&](const std::vector<int32_t>& toks) {
+        if (!cacheable || st.cfg.prefix_cache_slots <= 0 || max_pool_bytes == 0) return;
+        if (toks.size() < 64 || st.model.state().cur_pos != static_cast<int>(toks.size())) return;
+        for (auto& slot : st.prefix_pool) {
+            if (slot.tokens == toks) {
+                slot.lru_tick = ++st.prefix_lru_clock;
+                return;
+            }
+        }
+        Qwen4StateSnapshot snap;
+        if (!st.model.capture_state_snapshot(snap)) return;
+        const size_t bytes = snap.total_bytes();
+        if (bytes > max_pool_bytes) return;
+        while (!st.prefix_pool.empty() &&
+               (static_cast<int>(st.prefix_pool.size()) >= st.cfg.prefix_cache_slots ||
+                st.prefix_pool_bytes + bytes > max_pool_bytes)) {
+            auto victim = std::min_element(
+                st.prefix_pool.begin(), st.prefix_pool.end(),
+                [](const PrefixCacheSlot& a, const PrefixCacheSlot& b) {
+                    return a.lru_tick < b.lru_tick;
+                });
+            st.prefix_pool_bytes -= victim->snap.total_bytes();
+            st.prefix_pool.erase(victim);
+        }
+        st.prefix_pool_bytes += bytes;
+        st.prefix_pool.push_back(PrefixCacheSlot{toks, std::move(snap), ++st.prefix_lru_clock});
+    };
+
     size_t cached = 0;
     if (cacheable && !st.live_prefix.empty() && st.live_prefix.size() < prompt_ids.size() &&
         st.model.state().cur_pos == static_cast<int>(st.live_prefix.size()) &&
         std::equal(st.live_prefix.begin(), st.live_prefix.end(), prompt_ids.begin())) {
         cached = st.live_prefix.size();
     } else {
-        st.model.reset_state();
+        if (cacheable && !st.live_prefix.empty()) {
+            save_current_to_pool(st.live_prefix);
+        }
+        PrefixCacheSlot* best_slot = nullptr;
+        if (cacheable && !st.prefix_pool.empty()) {
+            for (auto& slot : st.prefix_pool) {
+                if (slot.tokens.size() < prompt_ids.size() &&
+                    (!best_slot || slot.tokens.size() > best_slot->tokens.size()) &&
+                    std::equal(slot.tokens.begin(), slot.tokens.end(), prompt_ids.begin())) {
+                    best_slot = &slot;
+                }
+            }
+        }
+        if (best_slot && st.model.restore_state_snapshot(best_slot->snap)) {
+            best_slot->lru_tick = ++st.prefix_lru_clock;
+            cached = best_slot->tokens.size();
+        } else {
+            st.model.reset_state();
+        }
     }
     st.live_prefix.clear();
 
@@ -346,8 +405,44 @@ void handle_chat_completions(int fd, ServerState& st, const std::string& body) {
             prompt_ids.data(), static_cast<int>(prompt_ids.size()),
             layout.positions.data(), &images, &layout.starts, st.vision, decode_delta, nullptr);
     } else {
+        // If there is a substantial system prompt that isn't already checkpointed,
+        // split prefill at the end of the system turn and snapshot it into the LRU pool
+        // so parallel tabs/sessions sharing the same system prompt hit instantly.
+        size_t sys_split = 0;
+        if (cacheable && st.cfg.prefix_cache_slots > 0 && st.im_end_id >= 0 && !messages.empty()) {
+            // encode_chat_segments always prepends 1 system turn (reasoning effort + optional tools),
+            // followed by any leading system/developer messages from the caller.
+            size_t n_leading_sys = 0;
+            while (n_leading_sys < messages.size() &&
+                   (messages[n_leading_sys].role == "system" || messages[n_leading_sys].role == "developer")) {
+                ++n_leading_sys;
+            }
+            size_t target_im_ends = 1 + n_leading_sys;
+            size_t seen_im_ends = 0;
+            for (size_t i = 0; i + 1 < prompt_ids.size(); ++i) {
+                if (prompt_ids[i] == st.im_end_id) {
+                    ++seen_im_ends;
+                    if (seen_im_ends == target_im_ends) {
+                        size_t cand = i + 1;
+                        if (cand >= 128 && cand > cached && cand < prompt_ids.size()) {
+                            sys_split = cand;
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+        if (sys_split > 0) {
+            st.model.forward_tokens(
+                prompt_ids.data() + cached, static_cast<int>(sys_split - cached), nullptr);
+            std::vector<int32_t> sys_toks(prompt_ids.begin(), prompt_ids.begin() + sys_split);
+            save_current_to_pool(sys_toks);
+            cur_tok = st.model.forward_tokens(
+                prompt_ids.data() + sys_split, static_cast<int>(prompt_ids.size() - sys_split), nullptr);
+        } else {
         cur_tok = st.model.forward_tokens(
             prompt_ids.data() + cached, static_cast<int>(prompt_ids.size() - cached), nullptr);
+        }
     }
 
     const uint64_t seed_base = has_seed
@@ -608,12 +703,20 @@ bool run_http_server(Qwen4Model& model, const Tokenizer& tokenizer,
         return false;
     }
 
-    printf("Qwen4 OpenAI server listening on http://%s:%d (model=%s, mtp=%d, vision=%s)\n",
+    printf("Qwen4 OpenAI server listening on http://%s:%d (model=%s, mtp=%d, vision=%s, prefix_cache=%s[%d slots/%zu MiB])\n",
            cfg.host.c_str(), cfg.port, cfg.model_name.c_str(), cfg.default_mtp_steps,
-           (vision && vision->loaded()) ? "enabled" : "off");
+           (vision && vision->loaded()) ? "enabled" : "off",
+           cfg.reuse_prefix ? "on" : "off",
+           cfg.reuse_prefix ? cfg.prefix_cache_slots : 0,
+           cfg.reuse_prefix ? cfg.prefix_cache_max_mb : 0);
     fflush(stdout);
 
-    ServerState st{model, tokenizer, vision, cfg, {}, {1}, {}};
+    int32_t im_end_id = -1;
+    {
+        auto ids = tokenizer.encode("<|im_end|>", /*parse_special=*/true);
+        if (ids.size() == 1) im_end_id = ids[0];
+    }
+    ServerState st{model, tokenizer, vision, cfg, {}, {1}, {}, {}, 0, 0, im_end_id};
     while (true) {
         int cli = ::accept(srv, nullptr, nullptr);
         if (cli < 0) continue;

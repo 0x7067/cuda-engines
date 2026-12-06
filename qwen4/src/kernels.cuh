@@ -105,6 +105,27 @@ void launch_hc_inject_and_gemma_rmsnorm(
     __nv_bfloat16* H_norm_out,
     int T, int hc_count, int hidden, float eps, cudaStream_t s);
 
+// Cooperative-grid single-launch T=1 Hyper-Connection fusion:
+// Phase 1: optional H += prev_inject_w * block_out + grouped Gemma RMSNorm -> H_norm
+// Phase 2: H_norm @ W_down (W8) + SiLU -> d_mid, optional H_norm @ W_inject -> inject_out
+// Phase 3: d_mid @ W_up (W8) + sigmoid-weighted sum over H_norm -> mixed_out
+void launch_hc_full_m1_coop(
+    __nv_bfloat16* H,
+    const __nv_bfloat16* block_out,
+    const float* prev_inject_w,
+    const uint16_t* hc_norm_bf16,
+    __nv_bfloat16* H_norm,
+    const uint32_t* W_down_packed,
+    const uint16_t* W_down_scale,
+    const uint32_t* W_up_packed,
+    const uint16_t* W_up_scale,
+    const uint16_t* W_inject_bf16,
+    __nv_bfloat16* d_mid,
+    __nv_bfloat16* d_up_fallback,
+    __nv_bfloat16* mixed_out,
+    float* inject_out,
+    int hc_count, int hidden, int lowrank, float eps, cudaStream_t s);
+
 // Fused GDN input projections (T <= 8): qkv (W4) + z (W4) + a (BF16) + b (BF16) in 1 launch.
 void launch_gdn_in_proj_fused(
     const __nv_bfloat16* x,
@@ -473,6 +494,14 @@ struct GpuSampleCandBuf {
     float vals[MAX_CAND];
 };
 
+// Device-resident dynamic sampling parameters for CUDA-graphed sampled decode.
+struct GpuSampleParams {
+    int32_t top_k;
+    int32_t use_pen;
+    float rep_pen;
+    float pres_pen;
+};
+
 void launch_sample_candidates_bf16(
     const __nv_bfloat16* d_logits,       // [vocab_size]
     const uint8_t* d_seen_mask,          // optional [vocab_size]
@@ -483,6 +512,15 @@ void launch_sample_candidates_bf16(
     GpuSampleCandBuf* d_out_buf,
     cudaStream_t s);
 
+void launch_sample_candidates_bf16_dyn(
+    const __nv_bfloat16* d_logits,       // [vocab_size]
+    const uint8_t* d_seen_mask,          // [vocab_size] (gated by d_params->use_pen)
+    int vocab_size,
+    const GpuSampleParams* d_params,     // device pointer updated per token
+    int32_t* d_hist_4096,                // [4096]
+    int32_t* d_meta_4,                   // [4]
+    GpuSampleCandBuf* d_out_buf,
+    cudaStream_t s);
 // ============================================================================
 // MTP 4-stream HC Input Fusion
 // ============================================================================

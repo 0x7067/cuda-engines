@@ -5,6 +5,7 @@
 
 #include <cstdint>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace qwen4 {
@@ -141,6 +142,7 @@ public:
 private:
     std::vector<void*> device_allocs_;
     std::vector<void*> host_pinned_allocs_;
+    std::vector<std::pair<void*, size_t>> host_mmap_allocs_;
 
     void* alloc_device(size_t bytes);
     void* alloc_uva_pinned(size_t bytes, void** out_dev_ptr);

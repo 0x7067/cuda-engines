@@ -15,6 +15,8 @@ struct ServerConfig {
     int default_mtp_steps = 1;
     int dflash2_drafts = 4;
     bool reuse_prefix = false;
+    int prefix_cache_slots = 16;
+    size_t prefix_cache_max_mb = 2048;
 };
 
 // Blocking OpenAI-compatible HTTP/1.1 + SSE server:
