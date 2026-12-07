@@ -1,33 +1,128 @@
 # cuda-engines
 
-Custom SM86 (RTX 3090) C++/CUDA inference engines for local self-hosted models.
+Custom **SM86 (NVIDIA RTX 3090, 24 GiB)** C++20 / CUDA inference engines for local self-hosted models. Each engine compiles to a single statically-linked binary (`-cudart static`) with zero Python or PyTorch runtime dependencies and an OpenAI-compatible HTTP/SSE server.
 
-- `qwen/` — `qwen-cuda`: W4A16/W8A16 Marlin + GDN/GQA + 172K paged INT8 KV + 4-slot continuous batching with adaptive batched MTP speculative decoding (`qwen3.8-pi`, `qwen3.8-cyber`).
-- `qwen4/` — `qwen4-cuda`: Qwen4-35B-A3B with a packed QBN4 model, host-mapped embeddings and optional MTP speculative decoding.
-- `inkling/` — `inkling-cuda`: NVFP4/MXFP8 Tensor Core grouped MoE + SM86 FlashAttention-2 prefill + 256K FP8 KV + single-graph DSpark speculative decoding + native BF16 ViT vision encoder (`inkling-2-mini-unbound`).
+## Summary of Verified RTX 3090 Results
 
-## Build
+All measurements below are from an NVIDIA RTX 3090 (24 GiB, 300 W power limit, CUDA 13.2).
+
+| Engine | Target Model(s) | Precision & KV Cache | Max All-GPU Context | Prefill (Peak) | Decode (`T=1` / Spec) | Cold Load | Live VRAM |
+|---|---|---|---:|---:|---:|---:|---:|
+| [`qwen4-cuda`](qwen4/) | **Qwen4-35B-A3B** | W4A16/W8A16 + WHT-KV4 / INT8 / BF16 | **256K** (`262,144`) | **1,399 tok/s** (`pp=1024`) | **217.5 tok/s** (`ctx=128`, no spec)<br>**235–292 tok/s** (native DFlash 2) | **6.7–9.6 s** | **19.9 GiB** (`20,422 MiB`) |
+| [`qwen-cuda`](qwen/) | **Qwen3.8-27B** (`pi`, `cyber` v2) | W4A16/W8A16 Marlin + WHT-KV4 / INT8 | **256K** (WHT-KV4)<br>**172K** (INT8) | **1,236 tok/s** (`pp=512`) | **101–160 tok/s** (MTP-5 + suffix)<br>**167–174 tok/s** (with image) | **2.7–6.3 s** | **19.6 GiB** (`172K` INT8) |
+| [`inkling-cuda`](inkling/) | **Inkling-2-Mini-Unbound** v3 | NVFP4/MXFP8 MoE + WHT-KV4 + BF16 SWA | **512K** (`524,288`) | **1,458 tok/s** (`pp=512`) | **88.0 tok/s** (target `T=1`, `11.36 ms`)<br>DSpark 7-spec (`4.13 ms` draft) | — | **21.7 GiB** (`512K` full) |
+
+---
+
+## Detailed Results
+
+### 1. `qwen4-cuda` (`qwen4/`) — Qwen4-35B-A3B
+
+Custom engine for Qwen4-35B-A3B (40-layer hybrid GDN + QSA sparse attention, 256-expert MoE + shared expert, Hyper-Connections, host-mapped PLE embeddings, native BF16 vision, multi-slot host-RAM LRU prefix cache, and optional MTP / native DFlash 2 speculative decoding).
+
+#### Optimization Campaign Progression (`qwen4-35b-a3b-w4.qbin`, `--mtp 0`, greedy)
+
+| Benchmark | Original | Pre-campaign (`743931d`) | Round 1 (`260bb9b`) | Round 2 (`14da20b`) | Latest (`2093b92`, WHT-KV4) | Total Speedup |
+|---|---:|---:|---:|---:|---:|---:|
+| Prefill `pp=128` | — | 420.3 tok/s | 1,121.2 tok/s | **1,167.3 tok/s** | — | **2.78×** |
+| Prefill `pp=1024` | — | 415.7 tok/s | 1,236.0 tok/s | **1,399.4 tok/s** | — | **3.37×** |
+| Prefill `pp=4096` | 384.9 tok/s | 393.4 tok/s | 1,134.3 tok/s | **1,274.4 tok/s** | — | **3.31×** |
+| Decode `ctx=128` | 91.3 tok/s | 133.5 tok/s | 178.8 tok/s | 199.6 tok/s | **217.5 tok/s** (`4.60 ms/tok`, `219.0` chat) | **2.38×** |
+| Decode `ctx=4096` | 40.4 tok/s | 103.1 tok/s | 161.3 tok/s | 180.1 tok/s | **191.3 tok/s** (`5.23 ms/tok`) | **4.74×** |
+| Cold `.qbin` load (`27.8 GiB`) | ~18–22 s | ~18–22 s | ~18–22 s | ~18–22 s | **6.7–9.6 s** (`11.89 s` full swap) | **~2.6×** |
+
+Key wins in `2093b92` & `00a5cb8`:
+- **Cooperative-grid Hyper-Connection fusion** (`hc_full_m1_coop`, `-160` launches/tok) + fused GDN/QSA/router decode kernels.
+- **Shared-memory GDN recurrence** (`gated_deltanet_recurrent_m1_norm_fast_kernel`): **2.19×** faster in isolation (`15.2 → 6.9 µs`).
+- **Dedicated sampled CUDA Graph** with device-resident sampling params: live `llama-swap` sampled decode hits **`184.8–189.9 tok/s`** (`seed`-deterministic) vs **`196.5 tok/s`** greedy.
+- **Multi-slot host-RAM LRU prefix cache** (16 slots / 2048 MiB, 0 extra VRAM): shared ~1.1K system prompt drops from `1.006 s` to **`0.111 s`** (**9× faster**, `1104/1123` cached); interleaved multi-tab restore takes **`0.128 s`** (`1131/1151` cached).
+- **Correctness**: `--self-test` max logit diff `0.00000` (BF16) / `0.00000` (INT8) / `0.00781` (WHT4) for both streaming and snapshot restore.
+
+#### Native SM86 DFlash 2 Speculative Decoding (`qwen4-cuda`, W4A16)
+
+Native 5-layer BF16 DFlash 2 drafter (`qwen4/src/dflash2.cu`) with CUDA-graphed draft + templated multi-token verification (`ba634eb`):
+
+| Workload (`qwen4-cuda`, W4A16) | `mtp=0` Baseline | DFlash 2 (`draft=4`) | DFlash 2 (`draft=7`) | Parity |
+|---|---:|---:|---:|---|
+| Code (`128 tok`) | 195.2 tok/s | **235.0 tok/s** (`4.41 tok/step`) | 233.0 tok/s (`6.10 tok/step`) | **EXACT** |
+| Math (`128 tok`) | 195.0 tok/s | **207.4 tok/s** (`3.88 tok/step`) | 197.1 tok/s (`5.12 tok/step`) | **EXACT** |
+| Counting (`256 tok`, 262K WHT4 + vision) | ~195 tok/s | — | **292.0 tok/s** (`8.00 tok/step`) | **EXACT** |
+| Chat / prose (`95 tok`) | **195.9 tok/s** | 122.0 tok/s (auto-bypassed in HTTP) | 89.0 tok/s | **EXACT** |
+
+> Because verification overhead outweighs acceptance on general/sampled prose, production serving defaults to `--mtp 0` (DFlash 2 disabled) for consistent ~190–218 tok/s without variance.
+
+#### Reference Experiment: Strata + DFlash 2 (IQ3_XXS, `qwen4/strata/`)
+
+A separate lower-precision experiment using patched Strata + Unsloth `UD-IQ3_XXS` + DFlash 2 (`--spec 6`, INT8 KV) is documented in [qwen4/PERFORMANCE-3090.md](qwen4/PERFORMANCE-3090.md) and [qwen4/strata/README.md](qwen4/strata/README.md) (not an equal-quality comparison to W4A16):
+
+| Workload (Strata `UD-IQ3_XXS` + DFlash 2) | Decode tok/s | Notes |
+|---|---:|---|
+| Validated visible counting (`800 tok`, 3 runs) | **446.7 / 462.3 / 461.7** | median **461.7 tok/s**; live API **449–460 tok/s** |
+| Python sorted-list merge (`125 tok`) | **380.1** | syntax-checked, exact vs no-draft |
+| Prose after `588` / `6,766` / `31,547` prompt tokens | **195.3 / 181.8 / 155.2** | `512` output tokens |
+
+---
+
+### 2. `qwen-cuda` (`qwen/`) — Qwen3.8-27B (`qwen3.8-pi`, `qwen3.8-27b-cyber` v2)
+
+64-layer hybrid Gated DeltaNet (`48`) + gated GQA (`16`) engine with W4A16/W8A16 Marlin GEMMs, 1-layer MTP (`--mtp 0..7`) + lossless suffix speculation (`--spec-suffix`), paged INT8 (`172K`) / WHT-KV4 (`256K`) KV cache, host-RAM KV spill, and native BF16 vision with interleaved M-RoPE. See [qwen/README.md](qwen/README.md) for full details.
+
+| Workload (`qwen-cuda`) | Result | Notes |
+|---|---:|---|
+| Prefill `pp=128 / 512 / 1024 / 2048` (`qwen3.8-pi`, INT8 KV) | **1,070 / 1,232 / 1,231 / 1,207 tok/s** | `qwen3.8-27b-cyber` v2: `1,041 / 1,236 / 1,233 / 1,208 tok/s` |
+| `--verify-golden` (`python_fib`, `ctx=172K` INT8 / `32K` BF16) | **170.2 / 170.9 tok/s** | 3/3 PASS (`draft=35/36`) |
+| Sampled decode (`mtp=5 --spec-suffix`, `temp=0.8`) | **159.5 / 115.6 / 101.4 tok/s** | high-overlap edits / fresh C++20 / technical prose |
+| `16K` text-only WHT-KV4 (cold / cached, post-`140ea96`) | **117.8 / 123.5 tok/s** (`0.30 s` TTFT) | **3.0×** speedup after eliminating constant-cache LUT serialization |
+| With-image multimodal WHT-KV4 + MTP-5 (cold / cached) | **167.3 / 173.7 tok/s** (`0.21 s` TTFT) | **3.9–4.1×** speedup; vision cosine sim `>= 0.9976` vs PyTorch |
+| Long-context `23,627`-token prompt + Host-KV spill | **840.4 tok/s** (`28.12 s` TTFT) | `159.8 ms` prefix hit; host-RAM spill restore `98–106 ms` (INT8) |
+| Peak Marlin kernel throughput (`test_gemm`) | **78.96 TFLOP/s** (W4), **63.76 TFLOP/s** (W8) | `0` register spills; chunkwise GDN **7.4–7.6×** faster than recurrent |
+
+---
+
+### 3. `inkling-cuda` (`inkling/`) — Inkling-2-Mini-Unbound v3
+
+24 physical layers / 48 looped visits, 128-expert NVFP4/MXFP8 MoE, Block Attention Residuals, relative-bias GQA-3 attention, DSpark 3-layer dense + folded Markov RNN speculative decoding, load-time LoRA merge (`--lora`), and native BF16 vision. See [inkling/README.md](inkling/README.md) for full details.
+
+| Metric (`inkling-cuda`, RTX 3090) | Old (FP8 KV) | Current (WHT-KV4 + BF16 SWA + FP8 draft) | Delta |
+|---|---:|---:|---|
+| Max live all-GPU context | `262,144` (256K) | **`524,288` (512K)** | **2.0×** |
+| Global KV footprint | `5.00 GiB` @ 256K (`20.0 KiB/tok`) | **`5.13 GiB` @ 512K (`10.25 KiB/tok`)** | **~1.95× denser** |
+| Target `T=1` decode | `17.50 ms` (`57.1 tok/s`) | **`11.36 ms` (`88.0 tok/s`)** | **+54% faster** |
+| Target `T=8` verify | `28.56 ms` | **`28.34 ms`** | parity |
+| DSpark `draft_propose` (7 spec) | `4.17 ms` | **`4.13 ms`** | parity |
+| Prefill `T=512` | `348.1 ms` | **`351.2 ms`** (`~1,458 tok/s`) | parity |
+| 16K WHT-KV4 attention kernel (`test_kernels`) | — | **`0.428 ms/layer`** | register-shuffle `common/wht4.cuh` |
+| Host-RAM LRU restore (`64 MiB` pinned ring) | — | **`448/448` cached tokens** | exact recall |
+
+---
+
+## Shared Primitives (`common/`)
+
+- [`common/wht4.cuh`](common/wht4.cuh) — Single source of truth for the Rademacher-signed Walsh-Hadamard 4-bit Lloyd-Max KV codec (128-dim and 256-dim). Uses warp-register `__shfl_sync` lookups (`wht4_load_lut_reg` + `wht4_dequant_nibble`) instead of `__constant__` indexing to avoid up to 16× constant-cache broadcast serialization. Enforced across all engines by `make check-static`.
+
+## Build & Verification
 
 ```bash
-make all       # build all engines
+make all       # build all three engines (qwen-cuda, qwen4-cuda, inkling-cuda)
 make qwen      # build qwen/build/qwen-cuda
 make qwen4     # build qwen4/build/qwen4-cuda
 make inkling   # build inkling/build/inkling-cuda
-make tests     # build test binaries
+make tests     # build all test binaries
+make check     # run static checks + all CPU/GPU unit tests + qwen4 --self-test
 ```
 
-To compare greedy text and decode rates with and without speculative decoding
-on a free GPU, use a QBN4 packed with MTP weights and the matching tokenizer:
+### Qwen4 Quick Checks
+
+Compare greedy parity and decode rates with and without MTP on an idle GPU:
 
 ```bash
 bash qwen4/tests/compare_mtp.sh /path/to/model.qbin /path/to/tokenizer-compat/tokenizer.json
 ```
 
-For a single-user text chat server, add `--serve --mtp 0 --reuse-prefix` to
-the normal Qwen4 model and tokenizer arguments. A follow-up skips prefill only
-when its token IDs extend the exact live state of the previous request. Edited
-history, removed reasoning, or re-tokenized output may miss; image requests
-always reset state. This is not a multi-session checkpoint cache. Inspect
-`usage.prompt_tokens_details.cached_tokens` on non-streamed responses, or run
-`python3 qwen4/tests/check_live_prefix.py PORT` against an idle local server.
-Leave reuse off on shared servers; hit timing reveals whether a prefix was used.
+Verify live prefix cache reuse against an idle local `qwen4-cuda --serve` server (inspects `usage.prompt_tokens_details.cached_tokens`):
+
+```bash
+python3 qwen4/tests/check_live_prefix.py PORT
+```
+
+> Leave `--reuse-prefix` / prefix caching off on untrusted multi-tenant servers, as cache-hit timing reveals whether a prefix was previously processed.
