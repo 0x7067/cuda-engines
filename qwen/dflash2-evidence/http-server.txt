@@ -1,0 +1,13 @@
+Loaded .qbin v2 in 2.05 s (VRAM: 12.93 GiB, Host UVA: 1.20 GiB, MTP: no, Marlin:
+ yes)
+Allocated runtime buffers (ctx=262144, blocks=16384, kv=wht4, prefix_slots=16, b
+atch_slots=4, runtime VRAM=5.12 GiB)
+DFlash2: loaded /data/development/llama-serving/qwen-cuda/qwen3.8-27b-dflash2.df
+bin (1128.5 MiB weights, 41.2 MiB KV rings, 5 layers, block=8, taps=[5,19,33,47,
+61])
+Engine ready in 2.74 s
+GPU memory used: 20949.1 MiB / 24123.2 MiB
+HTTP server listening on http://127.0.0.1:18973 (model=qwen3.8-pi, ctx=262144, k
+v=wht4, mtp=0, batch_slots=1, temp=-1.00)
+HTTP speculation: DFlash 2 W4A16, block=8, serialized request state
+

@@ -4,6 +4,7 @@
 #include <cmath>
 #include <cstdio>
 #include <mma.h>
+#include <cub/block/block_radix_sort.cuh>
 
 namespace qwen {
 
@@ -223,6 +224,7 @@ void launch_embed_lookup_w8(
 // ============================================================================
 // 2. GemmaRMSNorm (+1) and Fused Add + GemmaRMSNorm
 // ============================================================================
+template <int Hidden = 0>
 __global__ void gemma_rmsnorm_kernel(
     const __nv_bfloat16* __restrict__ x,
     const uint16_t* __restrict__ weight_bf16,
@@ -231,6 +233,24 @@ __global__ void gemma_rmsnorm_kernel(
     int t = blockIdx.x;
     const __nv_bfloat16* src = x + static_cast<int64_t>(t) * hidden;
     __nv_bfloat16* dst = out + static_cast<int64_t>(t) * hidden;
+
+    if constexpr (Hidden > 0) {
+        float values[Hidden / 256];
+        float weights[Hidden / 256];
+#pragma unroll
+        for (int index = 0; index < Hidden / 256; ++index) {
+            values[index] = bf16_to_f32(src[threadIdx.x + index * 256]);
+            weights[index] = bf16_bits_to_f32(weight_bf16[threadIdx.x + index * 256]) + 1.0f;
+        }
+        float sum = 0.0f;
+#pragma unroll
+        for (int index = 0; index < Hidden / 256; ++index) sum += values[index] * values[index];
+        float inverse = rsqrtf(block_reduce_sum_256(sum) / static_cast<float>(Hidden) + eps);
+#pragma unroll
+        for (int index = 0; index < Hidden / 256; ++index)
+            dst[threadIdx.x + index * 256] = __float2bfloat16(values[index] * inverse * weights[index]);
+        return;
+    }
 
     float ss = 0.0f;
     for (int i = threadIdx.x; i < hidden; i += blockDim.x) {
@@ -247,6 +267,7 @@ __global__ void gemma_rmsnorm_kernel(
     }
 }
 
+template <int Hidden = 0>
 __global__ void fused_add_gemma_rmsnorm_kernel(
     const __nv_bfloat16* __restrict__ x,
     __nv_bfloat16* __restrict__ residual,
@@ -255,6 +276,27 @@ __global__ void fused_add_gemma_rmsnorm_kernel(
     int hidden, float eps) {
     int t = blockIdx.x;
     int64_t base = static_cast<int64_t>(t) * hidden;
+
+    if constexpr (Hidden > 0) {
+        float values[Hidden / 256];
+        float weights[Hidden / 256];
+#pragma unroll
+        for (int index = 0; index < Hidden / 256; ++index) {
+            int64_t offset = base + threadIdx.x + index * 256;
+            __nv_bfloat16 value = __float2bfloat16(bf16_to_f32(residual[offset]) + bf16_to_f32(x[offset]));
+            residual[offset] = value;
+            values[index] = bf16_to_f32(value);
+            weights[index] = bf16_bits_to_f32(weight_bf16[threadIdx.x + index * 256]) + 1.0f;
+        }
+        float sum = 0.0f;
+#pragma unroll
+        for (int index = 0; index < Hidden / 256; ++index) sum += values[index] * values[index];
+        float inverse = rsqrtf(block_reduce_sum_256(sum) / static_cast<float>(Hidden) + eps);
+#pragma unroll
+        for (int index = 0; index < Hidden / 256; ++index)
+            out[base + threadIdx.x + index * 256] = __float2bfloat16(values[index] * inverse * weights[index]);
+        return;
+    }
 
     float ss = 0.0f;
     for (int i = threadIdx.x; i < hidden; i += blockDim.x) {
@@ -277,14 +319,20 @@ __global__ void fused_add_gemma_rmsnorm_kernel(
 void launch_gemma_rmsnorm(
     const __nv_bfloat16* x, const uint16_t* weight_bf16,
     __nv_bfloat16* out, int T, int hidden, float eps, cudaStream_t s) {
-    gemma_rmsnorm_kernel<<<T, 256, 0, s>>>(x, weight_bf16, out, hidden, eps);
+    if (hidden == 5120)
+        gemma_rmsnorm_kernel<5120><<<T, 256, 0, s>>>(x, weight_bf16, out, hidden, eps);
+    else
+        gemma_rmsnorm_kernel<><<<T, 256, 0, s>>>(x, weight_bf16, out, hidden, eps);
 }
 
 void launch_fused_add_gemma_rmsnorm(
     const __nv_bfloat16* x, __nv_bfloat16* residual,
     const uint16_t* weight_bf16, __nv_bfloat16* out,
     int T, int hidden, float eps, cudaStream_t s) {
-    fused_add_gemma_rmsnorm_kernel<<<T, 256, 0, s>>>(x, residual, weight_bf16, out, hidden, eps);
+    if (hidden == 5120)
+        fused_add_gemma_rmsnorm_kernel<5120><<<T, 256, 0, s>>>(x, residual, weight_bf16, out, hidden, eps);
+    else
+        fused_add_gemma_rmsnorm_kernel<><<<T, 256, 0, s>>>(x, residual, weight_bf16, out, hidden, eps);
 }
 
 // ============================================================================
@@ -950,11 +998,16 @@ __global__ void bf16_linear_kernel(
     const __nv_bfloat16* __restrict__ x,
     const uint16_t* __restrict__ W_bf16,
     __nv_bfloat16* __restrict__ out,
-    int M, int N, int K) {
+    int M, int N, int K, const uint16_t* paired_weights = nullptr, __nv_bfloat16* paired_out = nullptr) {
     int m = blockIdx.y;
     int warp = threadIdx.x >> 5;
     int lane = threadIdx.x & 31;
     int row = blockIdx.x * 4 + warp;
+    if (paired_weights && row >= N) {
+        row -= N;
+        W_bf16 = paired_weights;
+        out = paired_out;
+    }
     if (m >= M || row >= N) return;
 
     int K_u4 = K >> 3;  // 8 bf16 per uint4
@@ -1131,8 +1184,8 @@ void launch_bf16_linear(
     const __nv_bfloat16* x, const uint16_t* W_bf16,
     __nv_bfloat16* out, int M, int N, int K, cudaStream_t s) {
     if (M <= 0 || N <= 0) return;
-    if (M == 1) {
-        dim3 grid((N + 3) / 4, 1);
+    if (M == 1 || (M <= 8 && N <= 96)) {
+        dim3 grid((N + 3) / 4, M);
         bf16_linear_kernel<<<grid, 128, 0, s>>>(x, W_bf16, out, M, N, K);
         return;
     }
@@ -1176,6 +1229,18 @@ void launch_bf16_linear(
     }
     dim3 grid((N + 3) / 4, M);
     bf16_linear_kernel<<<grid, 128, 0, s>>>(x, W_bf16, out, M, N, K);
+}
+
+void launch_gdn_projections(
+    const __nv_bfloat16* input, const uint16_t* weight_a, const uint16_t* weight_b,
+    __nv_bfloat16* output_a, __nv_bfloat16* output_b, int rows, cudaStream_t stream) {
+    if (rows <= 8) {
+        bf16_linear_kernel<<<dim3(24, rows), 128, 0, stream>>>(
+            input, weight_a, output_a, rows, 48, 5120, weight_b, output_b);
+    } else {
+        launch_bf16_linear(input, weight_a, output_a, rows, 48, 5120, stream);
+        launch_bf16_linear(input, weight_b, output_b, rows, 48, 5120, stream);
+    }
 }
 
 // ============================================================================
@@ -1363,12 +1428,117 @@ __global__ void gated_deltanet_recurrent_kernel(
     }
 }
 
+__global__ void gdn_prepare_decode_kernel(
+    const __nv_bfloat16* qkv, const __nv_bfloat16* gate_a, const __nv_bfloat16* gate_b,
+    const float* decay_weight, const float* bias, int stride, float* workspace) {
+    int head = blockIdx.x;
+    int step = blockIdx.y;
+    int index = threadIdx.x;
+    int key_head = head / 3;
+    const __nv_bfloat16* row = qkv + static_cast<int64_t>(step) * stride;
+    float query = bf16_to_f32(row[key_head * 128 + index]);
+    float key = bf16_to_f32(row[2048 + key_head * 128 + index]);
+    float query_total = block_reduce_sum_128(query * query);
+    float key_total = block_reduce_sum_128(key * key);
+    if (head % 3 == 0) {
+        workspace[step * 4192 + key_head * 128 + index] = query * rsqrtf(query_total + 1e-6f) * 0.08838834764831845f;
+        workspace[step * 4192 + 2048 + key_head * 128 + index] = key * rsqrtf(key_total + 1e-6f);
+    }
+    if (index == 0) {
+        float time_delta = bf16_to_f32(gate_a[step * 48 + head]) + bias[head];
+        float softplus = time_delta <= 20.0f ? log1pf(expf(time_delta)) : time_delta;
+        workspace[step * 4192 + 4096 + head] = expf(-expf(decay_weight[head]) * softplus);
+        workspace[step * 4192 + 4144 + head] = 1.0f / (1.0f + expf(-bf16_to_f32(gate_b[step * 48 + head])));
+    }
+}
+
+__global__ void gated_deltanet_recurrent_warp_kernel(
+    const __nv_bfloat16* __restrict__ qkv_conv,
+    const float* __restrict__ workspace,
+    float* __restrict__ ssm_state,
+    __nv_bfloat16* __restrict__ core_out,
+    int steps, int qkv_stride,
+    float* __restrict__ compact_decay,
+    float* __restrict__ compact_knorm,
+    float* __restrict__ compact_delta) {
+    int lane = threadIdx.x & 31;
+    int value_base = blockIdx.x * 16 + (threadIdx.x >> 5) * 4;
+    int head = blockIdx.y;
+    int key_head = head / 3;
+    int64_t state_base = (static_cast<int64_t>(head) * 128 + value_base) * 128 + lane;
+    float state[4][4];
+#pragma unroll
+    for (int value = 0; value < 4; ++value) {
+#pragma unroll
+        for (int part = 0; part < 4; ++part) state[value][part] = ssm_state[state_base + value * 128 + part * 32];
+    }
+    for (int step = 0; step < steps; ++step) {
+        const __nv_bfloat16* row = qkv_conv + static_cast<int64_t>(step) * qkv_stride;
+        float query[4], key[4];
+#pragma unroll
+        for (int part = 0; part < 4; ++part) {
+            query[part] = workspace[step * 4192 + key_head * 128 + part * 32 + lane];
+            key[part] = workspace[step * 4192 + 2048 + key_head * 128 + part * 32 + lane];
+        }
+        float decay = workspace[step * 4192 + 4096 + head];
+        float beta = workspace[step * 4192 + 4144 + head];
+        float partial[4][4];
+        float delta[4];
+#pragma unroll
+        for (int value = 0; value < 4; ++value) {
+#pragma unroll
+            for (int part = 0; part < 4; ++part) {
+                state[value][part] = __fmul_rn(state[value][part], decay);
+                partial[value][part] = warp_reduce_sum(state[value][part] * key[part]);
+            }
+            float memory = __shfl_sync(0xffffffffu, partial[value][0] + partial[value][1] + partial[value][2] + partial[value][3], 0);
+            delta[value] = (bf16_to_f32(row[4096 + head * 128 + value_base + value]) - memory) * beta;
+        }
+#pragma unroll
+        for (int value = 0; value < 4; ++value) {
+#pragma unroll
+            for (int part = 0; part < 4; ++part) {
+                state[value][part] = fmaf(delta[value], key[part], state[value][part]);
+                partial[value][part] = warp_reduce_sum(state[value][part] * query[part]);
+            }
+            if (lane == 0) {
+                core_out[step * 6144 + head * 128 + value_base + value] =
+                    __float2bfloat16(partial[value][0] + partial[value][1] + partial[value][2] + partial[value][3]);
+                if (compact_decay) compact_delta[step * 6144 + head * 128 + value_base + value] = delta[value];
+            }
+        }
+        if (compact_decay && value_base == 0) {
+            if (lane == 0) compact_decay[step * 48 + head] = decay;
+            if (head % 3 == 0) {
+#pragma unroll
+                for (int part = 0; part < 4; ++part)
+                    compact_knorm[(step * 16 + key_head) * 128 + part * 32 + lane] = key[part];
+            }
+        }
+    }
+    if (!compact_decay) {
+#pragma unroll
+        for (int value = 0; value < 4; ++value) {
+#pragma unroll
+            for (int part = 0; part < 4; ++part) ssm_state[state_base + value * 128 + part * 32] = state[value][part];
+        }
+    }
+}
+
 void launch_gated_deltanet_recurrent(
     const __nv_bfloat16* qkv_conv, const __nv_bfloat16* a, const __nv_bfloat16* b,
     const float* A_log, const float* dt_bias, float* ssm_state,
     __nv_bfloat16* core_out, int T,
     float* compact_decay, float* compact_knorm, float* compact_delta,
-    cudaStream_t s, int qkv_stride) {
+    cudaStream_t s, int qkv_stride, float* workspace) {
+    if (T > 1 && T <= 8 && workspace) {
+        gdn_prepare_decode_kernel<<<dim3(48, T), 128, 0, s>>>(
+            qkv_conv, a, b, A_log, dt_bias, qkv_stride, workspace);
+        gated_deltanet_recurrent_warp_kernel<<<dim3(8, 48), 128, 0, s>>>(
+            qkv_conv, workspace, ssm_state, core_out, T, qkv_stride,
+            compact_decay, compact_knorm, compact_delta);
+        return;
+    }
     dim3 grid(8, 48);
     gated_deltanet_recurrent_kernel<<<grid, 128, 0, s>>>(
         qkv_conv, a, b, A_log, dt_bias, ssm_state, core_out, T, qkv_stride,
@@ -5037,9 +5207,80 @@ __global__ void topk_topp_filter_kernel(
     }
 }
 
+__global__ void topk_candidates_kernel(const float* probabilities, int vocabulary, uint64_t* scratch) {
+    using Sort = cub::BlockRadixSort<uint64_t, 256, 16>;
+    __shared__ typename Sort::TempStorage storage;
+    uint64_t keys[16];
+    int row = blockIdx.y;
+#pragma unroll
+    for (int item = 0; item < 16; ++item) {
+        int token = blockIdx.x * 4096 + threadIdx.x * 16 + item;
+        float probability = token < vocabulary ? probabilities[static_cast<int64_t>(row) * vocabulary + token] : 0.0f;
+        keys[item] = probability > 0.0f ? (static_cast<uint64_t>(__float_as_uint(probability)) << 32) | (0xffffffffu - token) : 0;
+    }
+    Sort(storage).SortDescendingBlockedToStriped(keys);
+    if (threadIdx.x < 64) scratch[static_cast<int64_t>(row) * 8192 + blockIdx.x * 64 + threadIdx.x] = keys[0];
+}
+
+__global__ void topk_cutoff_kernel(uint64_t* scratch, int candidates, int top_k, float top_p) {
+    using Sort = cub::BlockRadixSort<uint64_t, 256, 16>;
+    __shared__ typename Sort::TempStorage storage;
+    __shared__ uint64_t selected[64];
+    uint64_t keys[16];
+    uint64_t* row = scratch + static_cast<int64_t>(blockIdx.x) * 8192;
+#pragma unroll
+    for (int item = 0; item < 16; ++item) {
+        int index = threadIdx.x * 16 + item;
+        keys[item] = index < candidates ? row[index] : 0;
+    }
+    Sort(storage).SortDescendingBlockedToStriped(keys);
+    if (threadIdx.x < 64) selected[threadIdx.x] = keys[0];
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        float total = 0.0f;
+        for (int index = 0; index < top_k; ++index) total += __uint_as_float(selected[index] >> 32);
+        uint64_t cutoff = selected[top_k - 1];
+        if (top_p < 0.9999f) {
+            float cumulative = 0.0f;
+            for (int index = 0; index < top_k; ++index) {
+                cumulative += __uint_as_float(selected[index] >> 32);
+                if (cumulative >= top_p * total) {
+                    cutoff = max(cutoff, static_cast<uint64_t>(selected[index] & 0xffffffff00000000ULL));
+                    break;
+                }
+            }
+        }
+        float kept = 0.0f;
+        for (int index = 0; index < top_k; ++index)
+            if (selected[index] >= cutoff) kept += __uint_as_float(selected[index] >> 32);
+        row[0] = cutoff;
+        row[1] = __float_as_uint(kept);
+    }
+}
+
+__global__ void topk_apply_kernel(float* probabilities, int vocabulary, const uint64_t* scratch) {
+    int token = blockIdx.x * blockDim.x + threadIdx.x;
+    if (token >= vocabulary) return;
+    int row = blockIdx.y;
+    float* value = probabilities + static_cast<int64_t>(row) * vocabulary + token;
+    float probability = *value;
+    uint64_t rank = (static_cast<uint64_t>(__float_as_uint(probability)) << 32) | (0xffffffffu - token);
+    float total = __uint_as_float(scratch[static_cast<int64_t>(row) * 8192 + 1]);
+    *value = total > 1e-30f ? (probability > 0.0f && rank >= scratch[static_cast<int64_t>(row) * 8192] ? probability * (1.0f / total) : 0.0f)
+                          : (token == 0 ? 1.0f : 0.0f);
+}
+
 void launch_topk_topp_filter_probs(
     float* probs_rows, int M, int V, int top_k, float top_p, float* d_scratch, cudaStream_t s) {
     if (M <= 0 || (top_p >= 0.9999f && (top_k <= 0 || top_k >= V))) return;
+    if (top_k > 0 && top_k <= 64 && top_k < V && V <= 262144) {
+        int tiles = (V + 4095) / 4096;
+        auto* candidates = reinterpret_cast<uint64_t*>(d_scratch);
+        topk_candidates_kernel<<<dim3(tiles, M), 256, 0, s>>>(probs_rows, V, candidates);
+        topk_cutoff_kernel<<<M, 256, 0, s>>>(candidates, tiles * 64, top_k, top_p);
+        topk_apply_kernel<<<dim3((V + 255) / 256, M), 256, 0, s>>>(probs_rows, V, candidates);
+        return;
+    }
     topk_topp_filter_kernel<<<M, 1024, 0, s>>>(probs_rows, V, top_k, top_p, d_scratch);
 }
 

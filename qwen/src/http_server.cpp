@@ -380,6 +380,8 @@ int run_http_server(QwenEngine& engine, const ServerConfig& cfg) {
                  cfg.host.c_str(), cfg.port, cfg.served_model_name.c_str(), engine.max_ctx(),
                  kv_cache_type_name(engine.kv_type()),
                  cfg.default_mtp_steps, engine.max_batch_slots(), cfg.default_temp);
+    if (engine.has_dflash2())
+        std::fprintf(stderr, "HTTP speculation: DFlash 2 W4A16, block=8, serialized request state\n");
 
     std::atomic<uint64_t> req_counter{0};
     std::atomic<int> open_workers{0};
@@ -525,36 +527,88 @@ int run_http_server(QwenEngine& engine, const ServerConfig& cfg) {
                 resp_model = mv->str_val;
             }
 
+            bool stream = body.get("stream") ? body.get("stream")->as_bool(false) : false;
+            bool include_usage = false;
+            if (const auto* so = body.get("stream_options"); so && so->is_object()) {
+                if (const auto* iu = so->get("include_usage")) include_usage = iu->as_bool(false);
+            }
+
+            ChatFormatOptions cf_opts;
+            cf_opts.enable_thinking = cfg.default_think;
+            cf_opts.add_generation_prompt = true;
+            cf_opts.preserve_thinking = true;
+            bool explicit_enable_thinking = false;
+            if (const auto* et = body.get("enable_thinking")) {
+                cf_opts.enable_thinking = et->as_bool(cf_opts.enable_thinking);
+                explicit_enable_thinking = true;
+            }
+            if (const auto* re = body.get("reasoning_effort"); re && re->is_string()) {
+                cf_opts.reasoning_effort = re->str_val;
+            }
+            int req_reasoning_budget = cfg.default_reasoning_budget;
+            if (const auto* rb = body.get("reasoning_budget")) {
+                req_reasoning_budget = static_cast<int>(rb->as_int(req_reasoning_budget));
+            }
+            if (const auto* ctk = body.get("chat_template_kwargs"); ctk && ctk->is_object()) {
+                if (const auto* et = ctk->get("enable_thinking")) {
+                    cf_opts.enable_thinking = et->as_bool(cf_opts.enable_thinking);
+                    explicit_enable_thinking = true;
+                }
+                if (const auto* pt = ctk->get("preserve_thinking")) cf_opts.preserve_thinking = pt->as_bool(true);
+                if (const auto* re = ctk->get("reasoning_effort"); re && re->is_string()) {
+                    cf_opts.reasoning_effort = re->str_val;
+                }
+                if (const auto* rb = ctk->get("reasoning_budget")) {
+                    req_reasoning_budget = static_cast<int>(rb->as_int(req_reasoning_budget));
+                }
+            }
+            std::string re_low = to_lower_ascii(cf_opts.reasoning_effort);
+            if (re_low == "none" || re_low == "off" || re_low == "disabled") {
+                if (!explicit_enable_thinking) cf_opts.enable_thinking = false;
+                cf_opts.reasoning_effort.clear();
+            }
+
+            // Official Qwen3.8-27B sampling defaults (mode-aware when CLI defaults aren't set
+            // or when a request toggles thinking away from cfg.default_think).
+            const bool eff_think = is_chat && cf_opts.enable_thinking;
+            const bool use_cli_defaults = (!is_chat || cf_opts.enable_thinking == cfg.default_think);
+            const float def_temp = (use_cli_defaults && cfg.default_temp >= 0.0f)
+                ? cfg.default_temp : (eff_think ? 1.0f : 0.7f);
+            const float def_top_p = (use_cli_defaults && cfg.default_top_p >= 0.0f)
+                ? cfg.default_top_p : (eff_think ? 0.95f : 0.80f);
+            const int def_top_k = (use_cli_defaults && cfg.default_top_k >= 0)
+                ? cfg.default_top_k : 20;
+            const float def_min_p = (use_cli_defaults && cfg.default_min_p >= 0.0f)
+                ? cfg.default_min_p : 0.0f;
+            const float def_pres = (use_cli_defaults && cfg.default_presence_penalty >= 0.0f)
+                ? cfg.default_presence_penalty : (eff_think ? 0.0f : 1.5f);
+
             GenParams gp;
+            gp.start_in_thinking = eff_think;
             gp.temperature = body.get("temperature")
-                ? static_cast<float>(body.get("temperature")->as_double(cfg.default_temp))
-                : cfg.default_temp;
+                ? static_cast<float>(body.get("temperature")->as_double(def_temp))
+                : def_temp;
             gp.top_p = body.get("top_p")
-                ? static_cast<float>(body.get("top_p")->as_double(cfg.default_top_p))
-                : cfg.default_top_p;
+                ? static_cast<float>(body.get("top_p")->as_double(def_top_p))
+                : def_top_p;
             gp.top_k = body.get("top_k")
-                ? static_cast<int>(body.get("top_k")->as_int(cfg.default_top_k))
-                : cfg.default_top_k;
+                ? static_cast<int>(body.get("top_k")->as_int(def_top_k))
+                : def_top_k;
             gp.min_p = body.get("min_p")
                 ? static_cast<float>(body.get("min_p")->as_double(0.0))
-                : (cfg.default_min_p >= 0.0f
-                    ? cfg.default_min_p
-                    : ((gp.top_p >= 0.9999f && gp.top_k <= 0) ? 0.01f : 0.0f));
+                : def_min_p;
             gp.repetition_penalty = body.get("repetition_penalty")
                 ? static_cast<float>(body.get("repetition_penalty")->as_double(1.0)) : 1.0f;
             gp.presence_penalty = body.get("presence_penalty")
-                ? static_cast<float>(body.get("presence_penalty")->as_double(cfg.default_presence_penalty))
-                : cfg.default_presence_penalty;
+                ? static_cast<float>(body.get("presence_penalty")->as_double(def_pres))
+                : def_pres;
             gp.seed = body.get("seed")
                 ? static_cast<uint64_t>(body.get("seed")->as_int(42))
                 : static_cast<uint64_t>(std::chrono::steady_clock::now().time_since_epoch().count());
             gp.mtp_steps = cfg.default_mtp_steps;
             gp.spec_suffix = cfg.default_spec_suffix;
             if (const auto* ss = body.get("spec_suffix")) gp.spec_suffix = ss->as_bool(cfg.default_spec_suffix);
-            gp.reasoning_budget = cfg.default_reasoning_budget;
-            if (const auto* rb = body.get("reasoning_budget")) {
-                gp.reasoning_budget = static_cast<int>(rb->as_int(cfg.default_reasoning_budget));
-            }
+            gp.reasoning_budget = req_reasoning_budget;
             if (const auto* lp = body.get("logprobs")) {
                 if (lp->is_bool()) gp.return_logprobs = lp->as_bool(false);
                 else if (lp->is_number()) {
@@ -576,44 +630,6 @@ int run_http_server(QwenEngine& engine, const ServerConfig& cfg) {
                     }
                 }
             }
-
-            bool stream = body.get("stream") ? body.get("stream")->as_bool(false) : false;
-            bool include_usage = false;
-            if (const auto* so = body.get("stream_options"); so && so->is_object()) {
-                if (const auto* iu = so->get("include_usage")) include_usage = iu->as_bool(false);
-            }
-
-            ChatFormatOptions cf_opts;
-            cf_opts.enable_thinking = cfg.default_think;
-            cf_opts.add_generation_prompt = true;
-            cf_opts.preserve_thinking = true;
-            bool explicit_enable_thinking = false;
-            if (const auto* et = body.get("enable_thinking")) {
-                cf_opts.enable_thinking = et->as_bool(cf_opts.enable_thinking);
-                explicit_enable_thinking = true;
-            }
-            if (const auto* re = body.get("reasoning_effort"); re && re->is_string()) {
-                cf_opts.reasoning_effort = re->str_val;
-            }
-            if (const auto* ctk = body.get("chat_template_kwargs"); ctk && ctk->is_object()) {
-                if (const auto* et = ctk->get("enable_thinking")) {
-                    cf_opts.enable_thinking = et->as_bool(cf_opts.enable_thinking);
-                    explicit_enable_thinking = true;
-                }
-                if (const auto* pt = ctk->get("preserve_thinking")) cf_opts.preserve_thinking = pt->as_bool(true);
-                if (const auto* re = ctk->get("reasoning_effort"); re && re->is_string()) {
-                    cf_opts.reasoning_effort = re->str_val;
-                }
-                if (const auto* rb = ctk->get("reasoning_budget")) {
-                    gp.reasoning_budget = static_cast<int>(rb->as_int(gp.reasoning_budget));
-                }
-            }
-            std::string re_low = to_lower_ascii(cf_opts.reasoning_effort);
-            if (re_low == "none" || re_low == "off") {
-                if (!explicit_enable_thinking) cf_opts.enable_thinking = false;
-                cf_opts.reasoning_effort.clear();
-            }
-            gp.start_in_thinking = is_chat && cf_opts.enable_thinking;
 
             std::string response_format_instr;
             if (const auto* rf = body.get("response_format"); rf && rf->is_object()) {
@@ -661,6 +677,8 @@ int run_http_server(QwenEngine& engine, const ServerConfig& cfg) {
                                                        cfg.vision_max_pixels,remaining_image_tokens);
                     if (const auto* rc = jm.get("reasoning_content"); rc && rc->is_string()) {
                         m.reasoning_content = rc->str_val;
+                    } else if (const auto* r2 = jm.get("reasoning"); r2 && r2->is_string()) {
+                        m.reasoning_content = r2->str_val;
                     }
                     if (const auto* tcid = jm.get("tool_call_id"); tcid && tcid->is_string()) {
                         m.tool_call_id = tcid->str_val;

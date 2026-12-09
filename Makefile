@@ -27,6 +27,7 @@ check-static:
 check: check-static tests
 	./qwen/build/test_parsers
 	./qwen/build/test_kernels
+	./qwen/build/test_dflash2
 	./qwen4/build/test_parsers
 	./qwen4/build/test_vision
 	./qwen4/build/test_kernels

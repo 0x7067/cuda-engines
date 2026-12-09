@@ -1,0 +1,18 @@
+{
+  "mtp5": {
+    "sampled": {
+      "runs": 5,
+      "median_tok_s": 117.1,
+      "min_tok_s": 116.7,
+      "max_tok_s": 117.9
+    }
+  },
+  "dflash": {
+    "sampled": {
+      "runs": 5,
+      "median_tok_s": 131.4,
+      "min_tok_s": 130.8,
+      "max_tok_s": 132.2
+    }
+  }
+}

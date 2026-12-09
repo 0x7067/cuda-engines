@@ -1,0 +1,20 @@
+Loaded .qbin v2 in 2.22 s (VRAM: 12.93 GiB, Host UVA: 1.20 GiB, MTP: no, Marlin: yes)
+Allocated runtime buffers (ctx=262144, blocks=16384, kv=wht4, prefix_slots=16, batch_slots=4, runtime VRAM=5.12 GiB)
+Engine ready in 2.27 s
+GPU memory used: 18809.1 MiB / 24123.2 MiB
+```python
+#!/usr/bin/env python3
+"""
+nginx-log-analyzer.py - Parse nginx access logs and compute latency percentiles
+
+Usage:
+    python3 nginx-log-analyzer.py <logfile> [options]
+
+Options:
+    -h, --help              Show this help message
+    -v, --verbose           Verbose output
+    --format {combined,ip}  Log format (default: combined)
+    --min-requests N        Minimum requests to include an endpoint (default: 1)
+    --top N                 Show only top N endpoints by request count (default: all)
+
+[prompt=49 gen=128 prefill=76.8ms decode=2757.9ms (46.0 tok/s) draft=0/0]

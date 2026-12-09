@@ -65,6 +65,8 @@ A separate lower-precision experiment using patched Strata + Unsloth `UD-IQ3_XXS
 
 ### 2. `qwen-cuda` (`qwen/`) — Qwen3.8-27B (`qwen3.8-pi`, `qwen3.8-27b-cyber` v2)
 
+Native W4A16 DFlash 2 now supports `terminal-rsi-27b`: on the RTX 3090 with `--ctx 262144 --kv-cache wht4`, the sampled nginx CLI benchmark reaches **131.4 tok/s median** versus **117.1 tok/s** for MTP-5 (five alternating runs, suffix enabled). Greedy 128-token IDs match exactly. See [DFlash 2 implementation, validation, and measurements](qwen/DFLASH2.md).
+
 64-layer hybrid Gated DeltaNet (`48`) + gated GQA (`16`) engine with W4A16/W8A16 Marlin GEMMs, 1-layer MTP (`--mtp 0..7`) + lossless suffix speculation (`--spec-suffix`), paged INT8 (`172K`) / WHT-KV4 (`256K`) KV cache, host-RAM KV spill, and native BF16 vision with interleaved M-RoPE. See [qwen/README.md](qwen/README.md) for full details.
 
 | Workload (`qwen-cuda`) | Result | Notes |

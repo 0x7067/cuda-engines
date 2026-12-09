@@ -46,6 +46,14 @@ bool send_str(int fd, const std::string& s) {
     return send_all(fd, s.data(), s.size());
 }
 
+bool socket_client_closed(int fd) {
+    char tmp;
+    ssize_t n = ::recv(fd, &tmp, 1, MSG_PEEK | MSG_DONTWAIT);
+    if (n == 0) return true;
+    if (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) return true;
+    return false;
+}
+
 void send_http_response(int fd, int status, const char* status_text,
                         const char* content_type, const std::string& body) {
     std::ostringstream oss;
@@ -448,8 +456,12 @@ void handle_chat_completions(int fd, InklingModel& model, const ServerConfig& cf
         return;
     }
 
-    // Non-streaming
-    auto res = model.generate(prompt_ids, gp, nullptr, images.empty() ? nullptr : &images);
+    // Non-streaming (abort promptly if client disconnects)
+    int poll_tok = 0;
+    auto res = model.generate(prompt_ids, gp, [&](int32_t) -> bool {
+        return ((++poll_tok & 15) != 0) || !socket_client_closed(fd);
+    }, images.empty() ? nullptr : &images);
+    if (socket_client_closed(fd)) return;
     for (int32_t tok : res.token_ids) parser.feed_token(tok);
     parser.finish();
 

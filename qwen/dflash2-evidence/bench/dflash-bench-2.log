@@ -1,0 +1,10 @@
+Loaded .qbin v2 in 2.17 s (VRAM: 12.93 GiB, Host UVA: 1.20 GiB, MTP: no, Marlin: yes)
+Allocated runtime buffers (ctx=262144, blocks=16384, kv=wht4, prefix_slots=16, batch_slots=4, runtime VRAM=5.12 GiB)
+DFlash2: loaded /data/development/llama-serving/qwen-cuda/qwen3.8-27b-dflash2.dfbin (1128.5 MiB weights, 41.2 MiB KV rings, 5 layers, block=8, taps=[5,19,33,47,61])
+Engine ready in 2.83 s
+GPU memory used: 20069.1 MiB / 24123.2 MiB
+=== Benchmark (ctx=262144, kv=wht4, mtp=0, suffix=on, temp=0.60, fused=yes, uva=yes) ===
+pp= 128 tg=128 | prefill=121.8 ms (1051.0 tok/s) | decode=1041.2 ms (122.0 tok/s) | draft=9/126 pos=[9/18 0/18 0/18 0/18 0/18 0/18 0/18]
+pp= 512 tg=128 | prefill=420.0 ms (1219.2 tok/s) | decode=820.8 ms (154.7 tok/s) | draft=5/63 pos=[5/9 0/9 0/9 0/9 0/9 0/9 0/9]
+pp=1024 tg=128 | prefill=838.9 ms (1220.6 tok/s) | decode=1312.0 ms (96.8 tok/s) | draft=85/273 pos=[25/39 17/39 11/39 9/39 8/39 8/39 7/39]
+pp=2048 tg=128 | prefill=1702.6 ms (1202.9 tok/s) | decode=1718.4 ms (73.9 tok/s) | draft=79/343 pos=[32/49 19/49 13/49 11/49 4/49 0/49 0/49]

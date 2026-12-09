@@ -1,0 +1,9 @@
+Loaded .qbin v2 in 2.29 s (VRAM: 13.53 GiB, Host UVA: 1.20 GiB, MTP: yes, Marlin: yes)
+Allocated runtime buffers (ctx=262144, blocks=16384, kv=wht4, prefix_slots=16, batch_slots=4, runtime VRAM=5.43 GiB)
+Engine ready in 2.33 s
+GPU memory used: 19739.1 MiB / 24123.2 MiB
+=== Benchmark (ctx=262144, kv=wht4, mtp=5, suffix=on, temp=0.60, fused=yes, uva=yes) ===
+pp= 128 tg=128 | prefill=124.8 ms (1025.3 tok/s) | decode=1065.1 ms (119.2 tok/s) | draft=90/165 pos=[28/33 24/33 16/33 13/33 9/33]
+pp= 512 tg=128 | prefill=430.7 ms (1188.8 tok/s) | decode=994.4 ms (127.7 tok/s) | draft=26/85 pos=[15/17 11/17 0/17 0/17 0/17]
+pp=1024 tg=128 | prefill=859.5 ms (1191.4 tok/s) | decode=1395.7 ms (91.0 tok/s) | draft=84/210 pos=[33/42 23/42 13/42 10/42 5/42]
+pp=2048 tg=128 | prefill=1751.1 ms (1169.6 tok/s) | decode=2462.2 ms (51.6 tok/s) | draft=36/355 pos=[13/71 10/71 5/71 4/71 4/71]

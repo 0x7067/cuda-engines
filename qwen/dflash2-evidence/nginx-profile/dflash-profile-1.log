@@ -1,0 +1,45 @@
+Loaded .qbin v2 in 2.15 s (VRAM: 12.93 GiB, Host UVA: 1.20 GiB, MTP: no, Marlin: yes)
+Allocated runtime buffers (ctx=262144, blocks=16384, kv=wht4, prefix_slots=16, batch_slots=4, runtime VRAM=5.12 GiB)
+DFlash2: loaded /data/development/llama-serving/qwen-cuda/qwen3.8-27b-dflash2.dfbin (1128.5 MiB weights, 41.2 MiB KV rings, 5 layers, block=8, taps=[5,19,33,47,61])
+Engine ready in 2.82 s
+GPU memory used: 20069.1 MiB / 24123.2 MiB
+```python
+#!/usr/bin/env python3
+"""
+nginx-log-analyzer.py - Parse nginx access logs and compute latency percentiles
+
+Usage:
+    python3 nginx-log-analyzer.py [OPTIONS] [LOGFILE...]
+
+If no LOGFILE is specified, reads from stdin.
+"""
+
+import sys
+import re
+import os
+from collections import defaultdict
+
+# Standard nginx combined log format:
+# $remote_addr - $remote_user [$time_local] "$request" $status $body_bytes_sent "$http_referer" "$http_user_agent"
+# Example:
+# 127.0.0.1 - - [10/Oct/2023:13:55:36 +0000] "GET /index.html HTTP/1.1" 200 612 "http://example.com" "Mozilla/5.0"
+
+# Some nginx configs include request_time in the log.
+# Common format with request_time:
+# $remote_addr - $remote_user [$time_local] "$request" $status $body_bytes_sent "$http_referer" "$http_user_agent" $request_time
+# Or:
+# $remote_addr - $remote_user [$time_local] "$request" $status $body_bytes_sent "$http_referer" "$http_user_agent" request_time=$request_time
+
+# We'll try to parse request_time from the end of the line.
+# Common patterns:
+# 1. Last field is a float (e.g., 0.034)
+# 2. request_time=0.034
+# 3. rt=0.034
+
+def parse_nginx_log_line(line):
+    """
+    Parse a single nginx access log line.
+    Returns (endpoint, latency_seconds) or[MTP PROFILE 93 steps] avg/step: draft1-K=2.98 ms, verify=27.15 ms, commit=0.63 ms, mtp_sync=0.00 ms
+
+[prompt=49 gen=384 prefill=78.4ms decode=2911.7ms (131.5 tok/s) draft=245/595]
+positions: 70/85 51/85 37/85 32/85 23/85 20/85 12/85; suffix=46/56

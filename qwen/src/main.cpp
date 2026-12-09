@@ -1,5 +1,6 @@
 #include "http_server.hpp"
 #include "model.hpp"
+#include <fstream>
 #include "tokenizer.hpp"
 
 #include <chrono>
@@ -29,6 +30,9 @@ void print_usage(const char* prog) {
         "  --prefix-cache-slots <N>    Max prefix GDN checkpoints in pinned RAM (default: 16)\n"
         "  --host-kv-gb <F>            Pinned host-RAM KV spill budget in GiB (default: 0)\n"
         "  --embed-uva <0|1>           Keep embed_tokens in UVA host RAM (default: 1)\n"
+        "  --dflash2 <file.dfbin>      Use W4A16 DFlash 2 speculative decoding\n"
+        "  --tokens-out <path>        Save generated token IDs for exact comparison\n"
+        "  --pack-dflash2 <dir> <out>  Pack DFlash 2 BF16 safetensors to W4A16\n"
         "  --mtp <0..7>                Speculative decoding MTP steps (default: 0)\n"
         "  --spec-suffix               Enable lossless hybrid suffix/n-gram speculation\n"
         "  --prompt <text>             Run single prompt\n"
@@ -164,10 +168,11 @@ int run_verify_golden(qwen::QwenEngine& engine, int mtp_steps) {
     return failures == 0 ? 0 : 1;
 }
 
-int run_bench(qwen::QwenEngine& engine, int mtp_steps, float temp, bool spec_suffix) {
+int run_bench(qwen::QwenEngine& engine, int mtp_steps, float temp, bool spec_suffix,
+              float top_p, int top_k, float min_p) {
     std::printf("=== Benchmark (ctx=%d, kv=%s, mtp=%d, suffix=%s, temp=%.2f, fused=%s, uva=%s) ===\n",
                 engine.max_ctx(),
-                engine.kv_type() == qwen::KvCacheType::INT8 ? "int8" : "bf16",
+                qwen::kv_cache_type_name(engine.kv_type()),
                 mtp_steps, spec_suffix ? "on" : "off", temp,
                 engine.weights().has_fused_qkv ? "yes" : "no",
                 engine.weights().embed_is_uva ? "yes" : "no");
@@ -179,6 +184,9 @@ int run_bench(qwen::QwenEngine& engine, int mtp_steps, float temp, bool spec_suf
         qwen::GenParams gp;
         gp.max_tokens = 128;
         gp.temperature = temp;
+        gp.top_p = top_p;
+        gp.top_k = top_k;
+        gp.min_p = min_p;
         gp.mtp_steps = mtp_steps;
         gp.spec_suffix = spec_suffix;
         gp.stop_on_eos = false;
@@ -190,9 +198,9 @@ int run_bench(qwen::QwenEngine& engine, int mtp_steps, float temp, bool spec_suf
         std::printf("pp=%4d tg=%3d | prefill=%.1f ms (%.1f tok/s) | decode=%.1f ms (%.1f tok/s) | draft=%d/%d",
                     pp_len, st.gen_tokens, st.prefill_ms, pp_tps, st.decode_ms, tg_tps,
                     st.draft_accepted, st.draft_proposed);
-        if (mtp_steps > 0) {
+        if (mtp_steps > 0 || engine.has_dflash2()) {
             std::printf(" pos=[");
-            for (int d = 0; d < mtp_steps && d < 7; ++d) {
+            for (int d = 0; d < (engine.has_dflash2() ? 7 : mtp_steps) && d < 7; ++d) {
                 if (d > 0) std::printf(" ");
                 std::printf("%d/%d", st.draft_accepted_per_pos[d], st.draft_proposed_per_pos[d]);
             }
@@ -291,6 +299,8 @@ int main(int argc, char** argv) {
     double host_kv_gb = 0.0;
     int ctx = 32768;
     int embed_uva = 1;
+    std::string dflash2_path;
+    std::string tokens_out;
     int mtp_steps = 0;
     bool spec_suffix = false;
     int reasoning_budget = -1;
@@ -318,6 +328,13 @@ int main(int argc, char** argv) {
         if (a == "--help" || a == "-h") { print_usage(argv[0]); return 0; }
         else if (a == "--model") model_dir = next_val("--model");
         else if (a == "--qbin") qbin_path = next_val("--qbin");
+        else if (a == "--dflash2") dflash2_path = next_val("--dflash2");
+        else if (a == "--tokens-out") tokens_out = next_val("--tokens-out");
+        else if (a == "--pack-dflash2") {
+            auto dir = next_val("--pack-dflash2");
+            auto path = next_val("--pack-dflash2");
+            return qwen::DFlash2Drafter::pack(dir, path) ? 0 : 1;
+        }
         else if (a == "--pack-vision") {
             auto dir = next_val("--pack-vision");
             auto path = next_val("--pack-vision");
@@ -407,7 +424,7 @@ int main(int argc, char** argv) {
         std::fprintf(stderr,"Could not load vision weights from %s\n",vision_path.c_str());
         return 1;
     }
-    bool load_mtp = (mtp_steps > 0);
+    bool load_mtp = (mtp_steps > 0 && dflash2_path.empty());
     auto t0 = std::chrono::steady_clock::now();
     bool ok = false;
     if (!qbin_path.empty()) {
@@ -421,12 +438,17 @@ int main(int argc, char** argv) {
         return 1;
     }
     if (!ok) return 1;
+    if (!dflash2_path.empty() && !engine.load_dflash2(dflash2_path)) return 1;
 
     double init_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     std::fprintf(stderr, "Engine ready in %.2f s\n", init_s);
+    size_t free_bytes = 0, total_bytes = 0;
+    if (cudaMemGetInfo(&free_bytes, &total_bytes) == cudaSuccess)
+        std::fprintf(stderr, "GPU memory used: %.1f MiB / %.1f MiB\n",
+                     (total_bytes - free_bytes) / 1048576.0, total_bytes / 1048576.0);
 
     if (do_verify) return run_verify_golden(engine, mtp_steps);
-    if (do_bench) return run_bench(engine, mtp_steps, temp, spec_suffix);
+    if (do_bench) return run_bench(engine, mtp_steps, temp, spec_suffix, top_p, top_k, min_p);
     if (do_serve) {
         srv_cfg.default_mtp_steps = mtp_steps;
         return qwen::run_http_server(engine, srv_cfg);
@@ -457,6 +479,18 @@ int main(int argc, char** argv) {
                     st.prompt_tokens, st.gen_tokens, st.prefill_ms, st.decode_ms,
                     (st.gen_tokens > 1 && st.decode_ms > 0) ? (st.gen_tokens - 1) * 1000.0 / st.decode_ms : 0.0,
                     st.draft_accepted, st.draft_proposed);
+        if (!tokens_out.empty()) {
+            std::ofstream token_file(tokens_out);
+            for (int32_t token : out) token_file << token << '\n';
+            token_file.close();
+            if (!token_file) throw std::runtime_error("Cannot write token IDs: " + tokens_out);
+        }
+        if (engine.has_dflash2() || mtp_steps > 0) {
+            std::printf("positions:");
+            for (int position = 0; position < (engine.has_dflash2() ? 7 : mtp_steps); ++position)
+                std::printf(" %d/%d", st.draft_accepted_per_pos[position], st.draft_proposed_per_pos[position]);
+            std::printf("; suffix=%d/%d\n", st.spec_suffix_accepted, st.spec_suffix_proposed);
+        }
         return 0;
     }
 

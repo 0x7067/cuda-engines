@@ -1,0 +1,160 @@
+#include "../src/kernels.cu"
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <vector>
+#include <algorithm>
+#include <numeric>
+
+static void check(cudaError_t status) {
+    if (status != cudaSuccess) {
+        std::fprintf(stderr, "%s\n", cudaGetErrorString(status));
+        std::exit(1);
+    }
+}
+
+template <typename Value> struct Buffer {
+    Value* data;
+    size_t count;
+    explicit Buffer(size_t size) : count(size) { check(cudaMalloc(&data, count * sizeof(Value))); }
+    ~Buffer() { cudaFree(data); }
+    void fill(float scale, unsigned seed) {
+        std::vector<Value> values(count);
+        for (auto& value : values) {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            value = static_cast<Value>((static_cast<int>(seed) / 2147483648.0f) * scale);
+        }
+        check(cudaMemcpy(data, values.data(), count * sizeof(Value), cudaMemcpyHostToDevice));
+    }
+    void copy(const Buffer& other) { check(cudaMemcpy(data, other.data, count * sizeof(Value), cudaMemcpyDeviceToDevice)); }
+    void equal(const Buffer& other, size_t elements, const char* label) {
+        std::vector<Value> expected(elements), actual(elements);
+        check(cudaMemcpy(expected.data(), data, elements * sizeof(Value), cudaMemcpyDeviceToHost));
+        check(cudaMemcpy(actual.data(), other.data, elements * sizeof(Value), cudaMemcpyDeviceToHost));
+        if (std::memcmp(expected.data(), actual.data(), elements * sizeof(Value))) {
+            for (size_t index = 0; index < elements; ++index) {
+                if (std::memcmp(&expected[index], &actual[index], sizeof(Value))) {
+                    std::fprintf(stderr, "%s mismatch at %zu: %.9g vs %.9g\n", label, index,
+                        static_cast<double>(expected[index]), static_cast<double>(actual[index]));
+                    break;
+                }
+            }
+            std::exit(1);
+        }
+    }
+};
+
+static void check_sampling() {
+    for (int vocabulary : {129, 4097, 248320}) {
+        constexpr int rows = 4;
+        Buffer<float> probabilities(rows * vocabulary), scratch(rows * 16384);
+        std::vector<float> original(rows * vocabulary);
+        for (int token = 0; token < vocabulary; ++token) {
+            original[token] = 1.0f / vocabulary;
+            original[vocabulary + token] = static_cast<float>((token * 73) % 997 + 1) / (vocabulary * 1000.0f);
+            original[2 * vocabulary + token] = token >= vocabulary - 7 ? 1.0f / 7 : 0.0f;
+        }
+        for (int top_k : {1, 20, 64}) {
+            for (float top_p : {0.6f, 0.95f, 1.0f}) {
+                check(cudaMemcpy(probabilities.data, original.data(), original.size() * sizeof(float), cudaMemcpyHostToDevice));
+                qwen::launch_topk_topp_filter_probs(probabilities.data, rows, vocabulary, top_k, top_p, scratch.data, nullptr);
+                std::vector<float> actual(original.size());
+                check(cudaMemcpy(actual.data(), probabilities.data, actual.size() * sizeof(float), cudaMemcpyDeviceToHost));
+                for (int row = 0; row < rows; ++row) {
+                    std::vector<int> indices(vocabulary);
+                    std::iota(indices.begin(), indices.end(), 0);
+                    auto value = [&](int token) { return original[row * vocabulary + token]; };
+                    std::sort(indices.begin(), indices.end(), [&](int left, int right) {
+                        return value(left) != value(right) ? value(left) > value(right) : left < right;
+                    });
+                    float total = 0.0f;
+                    for (int index = 0; index < top_k; ++index) total += value(indices[index]);
+                    float threshold = value(indices[top_k - 1]);
+                    float cumulative = 0.0f;
+                    if (top_p < 0.9999f) {
+                        for (int index = 0; index < top_k; ++index) {
+                            cumulative += value(indices[index]);
+                            if (cumulative >= top_p * total) { threshold = value(indices[index]); break; }
+                        }
+                    }
+                    float kept = 0.0f;
+                    for (int index = 0; index < top_k; ++index)
+                        if (value(indices[index]) >= threshold) kept += value(indices[index]);
+                    std::vector<float> expected(vocabulary, 0.0f);
+                    if (kept > 1e-30f) {
+                        for (int index = 0; index < top_k; ++index)
+                            if (value(indices[index]) >= threshold) expected[indices[index]] = value(indices[index]) * (1.0f / kept);
+                    } else expected[0] = 1.0f;
+                    for (int token = 0; token < vocabulary; ++token) {
+                        if (std::fabs(actual[row * vocabulary + token] - expected[token]) > 1e-7f) {
+                            std::fprintf(stderr, "sampling mismatch V=%d row=%d k=%d p=%g token=%d\n", vocabulary, row, top_k, top_p, token);
+                            std::exit(1);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    std::puts("Sampling dense, tied, sparse, zero and partial tiles: PASS");
+}
+
+int main() {
+    check_sampling();
+    Buffer<__nv_bfloat16> input(8 * 5120), weight(5120), residual(8 * 5120), reference_residual(8 * 5120);
+    Buffer<__nv_bfloat16> output(8 * 5120), reference_output(8 * 5120), projection_weight(48 * 5120);
+    Buffer<__nv_bfloat16> paired_weight(48 * 5120), paired_output(8 * 48);
+    input.fill(2.0f, 17); weight.fill(0.2f, 29); projection_weight.fill(0.5f, 37);
+    paired_weight.fill(0.5f, 83);
+    for (int rows = 1; rows <= 8; ++rows) {
+        residual.fill(3.0f, 41); reference_residual.copy(residual);
+        qwen::gemma_rmsnorm_kernel<0><<<rows, 256>>>(input.data, reinterpret_cast<uint16_t*>(weight.data), reference_output.data, 5120, 1e-6f);
+        qwen::launch_gemma_rmsnorm(input.data, reinterpret_cast<uint16_t*>(weight.data), output.data, rows, 5120, 1e-6f, nullptr);
+        reference_output.equal(output, rows * 5120, "norm");
+        qwen::fused_add_gemma_rmsnorm_kernel<0><<<rows, 256>>>(input.data, reference_residual.data, reinterpret_cast<uint16_t*>(weight.data), reference_output.data, 5120, 1e-6f);
+        qwen::launch_fused_add_gemma_rmsnorm(input.data, residual.data, reinterpret_cast<uint16_t*>(weight.data), output.data, rows, 5120, 1e-6f, nullptr);
+        reference_output.equal(output, rows * 5120, "fused norm");
+        reference_residual.equal(residual, rows * 5120, "residual");
+        qwen::bf16_linear_small_m_kernel<8><<<12, 128>>>(input.data, reinterpret_cast<uint16_t*>(projection_weight.data), reference_output.data, 48, 5120);
+        qwen::launch_bf16_linear(input.data, reinterpret_cast<uint16_t*>(projection_weight.data), output.data, rows, 48, 5120, nullptr);
+        reference_output.equal(output, rows * 48, "projection");
+        qwen::launch_gdn_projections(input.data, reinterpret_cast<uint16_t*>(projection_weight.data),
+            reinterpret_cast<uint16_t*>(paired_weight.data), output.data, paired_output.data, rows, nullptr);
+        reference_output.equal(output, rows * 48, "paired projection a");
+        qwen::bf16_linear_small_m_kernel<8><<<12, 128>>>(input.data, reinterpret_cast<uint16_t*>(paired_weight.data), reference_output.data, 48, 5120);
+        reference_output.equal(paired_output, rows * 48, "paired projection b");
+    }
+    Buffer<__nv_bfloat16> qkv(8 * 16384), gate_a(8 * 48), gate_b(8 * 48), core(8 * 6144), reference_core(8 * 6144);
+    Buffer<float> decay_weight(48), bias(48), state(48 * 128 * 128), reference_state(48 * 128 * 128);
+    Buffer<float> decay(8 * 48), reference_decay(8 * 48), key(8 * 2048), reference_key(8 * 2048);
+    Buffer<float> delta(8 * 6144), reference_delta(8 * 6144);
+    Buffer<float> workspace(8 * 4192);
+    qkv.fill(1.0f, 53); gate_a.fill(2.0f, 59); gate_b.fill(2.0f, 61);
+    decay_weight.fill(0.5f, 67); bias.fill(0.5f, 71);
+    for (int stride : {10240, 16384}) {
+        for (int rows = 1; rows <= 8; ++rows) {
+            for (bool compact : {false, true}) {
+                state.fill(0.5f, 79); reference_state.copy(state);
+                qwen::gated_deltanet_recurrent_kernel<<<dim3(8, 48), 128>>>(
+                    qkv.data, gate_a.data, gate_b.data, decay_weight.data, bias.data, reference_state.data,
+                    reference_core.data, rows, stride, compact ? reference_decay.data : nullptr,
+                    compact ? reference_key.data : nullptr, compact ? reference_delta.data : nullptr);
+                qwen::launch_gated_deltanet_recurrent(
+                    qkv.data, gate_a.data, gate_b.data, decay_weight.data, bias.data, state.data,
+                    core.data, rows, compact ? decay.data : nullptr, compact ? key.data : nullptr,
+                    compact ? delta.data : nullptr, nullptr, stride, workspace.data);
+                reference_core.equal(core, rows * 6144, "GDN output");
+                reference_state.equal(state, state.count, "GDN state");
+                if (compact) {
+                    reference_decay.equal(decay, rows * 48, "GDN decay");
+                    reference_key.equal(key, rows * 2048, "GDN key");
+                    reference_delta.equal(delta, rows * 6144, "GDN delta");
+                }
+            }
+        }
+    }
+    check(cudaDeviceSynchronize());
+    std::puts("Decode norms, projections, GDN outputs/state/compact T=1..8: bit-exact PASS");
+    return 0;
+}

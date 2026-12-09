@@ -1,0 +1,332 @@
+make -C qwen -j$(nproc)
+make[1]: Entering directory '/data/development/projects/cuda-engines/qwen'
+/data/development/llama-serving/inkling-2-mini/vllm-ampere-runtime/6e9d1cce3ead-
+f8b29fab4/usr/local/cuda-13.2/bin/nvcc -O3 -std=c++20 -arch=sm_86 -cudart static
+ -Xcompiler "-O3 -fno-math-errno -Wall -Wextra -Wno-unused-function -pthread" --
+ptxas-options=-v -c src/dflash2.cu -o build/dflash2.o
+g++ -O3 -fno-math-errno -std=c++20 -Wall -Wextra -Wno-unused-function -pthread -
+I/data/development/llama-serving/inkling-2-mini/vllm-ampere-runtime/6e9d1cce3ead
+-f8b29fab4/usr/local/cuda-13.2/targets/x86_64-linux/include -c src/main.cpp -o b
+uild/main.o
+/data/development/llama-serving/inkling-2-mini/vllm-ampere-runtime/6e9d1cce3ead-
+f8b29fab4/usr/local/cuda-13.2/bin/nvcc -O3 -std=c++20 -arch=sm_86 -cudart static
+ -Xcompiler "-O3 -fno-math-errno -Wall -Wextra -Wno-unused-function -pthread" -c
+ src/model.cu -o build/model.o
+/data/development/llama-serving/inkling-2-mini/vllm-ampere-runtime/6e9d1cce3ead-
+f8b29fab4/usr/local/cuda-13.2/bin/nvcc -O3 -std=c++20 -arch=sm_86 -cudart static
+ -Xcompiler "-O3 -fno-math-errno -Wall -Wextra -Wno-unused-function -pthread" -c
+ src/weights.cu -o build/weights.o
+g++ -O3 -fno-math-errno -std=c++20 -Wall -Wextra -Wno-unused-function -pthread -
+I/data/development/llama-serving/inkling-2-mini/vllm-ampere-runtime/6e9d1cce3ead
+-f8b29fab4/usr/local/cuda-13.2/targets/x86_64-linux/include -c src/http_server.c
+pp -o build/http_server.o
+ptxas info    : 24 bytes gmem, 8 bytes cmem[4]
+ptxas info    : Compiling entry function '_ZN4qwen43_GLOBAL__N__50b66a92_10_dfla
+sh2_cu_aa06920d29dflash2_candidate_path_kernelEPKiPKfPK13__nv_bfloat16S7_S7_S2_i
+iiPiS4_S4_Pf' for 'sm_86'
+ptxas info    : Function properties for _ZN4qwen43_GLOBAL__N__50b66a92_10_dflash
+2_cu_aa06920d29dflash2_candidate_path_kernelEPKiPKfPK13__nv_bfloat16S7_S7_S2_iii
+PiS4_S4_Pf
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 38 registers, used 1 barriers, 1156 bytes smem, 448 bytes c
+mem[0]
+ptxas info    : Compile time = 40.252 ms
+ptxas info    : Compiling entry function '_ZN4qwen43_GLOBAL__N__50b66a92_10_dfla
+sh2_cu_aa06920d28dflash2_topk16_stage2_kernelEPKiPKfPiPf' for 'sm_86'
+ptxas info    : Function properties for _ZN4qwen43_GLOBAL__N__50b66a92_10_dflash
+2_cu_aa06920d28dflash2_topk16_stage2_kernelEPKiPKfPiPf
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 19 registers, used 1 barriers, 8256 bytes smem, 384 bytes c
+mem[0]
+ptxas info    : Compile time = 10.910 ms
+ptxas info    : Compiling entry function '_ZN4qwen43_GLOBAL__N__50b66a92_10_dfla
+sh2_cu_aa06920d28dflash2_topk16_stage1_kernelEPK13__nv_bfloat16PiPfi' for 'sm_86
+'
+ptxas info    : Function properties for _ZN4qwen43_GLOBAL__N__50b66a92_10_dflash
+2_cu_aa06920d28dflash2_topk16_stage1_kernelEPK13__nv_bfloat16PiPfi
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 51 registers, used 1 barriers, 68 bytes smem, 380 bytes cme
+m[0]
+ptxas info    : Compile time = 20.139 ms
+ptxas info    : Compiling entry function '_ZN4qwen43_GLOBAL__N__50b66a92_10_dfla
+sh2_cu_aa06920d23dflash2_add_bf16_kernelEP13__nv_bfloat16PKS1_i' for 'sm_86'
+ptxas info    : Function properties for _ZN4qwen43_GLOBAL__N__50b66a92_10_dflash
+2_cu_aa06920d23dflash2_add_bf16_kernelEP13__nv_bfloat16PKS1_i
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 8 registers, used 0 barriers, 372 bytes cmem[0]
+ptxas info    : Compile time = 0.866 ms
+ptxas info    : Compiling entry function '_ZN4qwen43_GLOBAL__N__50b66a92_10_dfla
+sh2_cu_aa06920d30dflash2_gqa_window_attn_kernelEPK13__nv_bfloat16S3_S3_PS1_iiPKi
+iiiib' for 'sm_86'
+ptxas info    : Function properties for _ZN4qwen43_GLOBAL__N__50b66a92_10_dflash
+2_cu_aa06920d30dflash2_gqa_window_attn_kernelEPK13__nv_bfloat16S3_S3_PS1_iiPKiii
+iib
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 29 registers, used 1 barriers, 2080 bytes smem, 417 bytes c
+mem[0]
+ptxas info    : Compile time = 15.705 ms
+ptxas info    : Compiling entry function '_ZN4qwen43_GLOBAL__N__50b66a92_10_dfla
+sh2_cu_aa06920d27dflash2_qk_rope_ring_kernelEP13__nv_bfloat16PKS1_S4_S4_S4_S2_S2
+_iiPKiiiiff' for 'sm_86'
+ptxas info    : Function properties for _ZN4qwen43_GLOBAL__N__50b66a92_10_dflash
+2_cu_aa06920d27dflash2_qk_rope_ring_kernelEP13__nv_bfloat16PKS1_S4_S4_S4_S2_S2_i
+iPKiiiiff
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 28 registers, used 1 barriers, 8 bytes smem, 444 bytes cmem
+[0], 8 bytes cmem[2]
+ptxas info    : Compile time = 12.719 ms
+ptxas info    : Compiling entry function '_ZN4qwen43_GLOBAL__N__50b66a92_10_dfla
+sh2_cu_aa06920d21dyn_conv2_bf16_kernelEPK13__nv_bfloat16S3_iiS3_iPS1_iii' for 's
+m_86'
+ptxas info    : Function properties for _ZN4qwen43_GLOBAL__N__50b66a92_10_dflash
+2_cu_aa06920d21dyn_conv2_bf16_kernelEPK13__nv_bfloat16S3_iiS3_iPS1_iii
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 22 registers, used 0 barriers, 412 bytes cmem[0]
+ptxas info    : Compile time = 3.671 ms
+ptxas info    : Compiling entry function '_ZN4qwen43_GLOBAL__N__50b66a92_10_dfla
+sh2_cu_aa06920d25bf16_linear_smallm_kernelILi8EEEvPK13__nv_bfloat16S4_PS2_iii' f
+or 'sm_86'
+ptxas info    : Function properties for _ZN4qwen43_GLOBAL__N__50b66a92_10_dflash
+2_cu_aa06920d25bf16_linear_smallm_kernelILi8EEEvPK13__nv_bfloat16S4_PS2_iii
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 48 registers, used 0 barriers, 388 bytes cmem[0]
+ptxas info    : Compile time = 14.860 ms
+ptxas info    : Compiling entry function '_ZN4qwen43_GLOBAL__N__50b66a92_10_dfla
+sh2_cu_aa06920d25bf16_linear_smallm_kernelILi7EEEvPK13__nv_bfloat16S4_PS2_iii' f
+or 'sm_86'
+ptxas info    : Function properties for _ZN4qwen43_GLOBAL__N__50b66a92_10_dflash
+2_cu_aa06920d25bf16_linear_smallm_kernelILi7EEEvPK13__nv_bfloat16S4_PS2_iii
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 46 registers, used 0 barriers, 388 bytes cmem[0]
+ptxas info    : Compile time = 13.247 ms
+ptxas info    : Compiling entry function '_ZN4qwen43_GLOBAL__N__50b66a92_10_dfla
+sh2_cu_aa06920d25bf16_linear_smallm_kernelILi4EEEvPK13__nv_bfloat16S4_PS2_iii' f
+or 'sm_86'
+ptxas info    : Function properties for _ZN4qwen43_GLOBAL__N__50b66a92_10_dflash
+2_cu_aa06920d25bf16_linear_smallm_kernelILi4EEEvPK13__nv_bfloat16S4_PS2_iii
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 40 registers, used 0 barriers, 388 bytes cmem[0]
+ptxas info    : Compile time = 8.432 ms
+ptxas info    : Compiling entry function '_ZN4qwen43_GLOBAL__N__50b66a92_10_dfla
+sh2_cu_aa06920d25bf16_linear_smallm_kernelILi1EEEvPK13__nv_bfloat16S4_PS2_iii' f
+or 'sm_86'
+ptxas info    : Function properties for _ZN4qwen43_GLOBAL__N__50b66a92_10_dflash
+2_cu_aa06920d25bf16_linear_smallm_kernelILi1EEEvPK13__nv_bfloat16S4_PS2_iii
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 46 registers, used 0 barriers, 388 bytes cmem[0]
+ptxas info    : Compile time = 7.251 ms
+ptxas info    : Compiling entry function '_ZN4qwen43_GLOBAL__N__50b66a92_10_dfla
+sh2_cu_aa06920d23rmsnorm_std_bf16_kernelEPK13__nv_bfloat16S3_PS1_iif' for 'sm_86
+'
+ptxas info    : Function properties for _ZN4qwen43_GLOBAL__N__50b66a92_10_dflash
+2_cu_aa06920d23rmsnorm_std_bf16_kernelEPK13__nv_bfloat16S3_PS1_iif
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 32 registers, used 1 barriers, 32 bytes smem, 388 bytes cme
+m[0]
+ptxas info    : Compile time = 10.803 ms
+ptxas info    : Compiling entry function '_ZN4qwen30dflash_verify_penalties_kern
+elEP13__nv_bfloat16PKiS3_iff' for 'sm_86'
+ptxas info    : Function properties for _ZN4qwen30dflash_verify_penalties_kernel
+EP13__nv_bfloat16PKiS3_iff
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 18 registers, used 0 barriers, 388 bytes cmem[0]
+ptxas info    : Compile time = 5.732 ms
+ptxas info    : Compiling entry function '_ZN4qwen22dflash_residual_kernelEPKfPK
+iS1_S3_iPf' for 'sm_86'
+ptxas info    : Function properties for _ZN4qwen22dflash_residual_kernelEPKfPKiS
+1_S3_iPf
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 16 registers, used 0 barriers, 400 bytes cmem[0]
+ptxas info    : Compile time = 2.567 ms
+ptxas info    : Compiling entry function '_ZN4qwen20dflash_accept_kernelEPKfPKiS
+3_S1_S1_iPi' for 'sm_86'
+ptxas info    : Function properties for _ZN4qwen20dflash_accept_kernelEPKfPKiS3_
+S1_S1_iPi
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 16 registers, used 0 barriers, 408 bytes cmem[0]
+ptxas info    : Compile time = 3.057 ms
+/data/development/llama-serving/inkling-2-mini/vllm-ampere-runtime/6e9d1cce3ead-
+f8b29fab4/usr/local/cuda-13.2/bin/nvcc -arch=sm_86 -cudart static build/dflash2.
+o build/vision.o build/main.o build/model.o build/weights.o build/kernels.o buil
+d/safetensors.o build/tokenizer.o build/http_server.o -o build/qwen-cuda -ldl -l
+pthread -lrt
+make[1]: Leaving directory '/data/development/projects/cuda-engines/qwen'
+make -C qwen4 -j$(nproc)
+make[1]: Entering directory '/data/development/projects/cuda-engines/qwen4'
+make[1]: Nothing to be done for 'all'.
+make[1]: Leaving directory '/data/development/projects/cuda-engines/qwen4'
+make -C inkling -j$(nproc)
+make[1]: Entering directory '/data/development/projects/cuda-engines/inkling'
+make[1]: Nothing to be done for 'all'.
+make[1]: Leaving directory '/data/development/projects/cuda-engines/inkling'
+Static checks PASS (single WHT4 source of truth, zero direct constant-LUT indexi
+ng)
+make -C qwen -j$(nproc) tests
+make[1]: Entering directory '/data/development/projects/cuda-engines/qwen'
+/data/development/llama-serving/inkling-2-mini/vllm-ampere-runtime/6e9d1cce3ead-
+f8b29fab4/usr/local/cuda-13.2/bin/nvcc -O3 -std=c++20 -arch=sm_86 -cudart static
+ -Xcompiler "-O3 -fno-math-errno -Wall -Wextra -Wno-unused-function -pthread" -I
+src tests/test_gemm.cu build/kernels.o build/weights.o build/safetensors.o -o bu
+ild/test_gemm -ldl -lpthread -lrt
+/data/development/llama-serving/inkling-2-mini/vllm-ampere-runtime/6e9d1cce3ead-
+f8b29fab4/usr/local/cuda-13.2/bin/nvcc -O3 -std=c++20 -arch=sm_86 -cudart static
+ -Xcompiler "-O3 -fno-math-errno -Wall -Wextra -Wno-unused-function -pthread" -I
+src tests/test_kernels.cu build/kernels.o build/weights.o build/safetensors.o -o
+ build/test_kernels -ldl -lpthread -lrt
+/data/development/llama-serving/inkling-2-mini/vllm-ampere-runtime/6e9d1cce3ead-
+f8b29fab4/usr/local/cuda-13.2/bin/nvcc -O3 -std=c++20 -arch=sm_86 -cudart static
+ -Xcompiler "-O3 -fno-math-errno -Wall -Wextra -Wno-unused-function -pthread" -I
+src tests/test_dflash2.cu build/kernels.o build/weights.o build/safetensors.o -o
+ build/test_dflash2 -ldl -lpthread -lrt
+make[1]: Leaving directory '/data/development/projects/cuda-engines/qwen'
+make -C qwen4 -j$(nproc) tests
+make[1]: Entering directory '/data/development/projects/cuda-engines/qwen4'
+make[1]: Nothing to be done for 'tests'.
+make[1]: Leaving directory '/data/development/projects/cuda-engines/qwen4'
+make -C inkling -j$(nproc) tests
+make[1]: Entering directory '/data/development/projects/cuda-engines/inkling'
+make[1]: Nothing to be done for 'tests'.
+make[1]: Leaving directory '/data/development/projects/cuda-engines/inkling'
+./qwen/build/test_parsers
+PASS [stop_sequence_filter]
+PASS [reasoning_stream_parser]
+PASS [qwen_xml_tool_parser]
+PASS [format_chat_ex_tools]
+./qwen/build/test_kernels
+  interleaved M-RoPE BF16, scalar, distinct coordinates and decode delta: PASS
+  interleaved M-RoPE INT8, scalar, distinct coordinates and decode delta: PASS
+  interleaved M-RoPE WHT4, scalar, distinct coordinates and decode delta: PASS
+=== Test 1: Chunkwise vs Recurrent Gated DeltaNet ===
+  T=  64 out_cos=0.999990 out_max=0.0002 | ssm_cos=0.999994 ssm_max=0.0022 PASS
+  T= 128 out_cos=0.999989 out_max=0.0002 | ssm_cos=0.999994 ssm_max=0.0021 PASS
+  T= 257 out_cos=0.999989 out_max=0.0002 | ssm_cos=0.999994 ssm_max=0.0022 PASS
+  T= 512 out_cos=0.999989 out_max=0.0002 | ssm_cos=0.999994 ssm_max=0.0023 PASS
+  T=1024 out_cos=0.999989 out_max=0.0002 | ssm_cos=0.999994 ssm_max=0.0018 PASS
+  GDN T=512 benchmark: recurrent=2.996 ms vs chunkwise=0.384 ms (7.8x)
+
+=== Test 2: Paged GQA-6 Decode & FlashAttention Prefill (BF16 & INT8) ===
+  pos=  36 T=   1 | paged_bf16 cos=1.000000 max=0.0000 | paged_kv8 cos=0.999979
+max=0.0039 PASS
+  pos= 511 T=   1 | paged_bf16 cos=1.000000 max=0.0000 | paged_kv8 cos=0.999977
+max=0.0006 PASS
+  pos=4090 T=   5 | paged_bf16 cos=1.000000 max=0.0000 | paged_kv8 cos=0.999977
+max=0.0002 PASS
+  pos=4080 T=   8 | paged_bf16 cos=1.000000 max=0.0000 | paged_kv8 cos=0.999976
+max=0.0003 PASS
+  pos=   0 T=  64 | paged_bf16 cos=0.999998 max=0.0039 | paged_kv8 cos=0.999979
+max=0.0059 PASS
+  pos=1024 T=  64 | paged_bf16 cos=0.999997 max=0.0005 | paged_kv8 cos=0.999973
+max=0.0007 PASS
+  pos=1024 T= 512 | paged_bf16 cos=0.999997 max=0.0005 | paged_kv8 cos=0.999973
+max=0.0007 PASS
+  pos=1024 T=1024 | paged_bf16 cos=0.999997 max=0.0005 | paged_kv8 cos=0.999972
+max=0.0010 PASS
+
+=== Test 3: Batched Sampling & MTP Helpers ===
+  Batched topk/topp M=5: PASS
+  map_draft_id=1077 inc_int32=124: PASS
+
+=== Test 4: Bit-Exact Compact GDN & Conv1D Commit + Point-Mass Residual ===
+  keep=1 | conv max_abs=0 | ssm max_abs=0 PASS
+  keep=2 | conv max_abs=0 | ssm max_abs=0 PASS
+  keep=3 | conv max_abs=0 | ssm max_abs=0 PASS
+  keep=5 | conv max_abs=0 | ssm max_abs=0 PASS
+  keep=8 | conv max_abs=0 | ssm max_abs=0 PASS
+  residual_point_mass: PASS
+
+=== Test 5: Batched KV Page Gather/Scatter Round-Trip ===
+  kv8 gather/scatter: PASS | bf16 gather/scatter: PASS
+
+=== Test 6: WHT-KV4 GQA (Prefill + Decode Split-K) & Spill ===
+  wht4 prefill vs bf16: cos=0.992643 | dec1 vs pre max_abs=0.000976562 | dec32 v
+s pre max_abs=0.000976562 | spill=PASS -> PASS
+  wht4 16K T=6 decode perf: wht4=0.975 ms vs kv8=0.855 ms (ratio=1.14x) -> PASS
+
+ALL KERNEL CHECKS PASSED (0 failures)
+./qwen/build/test_dflash2
+DFlash2 bidirectional/window/ring-wrap and rejection tests PASS
+./qwen4/build/test_parsers
+PASS [qwen4_chat_encoder]
+PASS [parse_assistant_response_ids]
+PASS [streaming_parsers]
+ALL QWEN4 PARSER TESTS PASSED!
+./qwen4/build/test_vision
+PASS image data URL and 1080x1920 smart resize (1008 image tokens)
+PASS image grid positions, decode delta and 64-bit image prefix keys
+./qwen4/build/test_kernels
+[1/6] Testing Hyper-Connections (GatedResidual)... max_err mixed=0.00597 inject=
+0.000000 H=0.00663 PASS
+[2/6] Testing PLE N-gram Hash + UVA Gather + Gate + Dilated Conv1D... uva_gather
+_err=0.00391 stream_diff=0.000000 PASS
+[3/6] Testing GDN (16K/32V) + Sigmoid RMSNormGated... stream_diff=0.000000 sigmo
+id_gate_err=0.00241 PASS
+[4/6] Testing QSA Indexer (2501 tok > 2048 budget) + Sparse GQA (BF16/INT8/WHT4)
+... nsel=2049 kv8_err=0.0020 wht4_err=0.0195 PASS
+[5/6] Testing MoE Router (256->top8) + W4A16 Experts + Shared Gate... max_err=0.
+00278 PASS
+[6/6] Testing MTP 4-Stream HC Fusion... max_err=0.00000 PASS
+ALL 6 QWEN4 KERNEL TESTS PASSED!
+./qwen4/build/test_decode_reductions
+argmax ties/NaNs/infinities/graph replay PASS
+W8 long-row vs warp reference max_abs_diff=0.00000000 PASS
+W8 long-row vs warp reference max_abs_diff=0.00000000 PASS
+W8 long-row vs warp reference max_abs_diff=0.00000000 PASS
+W8 long-row vs warp reference max_abs_diff=0.00000000 PASS
+W8 long-row vs warp reference max_abs_diff=0.00000000 PASS
+multi-SM router vs fused reference, including ties: BIT-EXACT PASS
+striped QSA vs serial reference max_abs_diff=0.00012207 PASS
+split-K GQA QSA vs serial reference max_abs_diff=0.00012207 PASS
+striped QSA vs serial reference max_abs_diff=0.00003052 PASS
+split-K GQA QSA vs serial reference max_abs_diff=0.00006104 PASS
+striped QSA vs serial reference max_abs_diff=0.00012207 PASS
+split-K GQA QSA vs serial reference max_abs_diff=0.00012207 PASS
+striped QSA vs serial reference max_abs_diff=0.00003052 PASS
+split-K GQA QSA vs serial reference max_abs_diff=0.00003052 PASS
+striped QSA vs serial reference max_abs_diff=0.00000381 PASS
+split-K GQA QSA vs serial reference max_abs_diff=0.00000381 PASS
+striped QSA vs serial reference max_abs_diff=0.00001526 PASS
+split-K GQA QSA vs serial reference max_abs_diff=0.00000381 PASS
+ALL DECODE REDUCTION TESTS PASSED
+./qwen4/build/qwen4-cuda --self-test
+=== Qwen4-35B-A3B End-to-End Self-Test ===
+Synthetic weights: VRAM=305.7 MiB, Host UVA=8.2 MiB
+  [kv=bf16] prefill_tok=3378 stream_tok=3378 max_logit_diff=0.00000 mtp3_12tok=E
+XACT snap_diff=0.00000 PASS
+  [kv=int8] prefill_tok=3378 stream_tok=3378 max_logit_diff=0.00000 mtp3_12tok=E
+XACT snap_diff=0.00000 PASS
+  [kv=wht4] prefill_tok=3378 stream_tok=3378 max_logit_diff=0.00781 mtp3_12tok=E
+XACT snap_diff=0.00781 PASS
+QWEN4 SELF-TEST PASSED!
+./inkling/build/test_kernels
+test_bf16_gemm PASS
+test_nvfp4_moe PASS (max_err=0)
+test_moe_mma_grouped PASS (w13=0, w2=0)
+test_int8_linear_mma PASS (max_err=9.53674e-07)
+test_spec_verify_sample PASS (max_err=2.32831e-10)
+test_rel_attention_mma (BF16 local + WHT-KV4 global, MMA+SplitK+Warp) PASS (max_
+err=8.37836e-05)
+test_wht4_16k_decode_perf PASS (0.429 ms / layer @ 16K)
+ALL GPU KERNEL TESTS PASS
+qwen-cuda self-test: ok (cuda devices=1, status=no error)
+GLIBC_2.2.5
+GLIBC_2.3
+GLIBC_2.3.2
+GLIBC_2.3.3
+GLIBC_2.3.4
+GLIBC_2.4
+GLIBC_2.7
+GLIBC_2.14
+GLIBC_2.15
+GLIBC_2.17
+GLIBC_2.27
+GLIBC_2.29
+GLIBC_2.32
+GLIBC_2.33
+GLIBC_2.34
+GLIBC_2.38
+ 0x0000000000000001 (NEEDED)             Shared library: [libstdc++.so.6]
+ 0x0000000000000001 (NEEDED)             Shared library: [libm.so.6]
+ 0x0000000000000001 (NEEDED)             Shared library: [libgcc_s.so.1]
+ 0x0000000000000001 (NEEDED)             Shared library: [libc.so.6]
+ 0x0000000000000001 (NEEDED)             Shared library: [ld-linux-x86-64.so.2]
+

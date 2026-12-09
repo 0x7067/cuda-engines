@@ -1,0 +1,22 @@
+Loaded .qbin v2 in 2.14 s (VRAM: 12.93 GiB, Host UVA: 1.20 GiB, MTP: no, Marlin: yes)
+Allocated runtime buffers (ctx=262144, blocks=16384, kv=wht4, prefix_slots=16, batch_slots=4, runtime VRAM=5.12 GiB)
+DFlash2: loaded /data/development/llama-serving/qwen-cuda/qwen3.8-27b-dflash2.dfbin (1128.5 MiB weights, 41.2 MiB KV rings, 5 layers, block=8, taps=[5,19,33,47,61])
+Engine ready in 2.83 s
+GPU memory used: 20069.1 MiB / 24123.2 MiB
+```python
+#!/usr/bin/env python3
+"""
+nginx-log-analyzer.py - Parse nginx access logs and compute latency percentiles
+
+Usage:
+    python3 nginx-log-analyzer.py <logfile> [options]
+
+Options:
+    -h, --help              Show this help message
+    -v, --verbose           Verbose output
+    --format {combined,ip}  Log format (default: combined)
+    --min-requests N        Minimum requests to include an endpoint (default: 1)
+    --top N                 Show only top N endpoints by request count (default: all)
+
+[prompt=49 gen=128 prefill=77.0ms decode=1294.4ms (98.1 tok/s) draft=86/294]
+positions: 29/42 21/42 13/42 10/42 7/42 3/42 3/42; suffix=0/0

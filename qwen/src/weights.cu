@@ -930,7 +930,21 @@ bool ModelWeights::load_from_qbin(const std::string& qbin_path, bool embed_uva, 
         embed_tokens.scale = static_cast<const uint16_t*>(emb_dst_s);
     }
 
-    uint8_t* arena = static_cast<uint8_t*>(alloc_device(hdr.vram_arena_size));
+    size_t arena_bytes = hdr.vram_arena_size;
+    if (!load_mtp) {
+        arena_bytes = 0;
+        for (const auto& entry : entries) {
+            if (std::strncmp(entry.name, "mtp.", 4) == 0) continue;
+            if (entry.arena_offset > hdr.vram_arena_size ||
+                entry.byte_size > hdr.vram_arena_size - entry.arena_offset) {
+                ::close(fd);
+                return false;
+            }
+            arena_bytes = std::max(arena_bytes, static_cast<size_t>(entry.arena_offset + entry.byte_size));
+        }
+        arena_bytes = align256(arena_bytes);
+    }
+    uint8_t* arena = static_cast<uint8_t*>(alloc_device(arena_bytes));
     constexpr size_t CHUNK = 32ULL * 1024 * 1024;
     constexpr int N_WORKERS = 4;
     std::atomic<size_t> next_off{0};
@@ -983,8 +997,8 @@ bool ModelWeights::load_from_qbin(const std::string& qbin_path, bool embed_uva, 
                 int iter = 0;
                 while (!io_err.load()) {
                     size_t off = next_off.fetch_add(CHUNK);
-                    if (off >= hdr.vram_arena_size) break;
-                    size_t n = std::min(CHUNK, static_cast<size_t>(hdr.vram_arena_size - off));
+                    if (off >= arena_bytes) break;
+                    size_t n = std::min(CHUNK, arena_bytes - off);
                     uint8_t* buf = (iter & 1) ? stg1.ptr : stg0.ptr;
                     if (!pread_all(fd, buf, n, hdr.vram_offset + off)) {
                         io_err.store(true);

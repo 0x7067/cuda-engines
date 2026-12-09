@@ -3,6 +3,7 @@
 #include "kernels.cuh"
 #include "tokenizer.hpp"
 #include "weights.hpp"
+#include "dflash2.hpp"
 #include "vision.hpp"
 
 #include <atomic>
@@ -116,6 +117,8 @@ public:
                         int prefix_cache_slots = 16,
                         double host_kv_gb = 0.0);
 
+    bool load_dflash2(const std::string& path);
+    bool has_dflash2() const { return dflash2_.loaded(); }
     bool load_vision(const std::string& path) { return vision_.load_vbin(path); }
     bool has_vision() const { return vision_.loaded(); }
     void reset_state();
@@ -226,6 +229,7 @@ private:
         std::vector<uint64_t> block_epochs;
         int64_t lru_tick = 0;
         int rope_delta = 0;
+        std::vector<uint8_t> dflash_rings;
         bool has_mtp_kv = false;
         bool pinned_keep = false;
         __nv_bfloat16* conv_host = nullptr;     // [48, 10240, 3] pinned host
@@ -247,6 +251,8 @@ private:
 
     Tokenizer tok_;
     ModelWeights w_;
+    DFlash2Drafter dflash2_;
+    __nv_bfloat16* d_df_taps_ = nullptr;
     int max_ctx_ = 32768;
     int num_kv_blocks_ = 2048;
     int cur_pos_ = 0;

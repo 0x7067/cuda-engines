@@ -1,0 +1,10 @@
+{
+  "binary": "qwen/build/qwen-cuda",
+  "qbin": "/data/development/llama-serving/qwen-cuda/terminal-rsi-27b.qbin",
+  "dflash2": "/data/development/llama-serving/qwen-cuda/qwen3.8-27b-dflash2.dfbin",
+  "output": "qwen/dflash2-evidence/nginx",
+  "runs": 5,
+  "profile": false,
+  "bench": false,
+  "prompt": "Write a complete Python CLI tool using only stdlib that parses nginx access logs, computes p50/p95/p99 latency per endpoint, and outputs a formatted ASCII table."
+}

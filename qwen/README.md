@@ -22,6 +22,8 @@ Zero Python, zero PyTorch, zero external runtime dependencies beyond the standar
 
 ## Build & Test
 
+Native **DFlash 2 W4A16** is available through `--dflash2 <file.dfbin>` for CLI and HTTP serving. The 5-layer drafter uses bidirectional block attention, post-layer target taps, CUDA graphs, sampled rejection, and prefix-ring snapshots. `--pack-dflash2 <hf_dir> <out.dfbin>` creates the 1,128.5 MiB pack. On `terminal-rsi-27b`, the exact nginx CLI workload measures **131.4 tok/s median** against **117.1 tok/s** MTP-5, at 262K WHT4 context and `temp=0.6/top_p=0.95/top_k=20`, with suffix enabled (five alternating runs). See [DFLASH2.md](DFLASH2.md) for commands, acceptance, parity, memory, and serving limitations.
+
 Requires the CUDA 13.2 toolchain path configured in [Makefile](Makefile) and `g++`:
 
 ```bash

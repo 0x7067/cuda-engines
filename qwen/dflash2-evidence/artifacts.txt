@@ -1,0 +1,9 @@
+5fdefa21ef74619f898d7c146a0a4627112ec9f45beb75cf9015d09d7466a5b7  qwen/build/qwe
+n-cuda
+f5715c885b834e4fa8d2ea0de48ebbdd934c4ad7a69ca8107ae3bab473b34fdc  /data/developm
+ent/llama-serving/qwen-cuda/qwen3.8-27b-dflash2.dfbin
+/data/development/llama-serving/qwen-cuda/qwen3.8-27b-dflash2.dfbin 1183339088 b
+ytes
+name, memory.used [MiB], memory.total [MiB]
+NVIDIA GeForce RTX 3090, 9 MiB, 24576 MiB
+
