@@ -530,6 +530,171 @@ __global__ void w4a16_gemm_wmma_kernel(
     }
 }
 
+// SM86 Tensor Core (mma.sync.aligned.m16n8k16) W4A16 GEMM for small M (2..8), exact integer BF16 dequant.
+// Computes Y^T = W @ X^T: A = 16 rows of W (exact -8..+7 in BF16), B = up to 8 tokens of X.
+// Group-128 scale is applied in FP32 once per 128-element group -> zero weight/scale rounding loss!
+__device__ __forceinline__ uint32_t deq2_q4_to_bf162(uint32_t pw, int shift) {
+    uint32_t q0 = (pw >> shift) & 0xFu;
+    uint32_t q1 = (pw >> (shift + 4)) & 0xFu;
+    uint32_t raw = (q0 | 0x4300u) | ((q1 | 0x4300u) << 16);
+    __nv_bfloat162 v = __hsub2(*reinterpret_cast<const __nv_bfloat162*>(&raw),
+                               __float2bfloat162_rn(136.0f));
+    return *reinterpret_cast<const uint32_t*>(&v);
+}
+
+__device__ __forceinline__ void mma_m16n8k16_bf16_f32(
+    float& d0, float& d1, float& d2, float& d3,
+    uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
+    uint32_t b0, uint32_t b1) {
+    asm volatile(
+        "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+        "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};\n"
+        : "+f"(d0), "+f"(d1), "+f"(d2), "+f"(d3)
+        : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+}
+
+__device__ __forceinline__ uint32_t deq2_q8_to_bf162(uint32_t pw, int byte_shift) {
+    int q0 = static_cast<int>((pw >> byte_shift) & 0xFFu) - 128;
+    int q1 = static_cast<int>((pw >> (byte_shift + 8)) & 0xFFu) - 128;
+    __nv_bfloat162 v = __floats2bfloat162_rn(static_cast<float>(q0), static_cast<float>(q1));
+    return *reinterpret_cast<const uint32_t*>(&v);
+}
+
+__global__ void __launch_bounds__(64, 8) w4a16_mma_m8_kernel(
+    const __nv_bfloat16* __restrict__ x,
+    const uint32_t* __restrict__ W_packed,
+    const uint16_t* __restrict__ scales_f16,
+    __nv_bfloat16* __restrict__ out,
+    int M, int N, int K) {
+    // 2 warps/block -> 32 output rows/block (16 rows/warp), up to 8 tokens/tile
+    int warp = threadIdx.x >> 5;
+    int lane = threadIdx.x & 31;
+    int gid = lane >> 2;      // 0..7
+    int tid = lane & 3;       // 0..3
+    int n0 = (blockIdx.x * 2 + warp) * 16;
+    int m0 = blockIdx.y * 8;
+    if (n0 >= N || m0 >= M) return;
+
+    int row0 = n0 + gid;
+    int row1 = n0 + gid + 8;
+    int words_per_row = K >> 3;
+    int groups_per_row = K >> 7;
+    const uint32_t* w0 = (row0 < N) ? (W_packed + static_cast<int64_t>(row0) * words_per_row) : nullptr;
+    const uint32_t* w1 = (row1 < N) ? (W_packed + static_cast<int64_t>(row1) * words_per_row) : nullptr;
+    const uint16_t* s0 = (row0 < N) ? (scales_f16 + static_cast<int64_t>(row0) * groups_per_row) : nullptr;
+    const uint16_t* s1 = (row1 < N) ? (scales_f16 + static_cast<int64_t>(row1) * groups_per_row) : nullptr;
+
+    int gm = m0 + gid;
+    const uint32_t* x_row = (gm < M) ? reinterpret_cast<const uint32_t*>(x + static_cast<int64_t>(gm) * K) : nullptr;
+    int shift = tid * 8;
+
+    float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
+    for (int g = 0; g < groups_per_row; ++g) {
+        float sc0 = s0 ? f16_to_f32(__ldg(&s0[g])) : 0.0f;
+        float sc1 = s1 ? f16_to_f32(__ldg(&s1[g])) : 0.0f;
+        float g0 = 0.0f, g1 = 0.0f, g2 = 0.0f, g3 = 0.0f;
+        int w_base = g * 16;
+        int x_base = g * 64 + tid;
+#pragma unroll
+        for (int ks = 0; ks < 8; ++ks) {
+            uint32_t pw0_lo = w0 ? __ldg(&w0[w_base + ks * 2 + 0]) : 0x88888888u;
+            uint32_t pw0_hi = w0 ? __ldg(&w0[w_base + ks * 2 + 1]) : 0x88888888u;
+            uint32_t pw1_lo = w1 ? __ldg(&w1[w_base + ks * 2 + 0]) : 0x88888888u;
+            uint32_t pw1_hi = w1 ? __ldg(&w1[w_base + ks * 2 + 1]) : 0x88888888u;
+            uint32_t a0 = deq2_q4_to_bf162(pw0_lo, shift);
+            uint32_t a1 = deq2_q4_to_bf162(pw1_lo, shift);
+            uint32_t a2 = deq2_q4_to_bf162(pw0_hi, shift);
+            uint32_t a3 = deq2_q4_to_bf162(pw1_hi, shift);
+            uint32_t b0 = x_row ? __ldg(&x_row[x_base + ks * 8 + 0]) : 0u;
+            uint32_t b1 = x_row ? __ldg(&x_row[x_base + ks * 8 + 4]) : 0u;
+            mma_m16n8k16_bf16_f32(g0, g1, g2, g3, a0, a1, a2, a3, b0, b1);
+        }
+        acc0 = fmaf(g0, sc0, acc0);
+        acc1 = fmaf(g1, sc0, acc1);
+        acc2 = fmaf(g2, sc1, acc2);
+        acc3 = fmaf(g3, sc1, acc3);
+    }
+
+    int c_m0 = m0 + 2 * tid;
+    int c_m1 = c_m0 + 1;
+    if (row0 < N) {
+        if (c_m0 < M) out[static_cast<int64_t>(c_m0) * N + row0] = __float2bfloat16(acc0);
+        if (c_m1 < M) out[static_cast<int64_t>(c_m1) * N + row0] = __float2bfloat16(acc1);
+    }
+    if (row1 < N) {
+        if (c_m0 < M) out[static_cast<int64_t>(c_m0) * N + row1] = __float2bfloat16(acc2);
+        if (c_m1 < M) out[static_cast<int64_t>(c_m1) * N + row1] = __float2bfloat16(acc3);
+    }
+}
+
+__global__ void __launch_bounds__(64, 8) w8a16_mma_m8_kernel(
+    const __nv_bfloat16* __restrict__ x,
+    const uint32_t* __restrict__ W_packed,
+    const uint16_t* __restrict__ scales_f16,
+    __nv_bfloat16* __restrict__ out,
+    int M, int N, int K) {
+    // 2 warps/block -> 32 output rows/block (16 rows/warp), up to 8 tokens/tile
+    int warp = threadIdx.x >> 5;
+    int lane = threadIdx.x & 31;
+    int gid = lane >> 2;      // 0..7
+    int tid = lane & 3;       // 0..3
+    int n0 = (blockIdx.x * 2 + warp) * 16;
+    int m0 = blockIdx.y * 8;
+    if (n0 >= N || m0 >= M) return;
+
+    int row0 = n0 + gid;
+    int row1 = n0 + gid + 8;
+    int words_per_row = K >> 2;
+    int groups_per_row = K >> 7;
+    const uint32_t* w0 = (row0 < N) ? (W_packed + static_cast<int64_t>(row0) * words_per_row) : nullptr;
+    const uint32_t* w1 = (row1 < N) ? (W_packed + static_cast<int64_t>(row1) * words_per_row) : nullptr;
+    const uint16_t* s0 = (row0 < N) ? (scales_f16 + static_cast<int64_t>(row0) * groups_per_row) : nullptr;
+    const uint16_t* s1 = (row1 < N) ? (scales_f16 + static_cast<int64_t>(row1) * groups_per_row) : nullptr;
+
+    int gm = m0 + gid;
+    const uint32_t* x_row = (gm < M) ? reinterpret_cast<const uint32_t*>(x + static_cast<int64_t>(gm) * K) : nullptr;
+    int w_sub = tid >> 1;          // 0 for tid=0,1; 1 for tid=2,3
+    int byte_shift = (tid & 1) * 16;
+
+    float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
+    for (int g = 0; g < groups_per_row; ++g) {
+        float sc0 = s0 ? f16_to_f32(__ldg(&s0[g])) : 0.0f;
+        float sc1 = s1 ? f16_to_f32(__ldg(&s1[g])) : 0.0f;
+        float g0 = 0.0f, g1 = 0.0f, g2 = 0.0f, g3 = 0.0f;
+        int w_base = g * 32 + w_sub;
+        int x_base = g * 64 + tid;
+#pragma unroll
+        for (int ks = 0; ks < 8; ++ks) {
+            uint32_t pw0_lo = w0 ? __ldg(&w0[w_base + ks * 4 + 0]) : 0x80808080u;
+            uint32_t pw0_hi = w0 ? __ldg(&w0[w_base + ks * 4 + 2]) : 0x80808080u;
+            uint32_t pw1_lo = w1 ? __ldg(&w1[w_base + ks * 4 + 0]) : 0x80808080u;
+            uint32_t pw1_hi = w1 ? __ldg(&w1[w_base + ks * 4 + 2]) : 0x80808080u;
+            uint32_t a0 = deq2_q8_to_bf162(pw0_lo, byte_shift);
+            uint32_t a1 = deq2_q8_to_bf162(pw1_lo, byte_shift);
+            uint32_t a2 = deq2_q8_to_bf162(pw0_hi, byte_shift);
+            uint32_t a3 = deq2_q8_to_bf162(pw1_hi, byte_shift);
+            uint32_t b0 = x_row ? __ldg(&x_row[x_base + ks * 8 + 0]) : 0u;
+            uint32_t b1 = x_row ? __ldg(&x_row[x_base + ks * 8 + 4]) : 0u;
+            mma_m16n8k16_bf16_f32(g0, g1, g2, g3, a0, a1, a2, a3, b0, b1);
+        }
+        acc0 = fmaf(g0, sc0, acc0);
+        acc1 = fmaf(g1, sc0, acc1);
+        acc2 = fmaf(g2, sc1, acc2);
+        acc3 = fmaf(g3, sc1, acc3);
+    }
+
+    int c_m0 = m0 + 2 * tid;
+    int c_m1 = c_m0 + 1;
+    if (row0 < N) {
+        if (c_m0 < M) out[static_cast<int64_t>(c_m0) * N + row0] = __float2bfloat16(acc0);
+        if (c_m1 < M) out[static_cast<int64_t>(c_m1) * N + row0] = __float2bfloat16(acc1);
+    }
+    if (row1 < N) {
+        if (c_m0 < M) out[static_cast<int64_t>(c_m0) * N + row1] = __float2bfloat16(acc2);
+        if (c_m1 < M) out[static_cast<int64_t>(c_m1) * N + row1] = __float2bfloat16(acc3);
+    }
+}
+
 void launch_w4a16_linear(
     const __nv_bfloat16* x, const uint32_t* W_packed, const uint16_t* scales_f16,
     __nv_bfloat16* out, int M, int N, int K, cudaStream_t s) {
@@ -541,6 +706,9 @@ void launch_w4a16_linear(
             dim3 grid((N + 3) / 4, 1);
             w4a16_linear_kernel<1><<<grid, 128, 0, s>>>(x, W_packed, scales_f16, out, M, N, K);
         }
+    } else if (M >= 5 && M <= 15 && N >= 512 && (K & 127) == 0) {
+        dim3 grid((N + 31) / 32, (M + 7) / 8);
+        w4a16_mma_m8_kernel<<<grid, 64, 0, s>>>(x, W_packed, scales_f16, out, M, N, K);
     } else if (M <= 4) {
         dim3 grid((N + 3) / 4, 1);
         w4a16_linear_kernel<4><<<grid, 128, 0, s>>>(x, W_packed, scales_f16, out, M, N, K);
@@ -814,6 +982,9 @@ void launch_w8a16_linear(
     } else if (M >= 4 && M <= 16 && N >= 16384 && (K & 63) == 0) {
         dim3 grid((N + 63) / 64, 1);
         w8a16_gemm_wmma_kernel<16><<<grid, 128, 0, s>>>(x, W_packed, scales_f16, out, M, N, K);
+    } else if (M >= 5 && M <= 15 && N >= 8192 && (K & 127) == 0) {
+        dim3 grid((N + 31) / 32, (M + 7) / 8);
+        w8a16_mma_m8_kernel<<<grid, 64, 0, s>>>(x, W_packed, scales_f16, out, M, N, K);
     } else if (M <= 4) {
         dim3 grid((N + 3) / 4, 1);
         w8a16_linear_kernel<4><<<grid, 128, 0, s>>>(x, W_packed, scales_f16, out, M, N, K);
@@ -1995,7 +2166,7 @@ void launch_gdn_in_proj_fused(
     int T, int K, cudaStream_t s,
     __nv_bfloat16* conv_state, const uint16_t* conv_w) {
     if (T <= 0) return;
-    if (T <= 8 && K <= 2048 && (K & 31) == 0) {
+    if (T <= 4 && K <= 2048 && (K & 31) == 0) {
         int total_n = n_qkv + n_z + n_a + n_b;
         int gx = (total_n + 3) / 4;
         if (T == 1) {
@@ -2156,7 +2327,7 @@ void launch_qsa_qkv_idx_fused(
     const uint32_t* idx_packed, const uint16_t* idx_scale, __nv_bfloat16* out_idx, int n_idx,
     int T, int K, cudaStream_t s) {
     if (T <= 0) return;
-    if (T <= 8 && K <= 2048 && (K & 31) == 0) {
+    if (T <= 4 && K <= 2048 && (K & 31) == 0) {
         int total_n = n_q + n_k + n_v + n_idx;
         int gx = (total_n + 3) / 4;
         if (T == 1) {

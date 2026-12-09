@@ -3,6 +3,7 @@
 #include "kernels.cuh"
 
 #include <cuda_bf16.h>
+#include <cuda_fp16.h>
 #include <mma.h>
 #include <algorithm>
 #include <cmath>
@@ -11,6 +12,7 @@
 #include <fcntl.h>
 #include <stdexcept>
 #include <sys/stat.h>
+#include <thread>
 #include <unistd.h>
 #include <unordered_map>
 
@@ -715,7 +717,8 @@ bool DFlash2Drafter::load(const std::string& dir, int max_commit_chunk) {
         if (s1 > total_bytes) total_bytes = s1;
     }
 
-    // Read entire safetensors payload into host buffer and upload in one DMA
+    // Read entire safetensors payload into host buffer, quantize linear layers to W4A16 (g128),
+    // and upload into one contiguous GPU arena (~395 MiB instead of 754 MiB BF16).
     std::vector<uint8_t> host_buf(static_cast<size_t>(total_bytes));
     if (!read_exact_at(fd, host_buf.data(), host_buf.size(), static_cast<off_t>(data_base))) {
         ::close(fd);
@@ -723,49 +726,163 @@ bool DFlash2Drafter::load(const std::string& dir, int max_commit_chunk) {
     }
     ::close(fd);
 
-    weight_arena_bytes_ = static_cast<size_t>(total_bytes);
+    auto align256 = [](size_t x) { return (x + 255) & ~size_t(255); };
+    std::vector<uint8_t> arena_host;
+    arena_host.reserve(440ULL * 1024 * 1024);
+
+    auto append_raw = [&](const void* src, size_t bytes) -> size_t {
+        size_t o = align256(arena_host.size());
+        arena_host.resize(o + bytes);
+        std::memcpy(arena_host.data() + o, src, bytes);
+        return o;
+    };
+
+    auto get_span = [&](const std::string& name) -> Span {
+        auto it = spans.find(name);
+        if (it == spans.end()) throw std::runtime_error("DFlash2: missing tensor " + name);
+        return it->second;
+    };
+
+    auto stage_bf16 = [&](const std::string& name) -> size_t {
+        Span sp = get_span(name);
+        return append_raw(host_buf.data() + sp.off, static_cast<size_t>(sp.bytes));
+    };
+
+    auto bf16_to_f32_cpu = [](uint16_t b) -> float {
+        uint32_t u = static_cast<uint32_t>(b) << 16;
+        float f;
+        std::memcpy(&f, &u, 4);
+        return f;
+    };
+
+    struct W4Off { size_t p_off; size_t s_off; int N; int K; };
+    auto stage_w4 = [&](const std::string& name, int N, int K) -> W4Off {
+        Span sp = get_span(name);
+        const uint16_t* src = reinterpret_cast<const uint16_t*>(host_buf.data() + sp.off);
+        std::vector<uint32_t> packed(static_cast<size_t>(N) * (K / 8));
+        std::vector<uint16_t> scales(static_cast<size_t>(N) * (K / 128));
+        int nthreads = std::max(1, std::min(16, static_cast<int>(std::thread::hardware_concurrency())));
+        auto worker = [&](int tid) {
+            int r0 = (N * tid) / nthreads;
+            int r1 = (N * (tid + 1)) / nthreads;
+            for (int n = r0; n < r1; ++n) {
+                const uint16_t* row = src + static_cast<size_t>(n) * K;
+                uint32_t* dst_p = packed.data() + static_cast<size_t>(n) * (K / 8);
+                uint16_t* dst_s = scales.data() + static_cast<size_t>(n) * (K / 128);
+                for (int g = 0; g < K / 128; ++g) {
+                    float amax = 0.0f;
+                    for (int i = 0; i < 128; ++i) {
+                        amax = std::max(amax, std::fabs(bf16_to_f32_cpu(row[g * 128 + i])));
+                    }
+                    float sc = std::max(amax / 7.0f, 1e-6f);
+                    uint16_t sc_h = __half_as_ushort(__float2half(sc));
+                    dst_s[g] = sc_h;
+                    float inv_sc = 1.0f / __half2float(__ushort_as_half(sc_h));
+                    for (int w = 0; w < 16; ++w) {
+                        uint32_t pw = 0;
+                        for (int b = 0; b < 8; ++b) {
+                            float v = bf16_to_f32_cpu(row[g * 128 + w * 8 + b]);
+                            int q = std::max(-8, std::min(7, static_cast<int>(std::lround(v * inv_sc))));
+                            pw |= static_cast<uint32_t>(q + 8) << (b * 4);
+                        }
+                        dst_p[g * 16 + w] = pw;
+                    }
+                }
+            }
+        };
+        std::vector<std::thread> ths;
+        for (int t = 0; t < nthreads; ++t) ths.emplace_back(worker, t);
+        for (auto& th : ths) th.join();
+        size_t po = append_raw(packed.data(), packed.size() * sizeof(uint32_t));
+        size_t so = append_raw(scales.data(), scales.size() * sizeof(uint16_t));
+        return {po, so, N, K};
+    };
+
+    const int H = cfg_.hidden_size;
+    const int KV = cfg_.num_kv_heads * cfg_.head_dim;
+    const int FF = cfg_.intermediate_size;
+    const int ld_dyn = 4 * (H / cfg_.conv_group_size);
+    const int K_taps = num_taps() * H;
+
+    W4Off o_fc = stage_w4("fc.weight", H, K_taps);
+    size_t o_hnorm = stage_bf16("hidden_norm.weight");
+    size_t o_norm = stage_bf16("norm.weight");
+    size_t o_selhp = stage_bf16("candidate_selector.hidden_projection.weight");
+    size_t o_predcb = stage_bf16("candidate_selector.predecessor_codebook");
+    size_t o_succcb = stage_bf16("candidate_selector.successor_codebook");
+
+    struct LayerOffs {
+        size_t in_ln, post_ln, qn, kn, ac_base, mc_base;
+        W4Off q, k, v, o, gate, up, down, ac_proj, mc_proj;
+    };
+    std::vector<LayerOffs> loffs(cfg_.num_layers);
+    for (int l = 0; l < cfg_.num_layers; ++l) {
+        std::string p = "layers." + std::to_string(l) + ".";
+        auto& lo = loffs[l];
+        lo.in_ln   = stage_bf16(p + "input_layernorm.weight");
+        lo.post_ln = stage_bf16(p + "post_attention_layernorm.weight");
+        lo.q       = stage_w4(p + "self_attn.q_proj.weight", H, H);
+        lo.k       = stage_w4(p + "self_attn.k_proj.weight", KV, H);
+        lo.v       = stage_w4(p + "self_attn.v_proj.weight", KV, H);
+        lo.o       = stage_w4(p + "self_attn.o_proj.weight", H, H);
+        lo.qn      = stage_bf16(p + "self_attn.q_norm.weight");
+        lo.kn      = stage_bf16(p + "self_attn.k_norm.weight");
+        lo.gate    = stage_w4(p + "mlp.gate_proj.weight", FF, H);
+        lo.up      = stage_w4(p + "mlp.up_proj.weight", FF, H);
+        lo.down    = stage_w4(p + "mlp.down_proj.weight", H, FF);
+        lo.ac_base = stage_bf16(p + "attention_conv.base_kernel");
+        lo.ac_proj = stage_w4(p + "attention_conv.kernel_projection.weight", ld_dyn, H);
+        lo.mc_base = stage_bf16(p + "mlp_conv.base_kernel");
+        lo.mc_proj = stage_w4(p + "mlp_conv.kernel_projection.weight", ld_dyn, H);
+    }
+
+    weight_arena_bytes_ = arena_host.size();
     if (cudaMalloc(&d_weight_arena_, weight_arena_bytes_) != cudaSuccess) {
         std::fprintf(stderr, "DFlash2: cudaMalloc weight arena (%.1f MiB) failed\n",
                      weight_arena_bytes_ / (1024.0 * 1024.0));
         return false;
     }
-    cudaMemcpy(d_weight_arena_, host_buf.data(), weight_arena_bytes_, cudaMemcpyHostToDevice);
+    cudaMemcpy(d_weight_arena_, arena_host.data(), weight_arena_bytes_, cudaMemcpyHostToDevice);
 
-    auto ptr = [&](const std::string& name) -> const __nv_bfloat16* {
-        auto it = spans.find(name);
-        if (it == spans.end()) {
-            throw std::runtime_error("DFlash2: missing tensor " + name);
-        }
-        return reinterpret_cast<const __nv_bfloat16*>(
-            static_cast<const uint8_t*>(d_weight_arena_) + it->second.off);
+    const uint8_t* wbase = static_cast<const uint8_t*>(d_weight_arena_);
+    auto mk_bf16 = [&](size_t o) -> const __nv_bfloat16* {
+        return reinterpret_cast<const __nv_bfloat16*>(wbase + o);
+    };
+    auto mk_w4 = [&](const W4Off& wo) -> QuantLinear {
+        QuantLinear ql;
+        ql.packed = reinterpret_cast<const uint32_t*>(wbase + wo.p_off);
+        ql.scale  = reinterpret_cast<const uint16_t*>(wbase + wo.s_off);
+        ql.N = wo.N;
+        ql.K = wo.K;
+        return ql;
     };
 
-    fc_weight_ = ptr("fc.weight");
-    hidden_norm_ = ptr("hidden_norm.weight");
-    norm_ = ptr("norm.weight");
-    sel_hidden_proj_ = ptr("candidate_selector.hidden_projection.weight");
-    sel_pred_cb_ = ptr("candidate_selector.predecessor_codebook");
-    sel_succ_cb_ = ptr("candidate_selector.successor_codebook");
+    fc_weight_ = mk_w4(o_fc);
+    hidden_norm_ = mk_bf16(o_hnorm);
+    norm_ = mk_bf16(o_norm);
+    sel_hidden_proj_ = mk_bf16(o_selhp);
+    sel_pred_cb_ = mk_bf16(o_predcb);
+    sel_succ_cb_ = mk_bf16(o_succcb);
 
     layers_.resize(cfg_.num_layers);
     for (int l = 0; l < cfg_.num_layers; ++l) {
-        std::string p = "layers." + std::to_string(l) + ".";
         auto& L = layers_[l];
-        L.input_layernorm = ptr(p + "input_layernorm.weight");
-        L.post_attention_layernorm = ptr(p + "post_attention_layernorm.weight");
-        L.q_proj = ptr(p + "self_attn.q_proj.weight");
-        L.k_proj = ptr(p + "self_attn.k_proj.weight");
-        L.v_proj = ptr(p + "self_attn.v_proj.weight");
-        L.o_proj = ptr(p + "self_attn.o_proj.weight");
-        L.q_norm = ptr(p + "self_attn.q_norm.weight");
-        L.k_norm = ptr(p + "self_attn.k_norm.weight");
-        L.gate_proj = ptr(p + "mlp.gate_proj.weight");
-        L.up_proj = ptr(p + "mlp.up_proj.weight");
-        L.down_proj = ptr(p + "mlp.down_proj.weight");
-        L.attn_conv_base = ptr(p + "attention_conv.base_kernel");
-        L.attn_conv_proj = ptr(p + "attention_conv.kernel_projection.weight");
-        L.mlp_conv_base = ptr(p + "mlp_conv.base_kernel");
-        L.mlp_conv_proj = ptr(p + "mlp_conv.kernel_projection.weight");
+        const auto& lo = loffs[l];
+        L.input_layernorm = mk_bf16(lo.in_ln);
+        L.post_attention_layernorm = mk_bf16(lo.post_ln);
+        L.q_proj = mk_w4(lo.q);
+        L.k_proj = mk_w4(lo.k);
+        L.v_proj = mk_w4(lo.v);
+        L.o_proj = mk_w4(lo.o);
+        L.q_norm = mk_bf16(lo.qn);
+        L.k_norm = mk_bf16(lo.kn);
+        L.gate_proj = mk_w4(lo.gate);
+        L.up_proj = mk_w4(lo.up);
+        L.down_proj = mk_w4(lo.down);
+        L.attn_conv_base = mk_bf16(lo.ac_base);
+        L.attn_conv_proj = mk_w4(lo.ac_proj);
+        L.mlp_conv_base = mk_bf16(lo.mc_base);
+        L.mlp_conv_proj = mk_w4(lo.mc_proj);
     }
 
     // 3. Allocate KV rings
@@ -774,15 +891,11 @@ bool DFlash2Drafter::load(const std::string& dir, int max_commit_chunk) {
     cudaMemset(d_kv_rings_, 0, rb);
 
     // 4. Allocate scratch arena
-    const int H = cfg_.hidden_size;
-    const int KV = cfg_.num_kv_heads * cfg_.head_dim;
     const int B = cfg_.block_size;
     const int D1 = B - 1;
-    const int FF = cfg_.intermediate_size;
     const int C = max_commit_chunk_;
     const int groups = H / cfg_.conv_group_size;
 
-    auto align256 = [](size_t x) { return (x + 255) & ~size_t(255); };
     size_t off = 0;
     auto reg = [&](size_t bytes) { size_t o = off; off = align256(off + bytes); return o; };
 
@@ -873,12 +986,12 @@ void DFlash2Drafter::commit_taps(const __nv_bfloat16* d_taps, int n, int pos_sta
     while (done < n) {
         int chunk = std::min(n - done, max_commit_chunk_);
         const __nv_bfloat16* src = d_taps + static_cast<size_t>(done) * K_taps;
-        launch_bf16_linear(src, fc_weight_, d_ctx_, chunk, H, K_taps, s);
+        launch_w4a16_linear(src, fc_weight_.packed, fc_weight_.scale, d_ctx_, chunk, H, K_taps, s);
         rmsnorm_std_bf16_kernel<<<chunk, 256, 0, s>>>(d_ctx_, hidden_norm_, d_ctx_norm_, chunk, H, cfg_.rms_eps);
         for (int l = 0; l < cfg_.num_layers; ++l) {
             const auto& L = layers_[l];
-            launch_bf16_linear(d_ctx_norm_, L.k_proj, d_k_buf_, chunk, KV, H, s);
-            launch_bf16_linear(d_ctx_norm_, L.v_proj, d_v_buf_, chunk, KV, H, s);
+            launch_w4a16_linear(d_ctx_norm_, L.k_proj.packed, L.k_proj.scale, d_k_buf_, chunk, KV, H, s);
+            launch_w4a16_linear(d_ctx_norm_, L.v_proj.packed, L.v_proj.scale, d_v_buf_, chunk, KV, H, s);
             __nv_bfloat16* kr = d_kv_rings_ + static_cast<size_t>(l) * layer_ring_elems;
             __nv_bfloat16* vr = kr + kv_ring_elems;
             dim3 grid(cfg_.num_kv_heads, chunk);
@@ -914,50 +1027,51 @@ void DFlash2Drafter::draft(int32_t anchor_tok, int pos, const ModelWeights& targ
         if (draft_graph_[num_draft]) { cudaGraphDestroy(draft_graph_[num_draft]); draft_graph_[num_draft] = nullptr; }
         cudaStreamBeginCapture(s, cudaStreamCaptureModeRelaxed);
 
-        launch_embed_lookup_w8(d_tok_, B, target_w.embed_tokens.packed, target_w.embed_tokens.scale, d_x_, H, s);
+        const int B_eff = cfg_.is_causal ? (num_draft + 1) : B;
+        launch_embed_lookup_w8(d_tok_, B_eff, target_w.embed_tokens.packed, target_w.embed_tokens.scale, d_x_, H, s);
         for (int l = 0; l < cfg_.num_layers; ++l) {
             const auto& L = layers_[l];
             __nv_bfloat16* kr = d_kv_rings_ + static_cast<size_t>(l) * layer_ring_elems;
             __nv_bfloat16* vr = kr + kv_ring_elems;
 
-            rmsnorm_std_bf16_kernel<<<B, 256, 0, s>>>(d_x_, L.input_layernorm, d_xn_, B, H, cfg_.rms_eps);
-            launch_bf16_linear(d_xn_, L.attn_conv_proj, d_dyn_, B, ld_dyn, H, s);
-            dyn_conv2_bf16_kernel<<<(B * H + 255) / 256, 256, 0, s>>>(
-                d_xn_, d_dyn_, ld_dyn, 0, L.attn_conv_base, 0, d_bh_, B, H, cfg_.conv_group_size);
+            rmsnorm_std_bf16_kernel<<<B_eff, 256, 0, s>>>(d_x_, L.input_layernorm, d_xn_, B_eff, H, cfg_.rms_eps);
+            launch_w4a16_linear(d_xn_, L.attn_conv_proj.packed, L.attn_conv_proj.scale, d_dyn_, B_eff, ld_dyn, H, s);
+            dyn_conv2_bf16_kernel<<<(B_eff * H + 255) / 256, 256, 0, s>>>(
+                d_xn_, d_dyn_, ld_dyn, 0, L.attn_conv_base, 0, d_bh_, B_eff, H, cfg_.conv_group_size);
 
-            launch_bf16_linear(d_bh_, L.q_proj, d_q_, B, H, H, s);
-            launch_bf16_linear(d_bh_, L.k_proj, d_k_buf_, B, KV, H, s);
-            launch_bf16_linear(d_bh_, L.v_proj, d_v_buf_, B, KV, H, s);
+            launch_w4a16_linear(d_bh_, L.q_proj.packed, L.q_proj.scale, d_q_, B_eff, H, H, s);
+            launch_w4a16_linear(d_bh_, L.k_proj.packed, L.k_proj.scale, d_k_buf_, B_eff, KV, H, s);
+            launch_w4a16_linear(d_bh_, L.v_proj.packed, L.v_proj.scale, d_v_buf_, B_eff, KV, H, s);
 
-            dim3 qk_grid(cfg_.num_heads + cfg_.num_kv_heads, B);
+            dim3 qk_grid(cfg_.num_heads + cfg_.num_kv_heads, B_eff);
             dflash2_qk_rope_ring_kernel<<<qk_grid, 64, 0, s>>>(
                 d_q_, d_k_buf_, d_v_buf_, L.q_norm, L.k_norm, kr, vr,
-                B, 0, d_pos_, cfg_.num_heads, cfg_.num_kv_heads, cfg_.ring_cap,
+                B_eff, 0, d_pos_, cfg_.num_heads, cfg_.num_kv_heads, cfg_.ring_cap,
                 cfg_.rope_theta, cfg_.rms_eps);
 
-            dim3 attn_grid(cfg_.num_heads, B);
+            dim3 attn_grid(cfg_.num_heads, B_eff);
             dflash2_gqa_window_attn_kernel<<<attn_grid, 128, 0, s>>>(
-                d_q_, kr, vr, d_ao_, B, 0, d_pos_, cfg_.sliding_window, cfg_.ring_cap,
+                d_q_, kr, vr, d_ao_, B_eff, 0, d_pos_, cfg_.sliding_window, cfg_.ring_cap,
                 cfg_.num_heads, cfg_.num_kv_heads, cfg_.is_causal);
 
-            launch_bf16_linear(d_ao_, L.o_proj, d_tmp_, B, H, H, s);
-            dyn_conv2_bf16_kernel<<<(B * H + 255) / 256, 256, 0, s>>>(
-                d_tmp_, d_dyn_, ld_dyn, 2 * groups, L.attn_conv_base, 2 * H, d_bh_, B, H, cfg_.conv_group_size);
-            dflash2_add_bf16_kernel<<<(B * H + 255) / 256, 256, 0, s>>>(d_x_, d_bh_, B * H);
+            launch_w4a16_linear(d_ao_, L.o_proj.packed, L.o_proj.scale, d_tmp_, B_eff, H, H, s);
+            dyn_conv2_bf16_kernel<<<(B_eff * H + 255) / 256, 256, 0, s>>>(
+                d_tmp_, d_dyn_, ld_dyn, 2 * groups, L.attn_conv_base, 2 * H, d_bh_, B_eff, H, cfg_.conv_group_size);
+            dflash2_add_bf16_kernel<<<(B_eff * H + 255) / 256, 256, 0, s>>>(d_x_, d_bh_, B_eff * H);
 
-            rmsnorm_std_bf16_kernel<<<B, 256, 0, s>>>(d_x_, L.post_attention_layernorm, d_xn_, B, H, cfg_.rms_eps);
-            launch_bf16_linear(d_xn_, L.mlp_conv_proj, d_dyn_, B, ld_dyn, H, s);
-            dyn_conv2_bf16_kernel<<<(B * H + 255) / 256, 256, 0, s>>>(
-                d_xn_, d_dyn_, ld_dyn, 0, L.mlp_conv_base, 0, d_bh_, B, H, cfg_.conv_group_size);
+            rmsnorm_std_bf16_kernel<<<B_eff, 256, 0, s>>>(d_x_, L.post_attention_layernorm, d_xn_, B_eff, H, cfg_.rms_eps);
+            launch_w4a16_linear(d_xn_, L.mlp_conv_proj.packed, L.mlp_conv_proj.scale, d_dyn_, B_eff, ld_dyn, H, s);
+            dyn_conv2_bf16_kernel<<<(B_eff * H + 255) / 256, 256, 0, s>>>(
+                d_xn_, d_dyn_, ld_dyn, 0, L.mlp_conv_base, 0, d_bh_, B_eff, H, cfg_.conv_group_size);
 
-            launch_bf16_linear(d_bh_, L.gate_proj, d_gate_, B, FF, H, s);
-            launch_bf16_linear(d_bh_, L.up_proj, d_up_, B, FF, H, s);
-            dflash2_swiglu_bf16_kernel<<<(B * FF + 255) / 256, 256, 0, s>>>(d_gate_, d_up_, B * FF);
-            launch_bf16_linear(d_gate_, L.down_proj, d_tmp_, B, H, FF, s);
+            launch_w4a16_linear(d_bh_, L.gate_proj.packed, L.gate_proj.scale, d_gate_, B_eff, FF, H, s);
+            launch_w4a16_linear(d_bh_, L.up_proj.packed, L.up_proj.scale, d_up_, B_eff, FF, H, s);
+            dflash2_swiglu_bf16_kernel<<<(B_eff * FF + 255) / 256, 256, 0, s>>>(d_gate_, d_up_, B_eff * FF);
+            launch_w4a16_linear(d_gate_, L.down_proj.packed, L.down_proj.scale, d_tmp_, B_eff, H, FF, s);
 
-            dyn_conv2_bf16_kernel<<<(B * H + 255) / 256, 256, 0, s>>>(
-                d_tmp_, d_dyn_, ld_dyn, 2 * groups, L.mlp_conv_base, 2 * H, d_bh_, B, H, cfg_.conv_group_size);
-            dflash2_add_bf16_kernel<<<(B * H + 255) / 256, 256, 0, s>>>(d_x_, d_bh_, B * H);
+            dyn_conv2_bf16_kernel<<<(B_eff * H + 255) / 256, 256, 0, s>>>(
+                d_tmp_, d_dyn_, ld_dyn, 2 * groups, L.mlp_conv_base, 2 * H, d_bh_, B_eff, H, cfg_.conv_group_size);
+            dflash2_add_bf16_kernel<<<(B_eff * H + 255) / 256, 256, 0, s>>>(d_x_, d_bh_, B_eff * H);
         }
 
         rmsnorm_std_bf16_kernel<<<num_draft, 256, 0, s>>>(d_x_ + H, norm_, d_xn_, num_draft, H, cfg_.rms_eps);

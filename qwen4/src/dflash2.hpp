@@ -35,19 +35,19 @@ struct DFlash2Config {
 struct DFlash2LayerWeights {
     const __nv_bfloat16* input_layernorm = nullptr;          // [2048]
     const __nv_bfloat16* post_attention_layernorm = nullptr; // [2048]
-    const __nv_bfloat16* q_proj = nullptr;                   // [2048, 2048]
-    const __nv_bfloat16* k_proj = nullptr;                   // [256, 2048]
-    const __nv_bfloat16* v_proj = nullptr;                   // [256, 2048]
-    const __nv_bfloat16* o_proj = nullptr;                   // [2048, 2048]
+    QuantLinear q_proj;                                      // W4 [2048, 2048]
+    QuantLinear k_proj;                                      // W4 [256, 2048]
+    QuantLinear v_proj;                                      // W4 [256, 2048]
+    QuantLinear o_proj;                                      // W4 [2048, 2048]
     const __nv_bfloat16* q_norm = nullptr;                   // [128]
     const __nv_bfloat16* k_norm = nullptr;                   // [128]
-    const __nv_bfloat16* gate_proj = nullptr;                // [6144, 2048]
-    const __nv_bfloat16* up_proj = nullptr;                  // [6144, 2048]
-    const __nv_bfloat16* down_proj = nullptr;                // [2048, 6144]
+    QuantLinear gate_proj;                                   // W4 [6144, 2048]
+    QuantLinear up_proj;                                     // W4 [6144, 2048]
+    QuantLinear down_proj;                                   // W4 [2048, 6144]
     const __nv_bfloat16* attn_conv_base = nullptr;           // [4, 2048] (stored as [2, 2, 2048])
-    const __nv_bfloat16* attn_conv_proj = nullptr;           // [512, 2048]
+    QuantLinear attn_conv_proj;                              // W4 [512, 2048]
     const __nv_bfloat16* mlp_conv_base = nullptr;            // [4, 2048] (stored as [2, 2, 2048])
-    const __nv_bfloat16* mlp_conv_proj = nullptr;            // [512, 2048]
+    QuantLinear mlp_conv_proj;                               // W4 [512, 2048]
 };
 
 class DFlash2Drafter {
@@ -102,7 +102,7 @@ private:
     size_t weight_arena_bytes_ = 0;
 
     // Weight pointers inside d_weight_arena_
-    const __nv_bfloat16* fc_weight_ = nullptr;            // [2048, 10240]
+    QuantLinear fc_weight_;                               // W4 [2048, 10240]
     const __nv_bfloat16* hidden_norm_ = nullptr;          // [2048]
     const __nv_bfloat16* norm_ = nullptr;                 // [2048]
     const __nv_bfloat16* sel_hidden_proj_ = nullptr;      // [256, 2048]

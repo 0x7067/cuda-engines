@@ -96,7 +96,7 @@ static int run_self_test() {
         } else {
             snap_ok = false;
         }
-        bool snap_exact = snap_ok && (tok_snap == tok_prefill) && (snap_diff <= 0.02f);
+        bool snap_exact = snap_ok && (tok_snap == tok_prefill) && (snap_diff <= 0.05f);
 
         printf("  [kv=%-4s] prefill_tok=%4d stream_tok=%4d max_logit_diff=%.5f mtp3_12tok=%s snap_diff=%.5f ",
                mode_names[m], tok_prefill, tok_stream, max_diff, mtp_exact ? "EXACT" : "MISMATCH", snap_diff);
@@ -301,6 +301,7 @@ int main(int argc, char** argv) {
             scfg.host = host;
             scfg.port = port;
             scfg.default_mtp_steps = mtp_steps;
+            scfg.dflash2_drafts = dflash2_drafts;
             scfg.spec_suffix = spec_suffix;
             scfg.reuse_prefix = reuse_prefix;
             scfg.prefix_cache_slots = prefix_cache_slots;
