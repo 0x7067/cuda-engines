@@ -669,7 +669,7 @@ void Qwen4Model::run_layer(const LayerWeights& lw, int layer_idx, int lin_idx, i
                                 d_blk_out_, T, ModelConfig::HIDDEN_SIZE, ModelConfig::ATTN_Q_DIM, stream_);
     }
 
-    // 4 & 5. Fused inject attention output into 4-stream H + MLP Hyper-Connection norm
+    // 4 & 5. Fused inject attention output into 4-stream H + MLP Hyper-Connection norm (+ fused MoE router at T==1)
     if (T == 1) {
         launch_hc_full_m1_coop(
             d_H_, d_blk_out_, d_inject_w_,
@@ -679,7 +679,9 @@ void Qwen4Model::run_layer(const LayerWeights& lw, int layer_idx, int lin_idx, i
             lw.mlp_hc.block_inject,
             d_hc_mid_, d_hc_up_, d_x_in_, d_inject_w_,
             ModelConfig::HC_COUNT, ModelConfig::HIDDEN_SIZE, ModelConfig::HC_LOWRANK,
-            ModelConfig::RMS_EPS, stream_);
+            ModelConfig::RMS_EPS, stream_,
+            lw.moe.gate_w, d_router_logits_, d_moe_ids_, d_moe_wts_,
+            lw.moe.num_experts, ModelConfig::TOP_K, d_router_done_);
     } else {
         launch_hc_inject_and_gemma_rmsnorm(
             d_H_, d_blk_out_, d_inject_w_, lw.mlp_hc.hc_norm, d_H_norm_,
@@ -691,7 +693,9 @@ void Qwen4Model::run_layer(const LayerWeights& lw, int layer_idx, int lin_idx, i
     }
 
     // 6. Sparse MoE (256->top8 routed + 1 gated shared expert)
-    launch_moe_router_topk8(d_x_in_, lw.moe.gate_w, d_moe_ids_, d_moe_wts_, T, ModelConfig::HIDDEN_SIZE, lw.moe.num_experts, ModelConfig::TOP_K, stream_, d_router_logits_, d_router_done_);
+    if (T != 1) {
+        launch_moe_router_topk8(d_x_in_, lw.moe.gate_w, d_moe_ids_, d_moe_wts_, T, ModelConfig::HIDDEN_SIZE, lw.moe.num_experts, ModelConfig::TOP_K, stream_, d_router_logits_, d_router_done_);
+    }
     if (T == 1 && ModelConfig::MOE_INTERM_SIZE == ModelConfig::SHARED_INTERM_SIZE && ModelConfig::MOE_INTERM_SIZE <= 512) {
         launch_moe_routed_and_shared_w4a16_m1(
             d_x_in_, d_moe_ids_, d_moe_wts_,
@@ -1298,6 +1302,18 @@ std::vector<int32_t> Qwen4Model::decode_step_mtp_greedy(int32_t cur_token, int n
     return emitted;
 }
 
+std::vector<int32_t> Qwen4Model::verify_draft_tokens_greedy(
+    int32_t cur_token, const std::vector<int32_t>& drafts) {
+    uint64_t dummy_rng = 0;
+    return verify_draft_tokens_impl(cur_token, drafts, nullptr, nullptr, dummy_rng);
+}
+
+std::vector<int32_t> Qwen4Model::verify_draft_tokens_sampled(
+    int32_t cur_token, const std::vector<int32_t>& drafts,
+    const SamplingParams& sp, const std::vector<int32_t>& gen_history, uint64_t& rng) {
+    return verify_draft_tokens_impl(cur_token, drafts, &sp, &gen_history, rng);
+}
+
 std::vector<int32_t> Qwen4Model::decode_step_dflash2_greedy(int32_t cur_token, int num_draft) {
     uint64_t dummy_rng = 0;
     return decode_step_dflash2_impl(cur_token, num_draft, nullptr, nullptr, dummy_rng);
@@ -1314,24 +1330,35 @@ std::vector<int32_t> Qwen4Model::decode_step_dflash2_impl(
     const std::vector<int32_t>* gen_history, uint64_t& rng) {
     if (!dflash2_ || !dflash2_->loaded() || num_draft <= 0) {
         if (sp == nullptr) return {forward_tokens(&cur_token, 1)};
-        std::vector<float> logits;
-        forward_tokens(&cur_token, 1, &logits);
         std::vector<int32_t> empty_h;
-        return {sample_logits_cpu(logits, *sp, gen_history ? *gen_history : empty_h, rng)};
+        return {forward_token_and_sample(cur_token, *sp, gen_history ? *gen_history : empty_h, rng)};
     }
     if (num_draft > dflash2_->max_drafts()) num_draft = dflash2_->max_drafts();
     if (num_draft > MAX_MTP_VERIFY - 1) num_draft = MAX_MTP_VERIFY - 1;
 
-    int pos_start = state_.cur_pos;
-
-    // 1. Draft num_draft tokens in parallel with DFlash 2 (using target embed_tokens & lm_head)
     int32_t draft_ids[MAX_MTP_VERIFY];
-    dflash2_->draft(cur_token, pos_start, *w_, d_logits_, num_draft, stream_, draft_ids);
+    dflash2_->draft(cur_token, state_.cur_pos, *w_, d_logits_, num_draft, stream_, draft_ids);
+    std::vector<int32_t> drafts(draft_ids, draft_ids + num_draft);
+    return verify_draft_tokens_impl(cur_token, drafts, sp, gen_history, rng);
+}
+
+std::vector<int32_t> Qwen4Model::verify_draft_tokens_impl(
+    int32_t cur_token, const std::vector<int32_t>& drafts, const SamplingParams* sp,
+    const std::vector<int32_t>* gen_history, uint64_t& rng) {
+    int num_draft = static_cast<int>(drafts.size());
+    if (num_draft <= 0) {
+        if (sp == nullptr) return {forward_tokens(&cur_token, 1)};
+        std::vector<int32_t> empty_h;
+        return {forward_token_and_sample(cur_token, *sp, gen_history ? *gen_history : empty_h, rng)};
+    }
+    if (num_draft > MAX_MTP_VERIFY - 1) num_draft = MAX_MTP_VERIFY - 1;
+
+    int pos_start = state_.cur_pos;
 
     std::vector<int32_t> verify_toks;
     verify_toks.reserve(num_draft + 1);
     verify_toks.push_back(cur_token);
-    for (int k = 0; k < num_draft; ++k) verify_toks.push_back(draft_ids[k]);
+    for (int k = 0; k < num_draft; ++k) verify_toks.push_back(drafts[k]);
     int T = static_cast<int>(verify_toks.size());
 
     // 2 & 3. CUDA-Graphed snapshot + 40-layer target verify + final HC + lm_head + T argmaxes
@@ -1378,7 +1405,7 @@ std::vector<int32_t> Qwen4Model::decode_step_dflash2_impl(
 
     cudaGraphLaunch(verify_graph_exec_[T], stream_);
 
-    // 4. Verification (greedy on GPU argmax, or exact sequential-equivalent sampling)
+    // 4. Verification (greedy on GPU argmax, or GPU top-k candidate sequential-equivalent sampling)
     std::vector<int32_t> emitted;
     int n_accept = 1;
     if (sp == nullptr) {
@@ -1394,27 +1421,60 @@ std::vector<int32_t> Qwen4Model::decode_step_dflash2_impl(
             }
         }
     } else {
-        std::vector<uint16_t> h_bf16(static_cast<size_t>(T) * w_->vocab_size);
-        cudaMemcpyAsync(h_bf16.data(), d_logits_, static_cast<size_t>(T) * w_->vocab_size * sizeof(uint16_t),
-                        cudaMemcpyDeviceToHost, stream_);
-        cudaStreamSynchronize(stream_);
-        std::vector<float> row_f32(w_->vocab_size);
+        const int V = w_->vocab_size;
+        const int k = (sp->temperature <= 1e-5f)
+            ? 1
+            : ((sp->top_k > 0 && sp->top_k < V) ? sp->top_k : std::min(V, 256));
+        const bool use_pen = (gen_history != nullptr && !gen_history->empty()) &&
+            ((sp->repetition_penalty != 1.0f && sp->repetition_penalty > 0.0f) || sp->presence_penalty != 0.0f);
         std::vector<int32_t> local_hist = gen_history ? *gen_history : std::vector<int32_t>{};
-        for (int j = 0; j < T; ++j) {
-            const uint16_t* src = h_bf16.data() + static_cast<size_t>(j) * w_->vocab_size;
-            for (int v = 0; v < w_->vocab_size; ++v) {
-                uint32_t bits = static_cast<uint32_t>(src[v]) << 16;
-                float f;
-                std::memcpy(&f, &bits, 4);
-                row_f32[v] = f;
+
+        if (k <= 256) {
+            for (int j = 0; j < T; ++j) {
+                const __nv_bfloat16* row_logits = d_logits_ + static_cast<size_t>(j) * V;
+                bool pen_now = use_pen || (!local_hist.empty() &&
+                    ((sp->repetition_penalty != 1.0f && sp->repetition_penalty > 0.0f) || sp->presence_penalty != 0.0f));
+                launch_sample_candidates_bf16(
+                    row_logits, pen_now ? d_seen_mask_ : nullptr, V, k,
+                    sp->repetition_penalty, sp->presence_penalty,
+                    d_sample_hist_, d_sample_meta_, d_sample_buf_, stream_);
+                cudaMemcpyAsync(h_sample_buf_, d_sample_buf_, sizeof(GpuSampleCandBuf),
+                                cudaMemcpyDeviceToHost, stream_);
+                cudaStreamSynchronize(stream_);
+                int32_t pred = finish_sample_from_host_buf(*sp, k, local_hist, rng);
+                emitted.push_back(pred);
+                local_hist.push_back(pred);
+                if (j + 1 < T && pred == verify_toks[j + 1]) {
+                    ++n_accept;
+                    if (pen_now && pred >= 0 && pred < V) {
+                        mark_sampling_seen(pred);
+                    }
+                } else {
+                    break;
+                }
             }
-            int32_t pred = sample_logits_cpu(row_f32, *sp, local_hist, rng);
-            emitted.push_back(pred);
-            local_hist.push_back(pred);
-            if (j + 1 < T && pred == verify_toks[j + 1]) {
-                ++n_accept;
-            } else {
-                break;
+        } else {
+            std::vector<uint16_t> h_bf16(static_cast<size_t>(T) * V);
+            cudaMemcpyAsync(h_bf16.data(), d_logits_, static_cast<size_t>(T) * V * sizeof(uint16_t),
+                            cudaMemcpyDeviceToHost, stream_);
+            cudaStreamSynchronize(stream_);
+            std::vector<float> row_f32(V);
+            for (int j = 0; j < T; ++j) {
+                const uint16_t* src = h_bf16.data() + static_cast<size_t>(j) * V;
+                for (int v = 0; v < V; ++v) {
+                    uint32_t bits = static_cast<uint32_t>(src[v]) << 16;
+                    float f;
+                    std::memcpy(&f, &bits, 4);
+                    row_f32[v] = f;
+                }
+                int32_t pred = sample_logits_cpu(row_f32, *sp, local_hist, rng);
+                emitted.push_back(pred);
+                local_hist.push_back(pred);
+                if (j + 1 < T && pred == verify_toks[j + 1]) {
+                    ++n_accept;
+                } else {
+                    break;
+                }
             }
         }
     }
@@ -1482,8 +1542,10 @@ std::vector<int32_t> Qwen4Model::decode_step_dflash2_impl(
         }
     }
 
-    // 6. Commit accepted target taps [0 .. n_accept-1] into DFlash 2 KV rings!
-    dflash2_->commit_taps(d_df_taps_, n_accept, pos_start, stream_);
+    // 6. Commit accepted target taps [0 .. n_accept-1] into DFlash 2 KV rings if loaded
+    if (dflash2_ && dflash2_->loaded()) {
+        dflash2_->commit_taps(d_df_taps_, n_accept, pos_start, stream_);
+    }
     cudaStreamSynchronize(stream_);
     return emitted;
 }
@@ -1551,50 +1613,92 @@ void Qwen4Model::profile_breakdown(int long_ctx_pos) {
                 });
             }
 
+            bool skip_attn_norm = (l > 0 && !lw.ple.present);
             t_hc += timed([&] {
-                launch_grouped_gemma_rmsnorm(d_H_, lw.attn_hc.hc_norm, d_H_norm_, T, ModelConfig::HC_COUNT, ModelConfig::HIDDEN_SIZE, ModelConfig::RMS_EPS, stream_);
-                launch_hc_mix_and_inject_w8(
-                    d_H_norm_, lw.attn_hc.down.packed, lw.attn_hc.down.scale, lw.attn_hc.up.packed, lw.attn_hc.up.scale,
-                    lw.attn_hc.block_inject, d_hc_mid_, d_hc_up_, d_x_in_, d_inject_w_,
-                    T, ModelConfig::HC_COUNT, ModelConfig::HIDDEN_SIZE, ModelConfig::HC_LOWRANK, stream_);
+                if (T == 1) {
+                    launch_hc_full_m1_coop(
+                        d_H_,
+                        skip_attn_norm ? d_blk_out_ : nullptr,
+                        skip_attn_norm ? d_inject_w_ : nullptr,
+                        lw.attn_hc.hc_norm, d_H_norm_,
+                        lw.attn_hc.down.packed, lw.attn_hc.down.scale,
+                        lw.attn_hc.up.packed, lw.attn_hc.up.scale,
+                        lw.attn_hc.block_inject,
+                        d_hc_mid_, d_hc_up_, d_x_in_, d_inject_w_,
+                        ModelConfig::HC_COUNT, ModelConfig::HIDDEN_SIZE, ModelConfig::HC_LOWRANK,
+                        ModelConfig::RMS_EPS, stream_);
+                } else {
+                    if (!skip_attn_norm) {
+                        launch_grouped_gemma_rmsnorm(d_H_, lw.attn_hc.hc_norm, d_H_norm_, T, ModelConfig::HC_COUNT, ModelConfig::HIDDEN_SIZE, ModelConfig::RMS_EPS, stream_);
+                    }
+                    launch_hc_mix_and_inject_w8(
+                        d_H_norm_, lw.attn_hc.down.packed, lw.attn_hc.down.scale, lw.attn_hc.up.packed, lw.attn_hc.up.scale,
+                        lw.attn_hc.block_inject, d_hc_mid_, d_hc_up_, d_x_in_, d_inject_w_,
+                        T, ModelConfig::HC_COUNT, ModelConfig::HIDDEN_SIZE, ModelConfig::HC_LOWRANK, stream_);
+                }
             });
 
             if (!lw.is_full) {
-                t_gdn_proj += timed([&] {
-                    launch_w4a16_linear(d_x_in_, lw.lin.in_proj_qkv.packed, lw.lin.in_proj_qkv.scale,
-                                        d_gdn_qkv_, T, ModelConfig::LIN_QKV_DIM, ModelConfig::HIDDEN_SIZE, stream_);
-                    launch_w4a16_linear(d_x_in_, lw.lin.in_proj_z.packed, lw.lin.in_proj_z.scale,
-                                        d_gdn_z_, T, ModelConfig::LIN_VAL_DIM, ModelConfig::HIDDEN_SIZE, stream_);
-                    launch_bf16_linear(d_x_in_, lw.lin.in_proj_a, d_gdn_a_, T, ModelConfig::LIN_V_HEADS, ModelConfig::HIDDEN_SIZE, stream_);
-                    launch_bf16_linear(d_x_in_, lw.lin.in_proj_b, d_gdn_b_, T, ModelConfig::LIN_V_HEADS, ModelConfig::HIDDEN_SIZE, stream_);
-                });
                 __nv_bfloat16* conv_st = state_.gdn_conv_state + static_cast<size_t>(lin_idx) * ModelConfig::LIN_QKV_DIM * 3;
                 float* ssm_st = state_.gdn_ssm_state + static_cast<size_t>(lin_idx) * ModelConfig::LIN_V_HEADS * 128 * 128;
-                t_gdn_conv += timed([&] {
-                    launch_causal_conv1d_silu(d_gdn_qkv_, conv_st, lw.lin.conv1d_w, T, ModelConfig::LIN_QKV_DIM, nullptr, stream_);
-                });
-                t_gdn_rec += timed([&] {
-                    launch_gated_deltanet_recurrent(
-                        d_gdn_qkv_, d_gdn_a_, d_gdn_b_, lw.lin.A_log, lw.lin.dt_bias, ssm_st, d_gdn_core_,
-                        T, ModelConfig::LIN_K_HEADS, ModelConfig::LIN_V_HEADS, ModelConfig::LIN_HEAD_DIM,
-                        nullptr, nullptr, nullptr, stream_);
-                });
-                t_gdn_norm_out += timed([&] {
-                    launch_rmsnorm_gated_sigmoid(
-                        d_gdn_core_, d_gdn_z_, lw.lin.norm_w, d_gdn_norm_,
-                        T, ModelConfig::LIN_V_HEADS, ModelConfig::LIN_HEAD_DIM, ModelConfig::RMS_EPS, stream_);
-                    launch_w4a16_linear(d_gdn_norm_, lw.lin.out_proj.packed, lw.lin.out_proj.scale,
-                                        d_blk_out_, T, ModelConfig::HIDDEN_SIZE, ModelConfig::LIN_VAL_DIM, stream_);
-                });
+                if (T == 1) {
+                    t_gdn_proj += timed([&] {
+                        launch_gdn_in_proj_fused(
+                            d_x_in_,
+                            lw.lin.in_proj_qkv.packed, lw.lin.in_proj_qkv.scale, d_gdn_qkv_, ModelConfig::LIN_QKV_DIM,
+                            lw.lin.in_proj_z.packed, lw.lin.in_proj_z.scale, d_gdn_z_, ModelConfig::LIN_VAL_DIM,
+                            lw.lin.in_proj_a, d_gdn_a_, ModelConfig::LIN_V_HEADS,
+                            lw.lin.in_proj_b, d_gdn_b_, ModelConfig::LIN_V_HEADS,
+                            1, ModelConfig::HIDDEN_SIZE, stream_, conv_st, lw.lin.conv1d_w);
+                    });
+                    t_gdn_rec += timed([&] {
+                        launch_gated_deltanet_recurrent_m1_norm(
+                            d_gdn_qkv_, d_gdn_z_, d_gdn_a_, d_gdn_b_, lw.lin.A_log, lw.lin.dt_bias, lw.lin.norm_w,
+                            ssm_st, d_gdn_norm_,
+                            ModelConfig::LIN_K_HEADS, ModelConfig::LIN_V_HEADS, ModelConfig::LIN_HEAD_DIM,
+                            ModelConfig::RMS_EPS, stream_);
+                    });
+                    t_gdn_norm_out += timed([&] {
+                        launch_w4a16_linear(d_gdn_norm_, lw.lin.out_proj.packed, lw.lin.out_proj.scale,
+                                            d_blk_out_, 1, ModelConfig::HIDDEN_SIZE, ModelConfig::LIN_VAL_DIM, stream_);
+                    });
+                } else {
+                    t_gdn_proj += timed([&] {
+                        launch_gdn_in_proj_fused(
+                            d_x_in_,
+                            lw.lin.in_proj_qkv.packed, lw.lin.in_proj_qkv.scale, d_gdn_qkv_, ModelConfig::LIN_QKV_DIM,
+                            lw.lin.in_proj_z.packed, lw.lin.in_proj_z.scale, d_gdn_z_, ModelConfig::LIN_VAL_DIM,
+                            lw.lin.in_proj_a, d_gdn_a_, ModelConfig::LIN_V_HEADS,
+                            lw.lin.in_proj_b, d_gdn_b_, ModelConfig::LIN_V_HEADS,
+                            T, ModelConfig::HIDDEN_SIZE, stream_);
+                    });
+                    t_gdn_conv += timed([&] {
+                        launch_causal_conv1d_silu(d_gdn_qkv_, conv_st, lw.lin.conv1d_w, T, ModelConfig::LIN_QKV_DIM, nullptr, stream_);
+                    });
+                    t_gdn_rec += timed([&] {
+                        launch_gated_deltanet_recurrent(
+                            d_gdn_qkv_, d_gdn_a_, d_gdn_b_, lw.lin.A_log, lw.lin.dt_bias, ssm_st, d_gdn_core_,
+                            T, ModelConfig::LIN_K_HEADS, ModelConfig::LIN_V_HEADS, ModelConfig::LIN_HEAD_DIM,
+                            nullptr, nullptr, nullptr, stream_);
+                    });
+                    t_gdn_norm_out += timed([&] {
+                        launch_rmsnorm_gated_sigmoid(
+                            d_gdn_core_, d_gdn_z_, lw.lin.norm_w, d_gdn_norm_,
+                            T, ModelConfig::LIN_V_HEADS, ModelConfig::LIN_HEAD_DIM, ModelConfig::RMS_EPS, stream_);
+                        launch_w4a16_linear(d_gdn_norm_, lw.lin.out_proj.packed, lw.lin.out_proj.scale,
+                                            d_blk_out_, T, ModelConfig::HIDDEN_SIZE, ModelConfig::LIN_VAL_DIM, stream_);
+                    });
+                }
                 ++lin_idx;
             } else {
                 t_qsa_proj += timed([&] {
-                    launch_w4a16_linear(d_x_in_, lw.full.q_proj.packed, lw.full.q_proj.scale,
-                                        d_q_gate_, T, ModelConfig::ATTN_Q_GATE_DIM, ModelConfig::HIDDEN_SIZE, stream_);
-                    launch_w4a16_linear(d_x_in_, lw.full.k_proj.packed, lw.full.k_proj.scale,
-                                        d_k_in_, T, ModelConfig::ATTN_KV_DIM, ModelConfig::HIDDEN_SIZE, stream_);
-                    launch_w4a16_linear(d_x_in_, lw.full.v_proj.packed, lw.full.v_proj.scale,
-                                        d_v_in_, T, ModelConfig::ATTN_KV_DIM, ModelConfig::HIDDEN_SIZE, stream_);
+                    launch_qsa_qkv_idx_fused(
+                        d_x_in_,
+                        lw.full.q_proj.packed, lw.full.q_proj.scale, d_q_gate_, ModelConfig::ATTN_Q_GATE_DIM,
+                        lw.full.k_proj.packed, lw.full.k_proj.scale, d_k_in_, ModelConfig::ATTN_KV_DIM,
+                        lw.full.v_proj.packed, lw.full.v_proj.scale, d_v_in_, ModelConfig::ATTN_KV_DIM,
+                        lw.full.indexer.index_qk_proj.packed, lw.full.indexer.index_qk_proj.scale, d_idx_qk_, ModelConfig::IDX_QK_DIM,
+                        T, ModelConfig::HIDDEN_SIZE, stream_);
                 });
                 uint8_t* kc_base = reinterpret_cast<uint8_t*>(state_.k_cache) + static_cast<size_t>(full_idx) * state_.kv_layer_bytes_k;
                 uint8_t* vc_base = reinterpret_cast<uint8_t*>(state_.v_cache) + static_cast<size_t>(full_idx) * state_.kv_layer_bytes_v;
@@ -1620,8 +1724,6 @@ void Qwen4Model::profile_breakdown(int long_ctx_pos) {
                 __nv_bfloat16* idx_tk = state_.idx_tail_k + static_cast<size_t>(full_idx) * ModelConfig::IDX_COMPRESS_RATIO * ModelConfig::IDX_HEAD_DIM;
                 int3* idx_tp = state_.idx_tail_pos + static_cast<size_t>(full_idx) * ModelConfig::IDX_COMPRESS_RATIO;
                 t_qsa_idx += timed([&] {
-                    launch_w8a16_linear(d_x_in_, lw.full.indexer.index_qk_proj.packed, lw.full.indexer.index_qk_proj.scale,
-                                        d_idx_qk_, T, ModelConfig::IDX_QK_DIM, ModelConfig::HIDDEN_SIZE, stream_);
                     launch_qsa_indexer_qk_and_compress(d_idx_qk_, lw.full.indexer.q_layernorm, lw.full.indexer.k_layernorm,
                                                        nullptr, pos_start, T, d_idx_q_, idx_ck, idx_tk, idx_tp,
                                                        ModelConfig::ROPE_THETA, ModelConfig::RMS_EPS, true, stream_, nullptr, d_rope_delta_);
@@ -1646,47 +1748,109 @@ void Qwen4Model::profile_breakdown(int long_ctx_pos) {
                 ++full_idx;
             }
 
-            t_hc_inj += timed([&] {
-                launch_hc_inject_add(d_H_, d_blk_out_, d_inject_w_, T, ModelConfig::HC_COUNT, ModelConfig::HIDDEN_SIZE, stream_);
-            });
-            t_hc += timed([&] {
-                launch_grouped_gemma_rmsnorm(d_H_, lw.mlp_hc.hc_norm, d_H_norm_, T, ModelConfig::HC_COUNT, ModelConfig::HIDDEN_SIZE, ModelConfig::RMS_EPS, stream_);
-                launch_hc_mix_and_inject_w8(
-                    d_H_norm_, lw.mlp_hc.down.packed, lw.mlp_hc.down.scale, lw.mlp_hc.up.packed, lw.mlp_hc.up.scale,
-                    lw.mlp_hc.block_inject, d_hc_mid_, d_hc_up_, d_x_in_, d_inject_w_,
-                    T, ModelConfig::HC_COUNT, ModelConfig::HIDDEN_SIZE, ModelConfig::HC_LOWRANK, stream_);
-            });
-            t_moe_router += timed([&] {
-                launch_moe_router_topk8(d_x_in_, lw.moe.gate_w, d_moe_ids_, d_moe_wts_, T, ModelConfig::HIDDEN_SIZE, lw.moe.num_experts, ModelConfig::TOP_K, stream_, d_router_logits_);
-            });
-            t_moe_routed += timed([&] {
-                launch_moe_experts_w4a16(d_x_in_, d_moe_ids_, d_moe_wts_,
-                                         lw.moe.experts_gate_up_packed, lw.moe.experts_gate_up_scale,
-                                         lw.moe.experts_down_packed, lw.moe.experts_down_scale,
-                                         d_moe_interm_, d_blk_out_, T, ModelConfig::HIDDEN_SIZE, ModelConfig::MOE_INTERM_SIZE, ModelConfig::TOP_K, stream_,
-                                         lw.moe.num_experts, d_moe_exp_offsets_, d_moe_sorted_tk_, d_moe_accum_);
-            });
-            t_moe_shared += timed([&] {
-                launch_moe_shared_gate_up_swiglu_w4a16(
-                    d_x_in_, lw.moe.shared_gate_proj.packed, lw.moe.shared_gate_proj.scale,
-                    lw.moe.shared_up_proj.packed, lw.moe.shared_up_proj.scale,
-                    d_sh_gu_, d_sh_act_, T, ModelConfig::HIDDEN_SIZE, ModelConfig::SHARED_INTERM_SIZE, stream_);
-                launch_w4a16_linear(d_sh_act_, lw.moe.shared_down_proj.packed, lw.moe.shared_down_proj.scale,
-                                    d_sh_out_, T, ModelConfig::HIDDEN_SIZE, ModelConfig::SHARED_INTERM_SIZE, stream_);
-                launch_moe_shared_gate_add(d_blk_out_, d_sh_out_, d_x_in_, lw.moe.shared_expert_gate, T, ModelConfig::HIDDEN_SIZE, stream_);
-            });
-            t_hc_inj += timed([&] {
-                launch_hc_inject_add(d_H_, d_blk_out_, d_inject_w_, T, ModelConfig::HC_COUNT, ModelConfig::HIDDEN_SIZE, stream_);
-            });
+            if (T == 1) {
+                t_hc += timed([&] {
+                    launch_hc_full_m1_coop(
+                        d_H_, d_blk_out_, d_inject_w_,
+                        lw.mlp_hc.hc_norm, d_H_norm_,
+                        lw.mlp_hc.down.packed, lw.mlp_hc.down.scale,
+                        lw.mlp_hc.up.packed, lw.mlp_hc.up.scale,
+                        lw.mlp_hc.block_inject,
+                        d_hc_mid_, d_hc_up_, d_x_in_, d_inject_w_,
+                        ModelConfig::HC_COUNT, ModelConfig::HIDDEN_SIZE, ModelConfig::HC_LOWRANK,
+                        ModelConfig::RMS_EPS, stream_,
+                        lw.moe.gate_w, d_router_logits_, d_moe_ids_, d_moe_wts_,
+                        lw.moe.num_experts, ModelConfig::TOP_K, d_router_done_);
+                });
+            } else {
+                t_hc += timed([&] {
+                    launch_hc_inject_and_gemma_rmsnorm(
+                        d_H_, d_blk_out_, d_inject_w_, lw.mlp_hc.hc_norm, d_H_norm_,
+                        T, ModelConfig::HC_COUNT, ModelConfig::HIDDEN_SIZE, ModelConfig::RMS_EPS, stream_);
+                    launch_hc_mix_and_inject_w8(
+                        d_H_norm_, lw.mlp_hc.down.packed, lw.mlp_hc.down.scale, lw.mlp_hc.up.packed, lw.mlp_hc.up.scale,
+                        lw.mlp_hc.block_inject, d_hc_mid_, d_hc_up_, d_x_in_, d_inject_w_,
+                        T, ModelConfig::HC_COUNT, ModelConfig::HIDDEN_SIZE, ModelConfig::HC_LOWRANK, stream_);
+                });
+                t_moe_router += timed([&] {
+                    launch_moe_router_topk8(d_x_in_, lw.moe.gate_w, d_moe_ids_, d_moe_wts_, T, ModelConfig::HIDDEN_SIZE, lw.moe.num_experts, ModelConfig::TOP_K, stream_, d_router_logits_, d_router_done_);
+                });
+            }
+            if (T == 1 && ModelConfig::MOE_INTERM_SIZE == ModelConfig::SHARED_INTERM_SIZE && ModelConfig::MOE_INTERM_SIZE <= 512) {
+                t_moe_routed += timed([&] {
+                    launch_moe_routed_and_shared_w4a16_m1(
+                        d_x_in_, d_moe_ids_, d_moe_wts_,
+                        lw.moe.experts_gate_up_packed, lw.moe.experts_gate_up_scale,
+                        lw.moe.experts_down_packed, lw.moe.experts_down_scale,
+                        lw.moe.shared_gate_proj.packed, lw.moe.shared_gate_proj.scale,
+                        lw.moe.shared_up_proj.packed, lw.moe.shared_up_proj.scale,
+                        lw.moe.shared_down_proj.packed, lw.moe.shared_down_proj.scale,
+                        lw.moe.shared_expert_gate,
+                        d_moe_interm_, d_sh_act_, d_sh_gate_scalar_, d_blk_out_,
+                        ModelConfig::HIDDEN_SIZE, ModelConfig::MOE_INTERM_SIZE, ModelConfig::TOP_K, stream_);
+                });
+            } else {
+                t_moe_routed += timed([&] {
+                    launch_moe_experts_w4a16(d_x_in_, d_moe_ids_, d_moe_wts_,
+                                             lw.moe.experts_gate_up_packed, lw.moe.experts_gate_up_scale,
+                                             lw.moe.experts_down_packed, lw.moe.experts_down_scale,
+                                             d_moe_interm_, d_blk_out_, T, ModelConfig::HIDDEN_SIZE, ModelConfig::MOE_INTERM_SIZE, ModelConfig::TOP_K, stream_,
+                                             lw.moe.num_experts, d_moe_exp_offsets_, d_moe_sorted_tk_, d_moe_accum_);
+                });
+                t_moe_shared += timed([&] {
+                    if (T < 16) {
+                        launch_moe_shared_gate_up_swiglu_w4a16(
+                            d_x_in_, lw.moe.shared_gate_proj.packed, lw.moe.shared_gate_proj.scale,
+                            lw.moe.shared_up_proj.packed, lw.moe.shared_up_proj.scale,
+                            d_sh_gu_, d_sh_act_, T, ModelConfig::HIDDEN_SIZE, ModelConfig::SHARED_INTERM_SIZE, stream_,
+                            lw.moe.shared_expert_gate, d_sh_gate_scalar_);
+                        launch_moe_shared_down_gate_add_w4a16(
+                            d_blk_out_, d_sh_act_, lw.moe.shared_down_proj.packed, lw.moe.shared_down_proj.scale,
+                            d_sh_gate_scalar_, T, ModelConfig::HIDDEN_SIZE, ModelConfig::SHARED_INTERM_SIZE, stream_);
+                    } else {
+                        launch_moe_shared_gate_up_swiglu_w4a16(
+                            d_x_in_, lw.moe.shared_gate_proj.packed, lw.moe.shared_gate_proj.scale,
+                            lw.moe.shared_up_proj.packed, lw.moe.shared_up_proj.scale,
+                            d_sh_gu_, d_sh_act_, T, ModelConfig::HIDDEN_SIZE, ModelConfig::SHARED_INTERM_SIZE, stream_);
+                        launch_w4a16_linear(d_sh_act_, lw.moe.shared_down_proj.packed, lw.moe.shared_down_proj.scale,
+                                            d_sh_out_, T, ModelConfig::HIDDEN_SIZE, ModelConfig::SHARED_INTERM_SIZE, stream_);
+                        launch_moe_shared_gate_add(d_blk_out_, d_sh_out_, d_x_in_, lw.moe.shared_expert_gate, T, ModelConfig::HIDDEN_SIZE, stream_);
+                    }
+                });
+            }
+            if (l + 1 < static_cast<int>(w_->layers.size()) && !w_->layers[l + 1].ple.present) {
+                if (T > 1) {
+                    t_hc_inj += timed([&] {
+                        launch_hc_inject_and_gemma_rmsnorm(
+                            d_H_, d_blk_out_, d_inject_w_, w_->layers[l + 1].attn_hc.hc_norm, d_H_norm_,
+                            T, ModelConfig::HC_COUNT, ModelConfig::HIDDEN_SIZE, ModelConfig::RMS_EPS, stream_);
+                    });
+                }
+            } else {
+                t_hc_inj += timed([&] {
+                    launch_hc_inject_add(d_H_, d_blk_out_, d_inject_w_, T, ModelConfig::HC_COUNT, ModelConfig::HIDDEN_SIZE, stream_);
+                });
+            }
         }
 
         int lm_T = (T <= MAX_MTP_VERIFY) ? T : 1;
         t_final_hc += timed([&] {
-            launch_grouped_gemma_rmsnorm(d_H_, w_->hc_mixer.hc_norm, d_H_norm_, lm_T, ModelConfig::HC_COUNT, ModelConfig::HIDDEN_SIZE, ModelConfig::RMS_EPS, stream_);
-            launch_hc_mix_and_inject_w8(
-                d_H_norm_, w_->hc_mixer.down.packed, w_->hc_mixer.down.scale, w_->hc_mixer.up.packed, w_->hc_mixer.up.scale,
-                nullptr, d_hc_mid_, d_hc_up_, d_x_in_, nullptr,
-                lm_T, ModelConfig::HC_COUNT, ModelConfig::HIDDEN_SIZE, ModelConfig::HC_LOWRANK, stream_);
+            if (lm_T == 1) {
+                launch_hc_full_m1_coop(
+                    d_H_, nullptr, nullptr,
+                    w_->hc_mixer.hc_norm, d_H_norm_,
+                    w_->hc_mixer.down.packed, w_->hc_mixer.down.scale,
+                    w_->hc_mixer.up.packed, w_->hc_mixer.up.scale,
+                    nullptr, d_hc_mid_, d_hc_up_, d_x_in_, nullptr,
+                    ModelConfig::HC_COUNT, ModelConfig::HIDDEN_SIZE, ModelConfig::HC_LOWRANK,
+                    ModelConfig::RMS_EPS, stream_);
+            } else {
+                launch_grouped_gemma_rmsnorm(d_H_, w_->hc_mixer.hc_norm, d_H_norm_, lm_T, ModelConfig::HC_COUNT, ModelConfig::HIDDEN_SIZE, ModelConfig::RMS_EPS, stream_);
+                launch_hc_mix_and_inject_w8(
+                    d_H_norm_, w_->hc_mixer.down.packed, w_->hc_mixer.down.scale, w_->hc_mixer.up.packed, w_->hc_mixer.up.scale,
+                    nullptr, d_hc_mid_, d_hc_up_, d_x_in_, nullptr,
+                    lm_T, ModelConfig::HC_COUNT, ModelConfig::HIDDEN_SIZE, ModelConfig::HC_LOWRANK, stream_);
+            }
         });
         t_lm_head += timed([&] {
             launch_w8a16_linear(d_x_in_, w_->lm_head.packed, w_->lm_head.scale, d_logits_, lm_T, w_->vocab_size, ModelConfig::HIDDEN_SIZE, stream_);

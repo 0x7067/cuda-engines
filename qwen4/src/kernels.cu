@@ -25,11 +25,11 @@ __device__ __forceinline__ float f16_to_f32(uint16_t bits) {
 }
 
 __device__ __forceinline__ float sigmoidf_fast(float x) {
-    return 1.0f / (1.0f + expf(-x));
+    return __frcp_rn(1.0f + __expf(-x));
 }
 
 __device__ __forceinline__ float siluf_fast(float x) {
-    return x / (1.0f + expf(-x));
+    return x * __frcp_rn(1.0f + __expf(-x));
 }
 
 __device__ __forceinline__ float warp_reduce_sum(float v) {
@@ -225,6 +225,58 @@ void launch_grouped_gemma_rmsnorm(
 // Linear kernels: W4A16, W8A16, BF16
 // ============================================================================
 
+struct Deq8 { float w[8]; };
+struct Deq4 { float w[4]; };
+
+__device__ __forceinline__ Deq8 dequant_q4_u32(uint32_t pw) {
+    uint32_t u04 = (pw & 0x000F000Fu) | 0x43004300u;
+    uint32_t u15 = ((pw >> 4) & 0x000F000Fu) | 0x43004300u;
+    uint32_t u26 = ((pw >> 8) & 0x000F000Fu) | 0x43004300u;
+    uint32_t u37 = ((pw >> 12) & 0x000F000Fu) | 0x43004300u;
+    float2 q04 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&u04));
+    float2 q15 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&u15));
+    float2 q26 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&u26));
+    float2 q37 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&u37));
+    return {{ q04.x - 136.0f, q15.x - 136.0f, q26.x - 136.0f, q37.x - 136.0f,
+              q04.y - 136.0f, q15.y - 136.0f, q26.y - 136.0f, q37.y - 136.0f }};
+}
+
+__device__ __forceinline__ float dot8_bf16_u4_pre(uint4 xv, const Deq8& q) {
+    const __nv_bfloat162* p = reinterpret_cast<const __nv_bfloat162*>(&xv);
+    float2 f0 = __bfloat1622float2(p[0]);
+    float2 f1 = __bfloat1622float2(p[1]);
+    float2 f2 = __bfloat1622float2(p[2]);
+    float2 f3 = __bfloat1622float2(p[3]);
+    float s = f0.x * q.w[0];
+    s = fmaf(f0.y, q.w[1], s);
+    s = fmaf(f1.x, q.w[2], s);
+    s = fmaf(f1.y, q.w[3], s);
+    s = fmaf(f2.x, q.w[4], s);
+    s = fmaf(f2.y, q.w[5], s);
+    s = fmaf(f3.x, q.w[6], s);
+    s = fmaf(f3.y, q.w[7], s);
+    return s;
+}
+
+__device__ __forceinline__ Deq4 dequant_q8_u32(uint32_t pw) {
+    uint32_t u02 = (pw & 0x00FF00FFu) | 0x64006400u;
+    uint32_t u13 = ((pw >> 8) & 0x00FF00FFu) | 0x64006400u;
+    float2 q02 = __half22float2(*reinterpret_cast<const __half2*>(&u02));
+    float2 q13 = __half22float2(*reinterpret_cast<const __half2*>(&u13));
+    return {{ q02.x - 1152.0f, q13.x - 1152.0f, q02.y - 1152.0f, q13.y - 1152.0f }};
+}
+
+__device__ __forceinline__ float dot4_bf16_u2_pre(uint2 xv, const Deq4& q) {
+    const __nv_bfloat162* p = reinterpret_cast<const __nv_bfloat162*>(&xv);
+    float2 f0 = __bfloat1622float2(p[0]);
+    float2 f1 = __bfloat1622float2(p[1]);
+    float s = f0.x * q.w[0];
+    s = fmaf(f0.y, q.w[1], s);
+    s = fmaf(f1.x, q.w[2], s);
+    s = fmaf(f1.y, q.w[3], s);
+    return s;
+}
+
 __device__ __forceinline__ float dot8_bf16_u4_q4(uint4 xv, uint32_t pw) {
     const __nv_bfloat162* p = reinterpret_cast<const __nv_bfloat162*>(&xv);
     float2 f0 = __bfloat1622float2(p[0]);
@@ -290,17 +342,32 @@ __global__ void w4a16_linear_kernel(
         uint4 pw4 = wn4[idx];
         float sc = f16_to_f32(sn[idx >> 2]);
         int wbase = idx << 2;
+        if constexpr (M_TILE == 1) {
+            const uint4* x4 = reinterpret_cast<const uint4*>(x) + wbase;
+            float s = dot8_bf16_u4_q4(x4[0], pw4.x)
+                    + dot8_bf16_u4_q4(x4[1], pw4.y)
+                    + dot8_bf16_u4_q4(x4[2], pw4.z)
+                    + dot8_bf16_u4_q4(x4[3], pw4.w);
+            acc[0] += s * sc;
+        } else {
+            uint32_t words[4] = {pw4.x, pw4.y, pw4.z, pw4.w};
+            float sum_t[M_TILE];
 #pragma unroll
-        for (int i = 0; i < M_TILE; ++i) {
-            int mi = m0 + i;
-            if (mi < M) {
-                const uint4* x4 = reinterpret_cast<const uint4*>(x + static_cast<int64_t>(mi) * K) + wbase;
-                float s = dot8_bf16_u4_q4(x4[0], pw4.x)
-                        + dot8_bf16_u4_q4(x4[1], pw4.y)
-                        + dot8_bf16_u4_q4(x4[2], pw4.z)
-                        + dot8_bf16_u4_q4(x4[3], pw4.w);
-                acc[i] += s * sc;
+            for (int i = 0; i < M_TILE; ++i) sum_t[i] = 0.0f;
+#pragma unroll
+            for (int p = 0; p < 4; ++p) {
+                Deq8 q = dequant_q4_u32(words[p]);
+#pragma unroll
+                for (int i = 0; i < M_TILE; ++i) {
+                    int mi = m0 + i;
+                    if (mi < M) {
+                        const uint4* x4 = reinterpret_cast<const uint4*>(x + static_cast<int64_t>(mi) * K) + wbase;
+                        sum_t[i] += dot8_bf16_u4_pre(x4[p], q);
+                    }
+                }
             }
+#pragma unroll
+            for (int i = 0; i < M_TILE; ++i) acc[i] += sum_t[i] * sc;
         }
     }
 #pragma unroll
@@ -514,17 +581,32 @@ __global__ void w8a16_linear_kernel(
         uint4 pw4 = wn4[idx];
         float sc = f16_to_f32(sn[idx >> 3]);
         int wbase = idx << 2;
+        if constexpr (M_TILE == 1) {
+            const uint2* x2 = reinterpret_cast<const uint2*>(x) + wbase;
+            float s = dot4_bf16_u2_q8(x2[0], pw4.x)
+                    + dot4_bf16_u2_q8(x2[1], pw4.y)
+                    + dot4_bf16_u2_q8(x2[2], pw4.z)
+                    + dot4_bf16_u2_q8(x2[3], pw4.w);
+            acc[0] += s * sc;
+        } else {
+            uint32_t words[4] = {pw4.x, pw4.y, pw4.z, pw4.w};
+            float sum_t[M_TILE];
 #pragma unroll
-        for (int i = 0; i < M_TILE; ++i) {
-            int mi = m0 + i;
-            if (mi < M) {
-                const uint2* x2 = reinterpret_cast<const uint2*>(x + static_cast<int64_t>(mi) * K) + wbase;
-                float s = dot4_bf16_u2_q8(x2[0], pw4.x)
-                        + dot4_bf16_u2_q8(x2[1], pw4.y)
-                        + dot4_bf16_u2_q8(x2[2], pw4.z)
-                        + dot4_bf16_u2_q8(x2[3], pw4.w);
-                acc[i] += s * sc;
+            for (int i = 0; i < M_TILE; ++i) sum_t[i] = 0.0f;
+#pragma unroll
+            for (int p = 0; p < 4; ++p) {
+                Deq4 q = dequant_q8_u32(words[p]);
+#pragma unroll
+                for (int i = 0; i < M_TILE; ++i) {
+                    int mi = m0 + i;
+                    if (mi < M) {
+                        const uint2* x2 = reinterpret_cast<const uint2*>(x + static_cast<int64_t>(mi) * K) + wbase;
+                        sum_t[i] += dot4_bf16_u2_pre(x2[p], q);
+                    }
+                }
             }
+#pragma unroll
+            for (int i = 0; i < M_TILE; ++i) acc[i] += sum_t[i] * sc;
         }
     }
 #pragma unroll
@@ -729,12 +811,12 @@ void launch_w8a16_linear(
             dim3 grid((N + 3) / 4, 1);
             w8a16_linear_kernel<1><<<grid, 128, 0, s>>>(x, W_packed, scales_f16, out, M, N, K);
         }
+    } else if (M >= 4 && M <= 16 && N >= 16384 && (K & 63) == 0) {
+        dim3 grid((N + 63) / 64, 1);
+        w8a16_gemm_wmma_kernel<16><<<grid, 128, 0, s>>>(x, W_packed, scales_f16, out, M, N, K);
     } else if (M <= 4) {
         dim3 grid((N + 3) / 4, 1);
         w8a16_linear_kernel<4><<<grid, 128, 0, s>>>(x, W_packed, scales_f16, out, M, N, K);
-    } else if (M >= 5 && M <= 16 && N >= 16384 && (K & 63) == 0) {
-        dim3 grid((N + 63) / 64, 1);
-        w8a16_gemm_wmma_kernel<16><<<grid, 128, 0, s>>>(x, W_packed, scales_f16, out, M, N, K);
     } else if (M < 16 || (K & 63) != 0 || ((N + 63) / 64) * ((M + 31) / 32) < 16) {
         dim3 grid((N + 3) / 4, (M + 7) / 8);
         w8a16_linear_kernel<8><<<grid, 128, 0, s>>>(x, W_packed, scales_f16, out, M, N, K);
@@ -1012,14 +1094,31 @@ __global__ void hc_down_silu_inject_w8_kernel(
             uint4 pw = w[idx];
             float s_val = f16_to_f32(sc[idx >> 3]);
             int b = idx * 4;
-#pragma unroll
-            for (int tm = 0; tm < M_TILE; ++tm) {
-                if (m0 + tm < T) {
-                    const uint2* xr = reinterpret_cast<const uint2*>(H_norm + static_cast<int64_t>(m0 + tm) * hc_hidden);
+            if constexpr (M_TILE == 1) {
+                if (m0 < T) {
+                    const uint2* xr = reinterpret_cast<const uint2*>(H_norm + static_cast<int64_t>(m0) * hc_hidden);
                     float v = dot4_bf16_u2_q8(xr[b], pw.x) + dot4_bf16_u2_q8(xr[b + 1], pw.y)
                             + dot4_bf16_u2_q8(xr[b + 2], pw.z) + dot4_bf16_u2_q8(xr[b + 3], pw.w);
-                    acc[tm] += v * s_val;
+                    acc[0] += v * s_val;
                 }
+            } else {
+                uint32_t words[4] = {pw.x, pw.y, pw.z, pw.w};
+                float sum_t[M_TILE];
+#pragma unroll
+                for (int tm = 0; tm < M_TILE; ++tm) sum_t[tm] = 0.0f;
+#pragma unroll
+                for (int p = 0; p < 4; ++p) {
+                    Deq4 q = dequant_q8_u32(words[p]);
+#pragma unroll
+                    for (int tm = 0; tm < M_TILE; ++tm) {
+                        if (m0 + tm < T) {
+                            const uint2* xr = reinterpret_cast<const uint2*>(H_norm + static_cast<int64_t>(m0 + tm) * hc_hidden);
+                            sum_t[tm] += dot4_bf16_u2_pre(xr[b + p], q);
+                        }
+                    }
+                }
+#pragma unroll
+                for (int tm = 0; tm < M_TILE; ++tm) acc[tm] += sum_t[tm] * s_val;
             }
         }
 #pragma unroll
@@ -1143,29 +1242,45 @@ __global__ void hc_up_sigmoid_mix_w8_kernel(
             pw4 = wn4[hlane];
             sc = f16_to_f32(sn[hlane >> 3]);
         }
-#pragma unroll
-        for (int tm = 0; tm < M_TILE; ++tm) {
+        if constexpr (M_TILE == 1) {
             float acc = 0.0f;
-            if (tm < m_cnt && hlane < n_u4) {
-                float v;
-                if constexpr (M_TILE == 1) {
-                    v = dot4_bf16_u2_q8(m1_0, pw4.x)
-                      + dot4_bf16_u2_q8(m1_1, pw4.y)
-                      + dot4_bf16_u2_q8(m1_2, pw4.z)
-                      + dot4_bf16_u2_q8(m1_3, pw4.w);
-                } else {
-                    const uint2* mid2 = reinterpret_cast<const uint2*>(s_mid + tm * 256);
-                    v = dot4_bf16_u2_q8(mid2[wbase + 0], pw4.x)
-                      + dot4_bf16_u2_q8(mid2[wbase + 1], pw4.y)
-                      + dot4_bf16_u2_q8(mid2[wbase + 2], pw4.z)
-                      + dot4_bf16_u2_q8(mid2[wbase + 3], pw4.w);
-                }
+            if (0 < m_cnt && hlane < n_u4) {
+                float v = dot4_bf16_u2_q8(m1_0, pw4.x)
+                        + dot4_bf16_u2_q8(m1_1, pw4.y)
+                        + dot4_bf16_u2_q8(m1_2, pw4.z)
+                        + dot4_bf16_u2_q8(m1_3, pw4.w);
                 acc = v * sc;
             }
             acc = half_warp_reduce_sum(acc);
-            if (hlane == 0 && tm < m_cnt) {
-                const __nv_bfloat16* H_t = H_norm + static_cast<int64_t>(m0 + tm) * (hc_count * hidden);
-                sum[tm] += sigmoidf_fast(acc) * __bfloat162float(H_t[row]);
+            if (hlane == 0 && 0 < m_cnt) {
+                const __nv_bfloat16* H_t = H_norm + static_cast<int64_t>(m0) * (hc_count * hidden);
+                sum[0] += sigmoidf_fast(acc) * __bfloat162float(H_t[row]);
+            }
+        } else {
+            float acc_t[M_TILE];
+#pragma unroll
+            for (int tm = 0; tm < M_TILE; ++tm) acc_t[tm] = 0.0f;
+            if (hlane < n_u4) {
+                uint32_t words[4] = {pw4.x, pw4.y, pw4.z, pw4.w};
+#pragma unroll
+                for (int p = 0; p < 4; ++p) {
+                    Deq4 q = dequant_q8_u32(words[p]);
+#pragma unroll
+                    for (int tm = 0; tm < M_TILE; ++tm) {
+                        if (tm < m_cnt) {
+                            const uint2* mid2 = reinterpret_cast<const uint2*>(s_mid + tm * 256);
+                            acc_t[tm] += dot4_bf16_u2_pre(mid2[wbase + p], q);
+                        }
+                    }
+                }
+            }
+#pragma unroll
+            for (int tm = 0; tm < M_TILE; ++tm) {
+                float acc = half_warp_reduce_sum(acc_t[tm] * sc);
+                if (hlane == 0 && tm < m_cnt) {
+                    const __nv_bfloat16* H_t = H_norm + static_cast<int64_t>(m0 + tm) * (hc_count * hidden);
+                    sum[tm] += sigmoidf_fast(acc) * __bfloat162float(H_t[row]);
+                }
             }
         }
     }
@@ -1376,7 +1491,12 @@ __global__ void __launch_bounds__(256, 4) hc_full_m1_coop_kernel(
     __nv_bfloat16* __restrict__ d_mid,
     __nv_bfloat16* __restrict__ mixed_out,
     float* inject_out,                   // may alias prev_inject_w
-    int hc_count, int hidden, int lowrank, float eps) {
+    int hc_count, int hidden, int lowrank, float eps,
+    const uint16_t* __restrict__ W_router_bf16,
+    float* __restrict__ router_logits,
+    int32_t* __restrict__ router_topk_ids,
+    float* __restrict__ router_topk_weights,
+    int router_num_experts, int router_top_k) {
     namespace cg = cooperative_groups;
     cg::grid_group grid = cg::this_grid();
 
@@ -1579,6 +1699,85 @@ __global__ void __launch_bounds__(256, 4) hc_full_m1_coop_kernel(
             mixed_out[d] = __float2bfloat16(sum * inv_hc);
         }
     }
+
+    // Optional Phase 4: Fused MoE Router GEMV + Top-K (for mlp_hc, 256 experts)
+    if (W_router_bf16 != nullptr && router_logits != nullptr && router_num_experts == 256) {
+        grid.sync();
+        const uint4* xt4 = reinterpret_cast<const uint4*>(mixed_out);
+        int n_u4_r = hidden >> 3;
+        for (int e = blockIdx.x; e < 256; e += gridDim.x) {
+            const uint4* we = reinterpret_cast<const uint4*>(W_router_bf16 + static_cast<int64_t>(e) * hidden);
+            float acc = 0.0f;
+            for (int idx = tid; idx < n_u4_r; idx += blockDim.x) {
+                uint4 xv = __ldg(&xt4[idx]);
+                uint4 wv = __ldg(&we[idx]);
+                const __nv_bfloat162* xp = reinterpret_cast<const __nv_bfloat162*>(&xv);
+                const __nv_bfloat162* wp = reinterpret_cast<const __nv_bfloat162*>(&wv);
+                float2 x0 = __bfloat1622float2(xp[0]), f0 = __bfloat1622float2(wp[0]);
+                float2 x1 = __bfloat1622float2(xp[1]), f1 = __bfloat1622float2(wp[1]);
+                float2 x2 = __bfloat1622float2(xp[2]), f2 = __bfloat1622float2(wp[2]);
+                float2 x3 = __bfloat1622float2(xp[3]), f3 = __bfloat1622float2(wp[3]);
+                acc = fmaf(x0.x, f0.x, acc); acc = fmaf(x0.y, f0.y, acc);
+                acc = fmaf(x1.x, f1.x, acc); acc = fmaf(x1.y, f1.y, acc);
+                acc = fmaf(x2.x, f2.x, acc); acc = fmaf(x2.y, f2.y, acc);
+                acc = fmaf(x3.x, f3.x, acc); acc = fmaf(x3.y, f3.y, acc);
+            }
+            float v = warp_reduce_sum(acc);
+            if (lane == 0) smem[warp] = v;
+            __syncthreads();
+            if (warp == 0) {
+                float tot = warp_reduce_sum(lane < nwarps ? smem[lane] : 0.0f);
+                if (lane == 0) router_logits[e] = tot;
+            }
+            __syncthreads();
+        }
+        grid.sync();
+        if (blockIdx.x == 0 && warp == 0) {
+            float v[8];
+#pragma unroll
+            for (int i = 0; i < 8; ++i) v[i] = router_logits[i * 32 + lane];
+            float max_top = -FLT_MAX;
+            float w_sum = 0.0f;
+            for (int k = 0; k < router_top_k; ++k) {
+                float best_l = -FLT_MAX;
+                int best_e = 256;
+#pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    int idx_e = i * 32 + lane;
+                    if (v[i] > best_l || (v[i] == best_l && idx_e < best_e)) {
+                        best_l = v[i];
+                        best_e = idx_e;
+                    }
+                }
+                for (int off = 16; off > 0; off >>= 1) {
+                    float ol = __shfl_xor_sync(0xffffffffu, best_l, off);
+                    int oe = __shfl_xor_sync(0xffffffffu, best_e, off);
+                    if (ol > best_l || (ol == best_l && oe < best_e)) {
+                        best_l = ol;
+                        best_e = oe;
+                    }
+                }
+                if (lane == 0) {
+                    if (k == 0) max_top = best_l;
+                    float w = __expf(best_l - max_top);
+                    router_topk_ids[k] = best_e;
+                    router_topk_weights[k] = w;
+                    w_sum += w;
+                }
+                if ((best_e & 31) == lane) {
+                    int slot = best_e >> 5;
+#pragma unroll
+                    for (int i = 0; i < 8; ++i) {
+                        if (i == slot) v[i] = -FLT_MAX;
+                    }
+                }
+            }
+            if (lane == 0 && w_sum > 0.0f) {
+                float inv_w = 1.0f / w_sum;
+                for (int k = 0; k < router_top_k; ++k) router_topk_weights[k] *= inv_w;
+            }
+        }
+    }
 }
 
 void launch_hc_full_m1_coop(
@@ -1588,7 +1787,10 @@ void launch_hc_full_m1_coop(
     const uint32_t* W_up_packed, const uint16_t* W_up_scale,
     const uint16_t* W_inject_bf16,
     __nv_bfloat16* d_mid, __nv_bfloat16* d_up_fallback, __nv_bfloat16* mixed_out, float* inject_out,
-    int hc_count, int hidden, int lowrank, float eps, cudaStream_t s) {
+    int hc_count, int hidden, int lowrank, float eps, cudaStream_t s,
+    const uint16_t* W_router_bf16, float* router_logits,
+    int32_t* router_topk_ids, float* router_topk_weights,
+    int router_num_experts, int router_top_k, int32_t* router_done_counter) {
     static int cached_max_blocks = -1;
     if (cached_max_blocks < 0) {
         int dev = 0;
@@ -1603,18 +1805,26 @@ void launch_hc_full_m1_coop(
             cached_max_blocks = 0;
         }
     }
+    bool fuse_router = (W_router_bf16 != nullptr && router_logits != nullptr && router_num_experts == 256);
     if (cached_max_blocks > 0 && hc_count == 4 && (hidden & 7) == 0 && lowrank <= 256 && (lowrank & 127) == 0) {
         int desired = lowrank + ((W_inject_bf16 && inject_out) ? hc_count : 0);
         if ((hidden >> 3) > desired) desired = (hidden >> 3);
         int grid = std::min(cached_max_blocks, desired);
+        const uint16_t* wr = fuse_router ? W_router_bf16 : nullptr;
         void* args[] = {
             &H, &block_out, &prev_inject_w, &hc_norm_bf16, &H_norm,
             &W_down_packed, &W_down_scale, &W_up_packed, &W_up_scale,
             &W_inject_bf16, &d_mid, &mixed_out, &inject_out,
-            &hc_count, &hidden, &lowrank, &eps
+            &hc_count, &hidden, &lowrank, &eps,
+            &wr, &router_logits, &router_topk_ids, &router_topk_weights,
+            &router_num_experts, &router_top_k
         };
         if (cudaLaunchCooperativeKernel(reinterpret_cast<void*>(hc_full_m1_coop_kernel),
                                         dim3(grid), dim3(256), args, 0, s) == cudaSuccess) {
+            if (!fuse_router && W_router_bf16 != nullptr) {
+                launch_moe_router_topk8(mixed_out, W_router_bf16, router_topk_ids, router_topk_weights,
+                                        1, hidden, router_num_experts, router_top_k, s, router_logits, router_done_counter);
+            }
             return;
         }
     }
@@ -1627,6 +1837,10 @@ void launch_hc_full_m1_coop(
     launch_hc_mix_and_inject_w8(H_norm, W_down_packed, W_down_scale, W_up_packed, W_up_scale,
                                 W_inject_bf16, d_mid, d_up_fallback, mixed_out, inject_out,
                                 1, hc_count, hidden, lowrank, s);
+    if (W_router_bf16 != nullptr) {
+        launch_moe_router_topk8(mixed_out, W_router_bf16, router_topk_ids, router_topk_weights,
+                                1, hidden, router_num_experts, router_top_k, s, router_logits, router_done_counter);
+    }
 }
 
 // Fused GDN input projections (T <= 8, K == 2048): qkv (W4) + z (W4) + a (BF16) + b (BF16)
@@ -1672,16 +1886,29 @@ __global__ void gdn_in_proj_fused_kernel(
             uint4 pw = w4[idx];
             float sv = f16_to_f32(sc[idx >> 2]);
             int wb = idx << 2;
+            if constexpr (M_TILE == 1) {
+                const uint4* x4 = reinterpret_cast<const uint4*>(x);
+                float v = dot8_bf16_u4_q4(x4[wb + 0], pw.x) + dot8_bf16_u4_q4(x4[wb + 1], pw.y)
+                        + dot8_bf16_u4_q4(x4[wb + 2], pw.z) + dot8_bf16_u4_q4(x4[wb + 3], pw.w);
+                acc[0] += v * sv;
+            } else {
+                uint32_t words[4] = {pw.x, pw.y, pw.z, pw.w};
+                float sum_t[M_TILE];
 #pragma unroll
-            for (int tm = 0; tm < M_TILE; ++tm) {
-                if (tm < m_cnt) {
-                    const uint4* x4 = (M_TILE == 1)
-                        ? reinterpret_cast<const uint4*>(x)
-                        : reinterpret_cast<const uint4*>(s_x + tm * 2048);
-                    float v = dot8_bf16_u4_q4(x4[wb + 0], pw.x) + dot8_bf16_u4_q4(x4[wb + 1], pw.y)
-                            + dot8_bf16_u4_q4(x4[wb + 2], pw.z) + dot8_bf16_u4_q4(x4[wb + 3], pw.w);
-                    acc[tm] += v * sv;
+                for (int tm = 0; tm < M_TILE; ++tm) sum_t[tm] = 0.0f;
+#pragma unroll
+                for (int p = 0; p < 4; ++p) {
+                    Deq8 q = dequant_q4_u32(words[p]);
+#pragma unroll
+                    for (int tm = 0; tm < M_TILE; ++tm) {
+                        if (tm < m_cnt) {
+                            const uint4* x4 = reinterpret_cast<const uint4*>(s_x + tm * 2048);
+                            sum_t[tm] += dot8_bf16_u4_pre(x4[wb + p], q);
+                        }
+                    }
                 }
+#pragma unroll
+                for (int tm = 0; tm < M_TILE; ++tm) acc[tm] += sum_t[tm] * sv;
             }
         }
 #pragma unroll
@@ -1833,16 +2060,29 @@ __global__ void qsa_qkv_idx_fused_kernel(
             uint4 pw = w4[idx];
             float sv = f16_to_f32(sc[idx >> 2]);
             int wb = idx << 2;
+            if constexpr (M_TILE == 1) {
+                const uint4* x4 = reinterpret_cast<const uint4*>(x);
+                float v = dot8_bf16_u4_q4(x4[wb + 0], pw.x) + dot8_bf16_u4_q4(x4[wb + 1], pw.y)
+                        + dot8_bf16_u4_q4(x4[wb + 2], pw.z) + dot8_bf16_u4_q4(x4[wb + 3], pw.w);
+                acc[0] += v * sv;
+            } else {
+                uint32_t words[4] = {pw.x, pw.y, pw.z, pw.w};
+                float sum_t[M_TILE];
 #pragma unroll
-            for (int tm = 0; tm < M_TILE; ++tm) {
-                if (tm < m_cnt) {
-                    const uint4* x4 = (M_TILE == 1)
-                        ? reinterpret_cast<const uint4*>(x)
-                        : reinterpret_cast<const uint4*>(s_x + tm * 2048);
-                    float v = dot8_bf16_u4_q4(x4[wb + 0], pw.x) + dot8_bf16_u4_q4(x4[wb + 1], pw.y)
-                            + dot8_bf16_u4_q4(x4[wb + 2], pw.z) + dot8_bf16_u4_q4(x4[wb + 3], pw.w);
-                    acc[tm] += v * sv;
+                for (int tm = 0; tm < M_TILE; ++tm) sum_t[tm] = 0.0f;
+#pragma unroll
+                for (int p = 0; p < 4; ++p) {
+                    Deq8 q = dequant_q4_u32(words[p]);
+#pragma unroll
+                    for (int tm = 0; tm < M_TILE; ++tm) {
+                        if (tm < m_cnt) {
+                            const uint4* x4 = reinterpret_cast<const uint4*>(s_x + tm * 2048);
+                            sum_t[tm] += dot8_bf16_u4_pre(x4[wb + p], q);
+                        }
+                    }
                 }
+#pragma unroll
+                for (int tm = 0; tm < M_TILE; ++tm) acc[tm] += sum_t[tm] * sv;
             }
         }
 #pragma unroll
@@ -1873,16 +2113,29 @@ __global__ void qsa_qkv_idx_fused_kernel(
             uint4 pw = w4[idx];
             float sv = f16_to_f32(sc[idx >> 3]);
             int wb = idx << 2;
+            if constexpr (M_TILE == 1) {
+                const uint2* x2 = reinterpret_cast<const uint2*>(x);
+                float v = dot4_bf16_u2_q8(x2[wb + 0], pw.x) + dot4_bf16_u2_q8(x2[wb + 1], pw.y)
+                        + dot4_bf16_u2_q8(x2[wb + 2], pw.z) + dot4_bf16_u2_q8(x2[wb + 3], pw.w);
+                acc[0] += v * sv;
+            } else {
+                uint32_t words[4] = {pw.x, pw.y, pw.z, pw.w};
+                float sum_t[M_TILE];
 #pragma unroll
-            for (int tm = 0; tm < M_TILE; ++tm) {
-                if (tm < m_cnt) {
-                    const uint2* x2 = (M_TILE == 1)
-                        ? reinterpret_cast<const uint2*>(x)
-                        : reinterpret_cast<const uint2*>(s_x + tm * 2048);
-                    float v = dot4_bf16_u2_q8(x2[wb + 0], pw.x) + dot4_bf16_u2_q8(x2[wb + 1], pw.y)
-                            + dot4_bf16_u2_q8(x2[wb + 2], pw.z) + dot4_bf16_u2_q8(x2[wb + 3], pw.w);
-                    acc[tm] += v * sv;
+                for (int tm = 0; tm < M_TILE; ++tm) sum_t[tm] = 0.0f;
+#pragma unroll
+                for (int p = 0; p < 4; ++p) {
+                    Deq4 q = dequant_q8_u32(words[p]);
+#pragma unroll
+                    for (int tm = 0; tm < M_TILE; ++tm) {
+                        if (tm < m_cnt) {
+                            const uint2* x2 = reinterpret_cast<const uint2*>(s_x + tm * 2048);
+                            sum_t[tm] += dot4_bf16_u2_pre(x2[wb + p], q);
+                        }
+                    }
                 }
+#pragma unroll
+                for (int tm = 0; tm < M_TILE; ++tm) acc[tm] += sum_t[tm] * sv;
             }
         }
 #pragma unroll
@@ -4070,7 +4323,7 @@ __global__ void moe_router_topk8_warp256_kernel(
     }
 }
 
-__global__ void moe_router_fused_m1_256_kernel(
+__global__ void __launch_bounds__(64, 16) moe_router_fused_m1_256_kernel(
     const __nv_bfloat16* __restrict__ x,
     const uint16_t* __restrict__ W,
     float* __restrict__ raw_logits,
@@ -4080,34 +4333,34 @@ __global__ void moe_router_fused_m1_256_kernel(
     int hidden, int top_k) {
     int warp = threadIdx.x >> 5;
     int lane = threadIdx.x & 31;
-    int e = blockIdx.x * 4 + warp;
+    int e = blockIdx.x * 2 + warp;
     if (e < 256) {
         const uint4* xt4 = reinterpret_cast<const uint4*>(x);
         const uint4* we = reinterpret_cast<const uint4*>(W + static_cast<int64_t>(e) * hidden);
         float acc = 0.0f;
         for (int idx = lane; idx < (hidden >> 3); idx += 32) {
             uint4 xv = __ldg(&xt4[idx]);
-            uint4 wv = __ldg(&we[idx]);
+            uint4 wv = __ldcs(&we[idx]);
             const __nv_bfloat162* xp = reinterpret_cast<const __nv_bfloat162*>(&xv);
             const __nv_bfloat162* wp = reinterpret_cast<const __nv_bfloat162*>(&wv);
             float2 x0 = __bfloat1622float2(xp[0]), f0 = __bfloat1622float2(wp[0]);
             float2 x1 = __bfloat1622float2(xp[1]), f1 = __bfloat1622float2(wp[1]);
             float2 x2 = __bfloat1622float2(xp[2]), f2 = __bfloat1622float2(wp[2]);
             float2 x3 = __bfloat1622float2(xp[3]), f3 = __bfloat1622float2(wp[3]);
-            acc += x0.x * f0.x + x0.y * f0.y
-                 + x1.x * f1.x + x1.y * f1.y
-                 + x2.x * f2.x + x2.y * f2.y
-                 + x3.x * f3.x + x3.y * f3.y;
+            acc = fmaf(x0.x, f0.x, acc); acc = fmaf(x0.y, f0.y, acc);
+            acc = fmaf(x1.x, f1.x, acc); acc = fmaf(x1.y, f1.y, acc);
+            acc = fmaf(x2.x, f2.x, acc); acc = fmaf(x2.y, f2.y, acc);
+            acc = fmaf(x3.x, f3.x, acc); acc = fmaf(x3.y, f3.y, acc);
         }
         acc = warp_reduce_sum(acc);
         if (lane == 0) {
             raw_logits[e] = acc;
-            __threadfence();
         }
     }
     __syncthreads();
     __shared__ int is_last;
     if (threadIdx.x == 0) {
+        __threadfence();
         is_last = (atomicAdd(done_counter, 1) == static_cast<int>(gridDim.x) - 1) ? 1 : 0;
     }
     __syncthreads();
@@ -4144,7 +4397,7 @@ __global__ void moe_router_fused_m1_256_kernel(
         }
         if (lane == 0) {
             if (k == 0) max_top = best_l;
-            float w = expf(best_l - max_top);
+            float w = __expf(best_l - max_top);
             topk_ids[k] = best_e;
             topk_weights[k] = w;
             w_sum += w;
@@ -4170,7 +4423,7 @@ void launch_moe_router_topk8(
     float* logits_scratch, int32_t* done_counter) {
     if (T <= 0) return;
     if (logits_scratch && done_counter && T == 1 && num_experts == 256) {
-        moe_router_fused_m1_256_kernel<<<64, 128, 0, s>>>(
+        moe_router_fused_m1_256_kernel<<<128, 64, 0, s>>>(
             x, W_gate_bf16, logits_scratch, topk_ids, topk_weights, done_counter, hidden, top_k);
         return;
     }

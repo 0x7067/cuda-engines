@@ -124,7 +124,14 @@ void launch_hc_full_m1_coop(
     __nv_bfloat16* d_up_fallback,
     __nv_bfloat16* mixed_out,
     float* inject_out,
-    int hc_count, int hidden, int lowrank, float eps, cudaStream_t s);
+    int hc_count, int hidden, int lowrank, float eps, cudaStream_t s,
+    const uint16_t* W_router_bf16 = nullptr,
+    float* router_logits = nullptr,
+    int32_t* router_topk_ids = nullptr,
+    float* router_topk_weights = nullptr,
+    int router_num_experts = 0,
+    int router_top_k = 0,
+    int32_t* router_done_counter = nullptr);
 
 // Fused GDN input projections (T <= 8): qkv (W4) + z (W4) + a (BF16) + b (BF16) in 1 launch.
 void launch_gdn_in_proj_fused(

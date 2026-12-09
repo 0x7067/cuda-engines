@@ -163,6 +163,86 @@ public:
                                                       const std::vector<int32_t>& gen_history,
                                                       uint64_t& rng);
 
+    // Verify an external draft sequence (e.g. lossless suffix/n-gram speculation, 1..7 drafts).
+    // Bit-exact with sequential forward_tokens / forward_token_and_sample.
+    std::vector<int32_t> verify_draft_tokens_greedy(int32_t cur_token, const std::vector<int32_t>& drafts);
+    std::vector<int32_t> verify_draft_tokens_sampled(int32_t cur_token, const std::vector<int32_t>& drafts,
+                                                     const SamplingParams& sp,
+                                                     const std::vector<int32_t>& gen_history,
+                                                     uint64_t& rng);
+
+    // Lightweight 5-gram suffix matcher for lossless zero-draft-cost speculative decoding.
+    struct SuffixMatcher {
+        static constexpr uint32_t HT_SIZE = 1u << 16;
+        std::vector<int32_t> tokens;
+        std::vector<int32_t> prev;
+        std::vector<int32_t> ht;
+        size_t indexed = 0;
+
+        void reset(const std::vector<int32_t>& prompt_ids) {
+            tokens = prompt_ids;
+            prev.assign(tokens.size(), -1);
+            ht.assign(HT_SIZE, -1);
+            indexed = 0;
+            update_index();
+        }
+        void push(int32_t tok) {
+            tokens.push_back(tok);
+            prev.push_back(-1);
+        }
+        static inline uint32_t hash4(int32_t a, int32_t b, int32_t c, int32_t d) {
+            uint64_t h = static_cast<uint32_t>(a);
+            h = (h * 0x9E3779B97F4A7C15ULL) ^ static_cast<uint32_t>(b);
+            h = (h * 0x9E3779B97F4A7C15ULL) ^ static_cast<uint32_t>(c);
+            h = (h * 0x9E3779B97F4A7C15ULL) ^ static_cast<uint32_t>(d);
+            h ^= h >> 32;
+            return static_cast<uint32_t>(h) & (HT_SIZE - 1);
+        }
+        void update_index() {
+            const size_t n = tokens.size();
+            if (indexed < 3) indexed = 3;
+            while (indexed < n) {
+                uint32_t b = hash4(tokens[indexed - 3], tokens[indexed - 2],
+                                   tokens[indexed - 1], tokens[indexed]);
+                prev[indexed] = ht[b];
+                ht[b] = static_cast<int32_t>(indexed);
+                ++indexed;
+            }
+        }
+        bool propose(int32_t /*cur_tok*/, int max_drafts, int max_avail_ctx, std::vector<int32_t>& out) {
+            out.clear();
+            const int len = static_cast<int>(tokens.size());
+            if (len < 12 || max_drafts < 4 || max_avail_ctx < 4) return false;
+            update_index();
+            const int32_t* t = tokens.data();
+            const int last = len - 1;
+            const int32_t c0 = t[last], c1 = t[last - 1], c2 = t[last - 2], c3 = t[last - 3];
+            const uint32_t b = hash4(c3, c2, c1, c0);
+            int best_p = -1;
+            int best_mlen = 3;
+            int hops = 0;
+            for (int p = ht[b]; p >= 3 && hops < 16; p = prev[p], ++hops) {
+                if (p > last - 4) continue;
+                if (t[p] == c0 && t[p - 1] == c1 && t[p - 2] == c2 && t[p - 3] == c3) {
+                    int mlen = 4;
+                    while (mlen < 32 && p - mlen >= 0 && last - mlen >= 0 &&
+                           t[p - mlen] == t[last - mlen]) ++mlen;
+                    int avail = last - p;
+                    if (avail >= 4 && mlen > best_mlen) {
+                        best_mlen = mlen;
+                        best_p = p;
+                        if (mlen >= 16) break;
+                    }
+                }
+            }
+            if (best_p < 0) return false;
+            int k_suf = std::min(std::min(max_drafts, last - best_p), max_avail_ctx);
+            if (k_suf < 4) return false;
+            out.assign(t + best_p + 1, t + best_p + 1 + k_suf);
+            return true;
+        }
+    };
+
     // Run detailed CUDA-event per-component profiling for T=1, T=4 (verify+MTP), and T=64 (prefill).
     void profile_breakdown(int long_ctx_pos = 3000);
 
@@ -277,6 +357,10 @@ private:
                                         const std::vector<int32_t>& gen_history,
                                         uint64_t& rng_state);
 
+    std::vector<int32_t> verify_draft_tokens_impl(int32_t cur_token, const std::vector<int32_t>& drafts,
+                                                  const SamplingParams* sp,
+                                                  const std::vector<int32_t>* gen_history,
+                                                  uint64_t& rng);
     std::vector<int32_t> decode_step_dflash2_impl(int32_t cur_token, int num_draft,
                                                    const SamplingParams* sp,
                                                    const std::vector<int32_t>* gen_history,

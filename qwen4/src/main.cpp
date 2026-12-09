@@ -132,6 +132,7 @@ static void print_usage(const char* prog) {
            "  --reuse-prefix              Enable multi-slot LRU prefix cache (--serve --mtp 0)\n"
            "  --prefix-cache-slots <N>    Max host-RAM prefix snapshot slots (default: 16)\n"
            "  --prefix-cache-mb <MB>      Max host-RAM prefix cache budget in MiB (default: 2048)\n"
+           "  --reasoning-budget <N>      Force </think> after N thinking tokens (default: 0 = unlimited)\n"
            "  --host <addr>               Server bind host (default: 0.0.0.0)\n"
            "  --port <port>               Server port (default: 8080)\n"
            "  --prompt <text>             Generate response for a user prompt (uses Qwen4 chat encoder)\n"
@@ -153,6 +154,7 @@ int main(int argc, char** argv) {
     bool ple_w4 = true;
     bool serve = false;
     bool reuse_prefix = false;
+    bool spec_suffix = false;
     bool do_profile = false;
     bool do_bench_suite = false;
     std::string model_dir, pack_out, pack_vision_out, qbin_path, vision_path, tokenizer_path, prompt_text, dflash2_dir;
@@ -166,6 +168,7 @@ int main(int argc, char** argv) {
     int max_tokens = 512;
     int prefix_cache_slots = 16;
     size_t prefix_cache_max_mb = 2048;
+    int reasoning_budget = 0;
     KvCacheMode kv_mode = KvCacheMode::INT8;
 
     for (int i = 1; i < argc; ++i) {
@@ -176,10 +179,14 @@ int main(int argc, char** argv) {
             serve = true;
         } else if (arg == "--reuse-prefix") {
             reuse_prefix = true;
+        } else if (arg == "--spec-suffix") {
+            spec_suffix = true;
         } else if (arg == "--prefix-cache-slots" && i + 1 < argc) {
             prefix_cache_slots = std::atoi(argv[++i]);
         } else if (arg == "--prefix-cache-mb" && i + 1 < argc) {
             prefix_cache_max_mb = static_cast<size_t>(std::strtoull(argv[++i], nullptr, 10));
+        } else if (arg == "--reasoning-budget" && i + 1 < argc) {
+            reasoning_budget = std::atoi(argv[++i]);
         } else if (arg == "--host" && i + 1 < argc) {
             host = argv[++i];
         } else if (arg == "--port" && i + 1 < argc) {
@@ -294,9 +301,11 @@ int main(int argc, char** argv) {
             scfg.host = host;
             scfg.port = port;
             scfg.default_mtp_steps = mtp_steps;
+            scfg.spec_suffix = spec_suffix;
             scfg.reuse_prefix = reuse_prefix;
             scfg.prefix_cache_slots = prefix_cache_slots;
             scfg.prefix_cache_max_mb = prefix_cache_max_mb;
+            scfg.default_reasoning_budget = reasoning_budget;
             return run_http_server(model, tok, vision_ptr, scfg) ? 0 : 1;
         }
 
@@ -322,33 +331,57 @@ int main(int argc, char** argv) {
             StreamUtf8Decoder utf8;
             int generated = 0;
             int steps = 0;
+            Qwen4Model::SuffixMatcher suffix_matcher;
+            std::vector<int32_t> suffix_drafts;
+            int suffix_cooldown = 0;
+            if (spec_suffix) suffix_matcher.reset(prompt_ids);
             auto t_gen0 = std::chrono::steady_clock::now();
             while (generated < max_tokens && !tok.is_eos(cur)) {
                 std::string piece = utf8.push_token(tok, cur, /*skip_special=*/false);
                 if (!piece.empty()) { fwrite(piece.data(), 1, piece.size(), stdout); fflush(stdout); }
+                if (spec_suffix) suffix_matcher.push(cur);
                 ++generated;
                 if (generated >= max_tokens) break;
-                if (dflash2.loaded() && dflash2_drafts > 0) {
+                int ctx_rem = model.state().max_seq - model.state().cur_pos - 2;
+                if (spec_suffix && suffix_cooldown == 0 && ctx_rem >= 4 &&
+                    suffix_matcher.propose(cur, std::min(7, max_tokens - generated), ctx_rem, suffix_drafts)) {
+                    auto emitted = model.verify_draft_tokens_greedy(cur, suffix_drafts);
+                    ++steps;
+                    if (emitted.size() < 3) suffix_cooldown = 8;
+                    for (size_t i = 0; i + 1 < emitted.size() && generated < max_tokens; ++i) {
+                        if (tok.is_eos(emitted[i])) { cur = emitted[i]; break; }
+                        std::string p2 = utf8.push_token(tok, emitted[i], /*skip_special=*/false);
+                        if (!p2.empty()) { fwrite(p2.data(), 1, p2.size(), stdout); fflush(stdout); }
+                        suffix_matcher.push(emitted[i]);
+                        ++generated;
+                    }
+                    cur = emitted.back();
+                } else if (dflash2.loaded() && dflash2_drafts > 0) {
+                    if (suffix_cooldown > 0) --suffix_cooldown;
                     auto emitted = model.decode_step_dflash2_greedy(cur, dflash2_drafts);
                     ++steps;
                     for (size_t i = 0; i + 1 < emitted.size() && generated < max_tokens; ++i) {
                         if (tok.is_eos(emitted[i])) { cur = emitted[i]; break; }
                         std::string p2 = utf8.push_token(tok, emitted[i], /*skip_special=*/false);
                         if (!p2.empty()) { fwrite(p2.data(), 1, p2.size(), stdout); fflush(stdout); }
+                        if (spec_suffix) suffix_matcher.push(emitted[i]);
                         ++generated;
                     }
                     cur = emitted.back();
                 } else if (mtp_steps > 0 && w.mtp.loaded) {
+                    if (suffix_cooldown > 0) --suffix_cooldown;
                     auto emitted = model.decode_step_mtp_greedy(cur, mtp_steps);
                     ++steps;
                     for (size_t i = 0; i + 1 < emitted.size() && generated < max_tokens; ++i) {
                         if (tok.is_eos(emitted[i])) { cur = emitted[i]; break; }
                         std::string p2 = utf8.push_token(tok, emitted[i], /*skip_special=*/false);
                         if (!p2.empty()) { fwrite(p2.data(), 1, p2.size(), stdout); fflush(stdout); }
+                        if (spec_suffix) suffix_matcher.push(emitted[i]);
                         ++generated;
                     }
                     cur = emitted.back();
                 } else {
+                    if (suffix_cooldown > 0) --suffix_cooldown;
                     cur = model.forward_tokens(&cur, 1);
                     ++steps;
                 }

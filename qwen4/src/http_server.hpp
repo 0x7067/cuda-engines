@@ -14,9 +14,11 @@ struct ServerConfig {
     std::string model_name = "Qwen4-35B-A3B";
     int default_mtp_steps = 1;
     int dflash2_drafts = 4;
+    bool spec_suffix = false;
     bool reuse_prefix = false;
     int prefix_cache_slots = 16;
     size_t prefix_cache_max_mb = 2048;
+    int default_reasoning_budget = 0;  // 0 = unlimited; >0 closes </think> after N thinking tokens
 };
 
 // Blocking OpenAI-compatible HTTP/1.1 + SSE server:
