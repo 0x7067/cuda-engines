@@ -237,6 +237,13 @@ public:
             }
             if (best_p < 0) return false;
             int k_suf = std::min(std::min(max_drafts, last - best_p), max_avail_ctx);
+            // Never speculate across EOS / special control tokens (>= 248044) so verify never consumes past EOS.
+            for (int i = 0; i < k_suf; ++i) {
+                if (t[best_p + 1 + i] >= ModelConfig::EOS_TOKEN_ID) {
+                    k_suf = i;
+                    break;
+                }
+            }
             if (k_suf < 4) return false;
             out.assign(t + best_p + 1, t + best_p + 1 + k_suf);
             return true;

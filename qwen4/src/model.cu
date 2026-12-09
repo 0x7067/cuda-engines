@@ -1414,6 +1414,7 @@ std::vector<int32_t> Qwen4Model::verify_draft_tokens_impl(
         cudaStreamSynchronize(stream_);
         for (int j = 0; j < T; ++j) {
             emitted.push_back(target_preds[j]);
+            if (target_preds[j] == ModelConfig::EOS_TOKEN_ID) break;
             if (j + 1 < T && target_preds[j] == verify_toks[j + 1]) {
                 ++n_accept;
             } else {
@@ -1444,6 +1445,7 @@ std::vector<int32_t> Qwen4Model::verify_draft_tokens_impl(
                 int32_t pred = finish_sample_from_host_buf(*sp, k, local_hist, rng);
                 emitted.push_back(pred);
                 local_hist.push_back(pred);
+                if (pred == ModelConfig::EOS_TOKEN_ID) break;
                 if (j + 1 < T && pred == verify_toks[j + 1]) {
                     ++n_accept;
                     if (pen_now && pred >= 0 && pred < V) {
@@ -1470,6 +1472,7 @@ std::vector<int32_t> Qwen4Model::verify_draft_tokens_impl(
                 int32_t pred = sample_logits_cpu(row_f32, *sp, local_hist, rng);
                 emitted.push_back(pred);
                 local_hist.push_back(pred);
+                if (pred == ModelConfig::EOS_TOKEN_ID) break;
                 if (j + 1 < T && pred == verify_toks[j + 1]) {
                     ++n_accept;
                 } else {
