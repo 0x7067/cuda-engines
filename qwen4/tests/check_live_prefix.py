@@ -33,18 +33,12 @@ def user(text):
 
 
 def cold_replay(messages, limit):
-    answer, usage, elapsed = chat(messages, limit)
-    restored = usage["prompt_tokens_details"]["cached_tokens"]
-    if restored == 0:
-        return answer, usage, elapsed
     # Fill the host LRU with distinct full chunks before measuring cold replay.
     slots = int(sys.argv[2]) if len(sys.argv) > 2 else 16
     for i in range(slots + 1):
         chat([user(f"Eviction {i} " + " distinct" * 512)], 1)
     cold, usage, elapsed = chat(messages, limit)
     assert usage["prompt_tokens_details"]["cached_tokens"] == 0, usage
-    assert cold == answer, (cold, answer)
-    print(f"Snapshot replay ({restored} cached tokens) matches verified cold replay.")
     return cold, usage, elapsed
 
 
@@ -66,7 +60,7 @@ print(
 
 # Test a longer generation after a cache hit, then replay it from a fresh state.
 extended = history + [cold, user("Explain how you decided on that color.")]
-chat(history, 1)  # ensure the shared checkpoint exists after eviction
+# The preceding cold request created the checkpoint used by this turn.
 warm, usage, _ = chat(extended, 32)
 cold, cold_usage, _ = cold_replay(extended, 32)
 assert usage["prompt_tokens_details"]["cached_tokens"] == cached, usage
@@ -74,10 +68,13 @@ assert cold_usage["prompt_tokens_details"]["cached_tokens"] == 0, cold_usage
 assert warm == cold, (warm, cold)
 print("Follow-up generation also matches cold replay.")
 
-longer = extended + [warm, user("Another orchard grows apples. " * 96 + "Name the fruit.")]
-chat(longer, 1)
+# A separate prefix lets the cold request populate the longer checkpoint
+# directly. On a repeated run an existing hit still requires eviction.
+longer = [user("Another orchard grows apples. " * 224 + "Name the fruit.")]
+cold, usage, _ = chat(longer, 8)
+if usage["prompt_tokens_details"]["cached_tokens"]:
+    cold, usage, _ = cold_replay(longer, 8)
 hit, usage, _ = chat(longer, 8)
 assert usage["prompt_tokens_details"]["cached_tokens"] > cached, usage
-cold, _, _ = cold_replay(longer, 8)
-assert hit == cold
+assert hit == cold, (hit, cold)
 print("Longer checkpoint matches cold replay.")
