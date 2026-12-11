@@ -1,4 +1,4 @@
-"""Run against an idle --serve --mtp 0 --reuse-prefix instance on localhost."""
+"""Run on a private --serve --mtp 0 --reuse-prefix server. Evicts cached prompts."""
 
 import json
 import sys
@@ -32,14 +32,31 @@ def user(text):
     return {"role": "user", "content": text}
 
 
+def cold_replay(messages, limit):
+    answer, usage, elapsed = chat(messages, limit)
+    restored = usage["prompt_tokens_details"]["cached_tokens"]
+    if restored == 0:
+        return answer, usage, elapsed
+    # The host LRU can legally supply an earlier turn even when the live
+    # prefix cannot be rewound. Evict it before measuring a cold replay.
+    slots = int(sys.argv[2]) if len(sys.argv) > 2 else 16
+    for i in range(slots + 1):
+        chat([user(f"Eviction {i} " + " distinct" * 72)], 1)
+    cold, usage, elapsed = chat(messages, limit)
+    assert usage["prompt_tokens_details"]["cached_tokens"] == 0, usage
+    assert cold == answer, (cold, answer)
+    print(f"Snapshot replay ({restored} cached tokens) matches verified cold replay.")
+    return cold, usage, elapsed
+
+
 history = [user("The orchard grows pears. " * 96 + "Name the fruit in one word.")]
 answer, _, _ = chat(history, 8)
 history += [answer, user("What color could it be? Answer in one word.")]
 warm, usage, warm_s = chat(history, 1)
 cached = usage["prompt_tokens_details"]["cached_tokens"]
-assert cached > 400, usage
-# Repeating a long but partially matching history must miss: no rewinding GDN.
-cold, cold_usage, cold_s = chat(history, 1)
+assert cached == 512, usage
+# Only complete 512-token chunks may be restored.
+cold, cold_usage, cold_s = cold_replay(history, 1)
 assert cold_usage["prompt_tokens_details"]["cached_tokens"] == 0, cold_usage
 assert cold == warm, (cold, warm)
 assert cold_usage["prompt_tokens"] == usage["prompt_tokens"]
@@ -50,9 +67,18 @@ print(
 
 # Test a longer generation after a cache hit, then replay it from a fresh state.
 extended = history + [cold, user("Explain how you decided on that color.")]
+chat(history, 1)  # ensure the shared checkpoint exists after eviction
 warm, usage, _ = chat(extended, 32)
-cold, cold_usage, _ = chat(extended, 32)
-assert usage["prompt_tokens_details"]["cached_tokens"] > cached, usage
+cold, cold_usage, _ = cold_replay(extended, 32)
+assert usage["prompt_tokens_details"]["cached_tokens"] == cached, usage
 assert cold_usage["prompt_tokens_details"]["cached_tokens"] == 0, cold_usage
 assert warm == cold, (warm, cold)
 print("Follow-up generation also matches cold replay.")
+
+longer = extended + [warm, user("Another orchard grows apples. " * 96 + "Name the fruit.")]
+chat(longer, 1)
+hit, usage, _ = chat(longer, 8)
+assert usage["prompt_tokens_details"]["cached_tokens"] > cached, usage
+cold, _, _ = cold_replay(longer, 8)
+assert hit == cold
+print("Longer checkpoint matches cold replay.")

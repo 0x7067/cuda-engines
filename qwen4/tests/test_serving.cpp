@@ -54,9 +54,9 @@ int main() {
     ServerConfig cfg;
     cfg.default_mtp_steps = 0;
     cfg.reuse_prefix = true;
-    cfg.prefix_cache_slots = 0;
-    ServerState primary{a, tokenizer, nullptr, cfg, {1}, {}, {}};
-    ServerState secondary{b, tokenizer, nullptr, cfg, {1}, {}, {}};
+    cfg.prefix_cache_slots = 2;
+    ServerState primary{a, tokenizer, nullptr, cfg, {1}, {}};
+    ServerState secondary{b, tokenizer, nullptr, cfg, {1}, {}};
     Workers pool{primary, &secondary, {}, {}, {}};
     std::future<void> first, second, short_request, overflow;
     int one = stalled_socket(pool, 64, first);
@@ -95,6 +95,10 @@ int main() {
     overflow.get();
     assert(!drain(four).ends_with("data: [DONE]\n\n"));
     assert(!pool.busy[0] && !pool.busy[1]);
-    assert(primary.live_prefix.size() == static_cast<size_t>(a.state().cur_pos));
+    assert(!primary.prefix_pool.empty());
+    for (const auto& slot : primary.prefix_pool) {
+        assert(slot.tokens.size() == static_cast<size_t>(slot.snap.cur_pos));
+        assert(slot.tokens.size() % a.prefill_chunk_size() == 0);
+    }
     puts("PASS [two stalled streams, independent short completion, overflow cancellation, cache length]");
 }

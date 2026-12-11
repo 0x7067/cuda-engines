@@ -18,7 +18,7 @@ Scope covers the three native engines at `ee2f6fc`, with deeper review of Qwen4 
 The unit of correctness is one request. The GPU produces a sequence of committed tokens and a pending prediction. The client sees a possibly shorter sequence after stop filtering. A cache entry identifies the actual committed state. These lengths have different owners and can differ even during ordinary greedy decode.
 
 1. **Admission** encodes the complete prompt, including image positions, before acknowledging a stream. It computes the available completion length from the allocated context. Qwen4 rejects a prompt that leaves no room and clips a larger requested generation to fit.
-2. **Execution** owns model weights, graph lifetimes, sampling and cache state. Speculation proposes work within the remaining budget. The final prediction is still pending. Only consumed IDs can identify a reusable prefix. Discard reuse when a stopped batch advanced beyond known history.
+2. **Execution** owns model weights, graph lifetimes, sampling and cache state. Speculation proposes work within the remaining budget. The final prediction is still pending. A reusable checkpoint must contain the same IDs and use the same prefill chunk boundaries as a cold request.
 3. **Presentation** consumes decoded UTF-8 and emits reasoning, content and tool events. End of generation drains stop, reasoning and tool buffers in order. A transport decides how to serialize events. Keeping this layer CPU-only makes every split position testable without weights.
 4. **Verification** separates exact token sequences, identical state replay, tolerated numeric rounding and performance. A faster benchmark is only comparable at the same precision, context, sampling settings and workload.
 
@@ -28,7 +28,9 @@ Share common data contracts where they actually agree. Keep Inkling's token prot
 
 The production two-worker patch previously lived in the deployment repository at `optimization/qwen4-parallel/parallel-text.patch`. Its GDN completion counters, second model state and text routing are now part of the engine. Build this revision directly without applying that patch.
 
-Each request leases one model. A text request prefers the primary and can use the secondary. An image request reserves the primary before decoding. Each worker has its own CUDA stream, GDN counters and live prefix. The workers share weights and a tokenizer. Only the primary holds host snapshots. The lease ends after the model's committed prefix has been published.
+Each request leases one model. A text request prefers the primary and can use the secondary. An image request reserves the primary before decoding. Each worker has its own CUDA stream, GDN counters and model state. The workers share weights and a tokenizer. Only the primary holds host snapshots. The lease ends when inference completes, before final socket delivery.
+
+A production-weight replay of the same follow-up diverged after restoring 727 tokens of a 749-token prompt. Matching IDs alone did not reproduce the cold prefill computation. The cache now stores complete prefill chunks (512 tokens in the server), always leaving at least one prompt token to compute logits. It never reuses decode state. A hit can require up to 512 tokens of prefill even on an identical request. The secondary always uses cold prefill. The cache test evicts the host LRU before asserting a cold comparison.
 
 The request thread attempts nonblocking sends while generating. It retains at most 256 KiB of unsent bytes beyond the socket buffer, in order. Exceeding that limit cancels generation and closes the connection without a success marker. A stream that finishes generation with buffered bytes has five seconds to drain after releasing its worker. Buffered JSON responses also release the worker before writing.
 

@@ -253,6 +253,7 @@ public:
     // Run detailed CUDA-event per-component profiling for T=1, T=4 (verify+MTP), and T=64 (prefill).
     void profile_breakdown(int long_ctx_pos = 3000);
 
+    int prefill_chunk_size() const { return max_chunk_; }
     const Qwen4State& state() const { return state_; }
     Qwen4State& state() { return state_; }
 

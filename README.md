@@ -104,7 +104,7 @@ Native W4A16 DFlash 2 now supports `terminal-rsi-27b`: on the RTX 3090 with `--c
 
 - [Shared JSON](common/json.hpp) serves all three engines. [Qwen parsers](common/qwen_parsers.hpp) handle stop sequences, reasoning and XML tool calls. See the [architecture audit](ARCHITECTURE.md) for the request lifecycle, verification boundaries and remaining work.
 
-Qwen4 supports `--serve --mtp 0 --parallel-text` for two concurrent text requests with shared weights and independent full-context state. Images use the primary worker. This mode requires extra VRAM and excludes DFlash. Slow SSE readers can buffer 256 KiB beyond the socket buffer before cancellation.
+Qwen4 supports `--serve --mtp 0 --parallel-text` for two concurrent text requests with shared weights and independent full-context state. Images use the primary worker. Its host cache reuses complete 512-token prefill chunks. The secondary uses cold prefill. This mode requires extra VRAM and excludes DFlash. Slow SSE readers can buffer 256 KiB beyond the socket buffer before cancellation.
 
 Qwen4 checks the encoded prompt before opening an SSE stream. A prompt that fills or exceeds the context receives HTTP 400. A larger completion request is clipped to the remaining space.
 
@@ -127,7 +127,7 @@ Compare greedy parity and decode rates with and without MTP on an idle GPU:
 bash qwen4/tests/compare_mtp.sh /path/to/model.qbin /path/to/tokenizer-compat/tokenizer.json
 ```
 
-Verify live prefix cache reuse against an idle local `qwen4-cuda --serve` server (inspects `usage.prompt_tokens_details.cached_tokens`):
+Verify prefix reuse on a private `--serve --mtp 0 --reuse-prefix` instance. The test evicts the host snapshot pool. Pass the configured slot count after the port if it differs from 16.
 
 ```bash
 python3 qwen4/tests/check_live_prefix.py PORT

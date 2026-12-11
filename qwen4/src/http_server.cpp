@@ -158,7 +158,6 @@ struct ServerState {
     const VisionEncoder* vision;
     ServerConfig cfg;
     std::atomic<uint64_t> req_counter{1};
-    std::vector<int32_t> live_prefix;  // under worker lease; IDs already consumed by the model
     std::vector<PrefixCacheSlot> prefix_pool;  // under worker lease; LRU host-RAM snapshots
     size_t prefix_pool_bytes = 0;
     uint64_t prefix_lru_clock = 0;
@@ -438,32 +437,22 @@ void handle_chat_completions(int fd, Workers& pool, const std::string& body) {
     };
 
     size_t cached = 0;
-    if (cacheable && !st.live_prefix.empty() && st.live_prefix.size() < prompt_ids.size() &&
-        st.model.state().cur_pos == static_cast<int>(st.live_prefix.size()) &&
-        std::equal(st.live_prefix.begin(), st.live_prefix.end(), prompt_ids.begin())) {
-        cached = st.live_prefix.size();
-    } else {
-        if (cacheable && !st.live_prefix.empty()) {
-            save_current_to_pool(st.live_prefix);
-        }
-        PrefixCacheSlot* best_slot = nullptr;
-        if (cacheable && !st.prefix_pool.empty()) {
-            for (auto& slot : st.prefix_pool) {
-                if (slot.tokens.size() < prompt_ids.size() &&
-                    (!best_slot || slot.tokens.size() > best_slot->tokens.size()) &&
-                    std::equal(slot.tokens.begin(), slot.tokens.end(), prompt_ids.begin())) {
-                    best_slot = &slot;
-                }
+    PrefixCacheSlot* best_slot = nullptr;
+    if (cacheable) {
+        for (auto& slot : st.prefix_pool) {
+            if (slot.tokens.size() < prompt_ids.size() &&
+                (!best_slot || slot.tokens.size() > best_slot->tokens.size()) &&
+                std::equal(slot.tokens.begin(), slot.tokens.end(), prompt_ids.begin())) {
+                best_slot = &slot;
             }
         }
-        if (best_slot && st.model.restore_state_snapshot(best_slot->snap)) {
-            best_slot->lru_tick = ++st.prefix_lru_clock;
-            cached = best_slot->tokens.size();
-        } else {
-            st.model.reset_state();
-        }
     }
-    st.live_prefix.clear();
+    if (best_slot && st.model.restore_state_snapshot(best_slot->snap)) {
+        best_slot->lru_tick = ++st.prefix_lru_clock;
+        cached = best_slot->tokens.size();
+    } else {
+        st.model.reset_state();
+    }
 
     const bool needs_sampling = (sp.temperature > 1e-5f || sp.repetition_penalty != 1.0f || sp.presence_penalty != 0.0f);
     if (needs_sampling) {
@@ -480,44 +469,36 @@ void handle_chat_completions(int fd, Workers& pool, const std::string& body) {
             prompt_ids.data(), static_cast<int>(prompt_ids.size()),
             layout.positions.data(), &images, &layout.starts, st.vision, decode_delta, nullptr);
     } else {
-        // If there is a substantial system prompt that isn't already checkpointed,
-        // split prefill at the end of the system turn and snapshot it into the LRU pool
-        // so parallel tabs/sessions sharing the same system prompt hit instantly.
-        size_t sys_split = 0;
-        if (cacheable && st.cfg.prefix_cache_slots > 0 && st.im_end_id >= 0 && !messages.empty()) {
-            // encode_chat_segments always prepends 1 system turn (reasoning effort + optional tools),
-            // followed by any leading system/developer messages from the caller.
-            size_t n_leading_sys = 0;
-            while (n_leading_sys < messages.size() &&
-                   (messages[n_leading_sys].role == "system" || messages[n_leading_sys].role == "developer")) {
-                ++n_leading_sys;
+        // Only checkpoint whole prefill chunks. Reusing a partial chunk or
+        // decode state changes GDN rounding relative to cold prefill and can
+        // flip greedy tokens. Keep at least one prompt token for the logits.
+        const size_t chunk = st.model.prefill_chunk_size();
+        const size_t boundary = (prompt_ids.size() - 1) / chunk * chunk;
+        size_t offset = cached;
+        if (cacheable && st.cfg.prefix_cache_slots > 0 && max_pool_bytes && boundary > cached) {
+            auto checkpoint = [&](size_t end) {
+                st.model.forward_tokens(prompt_ids.data() + offset, static_cast<int>(end - offset));
+                offset = end;
+                save_current_to_pool({prompt_ids.begin(), prompt_ids.begin() + end});
+            };
+            // Also retain the shared system prefix, rounded down to the
+            // same grid so cache hits never change subsequent chunk shapes.
+            size_t turns = 1;
+            for (const auto& msg : messages) {
+                if (msg.role != "system" && msg.role != "developer") break;
+                ++turns;
             }
-            size_t target_im_ends = 1 + n_leading_sys;
-            size_t seen_im_ends = 0;
-            for (size_t i = 0; i + 1 < prompt_ids.size(); ++i) {
-                if (prompt_ids[i] == st.im_end_id) {
-                    ++seen_im_ends;
-                    if (seen_im_ends == target_im_ends) {
-                        size_t cand = i + 1;
-                        if (cand >= 128 && cand > cached && cand < prompt_ids.size()) {
-                            sys_split = cand;
-                        }
-                        break;
-                    }
+            for (size_t i = 0; i < boundary; ++i) {
+                if (prompt_ids[i] == st.im_end_id && --turns == 0) {
+                    size_t system = (i + 1) / chunk * chunk;
+                    if (system > offset && system < boundary) checkpoint(system);
+                    break;
                 }
             }
+            checkpoint(boundary);
         }
-        if (sys_split > 0) {
-            st.model.forward_tokens(
-                prompt_ids.data() + cached, static_cast<int>(sys_split - cached), nullptr);
-            std::vector<int32_t> sys_toks(prompt_ids.begin(), prompt_ids.begin() + sys_split);
-            save_current_to_pool(sys_toks);
-            cur_tok = st.model.forward_tokens(
-                prompt_ids.data() + sys_split, static_cast<int>(prompt_ids.size() - sys_split), nullptr);
-        } else {
-        cur_tok = st.model.forward_tokens(
-            prompt_ids.data() + cached, static_cast<int>(prompt_ids.size() - cached), nullptr);
-        }
+        cur_tok = st.model.forward_tokens(prompt_ids.data() + offset,
+                                          static_cast<int>(prompt_ids.size() - offset));
     }
 
     const uint64_t seed_base = has_seed
@@ -668,18 +649,7 @@ void handle_chat_completions(int fd, Workers& pool, const std::string& body) {
         cur_tok = emitted.back();
     }
 
-    // EOS and length stops can leave the final sampled token unconsumed. Only
-    // publish the sequence actually present in KV, GDN, PLE and indexer state.
-    if (cacheable) {
-        size_t pos = static_cast<size_t>(st.model.state().cur_pos);
-        if (pos >= prompt_ids.size() && pos - prompt_ids.size() <= gen_history.size()) {
-            st.live_prefix = prompt_ids;
-            st.live_prefix.insert(st.live_prefix.end(), gen_history.begin(),
-                                  gen_history.begin() + (pos - prompt_ids.size()));
-        }
-    }
-
-    // All model and cache mutations are complete. Only immutable config remains.
+    // No generated state is published. Only immutable config is used below.
     lease.reset();
     if (client_disconnected) {
         fprintf(stderr, "[qwen4] stream cancelled or disconnected at %d tokens (%s)\n", completion_tokens, req_id.c_str());
@@ -812,10 +782,10 @@ bool run_http_server(Qwen4Model& model, const Tokenizer& tokenizer,
         auto tids = tokenizer.encode("</think>", /*parse_special=*/true);
         if (tids.size() == 1) think_close_id = tids[0];
     }
-    ServerState st{model, tokenizer, vision, cfg, {1}, {}, {}, 0, 0, im_end_id, think_close_id};
-    ServerState secondary{second ? *second : model, tokenizer, nullptr, cfg, {1}, {}, {}, 0, 0, im_end_id, think_close_id};
+    ServerState st{model, tokenizer, vision, cfg, {1}, {}, 0, 0, im_end_id, think_close_id};
+    ServerState secondary{second ? *second : model, tokenizer, nullptr, cfg, {1}, {}, 0, 0, im_end_id, think_close_id};
     // Keep the configured host snapshot budget on the primary worker.
-    // The overflow worker can still reuse its live prefix.
+    // The overflow worker performs cold prefill with the same chunk grid.
     secondary.cfg.prefix_cache_slots = 0;
     Workers pool{st, second ? &secondary : nullptr, {}, {}, {}};
     while (true) {
