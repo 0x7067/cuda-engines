@@ -1,6 +1,7 @@
 #include "http_server.hpp"
 #include "json.hpp"
-#include "parsers.hpp"
+#include "generation.hpp"
+#include "response.hpp"
 
 #include <arpa/inet.h>
 #include <netinet/in.h>
@@ -339,6 +340,13 @@ void handle_chat_completions(int fd, ServerState& st, const std::string& body) {
         prompt_ids = st.tokenizer.encode(flat, /*parse_special=*/true);
     }
 
+    max_tokens = completion_limit(st.model.state().max_seq, prompt_ids.size(), max_tokens);
+    if (!max_tokens) {
+        send_json_response(fd, 400, "Bad Request",
+                           R"({"error":{"message":"prompt must leave room for generation in context"}})");
+        return;
+    }
+
     const uint64_t req_id_num = st.req_counter.fetch_add(1);
     const std::string req_id = "chatcmpl-qwen4-" + std::to_string(req_id_num);
     const int64_t created = std::chrono::duration_cast<std::chrono::seconds>(
@@ -482,9 +490,8 @@ void handle_chat_completions(int fd, ServerState& st, const std::string& body) {
     }
 
     StreamUtf8Decoder utf8;
-    StopSequenceFilter stop_filter(stops);
-    ReasoningStreamParser think_parser(start_in_thinking);
-    QwenXmlToolParser tool_parser(tool_schemas, "call_" + std::to_string(req_id_num));
+    ChatResponse response(std::move(stops), start_in_thinking, std::move(tool_schemas),
+                          "call_" + std::to_string(req_id_num));
 
     std::string full_reasoning, full_content;
     int completion_tokens = 0;
@@ -504,46 +511,32 @@ void handle_chat_completions(int fd, ServerState& st, const std::string& body) {
         return true;
     };
 
-    auto emit_text_piece = [&](const std::string& raw_piece) {
-        if (client_disconnected) return;
-        std::string safe;
-        bool hit_stop = stop_filter.push(raw_piece, safe);
-        if (!safe.empty()) {
-            std::string r_delta, c_delta;
-            think_parser.push(safe, r_delta, c_delta);
-            if (!r_delta.empty()) {
-                full_reasoning += r_delta;
-                if (!send_sse(make_sse_chunk(req_id, created, st.cfg.model_name,
-                                             "{\"reasoning_content\":" + json_escape(r_delta) + "}"))) {
-                    return;
-                }
-            }
-            if (!c_delta.empty()) {
-                auto td = tool_parser.push(c_delta);
-                if (!td.content_delta.empty()) {
-                    full_content += td.content_delta;
-                    if (!send_sse(make_sse_chunk(req_id, created, st.cfg.model_name,
-                                                 "{\"content\":" + json_escape(td.content_delta) + "}"))) {
-                        return;
-                    }
-                }
-                if (stream) {
-                    for (const auto& oc : td.opened_calls) {
-                        std::string dj = "{\"tool_calls\":[{\"index\":" + std::to_string(oc.index) +
-                                         ",\"id\":" + json_escape(oc.id) +
-                                         ",\"type\":\"function\",\"function\":{\"name\":" + json_escape(oc.name) +
-                                         ",\"arguments\":\"\"}}]}";
-                        if (!send_sse(make_sse_chunk(req_id, created, st.cfg.model_name, dj))) return;
-                    }
-                    for (const auto& ad : td.arg_deltas) {
-                        std::string dj = "{\"tool_calls\":[{\"index\":" + std::to_string(ad.first) +
-                                         ",\"function\":{\"arguments\":" + json_escape(ad.second) + "}}]}";
-                        if (!send_sse(make_sse_chunk(req_id, created, st.cfg.model_name, dj))) return;
-                    }
-                }
-            }
+    auto deliver = [&](const std::string& reasoning, const ToolStreamDelta& td) {
+        if (!stream) {
+            full_reasoning += reasoning;
+            full_content += td.content_delta;
+            return;
         }
-        if (hit_stop) {
+        if (!reasoning.empty() && !send_sse(make_sse_chunk(req_id, created, st.cfg.model_name,
+                "{\"reasoning_content\":" + json_escape(reasoning) + "}"))) return;
+        if (!td.content_delta.empty() && !send_sse(make_sse_chunk(req_id, created, st.cfg.model_name,
+                "{\"content\":" + json_escape(td.content_delta) + "}"))) return;
+        for (const auto& oc : td.opened_calls) {
+            std::string dj = "{\"tool_calls\":[{\"index\":" + std::to_string(oc.index) +
+                             ",\"id\":" + json_escape(oc.id) +
+                             ",\"type\":\"function\",\"function\":{\"name\":" + json_escape(oc.name) +
+                             ",\"arguments\":\"\"}}]}";
+            if (!send_sse(make_sse_chunk(req_id, created, st.cfg.model_name, dj))) return;
+        }
+        for (const auto& ad : td.arg_deltas) {
+            std::string dj = "{\"tool_calls\":[{\"index\":" + std::to_string(ad.first) +
+                             ",\"function\":{\"arguments\":" + json_escape(ad.second) + "}}]}";
+            if (!send_sse(make_sse_chunk(req_id, created, st.cfg.model_name, dj))) return;
+        }
+    };
+
+    auto emit_text_piece = [&](const std::string& raw_piece) {
+        if (response.push(raw_piece, deliver)) {
             finish_reason = "stop";
             stopped = true;
         }
@@ -562,20 +555,25 @@ void handle_chat_completions(int fd, ServerState& st, const std::string& body) {
     int suffix_cooldown = 0;
     if (use_suffix) suffix_matcher.reset(prompt_ids);
 
-    while (completion_tokens < max_tokens && !stopped) {
-        if (st.tokenizer.is_eos(cur_tok)) {
+    auto emit_token = [&](int32_t token) {
+        if (st.tokenizer.is_eos(token)) {
             finish_reason = "stop";
-            break;
+            stopped = true;
+            return;
         }
-        gen_history.push_back(cur_tok);
-        if (use_suffix) suffix_matcher.push(cur_tok);
-        if (needs_sampling) st.model.mark_sampling_seen(cur_tok);
+        gen_history.push_back(token);
+        if (use_suffix) suffix_matcher.push(token);
+        if (needs_sampling) st.model.mark_sampling_seen(token);
         ++completion_tokens;
-        bool was_thinking = think_parser.in_thinking();
-        emit_text_piece(utf8.push_token(st.tokenizer, cur_tok, /*skip_special=*/false));
-        if (was_thinking && think_parser.in_thinking()) {
+        bool was_thinking = response.in_thinking();
+        emit_text_piece(utf8.push_token(st.tokenizer, token, /*skip_special=*/false));
+        if (was_thinking && response.in_thinking()) {
             ++think_tokens;
         }
+    };
+
+    while (completion_tokens < max_tokens && !stopped) {
+        emit_token(cur_tok);
         if (stopped || completion_tokens >= max_tokens) break;
         if (!stream && (completion_tokens & 15) == 0 && socket_client_closed(fd)) {
             client_disconnected = true;
@@ -585,14 +583,10 @@ void handle_chat_completions(int fd, ServerState& st, const std::string& body) {
 
         // Optional explicit reasoning_budget (0 = unlimited).
         if (reasoning_budget > 0 && !budget_closed_think &&
-            think_parser.in_thinking() && think_tokens >= reasoning_budget && st.think_close_id >= 0) {
+            response.in_thinking() && think_tokens >= reasoning_budget && st.think_close_id >= 0) {
             budget_closed_think = true;
             int32_t close_seq[2] = {cur_tok, st.think_close_id};
-            gen_history.push_back(st.think_close_id);
-            if (use_suffix) suffix_matcher.push(st.think_close_id);
-            if (needs_sampling) st.model.mark_sampling_seen(st.think_close_id);
-            ++completion_tokens;
-            emit_text_piece(utf8.push_token(st.tokenizer, st.think_close_id, /*skip_special=*/false));
+            emit_token(st.think_close_id);
             if (stopped || completion_tokens >= max_tokens) break;
             cur_tok = st.model.forward_tokens(close_seq, 2, nullptr);
             if (needs_sampling) {
@@ -601,78 +595,37 @@ void handle_chat_completions(int fd, ServerState& st, const std::string& body) {
             continue;
         }
 
-        int ctx_rem = st.model.state().max_seq - st.model.state().cur_pos - 2;
-        if (use_suffix && suffix_cooldown == 0 && ctx_rem >= 4 &&
-            suffix_matcher.propose(cur_tok, std::min(7, max_tokens - completion_tokens), ctx_rem, suffix_drafts)) {
-            auto emitted = needs_sampling
+        const int depth = draft_limit(max_tokens - completion_tokens,
+            response.in_thinking() && !budget_closed_think && st.think_close_id >= 0,
+            reasoning_budget, think_tokens);
+        std::vector<int32_t> emitted;
+        if (use_suffix && suffix_cooldown == 0 &&
+            suffix_matcher.propose(cur_tok, depth, depth, suffix_drafts)) {
+            emitted = needs_sampling
                 ? st.model.verify_draft_tokens_sampled(cur_tok, suffix_drafts, sp, gen_history, rng)
                 : st.model.verify_draft_tokens_greedy(cur_tok, suffix_drafts);
             if (emitted.size() < 3) suffix_cooldown = 8;
-            for (size_t i = 0; i + 1 < emitted.size() && completion_tokens < max_tokens && !stopped; ++i) {
-                if (st.tokenizer.is_eos(emitted[i])) {
-                    finish_reason = "stop";
-                    stopped = true;
-                    break;
-                }
-                gen_history.push_back(emitted[i]);
-                suffix_matcher.push(emitted[i]);
-                if (needs_sampling) st.model.mark_sampling_seen(emitted[i]);
-                ++completion_tokens;
-                bool wt = think_parser.in_thinking();
-                emit_text_piece(utf8.push_token(st.tokenizer, emitted[i], /*skip_special=*/false));
-                if (wt && think_parser.in_thinking()) ++think_tokens;
-            }
-            cur_tok = emitted.back();
-        } else if (use_dflash2 && df2_cooldown == 0) {
-            if (suffix_cooldown > 0) --suffix_cooldown;
-            auto emitted = needs_sampling
-                ? st.model.decode_step_dflash2_sampled(cur_tok, st.cfg.dflash2_drafts, sp, gen_history, rng)
-                : st.model.decode_step_dflash2_greedy(cur_tok, st.cfg.dflash2_drafts);
-            df2_ema = 0.6f * df2_ema + 0.4f * static_cast<float>(emitted.size());
-            if (df2_ema < 3.0f && emitted.size() < 3) {
-                df2_cooldown = 16;
-            }
-            for (size_t i = 0; i + 1 < emitted.size() && completion_tokens < max_tokens && !stopped; ++i) {
-                if (st.tokenizer.is_eos(emitted[i])) {
-                    finish_reason = "stop";
-                    stopped = true;
-                    break;
-                }
-                gen_history.push_back(emitted[i]);
-                if (use_suffix) suffix_matcher.push(emitted[i]);
-                if (needs_sampling) st.model.mark_sampling_seen(emitted[i]);
-                ++completion_tokens;
-                bool wt = think_parser.in_thinking();
-                emit_text_piece(utf8.push_token(st.tokenizer, emitted[i], /*skip_special=*/false));
-                if (wt && think_parser.in_thinking()) ++think_tokens;
-            }
-            cur_tok = emitted.back();
-        } else if (use_mtp) {
-            if (suffix_cooldown > 0) --suffix_cooldown;
-            auto emitted = st.model.decode_step_mtp_greedy(cur_tok, st.cfg.default_mtp_steps);
-            for (size_t i = 0; i + 1 < emitted.size() && completion_tokens < max_tokens && !stopped; ++i) {
-                if (st.tokenizer.is_eos(emitted[i])) {
-                    finish_reason = "stop";
-                    stopped = true;
-                    break;
-                }
-                gen_history.push_back(emitted[i]);
-                if (use_suffix) suffix_matcher.push(emitted[i]);
-                ++completion_tokens;
-                bool wt = think_parser.in_thinking();
-                emit_text_piece(utf8.push_token(st.tokenizer, emitted[i], /*skip_special=*/false));
-                if (wt && think_parser.in_thinking()) ++think_tokens;
-            }
-            cur_tok = emitted.back();
-        } else if (needs_sampling) {
-            if (df2_cooldown > 0) --df2_cooldown;
-            if (suffix_cooldown > 0) --suffix_cooldown;
-            cur_tok = st.model.forward_token_and_sample(cur_tok, sp, gen_history, rng);
         } else {
-            if (df2_cooldown > 0) --df2_cooldown;
             if (suffix_cooldown > 0) --suffix_cooldown;
-            cur_tok = st.model.forward_tokens(&cur_tok, 1);
+            if (depth && use_dflash2 && df2_cooldown == 0) {
+                int drafts = std::min(depth, st.cfg.dflash2_drafts);
+                emitted = needs_sampling
+                    ? st.model.decode_step_dflash2_sampled(cur_tok, drafts, sp, gen_history, rng)
+                    : st.model.decode_step_dflash2_greedy(cur_tok, drafts);
+                df2_ema = 0.6f * df2_ema + 0.4f * static_cast<float>(emitted.size());
+                if (df2_ema < 3.0f && emitted.size() < 3) df2_cooldown = 16;
+            } else if (depth && use_mtp) {
+                emitted = st.model.decode_step_mtp_greedy(cur_tok, std::min(depth, st.cfg.default_mtp_steps));
+            } else {
+                if (df2_cooldown > 0) --df2_cooldown;
+                cur_tok = needs_sampling
+                    ? st.model.forward_token_and_sample(cur_tok, sp, gen_history, rng)
+                    : st.model.forward_tokens(&cur_tok, 1);
+                continue;
+            }
         }
+        for (size_t i = 0; i + 1 < emitted.size() && !stopped; ++i) emit_token(emitted[i]);
+        cur_tok = emitted.back();
     }
 
     // EOS and length stops can leave the final sampled token unconsumed. Only
@@ -694,38 +647,10 @@ void handle_chat_completions(int fd, ServerState& st, const std::string& body) {
     // Flush trailing buffers
     std::string rem = utf8.flush();
     if (!stopped && !rem.empty()) emit_text_piece(rem);
-    std::string sf_rem = stop_filter.flush();
-    if (!sf_rem.empty()) {
-        std::string r_delta, c_delta;
-        think_parser.push(sf_rem, r_delta, c_delta);
-        if (!r_delta.empty()) full_reasoning += r_delta;
-        if (!c_delta.empty()) {
-            auto td = tool_parser.push(c_delta);
-            full_content += td.content_delta;
-        }
-    }
-    {
-        std::string r_delta, c_delta;
-        think_parser.flush(r_delta, c_delta);
-        if (!r_delta.empty()) {
-            full_reasoning += r_delta;
-            if (stream) send_str(fd, make_sse_chunk(req_id, created, st.cfg.model_name, "{\"reasoning_content\":" + json_escape(r_delta) + "}"));
-        }
-        if (!c_delta.empty()) {
-            auto td = tool_parser.push(c_delta);
-            if (!td.content_delta.empty()) {
-                full_content += td.content_delta;
-                if (stream) send_str(fd, make_sse_chunk(req_id, created, st.cfg.model_name, "{\"content\":" + json_escape(td.content_delta) + "}"));
-            }
-        }
-        auto td_end = tool_parser.finish();
-        if (!td_end.content_delta.empty()) {
-            full_content += td_end.content_delta;
-            if (stream) send_str(fd, make_sse_chunk(req_id, created, st.cfg.model_name, "{\"content\":" + json_escape(td_end.content_delta) + "}"));
-        }
-    }
+    response.finish(deliver);
+    if (client_disconnected) return;
 
-    if (tool_parser.has_tool_calls()) finish_reason = "tool_calls";
+    if (!response.calls().empty()) finish_reason = "tool_calls";
 
     if (stream) {
         if (send_sse(make_sse_chunk(req_id, created, st.cfg.model_name, "{}", finish_reason))) {
@@ -745,13 +670,13 @@ void handle_chat_completions(int fd, ServerState& st, const std::string& body) {
     }
 
     std::string msg = "{\"role\":\"assistant\",\"content\":" +
-                      (full_content.empty() && tool_parser.has_tool_calls() ? std::string("null") : json_escape(full_content));
+                      (full_content.empty() && !response.calls().empty() ? std::string("null") : json_escape(full_content));
     if (!full_reasoning.empty()) {
         msg += ",\"reasoning_content\":" + json_escape(full_reasoning);
     }
-    if (tool_parser.has_tool_calls()) {
+    if (!response.calls().empty()) {
         msg += ",\"tool_calls\":[";
-        const auto& calls = tool_parser.completed_calls();
+        const auto& calls = response.calls();
         for (size_t i = 0; i < calls.size(); ++i) {
             if (i > 0) msg += ",";
             msg += "{\"id\":" + json_escape(calls[i].id) +

@@ -1,3 +1,5 @@
+#include "../src/generation.hpp"
+#include "../src/response.hpp"
 #include "../src/parsers.hpp"
 #include "../src/tokenizer.hpp"
 
@@ -133,7 +135,63 @@ static void test_streaming_parsers() {
     printf("PASS [streaming_parsers]\n");
 }
 
+static void test_response_contract() {
+    // Every split must deliver the same text, even when EOS releases a
+    // partial stop marker or completes a tool call without its outer close.
+    for (bool closed : {false, true}) {
+        std::string input = "why</think>ok<tool_call><function=lookup>"
+                            "<parameter=city>Porto</parameter></function>";
+        if (closed) input += "</tool_call>\nendST";
+        for (size_t i = 0; i <= input.size(); ++i) {
+            ChatResponse response({"STOP"}, true, {}, "call");
+            std::string reason, text, args;
+            int opened = 0;
+            auto sink = [&](const std::string& r, const ToolStreamDelta& td) {
+                reason += r;
+                text += td.content_delta;
+                for (const auto& call : td.opened_calls) {
+                    assert(call.index == 0 && call.name == "lookup");
+                    ++opened;
+                }
+                for (const auto& [index, delta] : td.arg_deltas) {
+                    assert(index == 0 && opened == 1);
+                    args += delta;
+                }
+            };
+            assert(!response.push(input.substr(0, i), sink));
+            assert(!response.push(input.substr(i), sink));
+            response.finish(sink);
+            assert(reason == "why" && text == (closed ? "okendST" : "ok"));
+            assert(opened == 1 && response.calls().size() == 1);
+            assert(args == response.calls()[0].arguments_json);
+            assert(parse_json(args).at("city").str_val == "Porto");
+        }
+    }
+    StopSequenceFilter stop({"STOP", "abcdef", "bc"});
+    std::string out;
+    assert(!stop.push("🙂", out) && out == "🙂");
+    assert(stop.push("abcdef", out) && out == "a");
+    assert(stop.push("ignored", out) && out.empty() && stop.flush().empty());
+    printf("PASS [response_contract]\n");
+}
+
+static void test_generation_limits() {
+    assert(completion_limit(32, 0, 5) == 0);
+    assert(completion_limit(32, 32, 5) == 0);
+    assert(completion_limit(32, SIZE_MAX, 5) == 0);
+    assert(completion_limit(32, 31, 8) == 1);
+    assert(completion_limit(32, 10, 8) == 8);
+    for (int left = 1; left <= 32; ++left) {
+        assert(draft_limit(left) == std::min(7, left - 1));
+        assert(draft_limit(left, true, 12, 11) == 0);
+        assert(draft_limit(left, true, 12, 9) == std::min(2, left - 1));
+    }
+    printf("PASS [generation_limits]\n");
+}
+
 int main() {
+    test_generation_limits();
+    test_response_contract();
     test_qwen4_chat_encoder();
     test_parse_assistant_response_ids();
     test_streaming_parsers();

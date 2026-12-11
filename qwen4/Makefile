@@ -18,10 +18,10 @@ tests: $(BUILD_DIR)/test_kernels $(BUILD_DIR)/test_decode_reductions $(BUILD_DIR
 $(BUILD_DIR):
 	mkdir -p $(BUILD_DIR)
 
-$(BUILD_DIR)/safetensors.o: src/safetensors.cpp src/safetensors.hpp src/json.hpp | $(BUILD_DIR)
+$(BUILD_DIR)/safetensors.o: src/safetensors.cpp src/safetensors.hpp src/json.hpp ../common/json.hpp | $(BUILD_DIR)
 	$(CXX) $(CXXFLAGS) -c "$<" -o "$@"
 
-$(BUILD_DIR)/tokenizer.o: src/tokenizer.cpp src/tokenizer.hpp src/json.hpp | $(BUILD_DIR)
+$(BUILD_DIR)/tokenizer.o: src/tokenizer.cpp src/tokenizer.hpp src/json.hpp ../common/json.hpp | $(BUILD_DIR)
 	$(CXX) $(CXXFLAGS) -c "$<" -o "$@"
 
 $(BUILD_DIR)/kernels.o: src/kernels.cu src/kernels.cuh src/config.hpp ../common/wht4.cuh | $(BUILD_DIR)
@@ -36,13 +36,13 @@ $(BUILD_DIR)/weights.o: src/weights.cu src/weights.hpp src/config.hpp src/safete
 $(BUILD_DIR)/model.o: src/model.cu src/model.hpp src/config.hpp src/weights.hpp src/kernels.cuh | $(BUILD_DIR)
 	$(NVCC) $(NVCCFLAGS) -c "$<" -o "$@"
 
-$(BUILD_DIR)/dflash2.o: src/dflash2.cu src/dflash2.hpp src/config.hpp src/weights.hpp src/kernels.cuh src/json.hpp | $(BUILD_DIR)
+$(BUILD_DIR)/dflash2.o: src/dflash2.cu src/dflash2.hpp src/config.hpp src/weights.hpp src/kernels.cuh src/json.hpp ../common/json.hpp | $(BUILD_DIR)
 	$(NVCC) $(NVCCFLAGS) -c "$<" -o "$@"
 
-$(BUILD_DIR)/http_server.o: src/http_server.cpp src/http_server.hpp src/model.hpp src/tokenizer.hpp src/vision.hpp src/parsers.hpp src/json.hpp | $(BUILD_DIR)
+$(BUILD_DIR)/http_server.o: src/http_server.cpp src/generation.hpp src/response.hpp src/http_server.hpp src/model.hpp src/tokenizer.hpp src/vision.hpp src/parsers.hpp ../common/qwen_parsers.hpp src/json.hpp ../common/json.hpp | $(BUILD_DIR)
 	$(CXX) $(CXXFLAGS) -I$(CUDA_ROOT)/targets/x86_64-linux/include -c "$<" -o "$@"
 
-$(BUILD_DIR)/main.o: src/main.cpp src/http_server.hpp src/model.hpp src/weights.hpp src/config.hpp src/tokenizer.hpp src/vision.hpp | $(BUILD_DIR)
+$(BUILD_DIR)/main.o: src/main.cpp src/generation.hpp src/http_server.hpp src/model.hpp src/weights.hpp src/config.hpp src/tokenizer.hpp src/vision.hpp | $(BUILD_DIR)
 	$(CXX) $(CXXFLAGS) -I$(CUDA_ROOT)/targets/x86_64-linux/include -c "$<" -o "$@"
 
 $(BUILD_DIR)/qwen4-cuda: $(BUILD_DIR)/main.o $(BUILD_DIR)/http_server.o $(BUILD_DIR)/model.o $(BUILD_DIR)/dflash2.o $(BUILD_DIR)/weights.o $(BUILD_DIR)/kernels.o $(BUILD_DIR)/vision.o $(BUILD_DIR)/safetensors.o $(BUILD_DIR)/tokenizer.o | $(BUILD_DIR)
@@ -54,8 +54,8 @@ $(BUILD_DIR)/test_kernels: tests/test_kernels.cu $(BUILD_DIR)/kernels.o | $(BUIL
 $(BUILD_DIR)/test_decode_reductions: tests/test_decode_reductions.cu src/kernels.cu src/kernels.cuh src/config.hpp ../common/wht4.cuh | $(BUILD_DIR)
 	$(NVCC) $(NVCCFLAGS) -Isrc $< -o "$@" $(LDFLAGS)
 
-$(BUILD_DIR)/test_parsers: tests/test_parsers.cpp $(BUILD_DIR)/tokenizer.o | $(BUILD_DIR)
-	$(CXX) $(CXXFLAGS) -Isrc $^ -o "$@" $(LDFLAGS)
+$(BUILD_DIR)/test_parsers: tests/test_parsers.cpp src/generation.hpp src/response.hpp $(BUILD_DIR)/tokenizer.o src/parsers.hpp ../common/qwen_parsers.hpp src/json.hpp ../common/json.hpp | $(BUILD_DIR)
+	$(CXX) $(CXXFLAGS) -Isrc $(filter %.cpp %.o,$^) -o "$@" $(LDFLAGS)
 
 $(BUILD_DIR)/test_vision: tests/test_vision.cu $(BUILD_DIR)/vision.o $(BUILD_DIR)/safetensors.o | $(BUILD_DIR)
 	$(NVCC) $(NVCCFLAGS) -Isrc $^ -o "$@" $(LDFLAGS)

@@ -36,7 +36,7 @@ Key wins in `2093b92` & `00a5cb8`:
 - **Shared-memory GDN recurrence** (`gated_deltanet_recurrent_m1_norm_fast_kernel`): **2.19×** faster in isolation (`15.2 → 6.9 µs`).
 - **Dedicated sampled CUDA Graph** with device-resident sampling params: live `llama-swap` sampled decode hits **`184.8–189.9 tok/s`** (`seed`-deterministic) vs **`196.5 tok/s`** greedy.
 - **Multi-slot host-RAM LRU prefix cache** (16 slots / 2048 MiB, 0 extra VRAM): shared ~1.1K system prompt drops from `1.006 s` to **`0.111 s`** (**9× faster**, `1104/1123` cached); interleaved multi-tab restore takes **`0.128 s`** (`1131/1151` cached).
-- **Correctness**: `--self-test` max logit diff `0.00000` (BF16) / `0.00000` (INT8) / `0.00781` (WHT4) for both streaming and snapshot restore.
+- **Synthetic correctness** on RTX 3090, CUDA 13.2, context 256, four layers and greedy decode. MTP-3 matched all 12 baseline tokens and snapshot restore reproduced identical continuation logits in every KV mode. Maximum absolute logit differences against single-shot prefill were 0.01367 / 0.01562 / 0.03711 for token-by-token input and 0.01172 / 0.01355 / 0.03516 for split input (BF16 / INT8 / WHT4 respectively). Both comparisons use a 0.05 tolerance.
 
 #### Native SM86 DFlash 2 Speculative Decoding (`qwen4-cuda`, W4A16)
 
@@ -102,6 +102,10 @@ Native W4A16 DFlash 2 now supports `terminal-rsi-27b`: on the RTX 3090 with `--c
 
 - [`common/wht4.cuh`](common/wht4.cuh) — Single source of truth for the Rademacher-signed Walsh-Hadamard 4-bit Lloyd-Max KV codec (128-dim and 256-dim). Uses warp-register `__shfl_sync` lookups (`wht4_load_lut_reg` + `wht4_dequant_nibble`) instead of `__constant__` indexing to avoid up to 16× constant-cache broadcast serialization. Enforced across all engines by `make check-static`.
 
+- [Shared JSON](common/json.hpp) serves all three engines. [Qwen parsers](common/qwen_parsers.hpp) handle stop sequences, reasoning and XML tool calls. See the [architecture audit](ARCHITECTURE.md) for the request lifecycle, verification boundaries and remaining work.
+
+Qwen4 checks the encoded prompt before opening an SSE stream. A prompt that fills or exceeds the context receives HTTP 400. A larger completion request is clipped to the remaining space.
+
 ## Build & Verification
 
 ```bash
@@ -110,7 +114,7 @@ make qwen      # build qwen/build/qwen-cuda
 make qwen4     # build qwen4/build/qwen4-cuda
 make inkling   # build inkling/build/inkling-cuda
 make tests     # build all test binaries
-make check     # run static checks + all CPU/GPU unit tests + qwen4 --self-test
+make check     # run static checks + core CPU/GPU tests + qwen4 --self-test
 ```
 
 ### Qwen4 Quick Checks

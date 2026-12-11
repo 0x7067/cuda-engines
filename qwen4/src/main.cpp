@@ -1,3 +1,4 @@
+#include "generation.hpp"
 #include "http_server.hpp"
 #include "model.hpp"
 #include "tokenizer.hpp"
@@ -49,6 +50,10 @@ static int run_self_test() {
             tok_stream = model.forward_tokens(&prompt[i], 1, (i + 1 == prompt.size()) ? &logits_stream : nullptr);
         }
 
+        if (logits_prefill.empty() || logits_stream.size() != logits_prefill.size()) {
+            fprintf(stderr, "Missing or inconsistent logits for kv_mode=%s\n", mode_names[m]);
+            return 1;
+        }
         float max_diff = 0.0f;
         for (size_t i = 0; i < logits_prefill.size(); ++i) {
             if (!std::isfinite(logits_prefill[i]) || !std::isfinite(logits_stream[i])) {
@@ -84,6 +89,9 @@ static int run_self_test() {
         model.forward_tokens(prompt.data(), 5);
         Qwen4StateSnapshot snap;
         bool snap_ok = model.capture_state_snapshot(snap);
+        // Compare identical chunk shapes to isolate restore from prefill rounding.
+        std::vector<float> logits_split;
+        int32_t tok_split = model.forward_tokens(prompt.data() + 5, static_cast<int>(prompt.size() - 5), &logits_split);
         model.reset_state();
         snap_ok = snap_ok && model.restore_state_snapshot(snap);
         std::vector<float> logits_snap;
@@ -96,11 +104,14 @@ static int run_self_test() {
         } else {
             snap_ok = false;
         }
-        bool snap_exact = snap_ok && (tok_snap == tok_prefill) && (snap_diff <= 0.05f);
+        bool snap_exact = snap_ok && tok_snap == tok_split && logits_split.size() == logits_snap.size() &&
+                          std::memcmp(logits_split.data(), logits_snap.data(), logits_snap.size() * sizeof(float)) == 0;
+        bool split_ok = tok_snap == tok_prefill && snap_diff <= 0.05f &&
+                        std::all_of(logits_snap.begin(), logits_snap.end(), [](float x) { return std::isfinite(x); });
 
-        printf("  [kv=%-4s] prefill_tok=%4d stream_tok=%4d max_logit_diff=%.5f mtp3_12tok=%s snap_diff=%.5f ",
-               mode_names[m], tok_prefill, tok_stream, max_diff, mtp_exact ? "EXACT" : "MISMATCH", snap_diff);
-        if (tok_prefill != tok_stream || max_diff > 0.05f || !mtp_exact || !snap_exact) {
+        printf("  [kv=%-4s] prefill_tok=%4d stream_tok=%4d max_logit_diff=%.5f mtp3_12tok=%s split_diff=%.5f restore=%s ",
+               mode_names[m], tok_prefill, tok_stream, max_diff, mtp_exact ? "EXACT" : "MISMATCH", snap_diff, snap_exact ? "EXACT" : "MISMATCH");
+        if (tok_prefill != tok_stream || max_diff > 0.05f || !mtp_exact || !snap_exact || !split_ok) {
             printf("FAIL\n");
             if (!mtp_exact) {
                 for (size_t i = 0; i < seq_base.size(); ++i) {
@@ -261,6 +272,10 @@ int main(int argc, char** argv) {
     }
 
     if (!qbin_path.empty()) {
+        if (ctx <= 0 || (bench_steps > 0 && bench_steps >= ctx)) {
+            fprintf(stderr, "Context must be positive and accommodate BOS plus benchmark steps\n");
+            return 1;
+        }
         ModelWeights w;
         // Both CLI generation and HTTP serving use the process-wide draft depth.
         const bool load_mtp = do_profile || do_bench_suite || (mtp_steps > 0 && (serve || !prompt_text.empty()));
@@ -325,6 +340,12 @@ int main(int argc, char** argv) {
             opts.add_generation_prompt = true;
             auto prompt_ids = tok.encode_chat_tokens({{"user", prompt_text}}, opts);
 
+            max_tokens = completion_limit(ctx, prompt_ids.size(), max_tokens);
+            if (max_tokens <= 0) {
+                fprintf(stderr, "Need a positive token limit and room for generation in context\n");
+                return 1;
+            }
+
             auto t_prefill0 = std::chrono::steady_clock::now();
             int32_t cur = model.forward_tokens(prompt_ids.data(), static_cast<int>(prompt_ids.size()));
             auto t_prefill1 = std::chrono::steady_clock::now();
@@ -343,48 +364,31 @@ int main(int argc, char** argv) {
                 if (spec_suffix) suffix_matcher.push(cur);
                 ++generated;
                 if (generated >= max_tokens) break;
-                int ctx_rem = model.state().max_seq - model.state().cur_pos - 2;
-                if (spec_suffix && suffix_cooldown == 0 && ctx_rem >= 4 &&
-                    suffix_matcher.propose(cur, std::min(7, max_tokens - generated), ctx_rem, suffix_drafts)) {
-                    auto emitted = model.verify_draft_tokens_greedy(cur, suffix_drafts);
-                    ++steps;
+                const int depth = draft_limit(max_tokens - generated);
+                std::vector<int32_t> emitted;
+                ++steps;
+                if (spec_suffix && suffix_cooldown == 0 &&
+                    suffix_matcher.propose(cur, depth, depth, suffix_drafts)) {
+                    emitted = model.verify_draft_tokens_greedy(cur, suffix_drafts);
                     if (emitted.size() < 3) suffix_cooldown = 8;
-                    for (size_t i = 0; i + 1 < emitted.size() && generated < max_tokens; ++i) {
-                        if (tok.is_eos(emitted[i])) { cur = emitted[i]; break; }
-                        std::string p2 = utf8.push_token(tok, emitted[i], /*skip_special=*/false);
-                        if (!p2.empty()) { fwrite(p2.data(), 1, p2.size(), stdout); fflush(stdout); }
-                        suffix_matcher.push(emitted[i]);
-                        ++generated;
-                    }
-                    cur = emitted.back();
-                } else if (dflash2.loaded() && dflash2_drafts > 0) {
-                    if (suffix_cooldown > 0) --suffix_cooldown;
-                    auto emitted = model.decode_step_dflash2_greedy(cur, dflash2_drafts);
-                    ++steps;
-                    for (size_t i = 0; i + 1 < emitted.size() && generated < max_tokens; ++i) {
-                        if (tok.is_eos(emitted[i])) { cur = emitted[i]; break; }
-                        std::string p2 = utf8.push_token(tok, emitted[i], /*skip_special=*/false);
-                        if (!p2.empty()) { fwrite(p2.data(), 1, p2.size(), stdout); fflush(stdout); }
-                        if (spec_suffix) suffix_matcher.push(emitted[i]);
-                        ++generated;
-                    }
-                    cur = emitted.back();
-                } else if (mtp_steps > 0 && w.mtp.loaded) {
-                    if (suffix_cooldown > 0) --suffix_cooldown;
-                    auto emitted = model.decode_step_mtp_greedy(cur, mtp_steps);
-                    ++steps;
-                    for (size_t i = 0; i + 1 < emitted.size() && generated < max_tokens; ++i) {
-                        if (tok.is_eos(emitted[i])) { cur = emitted[i]; break; }
-                        std::string p2 = utf8.push_token(tok, emitted[i], /*skip_special=*/false);
-                        if (!p2.empty()) { fwrite(p2.data(), 1, p2.size(), stdout); fflush(stdout); }
-                        if (spec_suffix) suffix_matcher.push(emitted[i]);
-                        ++generated;
-                    }
-                    cur = emitted.back();
                 } else {
                     if (suffix_cooldown > 0) --suffix_cooldown;
-                    cur = model.forward_tokens(&cur, 1);
-                    ++steps;
+                    if (depth && dflash2.loaded() && dflash2_drafts > 0) {
+                        emitted = model.decode_step_dflash2_greedy(cur, std::min(depth, dflash2_drafts));
+                    } else if (depth && mtp_steps > 0 && w.mtp.loaded) {
+                        emitted = model.decode_step_mtp_greedy(cur, std::min(depth, mtp_steps));
+                    } else {
+                        cur = model.forward_tokens(&cur, 1);
+                        continue;
+                    }
+                }
+                cur = emitted.back();
+                for (size_t i = 0; i + 1 < emitted.size(); ++i) {
+                    if (tok.is_eos(emitted[i])) { cur = emitted[i]; break; }
+                    std::string p2 = utf8.push_token(tok, emitted[i], /*skip_special=*/false);
+                    if (!p2.empty()) { fwrite(p2.data(), 1, p2.size(), stdout); fflush(stdout); }
+                    if (spec_suffix) suffix_matcher.push(emitted[i]);
+                    ++generated;
                 }
             }
             std::string tail = utf8.flush();
@@ -425,7 +429,7 @@ int main(int argc, char** argv) {
                 printf("  PREFILL pp=%-4d : %8.2f ms (%8.1f tok/s) [tok=%d]\n",
                        pp, ms, 1000.0 * pp / std::max(ms, 1e-3), last);
 
-                if (pp == 128 || pp == 4096) {
+                if ((pp == 128 || pp == 4096) && pp + 129 <= ctx) {
                     int tg = 128;
                     int32_t cur = last;
                     cur = model.forward_tokens(&cur, 1);  // warmup decode graph
@@ -453,6 +457,10 @@ int main(int argc, char** argv) {
                     opts.add_generation_prompt = true;
                     for (int pi = 0; pi < 3; ++pi) {
                         auto pids = tok.encode_chat_tokens({{"user", prompts[pi]}}, opts);
+                        if (completion_limit(ctx, pids.size(), 128) != 128) {
+                            fprintf(stderr, "Insufficient context for %s parity benchmark\n", names[pi]);
+                            return 1;
+                        }
                         std::vector<int32_t> base_out;
                         for (int depth = 0; depth <= 4; ++depth) {
                             if (depth > 0 && !w.mtp.loaded) break;
@@ -465,13 +473,13 @@ int main(int argc, char** argv) {
                                 seq.push_back(cur);
                                 if (static_cast<int>(seq.size()) >= 128) break;
                                 if (depth > 0) {
-                                    auto em = model.decode_step_mtp_greedy(cur, depth);
+                                    auto em = model.decode_step_mtp_greedy(cur, std::min(depth, draft_limit(128 - static_cast<int>(seq.size()))));
                                     ++steps;
+                                    cur = em.back();
                                     for (size_t k = 0; k + 1 < em.size() && static_cast<int>(seq.size()) < 128; ++k) {
                                         if (tok.is_eos(em[k])) { cur = em[k]; break; }
                                         seq.push_back(em[k]);
                                     }
-                                    cur = em.back();
                                 } else {
                                     cur = model.forward_tokens(&cur, 1);
                                     ++steps;
@@ -500,13 +508,13 @@ int main(int argc, char** argv) {
                                 while (static_cast<int>(seq.size()) < 128 && !tok.is_eos(cur)) {
                                     seq.push_back(cur);
                                     if (static_cast<int>(seq.size()) >= 128) break;
-                                    auto em = model.decode_step_dflash2_greedy(cur, df_d);
+                                    auto em = model.decode_step_dflash2_greedy(cur, std::min(df_d, draft_limit(128 - static_cast<int>(seq.size()))));
                                     ++steps;
+                                    cur = em.back();
                                     for (size_t k = 0; k + 1 < em.size() && static_cast<int>(seq.size()) < 128; ++k) {
                                         if (tok.is_eos(em[k])) { cur = em[k]; break; }
                                         seq.push_back(em[k]);
                                     }
-                                    cur = em.back();
                                 }
                                 auto g1 = std::chrono::steady_clock::now();
                                 double gs = std::chrono::duration<double>(g1 - g0).count();
@@ -531,6 +539,7 @@ int main(int argc, char** argv) {
         }
 
         if (bench_steps > 0) {
+            model.reset_state();
             int32_t tok = ModelConfig::BOS_TOKEN_ID;
             tok = model.forward_tokens(&tok, 1);
             auto t0 = std::chrono::steady_clock::now();
