@@ -37,11 +37,10 @@ def cold_replay(messages, limit):
     restored = usage["prompt_tokens_details"]["cached_tokens"]
     if restored == 0:
         return answer, usage, elapsed
-    # The host LRU can legally supply an earlier turn even when the live
-    # prefix cannot be rewound. Evict it before measuring a cold replay.
+    # Fill the host LRU with distinct full chunks before measuring cold replay.
     slots = int(sys.argv[2]) if len(sys.argv) > 2 else 16
     for i in range(slots + 1):
-        chat([user(f"Eviction {i} " + " distinct" * 72)], 1)
+        chat([user(f"Eviction {i} " + " distinct" * 512)], 1)
     cold, usage, elapsed = chat(messages, limit)
     assert usage["prompt_tokens_details"]["cached_tokens"] == 0, usage
     assert cold == answer, (cold, answer)
