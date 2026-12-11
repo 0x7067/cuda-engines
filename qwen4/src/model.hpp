@@ -358,6 +358,7 @@ private:
     __nv_bfloat16* d_idx_qk_raw_ = nullptr;    // [num_full, MAX_MTP_VERIFY, 640]
 
     std::vector<void*> scratch_allocs_;
+    int32_t* gdn_completion_ = nullptr;
     void* alloc_scratch(size_t bytes);
     void enqueue_decode_m1_body();
     int32_t finish_sample_from_host_buf(const SamplingParams& p, int k,

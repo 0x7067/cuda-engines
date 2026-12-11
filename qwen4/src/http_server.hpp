@@ -26,6 +26,6 @@ struct ServerConfig {
 //   GET  /v1/models
 //   POST /v1/chat/completions (streaming SSE + non-streaming, tools, reasoning_effort, vision)
 bool run_http_server(Qwen4Model& model, const Tokenizer& tokenizer,
-                     const VisionEncoder* vision, const ServerConfig& cfg);
+                     const VisionEncoder* vision, const ServerConfig& cfg, Qwen4Model* second);
 
 }  // namespace qwen4

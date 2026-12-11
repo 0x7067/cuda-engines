@@ -104,6 +104,8 @@ Native W4A16 DFlash 2 now supports `terminal-rsi-27b`: on the RTX 3090 with `--c
 
 - [Shared JSON](common/json.hpp) serves all three engines. [Qwen parsers](common/qwen_parsers.hpp) handle stop sequences, reasoning and XML tool calls. See the [architecture audit](ARCHITECTURE.md) for the request lifecycle, verification boundaries and remaining work.
 
+Qwen4 supports `--serve --mtp 0 --parallel-text` for two concurrent text requests with shared weights and independent full-context state. Images use the primary worker. This mode requires extra VRAM and excludes DFlash. Slow SSE readers can buffer 256 KiB beyond the socket buffer before cancellation.
+
 Qwen4 checks the encoded prompt before opening an SSE stream. A prompt that fills or exceeds the context receives HTTP 400. A larger completion request is clipped to the remaining space.
 
 ## Build & Verification

@@ -230,6 +230,9 @@ bool Qwen4Model::init(const ModelWeights& weights, int max_seq_len, int max_chun
     state_.allocate(n_lin, n_full, max_seq_len, kv_mode, w_->mtp.loaded);
 
     size_t C = static_cast<size_t>(max_chunk_);
+    gdn_completion_ = static_cast<int32_t*>(alloc_scratch(32 * sizeof(int32_t)));
+    if (!gdn_completion_) return false;
+    cudaMemsetAsync(gdn_completion_, 0, 32 * sizeof(int32_t), stream_);
     d_tok_ids_    = reinterpret_cast<int32_t*>(alloc_scratch(C * sizeof(int32_t)));
     d_cur_pos_    = reinterpret_cast<int32_t*>(alloc_scratch(sizeof(int32_t)));
     d_pos_3d_     = reinterpret_cast<int3*>(alloc_scratch(C * sizeof(int3)));
@@ -572,7 +575,7 @@ void Qwen4Model::run_layer(const LayerWeights& lw, int layer_idx, int lin_idx, i
                 1, ModelConfig::HIDDEN_SIZE, stream_, conv_st, lw.lin.conv1d_w);
             launch_gated_deltanet_recurrent_m1_norm(
                 d_gdn_qkv_, d_gdn_z_, d_gdn_a_, d_gdn_b_, lw.lin.A_log, lw.lin.dt_bias, lw.lin.norm_w,
-                ssm_st, d_gdn_norm_,
+                ssm_st, d_gdn_norm_, gdn_completion_,
                 ModelConfig::LIN_K_HEADS, ModelConfig::LIN_V_HEADS, ModelConfig::LIN_HEAD_DIM,
                 ModelConfig::RMS_EPS, stream_);
         } else {
@@ -1657,7 +1660,7 @@ void Qwen4Model::profile_breakdown(int long_ctx_pos) {
                     t_gdn_rec += timed([&] {
                         launch_gated_deltanet_recurrent_m1_norm(
                             d_gdn_qkv_, d_gdn_z_, d_gdn_a_, d_gdn_b_, lw.lin.A_log, lw.lin.dt_bias, lw.lin.norm_w,
-                            ssm_st, d_gdn_norm_,
+                            ssm_st, d_gdn_norm_, gdn_completion_,
                             ModelConfig::LIN_K_HEADS, ModelConfig::LIN_V_HEADS, ModelConfig::LIN_HEAD_DIM,
                             ModelConfig::RMS_EPS, stream_);
                     });

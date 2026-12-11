@@ -13,7 +13,7 @@ LDFLAGS   := -ldl -lpthread -lrt
 
 all: $(BUILD_DIR)/qwen4-cuda
 
-tests: $(BUILD_DIR)/test_kernels $(BUILD_DIR)/test_decode_reductions $(BUILD_DIR)/test_parsers $(BUILD_DIR)/test_vision $(BUILD_DIR)/qwen4-cuda
+tests: $(BUILD_DIR)/test_serving $(BUILD_DIR)/test_stream_writer $(BUILD_DIR)/test_kernels $(BUILD_DIR)/test_decode_reductions $(BUILD_DIR)/test_parsers $(BUILD_DIR)/test_vision $(BUILD_DIR)/qwen4-cuda
 
 $(BUILD_DIR):
 	mkdir -p $(BUILD_DIR)
@@ -39,7 +39,7 @@ $(BUILD_DIR)/model.o: src/model.cu src/model.hpp src/config.hpp src/weights.hpp 
 $(BUILD_DIR)/dflash2.o: src/dflash2.cu src/dflash2.hpp src/config.hpp src/weights.hpp src/kernels.cuh src/json.hpp ../common/json.hpp | $(BUILD_DIR)
 	$(NVCC) $(NVCCFLAGS) -c "$<" -o "$@"
 
-$(BUILD_DIR)/http_server.o: src/http_server.cpp src/generation.hpp src/response.hpp src/http_server.hpp src/model.hpp src/tokenizer.hpp src/vision.hpp src/parsers.hpp ../common/qwen_parsers.hpp src/json.hpp ../common/json.hpp | $(BUILD_DIR)
+$(BUILD_DIR)/http_server.o: src/http_server.cpp src/stream_writer.hpp src/generation.hpp src/response.hpp src/http_server.hpp src/model.hpp src/tokenizer.hpp src/vision.hpp src/parsers.hpp ../common/qwen_parsers.hpp src/json.hpp ../common/json.hpp | $(BUILD_DIR)
 	$(CXX) $(CXXFLAGS) -I$(CUDA_ROOT)/targets/x86_64-linux/include -c "$<" -o "$@"
 
 $(BUILD_DIR)/main.o: src/main.cpp src/generation.hpp src/http_server.hpp src/model.hpp src/weights.hpp src/config.hpp src/tokenizer.hpp src/vision.hpp | $(BUILD_DIR)
@@ -62,3 +62,12 @@ $(BUILD_DIR)/test_vision: tests/test_vision.cu $(BUILD_DIR)/vision.o $(BUILD_DIR
 
 clean:
 	rm -rf $(BUILD_DIR)
+
+$(BUILD_DIR)/test_stream_writer: tests/test_stream_writer.cpp src/stream_writer.hpp | $(BUILD_DIR)
+	$(CXX) $(CXXFLAGS) -Isrc $< -o "$@"
+
+$(BUILD_DIR)/test_serving.o: tests/test_serving.cpp $(BUILD_DIR)/http_server.o | $(BUILD_DIR)
+	$(CXX) $(CXXFLAGS) -I$(CUDA_ROOT)/targets/x86_64-linux/include -c "$<" -o "$@"
+
+$(BUILD_DIR)/test_serving: $(BUILD_DIR)/test_serving.o $(BUILD_DIR)/model.o $(BUILD_DIR)/dflash2.o $(BUILD_DIR)/weights.o $(BUILD_DIR)/kernels.o $(BUILD_DIR)/vision.o $(BUILD_DIR)/safetensors.o $(BUILD_DIR)/tokenizer.o | $(BUILD_DIR)
+	$(NVCC) -arch=sm_86 -cudart static $^ -o "$@" $(LDFLAGS)

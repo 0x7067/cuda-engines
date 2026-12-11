@@ -3077,7 +3077,7 @@ __global__ void gated_deltanet_recurrent_m1_norm_kernel(
     norm_out[hv * 128 + tid] = __float2bfloat16(wv * gv);
 }
 
-__device__ int32_t g_gdn_m1_done[32];
+
 
 // High-bandwidth bit-exact T==1 GDN recurrence + gated sigmoid RMSNorm:
 // 128 blocks (4/head x 32 heads) x 128 threads, staging the 128x32 FP32 state slice in 16 KB smem.
@@ -3093,6 +3093,7 @@ __global__ void __launch_bounds__(128, 4) gated_deltanet_recurrent_m1_norm_fast_
     const uint16_t* __restrict__ norm_w,
     float* __restrict__ ssm_state,
     __nv_bfloat16* __restrict__ norm_out,
+    int32_t* completion,
     int n_k_heads, int n_v_heads, int head_dim, float rms_eps) {
     int sub = blockIdx.x;       // 0..3
     int hv = blockIdx.y;        // 0..31
@@ -3167,12 +3168,12 @@ __global__ void __launch_bounds__(128, 4) gated_deltanet_recurrent_m1_norm_fast_
         __threadfence();
         __syncwarp();
         if (lane == 0) {
-            is_last = (atomicAdd(&g_gdn_m1_done[hv], 1) == 3) ? 1 : 0;
+            is_last = (atomicAdd(&completion[hv], 1) == 3) ? 1 : 0;
         }
     }
     __syncthreads();
     if (!is_last) return;
-    if (tid == 0) g_gdn_m1_done[hv] = 0;
+    if (tid == 0) completion[hv] = 0;
     uint16_t raw_u = __ldcg(reinterpret_cast<const uint16_t*>(norm_out + hv * 128 + tid));
     float x_bf = bf16_to_f32(raw_u);
     q_sh[tid] = x_bf;
@@ -3199,13 +3200,14 @@ void launch_gated_deltanet_recurrent_m1_norm(
     const __nv_bfloat16* a, const __nv_bfloat16* b,
     const float* A_log, const float* dt_bias, const uint16_t* norm_w,
     float* ssm_state, __nv_bfloat16* norm_out,
+    int32_t* completion,
     int n_k_heads, int n_v_heads, int head_dim, float rms_eps,
     cudaStream_t s, int qkv_stride) {
     if (head_dim != 128) return;
     if (n_v_heads <= 32 && (n_v_heads % n_k_heads) == 0 && qkv_stride == (2 * n_k_heads + n_v_heads) * 128) {
         gated_deltanet_recurrent_m1_norm_fast_kernel<<<dim3(4, n_v_heads), 128, 0, s>>>(
             qkv_conv, z_in, a, b, A_log, dt_bias, norm_w, ssm_state, norm_out,
-            n_k_heads, n_v_heads, head_dim, rms_eps);
+            completion, n_k_heads, n_v_heads, head_dim, rms_eps);
         return;
     }
     gated_deltanet_recurrent_m1_norm_kernel<<<n_v_heads, 128, 0, s>>>(

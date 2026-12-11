@@ -1,3 +1,4 @@
+#include "stream_writer.hpp"
 #include "http_server.hpp"
 #include "json.hpp"
 #include "generation.hpp"
@@ -15,6 +16,8 @@
 #include <cstdio>
 #include <cstring>
 #include <mutex>
+#include <condition_variable>
+#include <optional>
 #include <string>
 #include <thread>
 #include <unordered_map>
@@ -154,17 +157,47 @@ struct ServerState {
     const Tokenizer& tokenizer;
     const VisionEncoder* vision;
     ServerConfig cfg;
-    std::mutex gpu_mu;
     std::atomic<uint64_t> req_counter{1};
-    std::vector<int32_t> live_prefix;  // under gpu_mu; IDs already consumed by the model
-    std::vector<PrefixCacheSlot> prefix_pool;  // under gpu_mu; LRU host-RAM snapshots
+    std::vector<int32_t> live_prefix;  // under worker lease; IDs already consumed by the model
+    std::vector<PrefixCacheSlot> prefix_pool;  // under worker lease; LRU host-RAM snapshots
     size_t prefix_pool_bytes = 0;
     uint64_t prefix_lru_clock = 0;
     int32_t im_end_id = -1;
     int32_t think_close_id = -1;
 };
 
-void handle_chat_completions(int fd, ServerState& st, const std::string& body) {
+struct Workers {
+    ServerState& primary;
+    ServerState* secondary;
+    std::mutex mutex;
+    std::condition_variable available;
+    bool busy[2] = {};
+};
+
+class WorkerLease {
+public:
+    WorkerLease(Workers& pool, bool primary_only) : pool_(pool) {
+        std::unique_lock lock(pool_.mutex);
+        pool_.available.wait(lock, [&] {
+            return !pool_.busy[0] || (pool_.secondary && !primary_only && !pool_.busy[1]);
+        });
+        index_ = pool_.busy[0] ? 1 : 0;
+        pool_.busy[index_] = true;
+    }
+    WorkerLease(const WorkerLease&) = delete;
+    WorkerLease& operator=(const WorkerLease&) = delete;
+    ~WorkerLease() {
+        std::lock_guard lock(pool_.mutex);
+        pool_.busy[index_] = false;
+        pool_.available.notify_all();
+    }
+    ServerState& state() { return index_ ? *pool_.secondary : pool_.primary; }
+private:
+    Workers& pool_;
+    int index_;
+};
+
+void handle_chat_completions(int fd, Workers& pool, const std::string& body) {
     JsonValue req;
     try {
         req = parse_json(body);
@@ -185,6 +218,7 @@ void handle_chat_completions(int fd, ServerState& st, const std::string& body) {
     }
 
     std::vector<ChatMessage> messages;
+    std::optional<WorkerLease> lease;
     std::vector<PreprocessedImage> images;
     for (const auto& mv : msgs_v->arr_val) {
         if (!mv.is_object()) continue;
@@ -219,9 +253,12 @@ void handle_chat_completions(int fd, ServerState& st, const std::string& body) {
                             url = u->str_val;
                         }
                         if (!url.empty()) {
+                            // Bound image decoding and its temporary memory to the vision worker.
+                            if (!lease) lease.emplace(pool, true);
                             PreprocessedImage img;
                             std::string err;
                             if (!decode_and_preprocess_image_url(url, img, err)) {
+                                lease.reset();
                                 send_json_response(fd, 400, "Bad Request",
                                                    "{\"error\":{\"message\":" + json_escape("image decode failed: " + err) + "}}");
                                 return;
@@ -282,6 +319,8 @@ void handle_chat_completions(int fd, ServerState& st, const std::string& body) {
     if (const auto* mct = req.get("max_completion_tokens"); mct && mct->is_number()) max_tokens = static_cast<int>(mct->as_int(32768));
     if (max_tokens < 1) max_tokens = 1;
 
+    if (!lease) lease.emplace(pool, false);
+    auto& st = lease->state();
     int reasoning_budget = st.cfg.default_reasoning_budget;
     if (const auto* rb = req.get("reasoning_budget"); rb && rb->is_number()) {
         reasoning_budget = static_cast<int>(rb->as_int(reasoning_budget));
@@ -342,17 +381,19 @@ void handle_chat_completions(int fd, ServerState& st, const std::string& body) {
 
     max_tokens = completion_limit(st.model.state().max_seq, prompt_ids.size(), max_tokens);
     if (!max_tokens) {
+        lease.reset();
         send_json_response(fd, 400, "Bad Request",
                            R"({"error":{"message":"prompt must leave room for generation in context"}})");
         return;
     }
 
-    const uint64_t req_id_num = st.req_counter.fetch_add(1);
+    const uint64_t req_id_num = pool.primary.req_counter.fetch_add(1);
     const std::string req_id = "chatcmpl-qwen4-" + std::to_string(req_id_num);
     const int64_t created = std::chrono::duration_cast<std::chrono::seconds>(
                                 std::chrono::system_clock::now().time_since_epoch())
                                 .count();
 
+    StreamWriter writer(fd);
     if (stream) {
         std::string hdr =
             "HTTP/1.1 200 OK\r\n"
@@ -360,11 +401,10 @@ void handle_chat_completions(int fd, ServerState& st, const std::string& body) {
             "Cache-Control: no-cache\r\n"
             "Access-Control-Allow-Origin: *\r\n"
             "Connection: close\r\n\r\n";
-        if (!send_str(fd, hdr)) return;
-        send_str(fd, make_sse_chunk(req_id, created, st.cfg.model_name, "{\"role\":\"assistant\"}"));
+        if (!writer.push(hdr)) return;
+        if (!writer.push(make_sse_chunk(req_id, created, st.cfg.model_name, "{\"role\":\"assistant\"}"))) return;
     }
 
-    std::lock_guard<std::mutex> lk(st.gpu_mu);
     const bool cacheable = st.cfg.reuse_prefix && images.empty() &&
                            !(st.model.dflash2() && st.model.dflash2()->loaded());
     const size_t max_pool_bytes = st.cfg.prefix_cache_max_mb * 1024ULL * 1024ULL;
@@ -503,7 +543,7 @@ void handle_chat_completions(int fd, ServerState& st, const std::string& body) {
 
     auto send_sse = [&](const std::string& payload) -> bool {
         if (!stream || client_disconnected) return !client_disconnected;
-        if (!send_str(fd, payload)) {
+        if (!writer.push(payload)) {
             client_disconnected = true;
             stopped = true;
             return false;
@@ -575,7 +615,7 @@ void handle_chat_completions(int fd, ServerState& st, const std::string& body) {
     while (completion_tokens < max_tokens && !stopped) {
         emit_token(cur_tok);
         if (stopped || completion_tokens >= max_tokens) break;
-        if (!stream && (completion_tokens & 15) == 0 && socket_client_closed(fd)) {
+        if ((completion_tokens & 15) == 0 && socket_client_closed(fd)) {
             client_disconnected = true;
             stopped = true;
             break;
@@ -639,8 +679,10 @@ void handle_chat_completions(int fd, ServerState& st, const std::string& body) {
         }
     }
 
+    // All model and cache mutations are complete. Only immutable config remains.
+    lease.reset();
     if (client_disconnected) {
-        fprintf(stderr, "[qwen4] client disconnected at %d tokens (%s)\n", completion_tokens, req_id.c_str());
+        fprintf(stderr, "[qwen4] stream cancelled or disconnected at %d tokens (%s)\n", completion_tokens, req_id.c_str());
         return;
     }
 
@@ -662,9 +704,11 @@ void handle_chat_completions(int fd, ServerState& st, const std::string& body) {
                                 ",\"prompt_tokens_details\":{\"cached_tokens\":" + std::to_string(cached) + "}" +
                                 ",\"completion_tokens\":" + std::to_string(completion_tokens) +
                                 ",\"total_tokens\":" + std::to_string(prompt_ids.size() + completion_tokens) + "}}\n\n";
-                send_sse(u);
+                if (!send_sse(u)) return;
             }
-            send_sse("data: [DONE]\n\n");
+            if (!send_sse("data: [DONE]\n\n") || !writer.finish()) {
+                fprintf(stderr, "[qwen4] stream delivery failed (%s)\n", req_id.c_str());
+            }
         }
         return;
     }
@@ -700,7 +744,8 @@ void handle_chat_completions(int fd, ServerState& st, const std::string& body) {
     send_json_response(fd, 200, "OK", resp);
 }
 
-void handle_client(int fd, ServerState* st) {
+void handle_client(int fd, Workers* pool) {
+    auto* st = &pool->primary;
     std::string method, path, body;
     if (read_http_request(fd, method, path, body)) {
         if (method == "OPTIONS") {
@@ -712,7 +757,7 @@ void handle_client(int fd, ServerState* st) {
                                json_escape(st->cfg.model_name) + ",\"object\":\"model\"}]}";
             send_json_response(fd, 200, "OK", resp);
         } else if (method == "POST" && path == "/v1/chat/completions") {
-            handle_chat_completions(fd, *st, body);
+            handle_chat_completions(fd, *pool, body);
         } else {
             send_json_response(fd, 404, "Not Found", "{\"error\":{\"message\":\"not found\"}}");
         }
@@ -723,7 +768,7 @@ void handle_client(int fd, ServerState* st) {
 }  // namespace
 
 bool run_http_server(Qwen4Model& model, const Tokenizer& tokenizer,
-                     const VisionEncoder* vision, const ServerConfig& cfg) {
+                     const VisionEncoder* vision, const ServerConfig& cfg, Qwen4Model* second) {
     int srv = ::socket(AF_INET, SOCK_STREAM, 0);
     if (srv < 0) {
         perror("socket");
@@ -767,11 +812,16 @@ bool run_http_server(Qwen4Model& model, const Tokenizer& tokenizer,
         auto tids = tokenizer.encode("</think>", /*parse_special=*/true);
         if (tids.size() == 1) think_close_id = tids[0];
     }
-    ServerState st{model, tokenizer, vision, cfg, {}, {1}, {}, {}, 0, 0, im_end_id, think_close_id};
+    ServerState st{model, tokenizer, vision, cfg, {1}, {}, {}, 0, 0, im_end_id, think_close_id};
+    ServerState secondary{second ? *second : model, tokenizer, nullptr, cfg, {1}, {}, {}, 0, 0, im_end_id, think_close_id};
+    // Keep the configured host snapshot budget on the primary worker.
+    // The overflow worker can still reuse its live prefix.
+    secondary.cfg.prefix_cache_slots = 0;
+    Workers pool{st, second ? &secondary : nullptr, {}, {}, {}};
     while (true) {
         int cli = ::accept(srv, nullptr, nullptr);
         if (cli < 0) continue;
-        std::thread(handle_client, cli, &st).detach();
+        std::thread(handle_client, cli, &pool).detach();
     }
     ::close(srv);
     return true;

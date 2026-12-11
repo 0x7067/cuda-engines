@@ -24,8 +24,18 @@ The unit of correctness is one request. The GPU produces a sequence of committed
 
 Share common data contracts where they actually agree. Keep Inkling's token protocol, Qwen's concurrent scheduler, and Qwen4's GDN, PLE and sparse attention state model-specific. A common virtual model class would still need to expose these different lifetimes. The available evidence does not justify replacing the SM86 kernels or changing pack formats.
 
+## Worker ownership and streaming
+
+The production two-worker patch previously lived in the deployment repository at `optimization/qwen4-parallel/parallel-text.patch`. Its GDN completion counters, second model state and text routing are now part of the engine. Build this revision directly without applying that patch.
+
+Each request leases one model. A text request prefers the primary and can use the secondary. An image request reserves the primary before decoding. Each worker has its own CUDA stream, GDN counters and live prefix. The workers share weights and a tokenizer. Only the primary holds host snapshots. The lease ends after the model's committed prefix has been published.
+
+The request thread attempts nonblocking sends while generating. It retains at most 256 KiB of unsent bytes beyond the socket buffer, in order. Exceeding that limit cancels generation and closes the connection without a success marker. A stream that finishes generation with buffered bytes has five seconds to drain after releasing its worker. Buffered JSON responses also release the worker before writing.
+
+`make check` exercises partial writes, cancellation and two synthetic WHT4 workers with stalled sockets. A third request must complete before either reader resumes. For a private full-model comparison, run `python3 qwen4/tests/check_serving.py PORT REFERENCE.json --record` on the control and repeat without `--record` on the candidate. The check compares decoded text, finish reasons and token counts. It does not compare token IDs.
+
 ## Remaining work ranked by impact
 
-1. Qwen4 still sends SSE data while holding `gpu_mu` and creates a detached thread per client. A slow reader can delay unrelated requests. Measure queue time and first-token latency under concurrent clients, then move writes to bounded queues with cancellation on disconnect or overflow. Test a stalled reader alongside a short prompt and verify cache reuse after cancellation.
+1. Qwen4 still creates one detached thread per client. Bound admission separately from GPU concurrency and measure queue time and first-token latency under sustained load.
 2. Qwen4's token-ID response parser is tested separately from the text grammar used by HTTP. Before changing the live protocol, replay real tokenizer fixtures for literal tags, reasoning transitions, bare functions and tool arguments in both transports. Inkling's HTTP handler also lacks the Qwen text-stop option. Its control-token grammar needs separate tests.
 3. Real-weight validation should replay the same prompt corpus with greedy, MTP, suffix and DFlash 2, including the last eight positions of context. Compare emitted IDs and the next request after cache restore. Record graph capture time separately from steady-state decode. Synthetic MTP parity alone cannot establish full-model parity or throughput.

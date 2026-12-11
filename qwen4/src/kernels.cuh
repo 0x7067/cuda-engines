@@ -261,6 +261,7 @@ void launch_gated_deltanet_recurrent_m1_norm(
     const uint16_t* norm_w,              // [128]
     float* ssm_state,                    // [32, 128, 128] FP32
     __nv_bfloat16* norm_out,             // [1, 32, 128]
+    int32_t* completion,
     int n_k_heads, int n_v_heads, int head_dim, float rms_eps,
     cudaStream_t s, int qkv_stride = 8192);
 // Qwen4 GDN output norm uses SIGMOID(z) (NOT SiLU!), with bare weight (NO +1).

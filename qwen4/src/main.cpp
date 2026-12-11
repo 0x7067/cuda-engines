@@ -140,6 +140,7 @@ static void print_usage(const char* prog) {
            "  --vision <path.vbin>        Load packed .vbin vision encoder weights\n"
            "  --tokenizer <path>          Load tokenizer.json (from tokenizer-compat/tokenizer.json)\n"
            "  --serve                     Run OpenAI-compatible HTTP/SSE server (/v1/chat/completions)\n"
+           "  --parallel-text             Serve two full-context requests using shared weights (requires --mtp 0)\n"
            "  --reuse-prefix              Enable multi-slot LRU prefix cache (--serve --mtp 0)\n"
            "  --prefix-cache-slots <N>    Max host-RAM prefix snapshot slots (default: 16)\n"
            "  --prefix-cache-mb <MB>      Max host-RAM prefix cache budget in MiB (default: 2048)\n"
@@ -164,6 +165,7 @@ int main(int argc, char** argv) {
     bool self_test = false;
     bool ple_w4 = true;
     bool serve = false;
+    bool parallel_text = false;
     bool reuse_prefix = false;
     bool spec_suffix = false;
     bool do_profile = false;
@@ -188,6 +190,8 @@ int main(int argc, char** argv) {
             self_test = true;
         } else if (arg == "--serve") {
             serve = true;
+        } else if (arg == "--parallel-text") {
+            parallel_text = true;
         } else if (arg == "--reuse-prefix") {
             reuse_prefix = true;
         } else if (arg == "--spec-suffix") {
@@ -255,6 +259,10 @@ int main(int argc, char** argv) {
         }
     }
 
+    if (parallel_text && (!serve || mtp_steps != 0 || !dflash2_dir.empty())) {
+        fprintf(stderr, "--parallel-text requires --serve --mtp 0 and no DFlash drafter\n");
+        return 1;
+    }
     if (reuse_prefix && (!serve || mtp_steps != 0)) {
         fprintf(stderr, "--reuse-prefix requires --serve --mtp 0\n");
         return 1;
@@ -322,7 +330,13 @@ int main(int argc, char** argv) {
             scfg.prefix_cache_slots = prefix_cache_slots;
             scfg.prefix_cache_max_mb = prefix_cache_max_mb;
             scfg.default_reasoning_budget = reasoning_budget;
-            return run_http_server(model, tok, vision_ptr, scfg) ? 0 : 1;
+            Qwen4Model second;
+            if (parallel_text && (!second.init(w, ctx, 512, kv_mode) ||
+                                  cudaGetLastError() != cudaSuccess)) {
+                fprintf(stderr, "Failed to allocate second text worker at context %d\n", ctx);
+                return 1;
+            }
+            return run_http_server(model, tok, vision_ptr, scfg, parallel_text ? &second : nullptr) ? 0 : 1;
         }
 
         if (!prompt_text.empty()) {
