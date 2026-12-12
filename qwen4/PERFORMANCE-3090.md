@@ -32,6 +32,44 @@ one-token request and the median of three exact-prompt retries. The retries
 time 128 greedy decode steps over HTTP after the cached first token, with
 reasoning and penalties disabled.
 
+### Swift Python expression accuracy
+
+The optional client presents a Python expression as a fenced print call,
+asks Swift to trace subexpressions using zero-based positions and requests
+only the predicted output. It never runs the expression. Start the normal
+Swift server with `qwen4/swift.sh serve --port 18749 --prefix-cache-slots 2`.
+In another shell run the client or the paired comparison.
+
+```sh
+python3 qwen4/swift_trace.py 18749 'sum([3, 8, 2, 4][1::2])'
+for seed in 143 164 332 571; do
+    python3 qwen4/tests/quality_swift.py 18749 --paired --case-seed "$seed"
+done
+```
+
+On the RTX 3090 with W4A16 Swift, W8 PLE, WHT4 KV, 262,144 positions,
+two workers and suffix speculation, both prompts used one sample with
+`xhigh`, temperature 1, top-p 0.95, top-k 20, seed 42 and a 2,048-token
+limit. Each set contains 12 random lists in the same Python slicing,
+filtering and summation template. Exact text matches include formatting.
+The first 36 cases informed prompt development and ran in separate
+passes. The final 12 used fresh values and alternating requests.
+
+| Case seed | Plain | Trace |
+| --- | ---: | ---: |
+| 143 | 8 | 11 |
+| 164 | 8 | 9 |
+| 332 | 9 | 12 |
+| 571 | 10 | 11 |
+| Total | 35/48 | 43/48 |
+
+The first 36 took 34.3 seconds for plain requests and 41.2 seconds for
+trace requests, excluding startup. Voting across up to three samples
+tied the plain score at 25/36 and took 77.8 seconds. Switching to INT8 KV
+also failed to improve seed 143 (7/12). The server defaults remain
+unchanged. These results cover one expression template and one sampling
+seed. They do not establish broader coding or reasoning gains.
+
 ### Swift short speculative decoding, 2026-12-12
 
 On the 300 W RTX 3090 with CUDA 13.2, W4A16 Swift, W8 PLE, WHT4 KV,
