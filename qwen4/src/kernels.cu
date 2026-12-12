@@ -2804,8 +2804,11 @@ __global__ void gated_deltanet_recurrent_kernel(
     int key_dim = n_k_heads * head_dim;
     int tid = threadIdx.x;  // 0..127 (head_dim == 128)
 
-    // Store S[k, v] in registers for zero-global-traffic recurrence across T steps!
+    // Fully unroll so the 128 state cells stay in registers. The warp
+    // barriers halfway through each dot bound shared-load hoisting to
+    // avoid register spills on SM86 without changing the FMA order.
     float s_reg[128];
+#pragma unroll
     for (int k = 0; k < 128; ++k) {
         s_reg[k] = ssm_state[(static_cast<int64_t>(hv) * 128 + k) * 128 + tid];
     }
@@ -2845,16 +2848,18 @@ __global__ void gated_deltanet_recurrent_kernel(
         float beta = sigmoidf_fast(b_val);
 
         float kv_mem = 0.0f;
-#pragma unroll 4
+#pragma unroll
         for (int k = 0; k < 128; ++k) {
+            if (k % 64 == 0) __syncwarp();
             s_reg[k] *= decay;
             kv_mem += s_reg[k] * k_sh[k];
         }
         float delta = (vv - kv_mem) * beta;
 
         float out_v = 0.0f;
-#pragma unroll 4
+#pragma unroll
         for (int k = 0; k < 128; ++k) {
+            if (k % 64 == 0) __syncwarp();
             s_reg[k] += k_sh[k] * delta;
             out_v += s_reg[k] * q_sh[k];
         }
@@ -2869,6 +2874,7 @@ __global__ void gated_deltanet_recurrent_kernel(
     }
 
     if (!save_compact) {
+#pragma unroll
         for (int k = 0; k < 128; ++k) {
             ssm_state[(static_cast<int64_t>(hv) * 128 + k) * 128 + tid] = s_reg[k];
         }
@@ -5902,13 +5908,15 @@ void launch_commit_compact_conv(
 }
 
 __global__ void commit_compact_gdn_kernel(
-    const float* __restrict__ ssm_backup,
+    const float* ssm_backup,
     const float* __restrict__ compact_decay,
     const float* __restrict__ compact_knorm,
     const float* __restrict__ compact_delta,
-    float* __restrict__ ssm_state,
+    float* ssm_state,
     int n_k_heads, int n_v_heads, int head_dim, int keep_n) {
-    int hv = blockIdx.x;
+    // Commit independent K rows in parallel. Each lane owns one state
+    // cell, including when the backup and destination are the same buffer.
+    int hv = blockIdx.y;
     int d_v = threadIdx.x;
     if (hv >= n_v_heads || d_v >= head_dim) return;
     int group = n_v_heads / n_k_heads;
@@ -5917,7 +5925,8 @@ __global__ void commit_compact_gdn_kernel(
     const float* sb = ssm_backup + static_cast<int64_t>(hv) * head_dim * head_dim;
     float* sd = ssm_state + static_cast<int64_t>(hv) * head_dim * head_dim;
 
-    for (int d_k = 0; d_k < head_dim; ++d_k) {
+    int d_k = blockIdx.x * blockDim.y + threadIdx.y;
+    if (d_k < head_dim) {
         float val = sb[d_k * head_dim + d_v];
         for (int t = 0; t < keep_n; ++t) {
             float decay = compact_decay[t * n_v_heads + hv];
@@ -5935,7 +5944,7 @@ void launch_commit_compact_gdn(
     const float* compact_knorm, const float* compact_delta,
     float* ssm_state, int n_k_heads, int n_v_heads, int head_dim, int keep_n, cudaStream_t s) {
     if (n_v_heads <= 0 || head_dim <= 0) return;
-    commit_compact_gdn_kernel<<<n_v_heads, head_dim, 0, s>>>(
+    commit_compact_gdn_kernel<<<dim3((head_dim + 1) / 2, n_v_heads), dim3(head_dim, 2), 0, s>>>(
         ssm_backup, compact_decay, compact_knorm, compact_delta, ssm_state,
         n_k_heads, n_v_heads, head_dim, keep_n);
 }

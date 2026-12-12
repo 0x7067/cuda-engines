@@ -189,6 +189,7 @@ static void print_usage(const char* prog) {
            "  --effort <xhigh|high|low|off>  Reasoning effort (default: high)\n"
            "  --mtp <0..7>                Number of MTP speculative draft steps (default: 1)\n"
            "  --dflash2 <dir>             Load DFlash 2 drafter dir (config.json + model.safetensors)\n"
+           "  --dflash2-shortlist         Score only the first 98304 IDs for draft proposals\n"
            "  --dflash2-drafts <1..7>     Number of DFlash 2 parallel draft tokens (default: 7)\n"
            "  --max-tokens <N>            Max generated tokens (default: 512)\n"
            "  --ctx <N>                   Max context length (default: 32768)\n"
@@ -219,6 +220,7 @@ int main(int argc, char** argv) {
     int bench_steps = 0;
     int mtp_steps = ServerConfig{}.default_mtp_steps;
     int dflash2_drafts = 7;
+    bool dflash2_shortlist = false;
     int max_tokens = 512;
     int prefix_cache_slots = 16;
     size_t prefix_cache_max_mb = 2048;
@@ -274,6 +276,8 @@ int main(int argc, char** argv) {
             mtp_steps = std::atoi(argv[++i]);
         } else if (arg == "--dflash2" && i + 1 < argc) {
             dflash2_dir = argv[++i];
+        } else if (arg == "--dflash2-shortlist") {
+            dflash2_shortlist = true;
         } else if (arg == "--dflash2-drafts" && i + 1 < argc) {
             dflash2_drafts = std::atoi(argv[++i]);
         } else if (arg == "--max-tokens" && i + 1 < argc) {
@@ -306,6 +310,10 @@ int main(int argc, char** argv) {
         }
     }
 
+    if (dflash2_shortlist && dflash2_dir.empty()) {
+        fprintf(stderr, "--dflash2-shortlist requires --dflash2\n");
+        return 1;
+    }
     if (parallel_text && (!serve || mtp_steps != 0 || !dflash2_dir.empty())) {
         fprintf(stderr, "--parallel-text requires --serve --mtp 0 and no DFlash drafter\n");
         return 1;
@@ -340,7 +348,7 @@ int main(int argc, char** argv) {
 
         DFlash2Drafter dflash2;
         if (!dflash2_dir.empty()) {
-            if (!dflash2.load(dflash2_dir, /*max_commit_chunk=*/512)) {
+            if (!dflash2.load(dflash2_dir, /*max_commit_chunk=*/512, dflash2_shortlist)) {
                 fprintf(stderr, "Failed to load DFlash 2 drafter from %s\n", dflash2_dir.c_str());
                 return 1;
             }
@@ -569,7 +577,7 @@ int main(int argc, char** argv) {
                                    exact ? "EXACT" : "MISMATCH!", static_cast<unsigned long long>(h));
                         }
                         if (dflash2.loaded()) {
-                            for (int df_d : {4, 7}) {
+                            for (int df_d : {1, 2, 3, 4, 7}) {
                                 model.reset_state();
                                 int32_t cur = model.forward_tokens(pids.data(), static_cast<int>(pids.size()));
                                 std::vector<int32_t> seq;

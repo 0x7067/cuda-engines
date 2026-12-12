@@ -36,7 +36,11 @@ case ${1:-} in
         "$engine" --model "$source_dir" --ple-quant w8 --pack "$pack.tmp"
         mv "$pack.tmp" "$pack"
         ;;
-    serve|bench)
+    serve|bench|generate)
+        if [[ $1 == generate && -z ${2:-} ]]; then
+            echo 'Usage: swift.sh generate "prompt" [options]' >&2
+            exit 2
+        fi
         used=$(nvidia-smi -i 0 --query-gpu=memory.used --format=csv,noheader,nounits)
         if (( used > 1024 )); then
             echo "GPU 0 has $used MiB in use. Swift needs exclusive model access." >&2
@@ -47,11 +51,14 @@ case ${1:-} in
         if [[ $1 == serve ]]; then
             args+=(--serve --host 127.0.0.1 --served-model-name "$model"
                    --parallel-text --reuse-prefix --spec-suffix)
+        elif [[ $1 == generate ]]; then
+            args+=(--prompt "$2")
+            shift
         else
             args+=(--bench-suite)
         fi
         shift
         exec "$engine" "${args[@]}" "$@"
         ;;
-    *) echo "Usage: $0 prepare | bench | serve [--port PORT]" >&2; exit 2 ;;
+    *) echo "Usage: $0 prepare | bench | generate PROMPT [options] | serve [--port PORT]" >&2; exit 2 ;;
 esac

@@ -312,10 +312,44 @@ static void test_indexer_grid(std::mt19937& rng, bool radix) {
     puts("Parallel key compression and dynamic score grid through 262144 tokens: EXACT");
 }
 
+static void test_compact_commit(std::mt19937& rng) {
+    constexpr int nk = 2, nv = 4, d = 128, steps = 8;
+    auto random = [&](size_t count) {
+        std::vector<float> v(count);
+        for (auto& f : v) f = std::uniform_real_distribution<float>(-1, 1)(rng);
+        return v;
+    };
+    auto initial = random(nv*d*d), decay = random(steps*nv);
+    auto keys = random(steps*nk*d), delta = random(steps*nv*d);
+    Buffer<float> src(initial.size()), dst(initial.size()), a(decay.size()), k(keys.size()), b(delta.size());
+    a.put(decay); k.put(keys); b.put(delta);
+    auto expected = initial;
+    for (int t = 0; t < steps; ++t) {
+        for (int h = 0; h < nv; ++h)
+            for (int row = 0; row < d; ++row)
+                for (int v = 0; v < d; ++v) {
+                    float& cell = expected[(h*d + row)*d + v];
+                    cell = std::fma(keys[(t*nk + h/(nv/nk))*d + row],
+                                    delta[(t*nv + h)*d + v], cell * decay[t*nv + h]);
+                }
+        for (auto* out : {&dst, &src}) {
+            src.put(initial);
+            qwen4::launch_commit_compact_gdn(src.p, a.p, k.p, b.p, out->p, nk, nv, d, t+1, nullptr);
+            CHECK(cudaGetLastError());
+            if (out->get(expected.size()) != expected) {
+                fprintf(stderr, "Compact GDN mismatch at %d steps, alias=%d\n", t+1, out == &src);
+                std::exit(1);
+            }
+        }
+    }
+    puts("Compact GDN commit, separate and in-place, 1..8 steps EXACT");
+}
+
 int main() {
     std::mt19937 rng(721);
     test_argmax(); test_long_row(rng); test_router(rng);
     test_attention<0>(rng); test_attention<1>(rng); test_attention<2>(rng);
     test_expert_offsets(); test_paired_experts(rng); test_indexer_grid(rng, false); test_indexer_grid(rng, true);
+    test_compact_commit(rng);
     puts("ALL DECODE REDUCTION TESTS PASSED");
 }

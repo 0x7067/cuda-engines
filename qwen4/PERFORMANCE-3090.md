@@ -32,6 +32,62 @@ one-token request and the median of three exact-prompt retries. The retries
 time 128 greedy decode steps over HTTP after the cached first token, with
 reasoning and penalties disabled.
 
+### Swift short speculative decoding, 2026-12-12
+
+On the 300 W RTX 3090 with CUDA 13.2, W4A16 Swift, W8 PLE, WHT4 KV,
+radix QSA, `--ctx 8192` and `xhigh`, each row below is one greedy
+128-token generation per built-in prompt. Rates exclude model load and
+prompt processing. Tensor Core prefill was off. The instrumented DFlash
+runs included host timers around the draft, verification and commit stages.
+
+| Tokens/s | Chat | Code | Math |
+| --- | ---: | ---: | ---: |
+| Two drafts before GDN changes | 162.2 | 181.2 | 209.6 |
+| Two drafts after GDN changes | 179.3 | 201.3 | 233.6 |
+| Two drafts with experimental 32,768-ID prefix | 187.4 | 207.6 | 227.6 |
+
+The verifier keeps each 128-cell state column in registers and replays
+accepted updates across independent cells in parallel. The compiler
+reported 185 registers for recurrence and 40 for replay, with zero spills
+in both kernels. On four-draft math, mean commit time fell from 2.245 to
+0.617 ms. Verification still took 14.089 ms per step. Even free drafting
+and commits would yield about 260 tokens/s at 3.66 tokens per step with
+that verifier.
+
+The optional `--dflash2-shortlist` scores the first 98,304 token IDs in
+the drafter. This is a static prefix inspired by the vocabulary selection
+problem in [SpecVocab](https://arxiv.org/abs/2602.13836), whose method
+selects IDs dynamically. The target scores the full vocabulary. Text
+with many IDs outside the prefix can lose acceptance, especially across
+languages. The 32,768-ID trial lost enough math tokens to erase its
+extra projection savings and is omitted from the CLI.
+
+| Release binary, tokens/s | Chat | Code | Math |
+| --- | ---: | ---: | ---: |
+| Greedy | 219.0 | 217.3 | 216.1 |
+| Shortlist, one draft | 195.9 | 203.5 | 215.9 |
+| Shortlist, two drafts | 187.6 | 209.0 | 242.2 |
+| Shortlist, three drafts | 176.9 | 203.0 | 238.0 |
+| Shortlist, four drafts | 163.0 | 199.2 | 226.2 |
+| Shortlist, seven drafts | 127.4 | 155.2 | 203.2 |
+
+All 15 DFlash cases matched greedy token IDs exactly. Sparse replay and
+rollback passed. The default DFlash benchmark now covers depths 1, 2, 3,
+4 and 7 in one model load. The two-worker HTTP profile remains unchanged.
+On the separate 512-token sum-of-squares prompt below, the two-draft
+shortlist ran at 238.1 and 234.0 tokens/s against 215.7 and 212.5 greedy.
+The second pair produced byte-identical text after excluding the first
+stdout line, which reports variable model load time. For the greedy
+control omit all three DFlash options. Each command loads its own model,
+so these gains apply to decoding and exclude startup.
+
+```sh
+df=/data/development/llama-serving/qwen4-cuda/dflash2
+qwen4/swift.sh bench --ctx 8192 --dflash2 "$df" --dflash2-shortlist
+qwen4/swift.sh generate 'Derive the sum of squares of the first n integers by telescoping consecutive cubes, then evaluate it for n=120.' \
+    --ctx 8192 --max-tokens 512 --dflash2 "$df" --dflash2-drafts 2 --dflash2-shortlist
+```
+
 ### Corrected expert routing and Tensor Core prefill, 2026-12-12
 
 Grouped prefill used 256 threads to publish 257 offsets. The last offset

@@ -59,7 +59,7 @@ public:
     DFlash2Drafter& operator=(const DFlash2Drafter&) = delete;
 
     // Load BF16 drafter weights directly from HF dir (config.json + model.safetensors)
-    bool load(const std::string& dir, int max_commit_chunk = 512);
+    bool load(const std::string& dir, int max_commit_chunk = 512, bool shortlist = false);
     bool loaded() const { return loaded_; }
     const DFlash2Config& config() const { return cfg_; }
     int num_taps() const { return static_cast<int>(cfg_.target_layer_ids.size()); }
@@ -94,6 +94,7 @@ public:
 
 private:
     bool loaded_ = false;
+    bool shortlist_ = false;
     DFlash2Config cfg_;
     int max_commit_chunk_ = 512;
 

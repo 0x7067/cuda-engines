@@ -639,7 +639,8 @@ DFlash2Drafter::~DFlash2Drafter() {
     if (h_draft_ids_) cudaFreeHost(h_draft_ids_);
 }
 
-bool DFlash2Drafter::load(const std::string& dir, int max_commit_chunk) {
+bool DFlash2Drafter::load(const std::string& dir, int max_commit_chunk, bool shortlist) {
+    shortlist_ = shortlist;
     max_commit_chunk_ = max_commit_chunk;
 
     // 1. Parse config.json
@@ -1075,12 +1076,15 @@ void DFlash2Drafter::draft(int32_t anchor_tok, int pos, const ModelWeights& targ
         }
 
         rmsnorm_std_bf16_kernel<<<num_draft, 256, 0, s>>>(d_x_ + H, norm_, d_xn_, num_draft, H, cfg_.rms_eps);
+        // Only proposals use the prefix. The target still verifies every ID.
+        // Both kernels must use the same packed row stride during capture.
+        const int draft_vocab = shortlist_ ? std::min(98304, target_w.vocab_size) : target_w.vocab_size;
         launch_w8a16_linear(d_xn_, target_w.lm_head.packed, target_w.lm_head.scale,
-                            d_shared_logits, num_draft, target_w.vocab_size, H, s);
+                            d_shared_logits, num_draft, draft_vocab, H, s);
 
         dim3 tk1_grid(TOPK_BLOCKS, num_draft);
         dflash2_topk16_stage1_kernel<<<tk1_grid, 256, 0, s>>>(
-            d_shared_logits, d_topk_tmp_ids_, d_topk_tmp_vals_, target_w.vocab_size);
+            d_shared_logits, d_topk_tmp_ids_, d_topk_tmp_vals_, draft_vocab);
         dflash2_topk16_stage2_kernel<<<num_draft, 256, 0, s>>>(
             d_topk_tmp_ids_, d_topk_tmp_vals_, d_topk_ids_, d_topk_vals_);
 
