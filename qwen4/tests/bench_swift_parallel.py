@@ -1,6 +1,7 @@
-"""Compare two simultaneous Swift SSE streams with their solo greedy replies."""
+"""Compare simultaneous Swift SSE streams with their solo replies."""
 
 import argparse
+import hashlib
 import json
 import os
 import statistics
@@ -22,22 +23,25 @@ class Reply(NamedTuple):
     end: float
     prompt: int
     cached: int
+    generated: int
+    reasoning_hash: bytes
 
     @property
     def decode(self):
-        return 256 / (self.end - self.first)
+        return (self.generated - 1) / (self.end - self.first)
 
 
 def stream(args, prompt, gate=None, started=None, limit=257, expected=None):
     request = {
         "messages": [{"role": "user", "content": prompt}],
-        "temperature": 0,
-        "presence_penalty": 0,
-        "reasoning_effort": "off",
         "stream": True,
         "stream_options": {"include_usage": True},
         "max_tokens": limit,
     }
+    if args.sampled:
+        request.update(seed=42, max_tokens=4096)
+    else:
+        request.update(temperature=0, presence_penalty=0, reasoning_effort="off")
     headers = {"Content-Type": "application/json"}
     if args.llama_swap:
         request["model"] = "swift-qwen4-35b-a3b"
@@ -48,6 +52,8 @@ def stream(args, prompt, gate=None, started=None, limit=257, expected=None):
         gate.wait(timeout=10)
     start = perf_counter()
     times, pieces = [], []
+    reasoning = None
+    finish = None
     usage = None
     try:
         conn.request("POST", "/v1/chat/completions", body, headers)
@@ -64,6 +70,13 @@ def stream(args, prompt, gate=None, started=None, limit=257, expected=None):
             if "usage" in chunk:
                 usage = chunk["usage"]
             for choice in chunk["choices"]:
+                finish = choice.get("finish_reason") or finish
+                thought = choice["delta"].get("reasoning_content")
+                if thought:
+                    times.append(perf_counter())
+                    if reasoning is None:
+                        reasoning = hashlib.sha256()
+                    reasoning.update(thought.encode())
                 content = choice["delta"].get("content")
                 if content:
                     times.append(perf_counter())
@@ -73,9 +86,13 @@ def stream(args, prompt, gate=None, started=None, limit=257, expected=None):
         end = perf_counter()
     finally:
         conn.close()
-    assert usage and usage["completion_tokens"] == (expected or limit) and times, usage
-    if limit == 257 and expected is None:
-        assert len(times) > 1
+    assert usage and times, usage
+    if args.sampled:
+        assert finish == "stop" and pieces and reasoning is not None, (finish, usage)
+    else:
+        assert usage["completion_tokens"] == (expected or limit), usage
+        if limit == 257 and expected is None:
+            assert len(times) > 1
     return Reply(
         "".join(pieces),
         start,
@@ -84,6 +101,8 @@ def stream(args, prompt, gate=None, started=None, limit=257, expected=None):
         end,
         usage["prompt_tokens"],
         usage["prompt_tokens_details"]["cached_tokens"],
+        usage["completion_tokens"],
+        reasoning.digest() if reasoning else b"",
     )
 
 
@@ -135,7 +154,18 @@ def check_window_edges(args, prompts, sizes):
 
 def run(args):
     prompts = trial_prompts(args.padding)
-    if args.padding:
+    if args.sampled:
+        prompts = [
+            (
+                "Explique em português brasileiro como uma árvore ajuda a resfriar a rua. "
+                "Em dois parágrafos curtos, diferencie sombra e evapotranspiração e dê um exemplo."
+            ),
+            (
+                "Write a Python function that merges overlapping closed intervals in an unsorted "
+                "list without changing the input. Include three tests and explain time complexity."
+            ),
+        ]
+    if args.padding or args.sampled:
         # On an idle server the first long miss owns the host LRU. Start B
         # as soon as A has its HTTP headers, before A finishes prefill.
         with ThreadPoolExecutor(2) as pool:
@@ -145,22 +175,37 @@ def run(args):
                 raise RuntimeError("No headers from the primary worker")
             b = pool.submit(stream, args, prompts[1])
             print(
-                f"Submitted both cold prompts with {args.padding} padding tokens each",
+                "Submitted both sampled prompts"
+                if args.sampled
+                else f"Submitted both cold prompts with {args.padding} padding tokens each",
                 flush=True,
             )
             cold = [a.result(), b.result()]
-        assert cold[1].start < cold[0].first, "No overlap during cold prefill"
+        if args.padding:
+            assert cold[1].start < cold[0].first, "No overlap during cold prefill"
         for s in cold:
             print(
-                f"Cold {s.prompt} tokens, first content in {s.first - s.start:.3f}s",
+                f"Initial {s.prompt} tokens ({s.cached} cached), first delta in {s.first - s.start:.3f}s",
                 flush=True,
             )
-            assert s.prompt >= args.padding and s.cached == 0, s
+            if args.padding:
+                assert s.prompt >= args.padding and s.cached == 0, s
+
+    def same(a, b):
+        return (
+            a.text == b.text
+            and a.reasoning_hash == b.reasoning_hash
+            and a.generated == b.generated
+        )
+
     solo = [stream(args, p) for p in prompts]
-    if args.padding:
-        assert all(a.text == b.text for a, b in zip(cold, solo)), "Cold/replay drift"
+    if args.padding or args.sampled:
+        assert all(same(a, b) for a, b in zip(cold, solo)), "Cold/replay drift"
         assert all(s.cached == s.prompt for s in solo), "Missing resident prompt"
     assert solo[0].text != solo[1].text
+    if args.sampled:
+        print("Generated tokens including reasoning", [s.generated for s in solo])
+        print("Solo wall time", [round(s.end - s.start, 3) for s in solo])
     print("Solo decode tok/s", [round(s.decode, 1) for s in solo], flush=True)
     rates = []
     with ThreadPoolExecutor(2) as pool:
@@ -169,12 +214,14 @@ def run(args):
             jobs = [pool.submit(stream, args, p, gate) for p in prompts]
             pair = [job.result() for job in jobs]
             assert all(s.cached == s.prompt for s in pair), "Missing resident prompt"
-            assert all(a.text == b.text for a, b in zip(pair, solo)), (
+            assert all(same(a, b) for a, b in zip(pair, solo)), (
                 "Concurrent output drift"
             )
             overlap = min(s.last for s in pair) - max(s.first for s in pair)
             assert overlap > 0, "Streams serialized"
-            total = 514 / (max(s.end for s in pair) - min(s.start for s in pair))
+            total = sum(s.generated for s in pair) / (
+                max(s.end for s in pair) - min(s.start for s in pair)
+            )
             rates.append([*(s.decode for s in pair), total])
             print(
                 f"Overlap {overlap:.3f}s, decode A/B, aggregate incl. TTFT",
@@ -203,7 +250,13 @@ if __name__ == "__main__":
         action="store_true",
         help="Use the local authenticated Swift route",
     )
-    parser.add_argument(
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument(
+        "--sampled",
+        action="store_true",
+        help="Time complete Portuguese and coding replies at the Swift defaults with seed 42.",
+    )
+    modes.add_argument(
         "--padding",
         type=int,
         default=0,

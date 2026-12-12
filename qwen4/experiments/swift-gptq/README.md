@@ -12,6 +12,10 @@ the GPU. Set `SWIFT_EVAL_DIR` to select another completed run and `PYTHON`
 to select the interpreter. The scores reflect the cached run, even if the
 engine or checkpoint has since changed.
 
+On `denguinho-server` the system Python includes NumPy. To read both
+cached comparisons without installing packages, run
+`make -C qwen4 swift-sweep-report swift-quality PYTHON=/usr/bin/python3`.
+
 ## Scope
 
 * `reference.py` uses Transformers' eager decoder on CPU, loads one layer at a time,
@@ -68,7 +72,8 @@ python "$exp/calibrate.py" "$out"
 OMP_NUM_THREADS=4 python "$exp/routed.py" "$out"
 # Reserve the 3090 exclusively and unload the serving model before scoring.
 nvidia-smi
-qwen4/build/score_swift "$cache/qwen4/swift-qwen4-35b-a3b-w4-ple-w8.qbin" "$out" --routed
+python3 qwen4/swift_memory.py && \
+  qwen4/build/score_swift "$cache/qwen4/swift-qwen4-35b-a3b-w4-ple-w8.qbin" "$out" --routed
 # Restore the previously loaded model after the scorer exits.
 python "$exp/compare.py" "$out" --routed
 ```
@@ -130,8 +135,9 @@ from the repository root with the variables defined above.
 make all && make check
 make -C qwen4 build/sweep_swift
 # Reserve the GPU and unload the serving model before loading Swift.
-qwen4/build/sweep_swift "$cache/qwen4/swift-qwen4-35b-a3b-w4-ple-w8.qbin" "$out" \
-  "$cache/swift-qwen4/tokenizer-compat/tokenizer.json" --check-dense
+python3 qwen4/swift_memory.py && \
+  qwen4/build/sweep_swift "$cache/qwen4/swift-qwen4-35b-a3b-w4-ple-w8.qbin" "$out" \
+    "$cache/swift-qwen4/tokenizer-compat/tokenizer.json" --check-dense
 # Restore the previous serving model.
 ```
 
@@ -147,8 +153,9 @@ make all && make check
 make -C qwen4 build/sweep_swift
 python "$exp/dense.py" "$out"
 # Reserve the GPU as above. Omit --long to skip the retrieval probes.
-qwen4/build/sweep_swift "$cache/qwen4/swift-qwen4-35b-a3b-w4-ple-w8.qbin" "$out" \
-  "$cache/swift-qwen4/tokenizer-compat/tokenizer.json" --long
+python3 qwen4/swift_memory.py && \
+  qwen4/build/sweep_swift "$cache/qwen4/swift-qwen4-35b-a3b-w4-ple-w8.qbin" "$out" \
+    "$cache/swift-qwen4/tokenizer-compat/tokenizer.json" --long
 # Restore the previous serving model after the run.
 make -C qwen4 swift-sweep-report
 ```

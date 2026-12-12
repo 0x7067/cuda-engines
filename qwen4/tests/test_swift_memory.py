@@ -28,7 +28,9 @@ class SwiftMemory(unittest.TestCase):
 
     def test_parent_limit_and_dirty_pages(self):
         self.limit(self.root / "user", 27)
-        self.assertEqual(headroom(self.proc, self.root), (22 * GIB, str(self.root / "user")))
+        self.assertEqual(
+            headroom(self.proc, self.root), (22 * GIB, str(self.root / "user"))
+        )
 
     def test_container_root(self):
         (self.proc / "self/cgroup").write_text("0::/\n")

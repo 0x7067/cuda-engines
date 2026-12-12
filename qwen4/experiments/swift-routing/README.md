@@ -76,6 +76,13 @@ for the time ratio were 0.80–1.41 at high and 0.83–1.10 at xhigh
 and a single sampling seed limit generalization. These intervals only
 capture variability across the sampled cases.
 
+One xhigh computer science question (`cs-10385-b`) saved 7.46 s, more
+than the entire panel's 4.49 s net saving. Stock generated 1,684 tokens
+and missed it. Corrected 16 answered correctly in 182 tokens. Omitting
+each question in turn gave total time ratios from 0.941 to 1.024 for
+corrected 16 relative to stock. Dropping only this largest win made
+corrected 16 take 2.4% longer. All scores above retain every case.
+
 Corrected 16 added 13 strict successes and lost 7 at high. It added
 17 and lost 15 at xhigh. Two-sided exact paired tests give p = 0.263
 and 0.860. Plain 16 gave the highest strict scores, particularly on
@@ -105,6 +112,7 @@ generations reached EOS and all misses produced wrong values.
 
 Plain 16 recovered both stock misses and lost one other task. Corrected
 16 also recovered both misses but lost six other tasks. The wall times
-measure generation only. These are small, bounded Python problems with
-a single sample per prompt. This is a local check of function writing.
+include prefill and generation and exclude judging. These are small,
+bounded Python problems with a single sample per prompt. This is a local
+check of function writing.
 The original Polyglot suite and its score are not directly comparable.

@@ -152,6 +152,8 @@ older server to measure missed extensions. From inside llama-swap use port
 
 ```sh
 python3 qwen4/tests/bench_swift_parallel.py 18749 --padding 8192
+# Two complete sampled replies at the daily defaults, seed 42
+python3 qwen4/tests/bench_swift_parallel.py 18749 --sampled
 # Long stress run on an idle server with the default 2 GiB host cache
 python3 qwen4/tests/bench_swift_parallel.py 18749 --padding 261632
 ```
@@ -164,6 +166,7 @@ the 300 W profile with +1,500 MHz memory offset, CUDA 13.2 and two
 W8 dense projections and PLE, K8V5 and radix QSA. The second build
 includes the prefill and cache changes at `9f3e769` and DFlash 2 at
 `66dde35`. Build `6f8c44a` also includes the K8V5 attention changes below.
+Build `68e0fee` adds the draft selection and expert prefill changes.
 
 Two different counting prompts used temperature zero, no penalties,
 reasoning off and 257 output tokens per stream. Each solo rate measures
@@ -178,10 +181,13 @@ speculation. See the mixed prompts above for a separate decode test.
 | `8fedab5` | Short | 189.4 / 189.1 | 110.4 / 110.4 | 221.6 |
 | `66dde35` | Short | 268.8 / 269.3 | 159.1 / 158.8 | 318.3 |
 | `6f8c44a` | Short | 275.0 / 276.1 | 160.5 / 160.3 | 321.7 |
+| `68e0fee` | Short | 275.4 / 276.3 | 159.9 / 159.8 | 320.7 |
 | `8fedab5` | 8,250 / 8,255 | 167.7 / 168.2 | 103.1 / 103.1 | 206.8 |
 | `66dde35` | 8,250 / 8,255 | 249.6 / 249.7 | 148.8 / 148.8 | 297.3 |
 | `6f8c44a` | 8,250 / 8,255 | 260.3 / 260.6 | 152.4 / 152.4 | 305.5 |
+| `68e0fee` | 8,250 / 8,255 | 263.7 / 263.5 | 153.1 / 153.1 | 307.0 |
 | `66dde35` | 261,692 / 261,697 | 222.3 / 222.5 | 133.7 / 133.7 | 259.8 |
+| `68e0fee` | 261,692 / 261,697 | 231.1 / 231.2 | 135.1 / 135.0 | 265.8 |
 
 At `66dde35`, first content for the cold 8K requests arrived in 15.006 / 15.049 s,
 previously 15.826 / 15.802 s. A short edit followed by one generated
@@ -198,6 +204,13 @@ in Portuguese and Python matched solo responses, including with different
 penalties. Changing the seeds changed both answers. The API also passed
 the tool call, in-batch stop and over-capacity request checks.
 
+At `68e0fee`, the two cold 8K requests took 13.387 / 13.119 s to
+first content and edits took 77 ms each. Switching models and returning
+the same arithmetic completion took 31.100 s. Host memory pressure and
+filesystem cache residency varied between switches. Both aliases reused
+all 39 tokens in 66 ms each. The seeded, tool, stop and capacity checks
+passed again.
+
 At `66dde35`, two near-full prompts used repeated padding. Cold first content took
 566.916 / 565.127 s. Both edits hit 261,632 tokens and took 146 / 158 ms
 for a one-token response. GPU memory free after the run was 359 MiB.
@@ -207,6 +220,39 @@ A shorter 235,565-token prompt hit the primary's 228,864-token checkpoint
 in the 2 GiB host pool and finished in 8.093 s. A prompt over capacity
 returned HTTP 400. These checks establish capacity and replay behavior.
 They do not measure long-document retrieval accuracy.
+
+At `68e0fee`, simultaneous cold requests for those two near-full prompts
+took 511.205 / 508.768 s to first content. The average fell by 56.0 s
+(9.9%) from `66dde35` across one pair per build. This comparison includes
+both the K8V5 attention and expert changes. Edits reused 261,632 tokens
+on each worker and took 143 / 147 ms for one generated token. With
+one through eight slots left, all 16 boundary requests stopped at the
+window limit and all 16 retries matched. The shorter prompt recovered
+228,864 of 235,565 tokens from the host cache in a 7.234 s request.
+The GPU still had 359 MiB free after the test.
+
+### Two sampled Swift requests
+
+At `68e0fee`, `--sampled` used the deployed defaults, including `xhigh`,
+and seed 42. The Portuguese prompt asks how trees cool a street. The
+Python prompt asks for an interval merge function with tests. Both
+reached EOS within the 4,096-token cap. The first streamed text, including
+reasoning, arrived after 114 / 102 ms with both prompts uncached. The
+test then timed each request alone and three simultaneous pairs with
+cached prompts. Visible text, reasoning hashes and generated token counts
+matched the initial responses every time.
+
+| Prompt | Input tokens | Generated incl. reasoning | Solo seconds | Solo tok/s | Concurrent tok/s |
+|---|---:|---:|---:|---:|---:|
+| Portuguese | 63 | 515 | 2.862 | 179.6 | 103.1 |
+| Python | 50 | 2,394 | 11.384 | 210.2 | 174.6 |
+
+The median pair took about 13.71 s including first-token latency, or
+212.2 tok/s combined. The solo requests totaled 14.25 s. The streams
+overlapped for 4.97 s, then the longer Python response ran alone.
+Per-stream decode rates cover the entire response after the first text
+delta. Summing them would overstate actual throughput. This measures one
+pair of prompts with unequal answer lengths, without grading the answers.
 
 ### W8 prefill and sparse scoring
 
@@ -291,7 +337,7 @@ The compiler reported 18 and 28 registers for the two vocabulary sizes,
 20 for the merge, 56 for attention, and 56 and 72 for the two expert
 kernels. All had zero spills. The kernel comparisons were byte-exact.
 
-The same 12 short generations measured 192.7 tok/s for the plain
+At `68e0fee`, the same 12 short generations measured 192.7 tok/s for the plain
 target, 187.1 with suffix and 220.4 with adaptive DFlash (229.6 greedy
 and 212.0 sampled). The previous DFlash run measured 222.3 tok/s, so
 these kernel gains did not establish a further short decode speedup.
@@ -300,6 +346,18 @@ speculative methods. All 508 full-vocabulary rows matched, and the
 dual-worker 256K graph and checkpoint test left 356 MiB free. Across
 the two 8K suites all 60 greedy hashes matched `6f8c44a`, including
 W4/WHT4 with the full draft vocabulary.
+
+| Prompt | Greedy plain | Greedy DFlash | Sampled plain | Sampled DFlash |
+|---|---:|---:|---:|---:|
+| Chat | 194.4 | 197.9 | 193.5 | 196.3 |
+| Code | 194.5 | 235.5 | 189.8 | 201.8 |
+| Math | 194.3 | 229.6 | 187.0 | 204.0 |
+| Portuguese | 194.0 | 211.4 | 191.5 | 194.1 |
+| JSON | 194.5 | 245.7 | 192.6 | 222.7 |
+| Counting | 194.3 | 271.8 | 191.9 | 269.7 |
+
+Rates in tokens/s exclude prefill and the first of 192 tokens. Small
+differences on sampled chat and Portuguese are within normal run variation.
 
 ### Earlier cache and concurrency measurements
 
