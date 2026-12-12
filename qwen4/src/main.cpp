@@ -195,6 +195,7 @@ static void print_usage(const char* prog) {
            "  --kv-cache <bf16|int8|wht4> KV cache format (default: int8)\n"
            "  --bench <N>                 Run N decode steps benchmark on loaded model\n"
            "  --profile                   Run CUDA-event per-component profiling breakdown\n"
+           "  --tensor-prefill            Use BF16 Tensor Core expert prefill (changes rounding)\n"
            "  --radix-qsa                 Use deterministic radix selection for sparse attention\n"
            "  --bench-suite               Run single-load full benchmark suite (prefill, decode, MTP 0..4)\n",
            prog);
@@ -208,7 +209,7 @@ int main(int argc, char** argv) {
     bool reuse_prefix = false;
     bool spec_suffix = false;
     bool do_profile = false;
-    bool radix_qsa = false;
+    bool radix_qsa = false, tensor_prefill = false;
     bool do_bench_suite = false;
     std::string model_dir, pack_out, pack_vision_out, qbin_path, vision_path, tokenizer_path, prompt_text, dflash2_dir;
     std::string effort = "high", served_name;
@@ -289,6 +290,8 @@ int main(int argc, char** argv) {
             bench_steps = std::atoi(argv[++i]);
         } else if (arg == "--profile") {
             do_profile = true;
+        } else if (arg == "--tensor-prefill") {
+            tensor_prefill = true;
         } else if (arg == "--radix-qsa") {
             radix_qsa = true;
         } else if (arg == "--bench-suite") {
@@ -333,7 +336,7 @@ int main(int argc, char** argv) {
         const bool load_mtp = do_profile || do_bench_suite || (mtp_steps > 0 && (serve || !prompt_text.empty()));
         if (!w.load_from_qbin(qbin_path, load_mtp)) return 1;
         Qwen4Model model;
-        if (!model.init(w, ctx, /*max_chunk=*/512, kv_mode, radix_qsa)) return 1;
+        if (!model.init(w, ctx, /*max_chunk=*/512, kv_mode, radix_qsa, tensor_prefill)) return 1;
 
         DFlash2Drafter dflash2;
         if (!dflash2_dir.empty()) {
@@ -377,7 +380,7 @@ int main(int argc, char** argv) {
             scfg.prefix_cache_max_mb = prefix_cache_max_mb;
             scfg.default_reasoning_budget = reasoning_budget;
             Qwen4Model second;
-            if (parallel_text && (!second.init(w, ctx, 512, kv_mode, radix_qsa) ||
+            if (parallel_text && (!second.init(w, ctx, 512, kv_mode, radix_qsa, tensor_prefill) ||
                                   cudaGetLastError() != cudaSuccess)) {
                 fprintf(stderr, "Failed to allocate second text worker at context %d\n", ctx);
                 return 1;

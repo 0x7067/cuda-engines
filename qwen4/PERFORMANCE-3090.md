@@ -32,6 +32,75 @@ one-token request and the median of three exact-prompt retries. The retries
 time 128 greedy decode steps over HTTP after the cached first token, with
 reasoning and penalties disabled.
 
+### Corrected expert routing and Tensor Core prefill, 2026-12-12
+
+Grouped prefill used 256 threads to publish 257 offsets. The last offset
+was unwritten, so expert 255 could be skipped or consume an invalid range.
+The new regression test reproduced an untouched sentinel at offset 256
+instead of 4,096. It now verifies every route exactly once for 16 and 256
+experts. The fix applies to both modes. Earlier Swift measurements below
+predate this correction. Their chat, code and math hashes changed after
+the fix. Speculative parity alone could not detect a shared prefill bug.
+
+The optional `--tensor-prefill` path uses the existing BF16 WMMA expert
+kernels with FP32 accumulation, splitting each busy expert's 16-route
+tiles across blocks. On 512-token chunks there are 4,096 routes for 256
+experts. The down projection uses two splits starting at 256 tokens and
+gate/up uses eight splits at 512. Shorter chunks keep the corresponding
+scalar kernels. SM86 register counts are 44 and 56, with zero spills.
+The thresholds come from timing skewed synthetic batches. At 512 tokens
+the down projection fell from 2.22 to 0.86 ms and gate/up from 3.11 to
+1.95 ms. At 128 tokens both Tensor Core paths lost to scalar.
+
+| Swift, corrected routing | Default | With `--tensor-prefill` |
+|---|---:|---:|
+| Prefill 1,024 (tok/s) | 1,344.5 | 1,873.0 |
+| Prefill 4,096 (tok/s) | 1,227.2 | 1,664.7 |
+| Greedy decode after 128 (tok/s) | 217.4 | 216.2 |
+| Greedy decode after 4,096 (tok/s) | 193.6 | 193.3 |
+| HTTP cold 569 (s) | 0.458 | 0.350 |
+| HTTP cold 1,082 (s) | 0.859 | 0.623 |
+| HTTP cold 4,154 (s) | 3.490 | 2.480 |
+
+Single runs on RTX 3090 at 300 W, CUDA 13.2, W4A16 Swift, W8 PLE, WHT4 KV,
+radix QSA, text only. Repeat the following commands with the flag removed
+for the corrected control. Run each engine separately on an idle GPU.
+
+```sh
+qwen4/swift.sh bench --ctx 8192 --dflash2 /data/development/llama-serving/qwen4-cuda/dflash2 --tensor-prefill
+qwen4/swift.sh serve --port 18749 --prefix-cache-slots 2 --tensor-prefill
+# On the private server with 262,144 positions and two workers
+python3 qwen4/tests/bench_swift.py 18749 128 512 1024 4096
+python3 qwen4/tests/check_live_prefix.py 18749 2
+```
+
+Both modes passed all 21 greedy comparisons with MTP and DFlash 2 and
+the sparse replay/rollback check. The HTTP counting hashes matched across
+modes. Tensor Core rounding changed the last token of the synthetic
+4,096-context decode (279 vs 737). Keep the mode opt-in. No broad quality
+comparison has been run.
+
+### Research findings for Swift
+
+- [Marlin](https://arxiv.org/abs/2408.11743) motivates amortizing unpack
+  cost over small batches. Reusing unpacked weights for two to eight routes
+  in the scalar down projection failed to improve our 512-token benchmark.
+  Grouped Tensor Core prefill gave the gains above.
+- [MonoMoE](https://arxiv.org/abs/2609.04244) schedules work around weights
+  and fuses more of the expert pipeline. Its H200 FP8 numbers do not predict
+  SM86 W4A16 performance. Test small verification batches first.
+- [SpecVocab](https://arxiv.org/abs/2602.13836) reduces the draft vocabulary
+  dynamically. Keep full target verification. At 3.66 emitted tokens per
+  step, four-draft math ran at 198.6 tok/s against 215.9 greedy. Holding
+  acceptance fixed requires about 8% less total step time to break even.
+- [ReplaySSM](https://arxiv.org/abs/2610.13778) defers recurrent state
+  writes. Its batch-256 results are a poor predictor for single requests.
+  [TreeWY](https://arxiv.org/abs/2608.20961) targets branching verification.
+  Swift already commits compact updates for a linear draft chain.
+- [MoE-Spec](https://arxiv.org/abs/2602.16052) drops experts to constrain
+  verification bandwidth. That can change the target and violates our
+  exact greedy verification requirement.
+
 ### Swift decode and alternating prompts, 2026-12-11
 
 The RTX 3090 at 300 W with CUDA 13.2 used the same W4A16 pack, W8 PLE,

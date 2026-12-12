@@ -110,7 +110,8 @@ public:
     ~Qwen4Model();
 
     bool init(const ModelWeights& weights, int max_seq_len, int max_chunk = 64,
-              KvCacheMode kv_mode = KvCacheMode::INT8, bool radix_qsa = false);
+              KvCacheMode kv_mode = KvCacheMode::INT8, bool radix_qsa = false,
+              bool tensor_prefill = false);
     void free_all();
 
     void reset_state();
@@ -266,6 +267,7 @@ private:
     const ModelWeights* w_ = nullptr;
     DFlash2Drafter* dflash2_ = nullptr;
     bool radix_qsa_ = false;
+    bool tensor_prefill_ = false;
     Qwen4State state_;
     int max_chunk_ = 64;
     int rope_delta_ = 0;  // 3D M-RoPE decode offset after multimodal prefill

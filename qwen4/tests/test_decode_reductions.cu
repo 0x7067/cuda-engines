@@ -147,6 +147,38 @@ template<int MODE> static void test_attention(std::mt19937& rng) {
     }
 }
 
+static void test_expert_offsets() {
+    using namespace qwen4;
+    constexpr int N = 4096;
+    Buffer<int> ids(N), offsets(257), sorted(N);
+    for (int e : {16, 256}) {
+        std::vector<int> input(N), expected(e + 1);
+        for (int i = 0; i < N; ++i) {
+            input[i] = i % 3 ? e - 1 : i % (e - 1);
+            ++expected[input[i] + 1];
+        }
+        std::partial_sum(expected.begin(), expected.end(), expected.begin());
+        ids.put(input);
+        CHECK(cudaMemset(offsets.p, 0xff, 257 * sizeof(int)));
+        moe_group_tokens_by_expert_kernel<<<1, 256>>>(ids.p, N, e, offsets.p, sorted.p);
+        auto actual = offsets.get(e + 1);
+        if (actual != expected) {
+            fprintf(stderr, "Expert offsets mismatch: offsets[%d]=%d, expected %d\n", e, actual.back(), N);
+            std::exit(1);
+        }
+        auto routes = sorted.get(N);
+        std::vector<bool> seen(N);
+        for (int j = 0; j < e; ++j) {
+            for (int i = actual[j]; i < actual[j + 1]; ++i) {
+                int route = routes[i];
+                if (route < 0 || route >= N || seen[route] || input[route] != j) std::exit(1);
+                seen[route] = true;
+            }
+        }
+    }
+    puts("Grouped MoE offsets and route coverage including final expert: EXACT");
+}
+
 static void test_paired_experts(std::mt19937& rng) {
     using namespace qwen4;
     constexpr int E = 8, T = 32, H = 2048, I = 512, K = 8;
@@ -172,6 +204,30 @@ static void test_paired_experts(std::mt19937& rng) {
     auto a = ref.get(T*K*I), b = got.get(T*K*I);
     if (std::memcmp(a.data(), b.data(), a.size()*sizeof(a[0]))) std::exit(1);
     puts("Paired expert projection vs grouped reference, skewed and odd counts: EXACT");
+
+    // Integer weights and power-of-two scales make both paths exact here.
+    // The last expert spans more than eight tiles and ends mid-tile.
+    for (auto& v : hx) v = __float2bfloat16((int(rng()%9)-4) / 16.f);
+    for (auto& v : hs) v = __half_as_ushort(__float2half(1.f/128));
+    x.put(hx); scales.put(hs);
+    moe_gate_up_pair_kernel<<<dim3(I/4,E),128>>>(x.p, offsets.p, ids.p, w.p, scales.p, ref.p);
+    CHECK(cudaMemset(got.p, 0xff, T*K*I*2));
+    moe_grouped_gate_up_wmma_kernel<<<dim3(I/64,E,8),128>>>(
+        x.p, offsets.p, ids.p, w.p, scales.p, got.p, H, I, K);
+    a = ref.get(T*K*I); b = got.get(T*K*I);
+    if (std::memcmp(a.data(), b.data(), a.size()*sizeof(a[0]))) std::exit(1);
+
+    Buffer<float> wt(T*K), baseline(T*K*H), tiled(T*K*H);
+    wt.put(std::vector<float>(T*K, 0.125f));
+    for (auto& v : b) v = __float2bfloat16((int(rng()%9)-4) / 16.f);
+    got.put(b);
+    CHECK(cudaMemset(tiled.p, 0xff, T*K*H*sizeof(float)));
+    moe_grouped_down_w4a16_shortk_kernel<<<dim3(H/8,E),128>>>(
+        got.p, offsets.p, ids.p, wt.p, w.p, scales.p, baseline.p, H, I);
+    moe_grouped_down_wmma_kernel<<<dim3(H/64,E,2),128>>>(
+        got.p, offsets.p, ids.p, wt.p, w.p, scales.p, tiled.p, H, I);
+    if (baseline.get(T*K*H) != tiled.get(T*K*H)) std::exit(1);
+    puts("Tensor Core expert tiles vs scalar on exactly representable inputs: EXACT");
 }
 
 static void test_indexer_grid(std::mt19937& rng, bool radix) {
@@ -260,6 +316,6 @@ int main() {
     std::mt19937 rng(721);
     test_argmax(); test_long_row(rng); test_router(rng);
     test_attention<0>(rng); test_attention<1>(rng); test_attention<2>(rng);
-    test_paired_experts(rng); test_indexer_grid(rng, false); test_indexer_grid(rng, true);
+    test_expert_offsets(); test_paired_experts(rng); test_indexer_grid(rng, false); test_indexer_grid(rng, true);
     puts("ALL DECODE REDUCTION TESTS PASSED");
 }

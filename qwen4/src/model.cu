@@ -218,7 +218,8 @@ void Qwen4Model::free_all() {
     w_ = nullptr;
 }
 
-bool Qwen4Model::init(const ModelWeights& weights, int max_seq_len, int max_chunk, KvCacheMode kv_mode, bool radix_qsa) {
+bool Qwen4Model::init(const ModelWeights& weights, int max_seq_len, int max_chunk, KvCacheMode kv_mode, bool radix_qsa, bool tensor_prefill) {
+    tensor_prefill_ = tensor_prefill;
     radix_qsa_ = radix_qsa;
     free_all();
     w_ = &weights;
@@ -778,7 +779,7 @@ void Qwen4Model::run_layer(const LayerWeights& lw, int layer_idx, int lin_idx, i
             lw.moe.experts_gate_up_packed, lw.moe.experts_gate_up_scale,
             lw.moe.experts_down_packed, lw.moe.experts_down_scale,
             d_moe_interm_, d_blk_out_, T, ModelConfig::HIDDEN_SIZE, ModelConfig::MOE_INTERM_SIZE, ModelConfig::TOP_K, stream_,
-            lw.moe.num_experts, d_moe_exp_offsets_, d_moe_sorted_tk_, d_moe_accum_);
+            lw.moe.num_experts, d_moe_exp_offsets_, d_moe_sorted_tk_, d_moe_accum_, tensor_prefill_);
 
         if (T < 16) {
             launch_moe_shared_gate_up_swiglu_w4a16(
@@ -1863,7 +1864,7 @@ void Qwen4Model::profile_breakdown(int long_ctx_pos) {
                                              lw.moe.experts_gate_up_packed, lw.moe.experts_gate_up_scale,
                                              lw.moe.experts_down_packed, lw.moe.experts_down_scale,
                                              d_moe_interm_, d_blk_out_, T, ModelConfig::HIDDEN_SIZE, ModelConfig::MOE_INTERM_SIZE, ModelConfig::TOP_K, stream_,
-                                             lw.moe.num_experts, d_moe_exp_offsets_, d_moe_sorted_tk_, d_moe_accum_);
+                                             lw.moe.num_experts, d_moe_exp_offsets_, d_moe_sorted_tk_, d_moe_accum_, tensor_prefill_);
                 });
                 t_moe_shared += timed([&] {
                     if (T < 16) {

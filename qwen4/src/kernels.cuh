@@ -431,7 +431,8 @@ void launch_moe_experts_w4a16(
     int num_experts = 0,
     int32_t* d_exp_offsets = nullptr,    // optional [num_experts + 1]
     int32_t* d_sorted_tk = nullptr,      // optional [T * top_k]
-    float* d_down_partial = nullptr);    // optional [T * top_k * hidden] deterministic partial buffer
+    float* d_down_partial = nullptr,    // optional [T * top_k * hidden] deterministic partial buffer
+    bool tensor_prefill = false);
 
 // BF16 routed experts (reference / unquantized).
 void launch_moe_experts_bf16(

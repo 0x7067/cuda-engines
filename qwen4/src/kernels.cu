@@ -4967,7 +4967,8 @@ __global__ void moe_group_tokens_by_expert_kernel(
     }
     __syncthreads();
 
-    if (tid <= num_experts) exp_offsets[tid] = s_off[tid];
+    // A 256-expert layer needs 257 offsets, including the final end.
+    for (int i = tid; i <= num_experts; i += blockDim.x) exp_offsets[i] = s_off[i];
     for (int i = tid; i < N; i += blockDim.x) {
         int e = topk_ids[i];
         if (e >= 0 && e < num_experts) {
@@ -5222,6 +5223,7 @@ __global__ void moe_grouped_gate_up_wmma_kernel(
     int e = blockIdx.y;
     int start = exp_offsets[e];
     int end = exp_offsets[e + 1];
+    start += blockIdx.z * 16;
     if (start >= end) return;
 
     constexpr int BM = 16, BN = 64, BK = 64;
@@ -5242,7 +5244,7 @@ __global__ void moe_grouped_gate_up_wmma_kernel(
     __shared__ int s_tk[BM];
     __shared__ int s_t[BM];
 
-    for (int m0 = start; m0 < end; m0 += BM) {
+    for (int m0 = start; m0 < end; m0 += BM * gridDim.z) {
         int cnt = (end - m0 < BM) ? (end - m0) : BM;
         if (tid < BM) {
             if (tid < cnt) {
@@ -5356,6 +5358,7 @@ __global__ void moe_grouped_down_wmma_kernel(
     int e = blockIdx.y;
     int start = exp_offsets[e];
     int end = exp_offsets[e + 1];
+    start += blockIdx.z * 16;
     if (start >= end) return;
 
     constexpr int BM = 16, BN = 64, BK = 64;
@@ -5375,7 +5378,7 @@ __global__ void moe_grouped_down_wmma_kernel(
     __shared__ int s_tk[BM];
     __shared__ float s_wt[BM];
 
-    for (int m0 = start; m0 < end; m0 += BM) {
+    for (int m0 = start; m0 < end; m0 += BM * gridDim.z) {
         int cnt = (end - m0 < BM) ? (end - m0) : BM;
         if (tid < BM) {
             if (tid < cnt) {
@@ -5448,14 +5451,21 @@ void launch_moe_experts_w4a16(
     const uint32_t* down_packed, const uint16_t* down_scale,
     __nv_bfloat16* d_interm_buf, __nv_bfloat16* out,
     int T, int hidden, int interm, int top_k, cudaStream_t s,
-    int num_experts, int32_t* d_exp_offsets, int32_t* d_sorted_tk, float* d_down_partial) {
+    int num_experts, int32_t* d_exp_offsets, int32_t* d_sorted_tk, float* d_down_partial, bool tensor_prefill) {
     if (T <= 0) return;
     if (T >= 16 && num_experts > 0 && num_experts <= 256 &&
         d_exp_offsets != nullptr && d_sorted_tk != nullptr && d_down_partial != nullptr &&
         interm <= 512 && (interm & 31) == 0) {
         moe_group_tokens_by_expert_kernel<<<1, 256, 0, s>>>(
             topk_ids, T * top_k, num_experts, d_exp_offsets, d_sorted_tk);
-        if (hidden == 2048 && interm == 512 && top_k == 8) {
+        const bool native = hidden == 2048 && interm == 512 && top_k == 8;
+        // At 512 tokens the mean expert has 16 routes. Split hot experts
+        // across z blocks. Short tiles waste too many Tensor Core lanes.
+        if (tensor_prefill && native && T >= 512) {
+            moe_grouped_gate_up_wmma_kernel<<<dim3(interm / 64, num_experts, 8), 128, 0, s>>>(
+                x, d_exp_offsets, d_sorted_tk, gate_up_packed, gate_up_scale, d_interm_buf,
+                hidden, interm, top_k);
+        } else if (native) {
             moe_gate_up_pair_kernel<<<dim3(128, num_experts), 128, 0, s>>>(
                 x, d_exp_offsets, d_sorted_tk, gate_up_packed, gate_up_scale, d_interm_buf);
         } else {
@@ -5463,9 +5473,15 @@ void launch_moe_experts_w4a16(
                 x, d_exp_offsets, d_sorted_tk, gate_up_packed, gate_up_scale, d_interm_buf,
                 hidden, interm, top_k);
         }
-        moe_grouped_down_w4a16_shortk_kernel<<<dim3((hidden + 7) / 8, num_experts), 128, 0, s>>>(
-            d_interm_buf, d_exp_offsets, d_sorted_tk, topk_weights, down_packed, down_scale,
-            d_down_partial, hidden, interm);
+        if (tensor_prefill && native && T >= 256) {
+            moe_grouped_down_wmma_kernel<<<dim3(hidden / 64, num_experts, 2), 128, 0, s>>>(
+                d_interm_buf, d_exp_offsets, d_sorted_tk, topk_weights, down_packed, down_scale,
+                d_down_partial, hidden, interm);
+        } else {
+            moe_grouped_down_w4a16_shortk_kernel<<<dim3((hidden + 7) / 8, num_experts), 128, 0, s>>>(
+                d_interm_buf, d_exp_offsets, d_sorted_tk, topk_weights, down_packed, down_scale,
+                d_down_partial, hidden, interm);
+        }
         moe_reduce_topk_partial_kernel<<<dim3((hidden + 255) / 256, T), 256, 0, s>>>(
             d_down_partial, out, T, hidden, top_k);
         return;

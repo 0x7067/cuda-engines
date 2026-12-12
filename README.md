@@ -20,9 +20,9 @@ All measurements below are from an NVIDIA RTX 3090 (24 GiB, 300 W power limit, C
 
 Custom engine for Qwen4-35B-A3B (40-layer hybrid GDN + QSA sparse attention, 256-expert MoE + shared expert, Hyper-Connections, host-mapped PLE embeddings, native BF16 vision, multi-slot host-RAM LRU prefix cache, and optional MTP / native DFlash 2 speculative decoding).
 
-For [Swift Qwen4-35B-A3B](https://huggingface.co/ukisai/Swift-Qwen4-35B-A3B), [the Swift launcher](qwen4/swift.sh) prepares a W4A16 pack with W8 PLE and serves text with the checkpoint's tokenizer, `xhigh` reasoning, WHT4 KV, prefix reuse and deterministic radix selection. See [setup and measurements](qwen4/PERFORMANCE-3090.md#swift-qwen4-on-sm86).
+For [Swift Qwen4-35B-A3B](https://huggingface.co/ukisai/Swift-Qwen4-35B-A3B), [the Swift launcher](qwen4/swift.sh) prepares a W4A16 pack with W8 PLE and serves text with the checkpoint's tokenizer, `xhigh` reasoning, WHT4 KV, prefix reuse and deterministic radix selection. The optional `qwen4/swift.sh serve --tensor-prefill` raised 4K prefill from 1,227 to 1,665 tok/s on the RTX 3090. It changes rounding and may change outputs. See [setup and measurements](qwen4/PERFORMANCE-3090.md#swift-qwen4-on-sm86).
 
-For current Unbound serving results and the cold versus repeated prompt benchmark, see [RTX 3090 measurements](qwen4/PERFORMANCE-3090.md). With `--reuse-prefix --mtp 0`, each worker can keep one exact text prompt on the GPU (~62 MiB per worker). The primary also keeps complete 512-token checkpoints in the host LRU. Sampling runs anew for each request. On Swift, alternating two 401-token prompts with 32-token answers fell from 439.4 to 144.5 ms per request. Fresh greedy decode reached 216.3 tok/s at 128 tokens.
+For current Unbound serving results and the cold versus repeated prompt benchmark, see [RTX 3090 measurements](qwen4/PERFORMANCE-3090.md). With `--reuse-prefix --mtp 0`, each worker can keep one exact text prompt on the GPU (~62 MiB per worker). The primary also keeps complete 512-token checkpoints in the host LRU. Sampling runs anew for each request. Before the expert routing fix, alternating two 401-token prompts with 32-token answers fell from 439.4 to 144.5 ms per request. Fresh greedy decode reached 216.3 tok/s at 128 tokens.
 
 #### Historical Optimization Campaign Progression (`qwen4-35b-a3b-w4.qbin`, `--mtp 0`, greedy)
 
