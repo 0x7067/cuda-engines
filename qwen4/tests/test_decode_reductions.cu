@@ -294,17 +294,21 @@ static void test_paired_experts(std::mt19937& rng) {
     offsets.put({0,0,1,3,6,13,44,76,T*K});
     moe_grouped_gate_up_swiglu_w4a16_kernel<<<dim3(I/4,E),128>>>(
         x.p, offsets.p, ids.p, w.p, scales.p, ref.p, H, I, K);
-    moe_gate_up_pair_kernel<<<dim3(I/4,E),128>>>(x.p, offsets.p, ids.p, w.p, scales.p, got.p);
+    moe_gate_up_routes_kernel<2><<<dim3(I/4,E),128>>>(x.p, offsets.p, ids.p, w.p, scales.p, got.p);
     auto a = ref.get(T*K*I), b = got.get(T*K*I);
     if (std::memcmp(a.data(), b.data(), a.size()*sizeof(a[0]))) std::exit(1);
-    puts("Paired expert projection vs grouped reference, skewed and odd counts: EXACT");
+    CHECK(cudaMemset(got.p, 0xff, T*K*I*2));
+    moe_gate_up_routes_kernel<3><<<dim3(I/4,E),128>>>(x.p, offsets.p, ids.p, w.p, scales.p, got.p);
+    b = got.get(T*K*I);
+    if (std::memcmp(a.data(), b.data(), a.size()*sizeof(a[0]))) std::exit(1);
+    puts("Two- and three-route expert projections vs grouped reference, skewed and ragged: EXACT");
 
     // Integer weights and power-of-two scales make both paths exact here.
     // The last expert spans more than eight tiles and ends mid-tile.
     for (auto& v : hx) v = __float2bfloat16((int(rng()%9)-4) / 16.f);
     for (auto& v : hs) v = __half_as_ushort(__float2half(1.f/128));
     x.put(hx); scales.put(hs);
-    moe_gate_up_pair_kernel<<<dim3(I/4,E),128>>>(x.p, offsets.p, ids.p, w.p, scales.p, ref.p);
+    moe_gate_up_routes_kernel<2><<<dim3(I/4,E),128>>>(x.p, offsets.p, ids.p, w.p, scales.p, ref.p);
     CHECK(cudaMemset(got.p, 0xff, T*K*I*2));
     moe_grouped_gate_up_wmma_kernel<<<dim3(I/64,E,8),128>>>(
         x.p, offsets.p, ids.p, w.p, scales.p, got.p, H, I, K);

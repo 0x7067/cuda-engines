@@ -44,18 +44,6 @@ __device__ __forceinline__ float warp_sum(float v) {
     return v;
 }
 
-__device__ __forceinline__ void warp_max_idx(float& val, int32_t& idx) {
-#pragma unroll
-    for (int off = 16; off > 0; off >>= 1) {
-        float ov = __shfl_xor_sync(0xFFFFFFFFu, val, off);
-        int32_t oi = __shfl_xor_sync(0xFFFFFFFFu, idx, off);
-        if (ov > val || (ov == val && oi < idx)) {
-            val = ov;
-            idx = oi;
-        }
-    }
-}
-
 // ============================================================================
 // 1. Standard RMSNorm (use_gemma_norm = false: out = x * rsqrt(mean(x^2)+eps) * w)
 // ============================================================================
@@ -370,7 +358,7 @@ __global__ void __launch_bounds__(32 * DRAFT_WARPS) dflash2_gqa_window_attn_kern
 
     // A window is shorter than the ring, so wrap at most once.
     const int base = lo % ring_cap;
-#pragma unroll 2
+#pragma unroll 4
     for (int p = warp; p < hi - lo; p += DRAFT_WARPS) {
         int slot = base + p;
         if (slot >= ring_cap) slot -= ring_cap;
@@ -413,18 +401,21 @@ __global__ void __launch_bounds__(32 * DRAFT_WARPS) dflash2_gqa_window_attn_kern
     __syncthreads();
 
     if (tid >= 128) return;
-    float m_max = s_m[0];
+    // Keep the original ascending order for both sums. Each lane in
+    // a warp supplies the factor for a single partial result.
+    static_assert(DRAFT_WARPS == 32);
+    float highest = s_m[lane];
 #pragma unroll
-    for (int w = 1; w < DRAFT_WARPS; ++w) m_max = fmaxf(m_max, s_m[w]);
-    float num = 0.0f;
-    float den = 0.0f;
+    for (int off = 16; off > 0; off >>= 1)
+        highest = fmaxf(highest, __shfl_xor_sync(0xffffffffu, highest, off));
+    float total = s_l[lane];
+    float factor = total > 0.0f ? expf(s_m[lane] - highest) : 0.0f;
+    float num = 0.0f, den = 0.0f;
 #pragma unroll
     for (int w = 0; w < DRAFT_WARPS; ++w) {
-        if (s_l[w] > 0.0f) {
-            float sc = expf(s_m[w] - m_max);
-            num += s_o[w * 128 + tid] * sc;
-            den += s_l[w] * sc;
-        }
+        float scale = __shfl_sync(0xffffffffu, factor, w);
+        num += s_o[w * 128 + tid] * scale;
+        den += __shfl_sync(0xffffffffu, total, w) * scale;
     }
     __nv_bfloat16* o_ptr = out + (static_cast<size_t>(t) * n_head + qh) * 128;
     o_ptr[tid] = __float2bfloat16(den > 0.0f ? (num / den) : 0.0f);
@@ -462,112 +453,89 @@ __global__ void dflash2_add_bf16_kernel(
 static constexpr int TOPK_BLOCKS = 64;
 static constexpr int TOPK_K = 16;
 
-__global__ void dflash2_topk16_stage1_kernel(
-    const __nv_bfloat16* __restrict__ logits,  // [D1, V]
-    int32_t* __restrict__ tmp_ids,             // [D1, TOPK_BLOCKS, TOPK_K]
-    float* __restrict__ tmp_vals,              // [D1, TOPK_BLOCKS, TOPK_K]
-    int V) {
-    int b = blockIdx.x;
-    int row = blockIdx.y;
-    int tid = threadIdx.x;
-    int start = (V * b) / TOPK_BLOCKS;
-    int end = (V * (b + 1)) / TOPK_BLOCKS;
-    const __nv_bfloat16* lr = logits + static_cast<size_t>(row) * V;
+// Sort by BF16 value, then by increasing offset in this slice. Both
+// signed zeroes have the same rank. As before, NaNs and scores at or
+// below the padding sentinel cannot win. A zero key denotes padding.
+__device__ __forceinline__ unsigned draft_key(__nv_bfloat16 value, unsigned offset) {
+    if (!(__bfloat162float(value) > -1e30f)) return 0;
+    unsigned bits = __bfloat16_as_ushort(value);
+    unsigned magnitude = bits & 0x7fffu;
+    unsigned rank = (bits & 0x8000u) ? 0x8000u - magnitude : 0x8000u + magnitude;
+    return (rank << 16) | (0xffffu - offset);
+}
 
-    // Load slice once into registers (<=16 elems/thread for V<=262144, TOPK_BLOCKS=64, block=256)
-    float lv[16];
-    int32_t li[16];
-    int cnt = 0;
-    for (int i = start + tid; i < end && cnt < 16; i += blockDim.x) {
-        lv[cnt] = __bfloat162float(lr[i]);
-        li[cnt] = i;
-        ++cnt;
+constexpr int TOPK_THREADS = 256;
+static_assert(ModelConfig::VOCAB_SIZE <= TOPK_BLOCKS * TOPK_THREADS * 16);
+static_assert(TOPK_BLOCKS * TOPK_K == TOPK_THREADS * 4);
+
+// Slices are contiguous and each is already sorted when merged. For
+// equal scores the earliest merge slot therefore has the lowest token ID.
+template<int Items, bool Merge = false>
+__global__ void dflash2_topk16_kernel(
+    const __nv_bfloat16* __restrict__ logits, unsigned* __restrict__ scratch,
+    int32_t* __restrict__ ids, float* __restrict__ values, int vocab) {
+    const int tid = threadIdx.x;
+    const int row = blockIdx.y;
+    const int slice = blockIdx.x;
+    const int start = slice * vocab / TOPK_BLOCKS;
+    const int size = (slice + 1) * vocab / TOPK_BLOCKS - start;
+    logits += row * vocab;
+    scratch += row * (TOPK_BLOCKS * TOPK_K);
+    unsigned keys[Items];
+#pragma unroll
+    for (int j = 0; j < Items; ++j) {
+        int i = tid + TOPK_THREADS * j;
+        if constexpr (Merge) {
+            unsigned rank = scratch[i] & 0xffff0000u;
+            keys[j] = rank ? rank | (0xffffu - i) : 0;
+        } else {
+            keys[j] = i < size ? draft_key(logits[start + i], i) : 0;
+        }
     }
-
-    __shared__ float sm_v[8];
-    __shared__ int32_t sm_i[8];
-    __shared__ int32_t win_i;
-
+    __shared__ unsigned partial[TOPK_THREADS / 32], winner, selected[TOPK_K];
+#pragma unroll 1
     for (int k = 0; k < TOPK_K; ++k) {
-        float best_v = -1e30f;
-        int32_t best_i = -1;
-        for (int c = 0; c < cnt; ++c) {
-            if (lv[c] > best_v) { best_v = lv[c]; best_i = li[c]; }
-        }
-        warp_max_idx(best_v, best_i);
-        if ((tid & 31) == 0) {
-            sm_v[tid >> 5] = best_v;
-            sm_i[tid >> 5] = best_i;
-        }
+        unsigned best = 0;
+#pragma unroll
+        for (int j = 0; j < Items; ++j) best = max(best, keys[j]);
+        best = __reduce_max_sync(0xffffffffu, best);
+        if (!(tid & 31)) partial[tid >> 5] = best;
         __syncthreads();
         if (tid < 32) {
-            int nw = blockDim.x >> 5;
-            float v = (tid < nw) ? sm_v[tid] : -1e30f;
-            int32_t idx = (tid < nw) ? sm_i[tid] : -1;
-            warp_max_idx(v, idx);
-            if (tid == 0) {
-                win_i = idx;
-                size_t out_off = (static_cast<size_t>(row) * TOPK_BLOCKS + b) * TOPK_K + k;
-                tmp_ids[out_off] = idx;
-                tmp_vals[out_off] = v;
+            unsigned v = tid < TOPK_THREADS / 32 ? partial[tid] : 0u;
+            v = __reduce_max_sync(0xffffffffu, v);
+            if (!tid) {
+                winner = v;
+                if constexpr (Merge) selected[k] = v;
+                else scratch[slice * TOPK_K + k] = v;
             }
         }
         __syncthreads();
-        int32_t w = win_i;
-        for (int c = 0; c < cnt; ++c) {
-            if (li[c] == w) lv[c] = -1e30f;
+#pragma unroll
+        for (int j = 0; j < Items; ++j) if (keys[j] == winner) keys[j] = 0;
+    }
+    if constexpr (Merge) {
+        if (tid >= TOPK_K) return;
+        unsigned key = selected[tid];
+        int id = 0;
+        if (key) {
+            int i = 0xffffu - (key & 0xffffu);
+            id = (i / TOPK_K) * vocab / TOPK_BLOCKS + (0xffffu - (scratch[i] & 0xffffu));
         }
+        ids[row * TOPK_K + tid] = id;
+        values[row * TOPK_K + tid] = key ? __bfloat162float(logits[id]) : -1e30f;
     }
 }
 
-__global__ void dflash2_topk16_stage2_kernel(
-    const int32_t* __restrict__ tmp_ids,   // [D1, TOPK_BLOCKS * TOPK_K]
-    const float* __restrict__ tmp_vals,    // [D1, TOPK_BLOCKS * TOPK_K]
-    int32_t* __restrict__ out_ids,         // [D1, TOPK_K]
-    float* __restrict__ out_vals) {        // [D1, TOPK_K]
-    int row = blockIdx.x;
-    int tid = threadIdx.x;
-    constexpr int M = TOPK_BLOCKS * TOPK_K;  // 1024
-    const int32_t* ti = tmp_ids + static_cast<size_t>(row) * M;
-    const float* tv = tmp_vals + static_cast<size_t>(row) * M;
-
-    __shared__ int32_t s_id[M];
-    __shared__ float s_val[M];
-    for (int i = tid; i < M; i += blockDim.x) {
-        s_id[i] = ti[i];
-        s_val[i] = tv[i];
-    }
-    __syncthreads();
-
-    __shared__ float sm_v[8];
-    __shared__ int32_t sm_pos[8];
-
-    for (int k = 0; k < TOPK_K; ++k) {
-        float best_v = -1e30f;
-        int32_t best_pos = -1;
-        for (int i = tid; i < M; i += blockDim.x) {
-            float v = s_val[i];
-            if (v > best_v) { best_v = v; best_pos = i; }
-        }
-        warp_max_idx(best_v, best_pos);
-        if ((tid & 31) == 0) {
-            sm_v[tid >> 5] = best_v;
-            sm_pos[tid >> 5] = best_pos;
-        }
-        __syncthreads();
-        if (tid < 32) {
-            int nw = blockDim.x >> 5;
-            float v = (tid < nw) ? sm_v[tid] : -1e30f;
-            int32_t pos = (tid < nw) ? sm_pos[tid] : -1;
-            warp_max_idx(v, pos);
-            if (tid == 0) {
-                out_ids[static_cast<size_t>(row) * TOPK_K + k] = (pos >= 0) ? s_id[pos] : 0;
-                out_vals[static_cast<size_t>(row) * TOPK_K + k] = v;
-                if (pos >= 0) s_val[pos] = -1e30f;
-            }
-        }
-        __syncthreads();
-    }
+void draft_top16(const __nv_bfloat16* logits, unsigned* scratch, int32_t* ids, float* values,
+                 int rows, int vocab, cudaStream_t stream) {
+    dim3 slices(TOPK_BLOCKS, rows);
+    if (vocab <= TOPK_BLOCKS * TOPK_THREADS * 6)
+        dflash2_topk16_kernel<6><<<slices, TOPK_THREADS, 0, stream>>>(logits, scratch, nullptr, nullptr, vocab);
+    else
+        dflash2_topk16_kernel<16><<<slices, TOPK_THREADS, 0, stream>>>(logits, scratch, nullptr, nullptr, vocab);
+    dflash2_topk16_kernel<4, true><<<dim3(1, rows), TOPK_THREADS, 0, stream>>>(
+        logits, scratch, ids, values, vocab);
 }
 
 // ============================================================================
@@ -976,8 +944,7 @@ bool DFlash2Drafter::init_state() {
     size_t o_up = reg(static_cast<size_t>(B) * FF * 2);
     size_t o_selh = reg(static_cast<size_t>(D1) * cfg_.selector_rank * 2);
     size_t o_tok = reg(static_cast<size_t>(B) * sizeof(int32_t));
-    size_t o_tk_ti = reg(static_cast<size_t>(D1) * TOPK_BLOCKS * TOPK_K * sizeof(int32_t));
-    size_t o_tk_tv = reg(static_cast<size_t>(D1) * TOPK_BLOCKS * TOPK_K * sizeof(float));
+    size_t o_topk = reg(static_cast<size_t>(D1) * TOPK_BLOCKS * TOPK_K * sizeof(unsigned));
     size_t o_tk_i = reg(static_cast<size_t>(D1) * TOPK_K * sizeof(int32_t));
     size_t o_tk_v = reg(static_cast<size_t>(D1) * TOPK_K * sizeof(float));
     size_t o_out = reg(static_cast<size_t>(D1) * sizeof(int32_t));
@@ -1000,8 +967,7 @@ bool DFlash2Drafter::init_state() {
     d_up_ = reinterpret_cast<__nv_bfloat16*>(base + o_up);
     d_selh_ = reinterpret_cast<__nv_bfloat16*>(base + o_selh);
     d_tok_ = reinterpret_cast<int32_t*>(base + o_tok);
-    d_topk_tmp_ids_ = reinterpret_cast<int32_t*>(base + o_tk_ti);
-    d_topk_tmp_vals_ = reinterpret_cast<float*>(base + o_tk_tv);
+    d_topk_scratch_ = reinterpret_cast<unsigned*>(base + o_topk);
     d_topk_ids_ = reinterpret_cast<int32_t*>(base + o_tk_i);
     d_topk_vals_ = reinterpret_cast<float*>(base + o_tk_v);
     d_out_ids_ = reinterpret_cast<int32_t*>(base + o_out);
@@ -1138,11 +1104,8 @@ const int32_t* DFlash2Drafter::enqueue_draft(
         launch_w8a16_linear(d_xn_, target_w.lm_head.packed, target_w.lm_head.scale,
                             d_shared_logits, num_draft, draft_vocab, H, s);
 
-        dim3 tk1_grid(TOPK_BLOCKS, num_draft);
-        dflash2_topk16_stage1_kernel<<<tk1_grid, 256, 0, s>>>(
-            d_shared_logits, d_topk_tmp_ids_, d_topk_tmp_vals_, draft_vocab);
-        dflash2_topk16_stage2_kernel<<<num_draft, 256, 0, s>>>(
-            d_topk_tmp_ids_, d_topk_tmp_vals_, d_topk_ids_, d_topk_vals_);
+        draft_top16(d_shared_logits, d_topk_scratch_, d_topk_ids_, d_topk_vals_,
+                    num_draft, draft_vocab, s);
 
         launch_bf16_linear(d_xn_, sel_hidden_proj_, d_selh_, num_draft, cfg_.selector_rank, H, s);
         dflash2_candidate_path_kernel<<<1, 256, 0, s>>>(

@@ -76,6 +76,7 @@ SHA256
         [[ -s $overlay ]] || { echo "Missing Swift W8 overlay. Run swift.sh prepare." >&2; exit 1; }
         [[ -s $draft/config.json && -s $draft/model.safetensors ]] ||
             { echo "Missing DFlash 2. Run swift.sh prepare." >&2; exit 1; }
+        python3 "$root/qwen4/swift_memory.py" "--$1"
         args=(--qbin "$pack" --tokenizer "$tokenizer" --swift-dense-w8 "$overlay"
               --dflash2 "$draft" --dflash2-drafts 2 --dflash2-shortlist
               --kv-cache k8v5 --ctx 262144 --mtp 0 --effort xhigh --radix-qsa)

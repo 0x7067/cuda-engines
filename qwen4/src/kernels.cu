@@ -5275,9 +5275,11 @@ __global__ void moe_group_tokens_by_expert_kernel(
     }
 }
 
-// Native Qwen4 dimensions. Two routes share unpacked weights. Keeping only
-// one pair live leaves enough registers for more resident warps on SM86.
-__global__ void moe_gate_up_pair_kernel(
+// Native 2048x512 projections. Short prompts share each unpack over two
+// routes. For long chunks keep both packed halves resident and amortize
+// each unpack over three routes without changing either dot product.
+template<int Routes>
+__global__ void moe_gate_up_routes_kernel(
     const __nv_bfloat16* __restrict__ x,
     const int32_t* __restrict__ offsets, const int32_t* __restrict__ indices,
     const uint32_t* __restrict__ weights, const uint16_t* __restrict__ scales,
@@ -5290,37 +5292,58 @@ __global__ void moe_gate_up_pair_kernel(
     int begin = offsets[e], end = offsets[e + 1];
     if (begin == end) return;
     int r = e * (2 * interm) + row;
-    const uint4* packed = reinterpret_cast<const uint4*>(weights) + r * packs;
-    scales += r * groups;
-    for (int pos = begin; pos < end; pos += 2) {
-        int tk[2] = {indices[pos], indices[min(pos + 1, end - 1)]};
-        float gate[2] = {}, up[2] = {};
+    const uint4* packed = reinterpret_cast<const uint4*>(weights) + r * packs + lane;
+    scales += r * groups + lane / 4;
+    struct Slice {
+        uint4 gate, up;
+        float sg, su;
+    };
+    auto load = [&](int i) -> Slice {
+        return {packed[i], packed[interm * packs + i],
+                f16_to_f32(scales[i / 4]), f16_to_f32(scales[interm * groups + i / 4])};
+    };
+    static_assert(packs == 64 && (Routes == 2 || Routes == 3));
+    Slice first, second;
+    if constexpr (Routes == 3) {
+        first = load(0);
+        second = load(32);
+    }
+    for (int pos = begin; pos < end; pos += Routes) {
+        // A uniform clamped gather also covers ragged groups and keeps
+        // register pressure lower than peeling off the first route on SM86.
+        int tk[Routes];
+#pragma unroll
+        for (int t = 0; t < Routes; ++t) tk[t] = indices[min(pos + t, end - 1)];
+        float gate[Routes] = {}, up[Routes] = {};
+        // Unrolling both halves at once keeps 128 dequantized values live.
 #pragma unroll 1
-        for (int i = lane; i < packs; i += 32) {
-            uint4 pg = packed[i], pu = packed[interm * packs + i];
+        for (int p = 0; p < 2; ++p) {
+            int i = lane + p * 32;
+            Slice slice;
+            if constexpr (Routes == 3) slice = p ? second : first;
+            else slice = load(p * 32);
+            uint4 pg = slice.gate, pu = slice.up;
             uint32_t wg[] = {pg.x, pg.y, pg.z, pg.w};
             uint32_t wu[] = {pu.x, pu.y, pu.z, pu.w};
-            float sg = f16_to_f32(scales[i / 4]);
-            float su = f16_to_f32(scales[interm * groups + i / 4]);
-            float gs[2] = {}, us[2] = {};
+            float gs[Routes] = {}, us[Routes] = {};
 #pragma unroll
             for (int j = 0; j < 4; ++j) {
                 Deq8 g = dequant_q4_u32(wg[j]), u = dequant_q4_u32(wu[j]);
 #pragma unroll
-                for (int t = 0; t < 2; ++t) {
+                for (int t = 0; t < Routes; ++t) {
                     uint4 a = reinterpret_cast<const uint4*>(x)[(tk[t] / top_k) * (hidden / 8) + i * 4 + j];
                     gs[t] += dot8_bf16_u4_pre(a, g);
                     us[t] += dot8_bf16_u4_pre(a, u);
                 }
             }
 #pragma unroll
-            for (int t = 0; t < 2; ++t) {
-                gate[t] += gs[t] * sg;
-                up[t] += us[t] * su;
+            for (int t = 0; t < Routes; ++t) {
+                gate[t] += gs[t] * slice.sg;
+                up[t] += us[t] * slice.su;
             }
         }
 #pragma unroll
-        for (int t = 0; t < 2; ++t) {
+        for (int t = 0; t < Routes; ++t) {
             float g = warp_reduce_sum(gate[t]), u = warp_reduce_sum(up[t]);
             if (lane == 0 && pos + t < end)
                 out[tk[t] * interm + row] = __float2bfloat16(siluf_fast(g) * u);
@@ -5762,8 +5785,11 @@ void launch_moe_experts_w4a16(
             moe_grouped_gate_up_wmma_kernel<<<dim3(interm / 64, num_experts, 8), 128, 0, s>>>(
                 x, d_exp_offsets, d_sorted_tk, gate_up_packed, gate_up_scale, d_interm_buf,
                 hidden, interm, top_k);
+        } else if (native && T >= 256) {
+            moe_gate_up_routes_kernel<3><<<dim3(128, num_experts), 128, 0, s>>>(
+                x, d_exp_offsets, d_sorted_tk, gate_up_packed, gate_up_scale, d_interm_buf);
         } else if (native) {
-            moe_gate_up_pair_kernel<<<dim3(128, num_experts), 128, 0, s>>>(
+            moe_gate_up_routes_kernel<2><<<dim3(128, num_experts), 128, 0, s>>>(
                 x, d_exp_offsets, d_sorted_tk, gate_up_packed, gate_up_scale, d_interm_buf);
         } else {
             moe_grouped_gate_up_swiglu_w4a16_kernel<<<dim3((interm + 3) / 4, num_experts), 128, 0, s>>>(

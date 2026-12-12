@@ -14,12 +14,25 @@ independent state. MTP, suffix lookup and `--tensor-prefill` are off. The server
 to `xhigh`, temperature 1, top-p 0.95, top-k 20 and no penalties.
 Clients can override `reasoning_effort` per request.
 
+The [eight versus sixteen expert study](experiments/swift-routing/README.md)
+compared the trained router, sixteen normally weighted experts and
+sixteen with per-token rescaling. The daily profile keeps eight. It
+passed 22/24 local Python programming tasks in 122 seconds at xhigh.
+The rescaled variant passed 18/24 in 136 seconds and plain sixteen
+passed 23/24 in 153 seconds.
+
 The development volume also holds k3s images. Fresh preparation needs
 148 GiB plus 20% of the volume kept free. It uses `hf`, `uv` and the built
 engine. A cached pack, tokenizer, verified overlay and verified drafter skip network
 and quantization. With an existing pack and a missing overlay, only the
 index and seven source shards are needed. Reserve the GPU before running
 a benchmark or server and restore the serving deployment afterward.
+The local launcher also checks available host RAM and inherited cgroup
+v2 memory limits before loading. It budgets 24 GiB for the 19.85 GiB PLE
+table, CUDA staging, drafter and working memory, plus 2 GiB for the
+server's host cache. Run `python3 qwen4/swift_memory.py` before direct
+benchmark invocations. The check is a snapshot. Concurrent jobs can
+consume the remaining memory during a run.
 
 ```sh
 make all && make check
@@ -147,10 +160,10 @@ python3 qwen4/tests/bench_swift_parallel.py 18749 --padding 261632
 
 On 2026-12-12 the authenticated loopback endpoint on the RTX 3090 used
 the 300 W profile with +1,500 MHz memory offset, CUDA 13.2 and two
-262,144-token workers. Both builds used the same W4 routed experts,
+262,144-token workers. All builds used the same W4 routed experts,
 W8 dense projections and PLE, K8V5 and radix QSA. The second build
 includes the prefill and cache changes at `9f3e769` and DFlash 2 at
-`66dde35`. The comparison measures the combined changes.
+`66dde35`. Build `6f8c44a` also includes the K8V5 attention changes below.
 
 Two different counting prompts used temperature zero, no penalties,
 reasoning off and 257 output tokens per stream. Each solo rate measures
@@ -164,11 +177,13 @@ speculation. See the mixed prompts above for a separate decode test.
 |---|---|---:|---:|---:|
 | `8fedab5` | Short | 189.4 / 189.1 | 110.4 / 110.4 | 221.6 |
 | `66dde35` | Short | 268.8 / 269.3 | 159.1 / 158.8 | 318.3 |
+| `6f8c44a` | Short | 275.0 / 276.1 | 160.5 / 160.3 | 321.7 |
 | `8fedab5` | 8,250 / 8,255 | 167.7 / 168.2 | 103.1 / 103.1 | 206.8 |
 | `66dde35` | 8,250 / 8,255 | 249.6 / 249.7 | 148.8 / 148.8 | 297.3 |
+| `6f8c44a` | 8,250 / 8,255 | 260.3 / 260.6 | 152.4 / 152.4 | 305.5 |
 | `66dde35` | 261,692 / 261,697 | 222.3 / 222.5 | 133.7 / 133.7 | 259.8 |
 
-At 8K, first content for both cold requests arrived in 15.006 / 15.049 s,
+At `66dde35`, first content for the cold 8K requests arrived in 15.006 / 15.049 s,
 previously 15.826 / 15.802 s. A short edit followed by one generated
 token took 80 / 82 ms with 8,192 reused tokens on each worker. The
 previous build took 101 ms / 7.273 s and reused 8,192 / 0 tokens.
@@ -176,7 +191,14 @@ A separate cold switch from Unbound to Swift, including a 16-token
 arithmetic answer, took 26.653 s. Both Swift aliases reused all 39
 prompt tokens and produced the same seeded result as the canonical ID.
 
-The two near-full prompts used repeated padding. Cold first content took
+At `6f8c44a`, the same cold 8K requests took 14.261 / 14.143 s to first
+content and both edits took 77 ms. A switch from Unbound to Swift and
+the same 16-token completion took 20.283 s. Concurrent seeded responses
+in Portuguese and Python matched solo responses, including with different
+penalties. Changing the seeds changed both answers. The API also passed
+the tool call, in-batch stop and over-capacity request checks.
+
+At `66dde35`, two near-full prompts used repeated padding. Cold first content took
 566.916 / 565.127 s. Both edits hit 261,632 tokens and took 146 / 158 ms
 for a one-token response. GPU memory free after the run was 359 MiB.
 With one through eight slots left on each worker, requests for 16 tokens
@@ -236,6 +258,48 @@ The mixed 12-prompt qualification above now measured 193.6 tok/s plain,
 checkpoints, with 356 MiB free. All token IDs and final sampling states
 matched their controls. All 508 full-vocabulary logit rows and all 60
 greedy hashes across the two 8K suites matched the previous build.
+
+### Swift draft selection and expert prefill
+
+On 2026-12-12 the RTX 3090 at 300 W, CUDA 13.2, ran isolated CUDA event
+tests with synthetic inputs. Times are median microseconds per call.
+Candidate selection includes both reduction stages over two rows.
+Attention uses three rows, 16 query heads, two KV heads and a 2,048-token
+window at position 261,777. Both use five samples. The expert tests
+use nine interleaved samples of five calls, 256 experts, top eight and
+the native 2,048 × 512 W4A16 gate and up projections.
+
+| Operation | Previous | Optimized |
+|---|---:|---:|
+| Draft top 16, 98,304 IDs | 23.75 | 9.76 |
+| Draft top 16, 248,320 IDs | 29.08 | 13.19 |
+| Draft window attention | 34.62 | 30.19 |
+| Expert gate and up, 32 rows, even routing | 299.0 | 294.7 |
+| Expert gate and up, 256 rows, even routing | 1,564.3 | 1,456.7 |
+| Expert gate and up, 512 rows, even routing | 2,975.9 | 2,655.2 |
+| Expert gate and up, 512 rows, skewed routing | 2,901.4 | 2,757.0 |
+
+Packing the BF16 score rank and inverted offset into one word allows
+warp integer maximum reductions. Equal scores prefer the earliest ID,
+including signed zeros. A final gather recovers the original score.
+Scratch fell from 56 to 28 KiB per worker. Draft attention computes
+the merge factors in parallel and retains the original summation order.
+At 256 or more prompt rows the native expert kernel holds both packed
+halves in registers and shares each unpack across three routes. It keeps
+two routes for shorter prompts, where three took 368.2 µs at 32 rows.
+The compiler reported 18 and 28 registers for the two vocabulary sizes,
+20 for the merge, 56 for attention, and 56 and 72 for the two expert
+kernels. All had zero spills. The kernel comparisons were byte-exact.
+
+The same 12 short generations measured 192.7 tok/s for the plain
+target, 187.1 with suffix and 220.4 with adaptive DFlash (229.6 greedy
+and 212.0 sampled). The previous DFlash run measured 222.3 tok/s, so
+these kernel gains did not establish a further short decode speedup.
+All 12 outputs and final RNG states matched the plain target for both
+speculative methods. All 508 full-vocabulary rows matched, and the
+dual-worker 256K graph and checkpoint test left 356 MiB free. Across
+the two 8K suites all 60 greedy hashes matched `6f8c44a`, including
+W4/WHT4 with the full draft vocabulary.
 
 ### Earlier cache and concurrency measurements
 

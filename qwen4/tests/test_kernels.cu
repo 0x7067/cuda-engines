@@ -1,6 +1,6 @@
 #include "../src/kernels.cuh"
 #include "../src/config.hpp"
-// Exercise the private sliding-window kernel without exporting test hooks.
+// Exercise the private draft kernels without exporting test hooks.
 #include "../src/dflash2.cu"
 
 #include <algorithm>
@@ -932,6 +932,62 @@ static void test_swift_decode_fusion() {
     printf("Swift W8 fused GDN, QSA and mixed MoE decode EXACT\n");
 }
 
+static void test_draft_top16() {
+    constexpr int rows = 5, count = rows * TOPK_K;
+    std::mt19937 rng(846);
+    unsigned* scratch = nullptr;
+    int32_t* ids = nullptr;
+    float* values = nullptr;
+    CUDA_CHECK(cudaMalloc(&scratch, rows * TOPK_BLOCKS * TOPK_K * sizeof(unsigned)));
+    CUDA_CHECK(cudaMalloc(&ids, count * sizeof(int32_t)));
+    CUDA_CHECK(cudaMalloc(&values, count * sizeof(float)));
+    for (int vocab : {17, 98304, 98305, ModelConfig::VOCAB_SIZE}) {
+        std::vector<uint16_t> scores(rows * vocab);
+        for (int i = 0; i < vocab; ++i) {
+            scores[i] = f32_to_bf16((rng() % 801) * 0.125f - 50);
+            scores[vocab + i] = f32_to_bf16((i & 1) ? -0.0f : 0.0f);
+            scores[2*vocab + i] = f32_to_bf16(-float(i % 13 + 1));
+            scores[3*vocab + i] = f32_to_bf16(i % 3 ? -INFINITY : NAN);
+            scores[4*vocab + i] = f32_to_bf16(i < 5 ? 5.0f : NAN);
+        }
+        scores[2*vocab - 1] = f32_to_bf16(INFINITY);
+        scores[2*vocab] = f32_to_bf16(NAN);
+        scores[3*vocab - 1] = f32_to_bf16(INFINITY);
+        __nv_bfloat16* logits = nullptr;
+        CUDA_CHECK(cudaMalloc(&logits, scores.size() * sizeof(uint16_t)));
+        CUDA_CHECK(cudaMemcpy(logits, scores.data(), scores.size() * sizeof(uint16_t), cudaMemcpyHostToDevice));
+        draft_top16(logits, scratch, ids, values, rows, vocab, 0);
+        int32_t got_ids[count];
+        float got_values[count];
+        CUDA_CHECK(cudaMemcpy(got_ids, ids, sizeof(got_ids), cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaMemcpy(got_values, values, sizeof(got_values), cudaMemcpyDeviceToHost));
+        for (int row = 0; row < rows; ++row) {
+            auto score = [&](int i) { return bf16_to_f32_host(scores[row*vocab + i]); };
+            std::vector<int> order;
+            for (int i = 0; i < vocab; ++i) if (score(i) > -1e30f) order.push_back(i);
+            int n = std::min(TOPK_K, int(order.size()));
+            std::partial_sort(order.begin(), order.begin() + n, order.end(), [&](int a, int b) {
+                return score(a) > score(b) || (score(a) == score(b) && a < b);
+            });
+            for (int k = 0; k < TOPK_K; ++k) {
+                int i = row * TOPK_K + k;
+                int id = k < n ? order[k] : 0;
+                float v = k < n ? score(id) : -1e30f;
+                if (got_ids[i] != id || std::memcmp(&v, &got_values[i], sizeof(v))) {
+                    std::fprintf(stderr, "Draft top-16 mismatch vocab=%d row=%d k=%d expected=%d got=%d\n",
+                                 vocab, row, k, id, got_ids[i]);
+                    std::exit(1);
+                }
+            }
+        }
+        CUDA_CHECK(cudaFree(logits));
+    }
+    CUDA_CHECK(cudaFree(scratch));
+    CUDA_CHECK(cudaFree(ids));
+    CUDA_CHECK(cudaFree(values));
+    puts("DFlash 2 draft top-16 vs CPU, shortlist, full, ragged, ties and nonfinite EXACT");
+}
+
 static void test_draft_window() {
     constexpr int T = 3, H = 16, KV = 2, D = 128, window = 2048, cap = window + 64;
     std::mt19937 rng(817);
@@ -981,6 +1037,7 @@ static void test_draft_window() {
 }
 
 int main() {
+    test_draft_top16();
     test_draft_window();
     test_swift_decode_fusion();
     test_hyper_connections();
@@ -989,6 +1046,6 @@ int main() {
     test_qsa_indexer_and_sparse_gqa();
     test_moe_router_and_experts();
     test_mtp_hc_fuse();
-    printf("ALL 8 QWEN4 KERNEL TESTS PASSED!\n");
+    printf("ALL 9 QWEN4 KERNEL TESTS PASSED!\n");
     return 0;
 }

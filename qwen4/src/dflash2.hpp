@@ -143,8 +143,7 @@ private:
     __nv_bfloat16* d_selh_ = nullptr;       // [7, 256]
 
     int32_t* d_tok_ = nullptr;              // [8]
-    int32_t* d_topk_tmp_ids_ = nullptr;     // [7, 64, 16]
-    float* d_topk_tmp_vals_ = nullptr;      // [7, 64, 16]
+    unsigned* d_topk_scratch_ = nullptr;   // [7, 64, 16] packed score and offset
     int32_t* d_topk_ids_ = nullptr;         // [7, 16]
     float* d_topk_vals_ = nullptr;          // [7, 16]
     int32_t* d_out_ids_ = nullptr;          // [7]
