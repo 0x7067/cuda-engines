@@ -3393,17 +3393,20 @@ __device__ __forceinline__ void store_mixed_kv(
     reinterpret_cast<uint32_t*>(vc)[lane] = lo;
 }
 
-template<int M>
+template<int M, bool VectorKeys = false>
 __device__ __forceinline__ void load_mixed_kv(
     const void* keys, const void* values, int64_t slot, int lane, float ks,
     float vs, float lut, float* k, float* v) {
     auto* kc = static_cast<const int8_t*>(keys) + slot * 256;
     auto* vc = static_cast<const uint8_t*>(values) + slot * (M == 3 ? 128 : 160);
+    uint2 key;
+    if constexpr (VectorKeys) key = reinterpret_cast<const uint2*>(kc)[lane];
     unsigned lo = reinterpret_cast<const uint32_t*>(vc)[lane];
     unsigned hi = M == 4 ? vc[128 + lane] : 0;
 #pragma unroll
     for (int i = 0; i < 8; ++i) {
-        k[i] = kc[lane*8+i] * ks;
+        if constexpr (VectorKeys) k[i] = reinterpret_cast<const int8_t*>(&key)[i] * ks;
+        else k[i] = kc[lane*8+i] * ks;
         unsigned code = (lo >> (4*i)) & 15u;
         if constexpr (M == 3) v[i] = cuda_engines::wht4_dequant_nibble(lut, code) * vs;
         else v[i] = (int(code | (((hi >> i) & 1u) << 4)) - 16) * vs;
@@ -4158,7 +4161,7 @@ void launch_qsa_indexer_score_topk(
 // QSA Sparse GQA Attention (16 Q / 2 KV heads, D=256, BF16 / INT8 / WHT-KV4)
 // ============================================================================
 
-template <int KV_MODE, int WARPS = 8>
+template <int KV_MODE, int WARPS = 8, int HEADS = 1>
 __global__ void qsa_sparse_gqa_kernel(
     const __nv_bfloat16* __restrict__ q,
     const __nv_bfloat16* __restrict__ gate,
@@ -4171,9 +4174,10 @@ __global__ void qsa_sparse_gqa_kernel(
     int T, int max_sel_stride,
     __nv_bfloat16* __restrict__ out,
     const int32_t* __restrict__ block_table) {
-    // Eight warps scan disjoint selected-token stripes, then merge online
-    // softmax accumulators. No global scratch or extra launch is required.
-    int hq = blockIdx.x;
+    // A group of queries shares the same key and value. Keep each head's
+    // original stripe order and FP32 arithmetic when amortizing unpacking.
+    static_assert(HEADS <= WARPS && ModelConfig::ATTN_GQA_GROUP % HEADS == 0);
+    int hq = blockIdx.x * HEADS;
     int t = blockIdx.y;
     int lane = threadIdx.x & 31;
     int warp = threadIdx.x >> 5;
@@ -4183,15 +4187,15 @@ __global__ void qsa_sparse_gqa_kernel(
     int n_sel = num_selected[t];
     const int32_t* sel = selected_indices + static_cast<int64_t>(t) * max_sel_stride;
 
-    const __nv_bfloat16* qr = q + (static_cast<int64_t>(t) * ModelConfig::ATTN_Q_HEADS + hq) * 256;
-    const __nv_bfloat16* gr = gate + (static_cast<int64_t>(t) * ModelConfig::ATTN_Q_HEADS + hq) * 256;
-    __nv_bfloat16* yr = out + (static_cast<int64_t>(t) * ModelConfig::ATTN_Q_HEADS + hq) * 256;
-
-    float qv[8], acc[8];
+    const int64_t offset = (static_cast<int64_t>(t) * ModelConfig::ATTN_Q_HEADS + hq) * 256;
+    float qv[HEADS][8], sums[HEADS][8] = {};
+    float maxima[HEADS], denoms[HEADS] = {};
 #pragma unroll
-    for (int i = 0; i < 8; ++i) {
-        qv[i] = __bfloat162float(qr[lane * 8 + i]);
-        acc[i] = 0.0f;
+    for (int h = 0; h < HEADS; ++h) {
+        maxima[h] = -FLT_MAX;
+        const __nv_bfloat16* qr = q + offset + h * 256;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) qv[h][i] = __bfloat162float(qr[lane * 8 + i]);
     }
 
     float lut_reg = 0.0f;
@@ -4199,8 +4203,6 @@ __global__ void qsa_sparse_gqa_kernel(
         lut_reg = cuda_engines::wht4_load_lut_reg(lane);
     }
 
-    float m_run = -FLT_MAX;
-    float l_run = 0.0f;
     constexpr float inv_sqrt_d = 0.0625f;  // 1 / sqrt(256)
 
     for (int idx = warp; idx < n_sel; idx += WARPS) {
@@ -4229,7 +4231,7 @@ __global__ void qsa_sparse_gqa_kernel(
                 vv[i] = static_cast<float>(vc[lane * 8 + i]) * vs;
             }
         } else if constexpr (KV_MODE >= 3) {
-            load_mixed_kv<KV_MODE>(k_cache_void, v_cache_void, head_slot, lane,
+            load_mixed_kv<KV_MODE, (HEADS > 1)>(k_cache_void, v_cache_void, head_slot, lane,
                 f16_to_f32(k_scale[head_slot]), f16_to_f32(v_scale[head_slot]), lut_reg, kv, vv);
         } else {
             float ks = f16_to_f32(k_scale[head_slot]);
@@ -4245,32 +4247,38 @@ __global__ void qsa_sparse_gqa_kernel(
             }
         }
 
-        float dot = 0.0f;
 #pragma unroll
-        for (int i = 0; i < 8; ++i) dot += qv[i] * kv[i];
-        float score = warp_reduce_sum(dot) * inv_sqrt_d;
-
-        float m_new = fmaxf(m_run, score);
-        float alpha = (m_run == -FLT_MAX) ? 0.0f : expf(m_run - m_new);
-        float p = expf(score - m_new);
-        l_run = l_run * alpha + p;
+        for (int h = 0; h < HEADS; ++h) {
+            float dot = 0.0f;
 #pragma unroll
-        for (int i = 0; i < 8; ++i) acc[i] = acc[i] * alpha + p * vv[i];
-        m_run = m_new;
+            for (int i = 0; i < 8; ++i) dot += qv[h][i] * kv[i];
+            float score = warp_reduce_sum(dot) * inv_sqrt_d;
+            float m_new = fmaxf(maxima[h], score);
+            float alpha = (maxima[h] == -FLT_MAX) ? 0.0f : expf(maxima[h] - m_new);
+            float p = expf(score - m_new);
+            denoms[h] = denoms[h] * alpha + p;
+#pragma unroll
+            for (int i = 0; i < 8; ++i) sums[h][i] = sums[h][i] * alpha + p * vv[i];
+            maxima[h] = m_new;
+        }
     }
 
-    __shared__ float partial[WARPS][258];
-    if (lane == 0) { partial[warp][256] = m_run; partial[warp][257] = l_run; }
+    __shared__ float parts[HEADS][WARPS][258];
 #pragma unroll
-    for (int i = 0; i < 8; ++i) partial[warp][lane * 8 + i] = acc[i];
+    for (int h = 0; h < HEADS; ++h) {
+        if (!lane) { parts[h][warp][256] = maxima[h]; parts[h][warp][257] = denoms[h]; }
+#pragma unroll
+        for (int i = 0; i < 8; ++i) parts[h][warp][lane * 8 + i] = sums[h][i];
+    }
     __syncthreads();
-    if (warp != 0) return;
+    if (warp >= HEADS) return;
+    const auto& partial = parts[warp];
+    const __nv_bfloat16* gr = gate + offset + warp * 256;
+    __nv_bfloat16* yr = out + offset + warp * 256;
     float m_all = -FLT_MAX;
 #pragma unroll
     for (int w = 0; w < WARPS; ++w) m_all = fmaxf(m_all, partial[w][256]);
-    l_run = 0.0f;
-#pragma unroll
-    for (int i = 0; i < 8; ++i) acc[i] = 0.0f;
+    float l_run = 0.0f, acc[8] = {};
 #pragma unroll
     for (int w = 0; w < WARPS; ++w) {
         float rescale = partial[w][257] > 0.0f ? expf(partial[w][256] - m_all) : 0.0f;
@@ -4297,8 +4305,8 @@ __global__ void qsa_sparse_gqa_kernel(
 // GQA-Grouped Split-K QSA Sparse Attention:
 // Each block handles ONE KV head (all 8 Q heads in the GQA group = 8 warps) and 1/NUM_SPLITS
 // of the selected tokens, loading K & V into shared memory ONCE per token (8x less DRAM traffic)
-// and exposing 2 * NUM_SPLITS = 64 blocks on SM86.
-template <int KV_MODE, int NUM_SPLITS = 32>
+// and exposing 2 * NUM_SPLITS blocks per row on SM86.
+template <int KV_MODE, int NUM_SPLITS = 32, bool TILED = false>
 __global__ void qsa_sparse_gqa_splitk_kernel(
     const __nv_bfloat16* __restrict__ q,
     const void* __restrict__ k_cache_void,
@@ -4342,57 +4350,10 @@ __global__ void qsa_sparse_gqa_splitk_kernel(
         lut_reg = cuda_engines::wht4_load_lut_reg(lane);
     }
 
-    __shared__ float s_k[2][256];
-    __shared__ float s_v[2][256];
-
     float m_run = -FLT_MAX;
     float l_run = 0.0f;
     constexpr float inv_sqrt_d = 0.0625f;
-    int buf = 0;
-
-    for (int idx = split_id; idx < n_sel; idx += NUM_SPLITS) {
-        int logical_pos = sel[idx];
-        if (logical_pos < 0) continue;
-        int slot = resolve_kv_slot(logical_pos, block_table);
-        int64_t head_slot = static_cast<int64_t>(slot) * ModelConfig::ATTN_KV_HEADS + hkv;
-
-        float* cur_k = s_k[buf];
-        float* cur_v = s_v[buf];
-        if constexpr (KV_MODE == 0) {
-            const __nv_bfloat16* kc = reinterpret_cast<const __nv_bfloat16*>(k_cache_void) + head_slot * 256;
-            const __nv_bfloat16* vc = reinterpret_cast<const __nv_bfloat16*>(v_cache_void) + head_slot * 256;
-            cur_k[tid] = __bfloat162float(kc[tid]);
-            cur_v[tid] = __bfloat162float(vc[tid]);
-        } else if constexpr (KV_MODE == 1) {
-            float ks = f16_to_f32(k_scale[head_slot]);
-            float vs = f16_to_f32(v_scale[head_slot]);
-            const int8_t* kc = reinterpret_cast<const int8_t*>(k_cache_void) + head_slot * 256;
-            const int8_t* vc = reinterpret_cast<const int8_t*>(v_cache_void) + head_slot * 256;
-            cur_k[tid] = static_cast<float>(kc[tid]) * ks;
-            cur_v[tid] = static_cast<float>(vc[tid]) * vs;
-        } else if constexpr (KV_MODE >= 3) {
-            if (warp == 0) load_mixed_kv<KV_MODE>(k_cache_void, v_cache_void, head_slot, lane,
-                f16_to_f32(k_scale[head_slot]), f16_to_f32(v_scale[head_slot]), lut_reg,
-                cur_k + lane * 8, cur_v + lane * 8);
-        } else {
-            if (warp == 0) {
-                float ks = f16_to_f32(k_scale[head_slot]);
-                float vs = f16_to_f32(v_scale[head_slot]);
-                const uint32_t* kc = reinterpret_cast<const uint32_t*>(reinterpret_cast<const uint8_t*>(k_cache_void) + head_slot * 128);
-                const uint32_t* vc = reinterpret_cast<const uint32_t*>(reinterpret_cast<const uint8_t*>(v_cache_void) + head_slot * 128);
-                uint32_t kp = kc[lane];
-                uint32_t vp = vc[lane];
-#pragma unroll
-                for (int i = 0; i < 8; ++i) {
-                    cur_k[lane * 8 + i] = cuda_engines::wht4_dequant_nibble(lut_reg, (kp >> (i * 4)) & 0xFu) * ks;
-                    cur_v[lane * 8 + i] = cuda_engines::wht4_dequant_nibble(lut_reg, (vp >> (i * 4)) & 0xFu) * vs;
-                }
-            }
-        }
-        __syncthreads();
-
-        float4 k0 = *reinterpret_cast<const float4*>(&cur_k[lane * 8 + 0]);
-        float4 k1 = *reinterpret_cast<const float4*>(&cur_k[lane * 8 + 4]);
+    auto update = [&](float4 k0, float4 k1, float4 v0, float4 v1) {
         float dot = fmaf(qv[0], k0.x, fmaf(qv[1], k0.y, fmaf(qv[2], k0.z, qv[3] * k0.w)));
         dot = fmaf(qv[4], k1.x, fmaf(qv[5], k1.y, fmaf(qv[6], k1.z, fmaf(qv[7], k1.w, dot))));
         float score = warp_reduce_sum(dot) * inv_sqrt_d;
@@ -4402,8 +4363,6 @@ __global__ void qsa_sparse_gqa_splitk_kernel(
         float p = expf(score - m_new);
         l_run = l_run * alpha + p;
 
-        float4 v0 = *reinterpret_cast<const float4*>(&cur_v[lane * 8 + 0]);
-        float4 v1 = *reinterpret_cast<const float4*>(&cur_v[lane * 8 + 4]);
         acc[0] = fmaf(p, v0.x, acc[0] * alpha);
         acc[1] = fmaf(p, v0.y, acc[1] * alpha);
         acc[2] = fmaf(p, v0.z, acc[2] * alpha);
@@ -4413,19 +4372,107 @@ __global__ void qsa_sparse_gqa_splitk_kernel(
         acc[6] = fmaf(p, v1.z, acc[6] * alpha);
         acc[7] = fmaf(p, v1.w, acc[7] * alpha);
         m_run = m_new;
-        buf ^= 1;
+    };
+
+    int buf = 0;
+    if constexpr (TILED) {
+        // Every warp unpacks one token. All eight heads then consume the
+        // tile in the original order. Double buffering leaves one barrier
+        // per eight tokens, including the last, possibly partial tile.
+        constexpr int N = ModelConfig::ATTN_GQA_GROUP;
+        static_assert(KV_MODE == 4 && N == 8);
+        struct Token {
+            float4 k[2][32], v[2][32];
+        };
+        __shared__ Token tile[2][N];
+        __shared__ int positions[2][N];
+        for (int base = split_id; base < n_sel; base += NUM_SPLITS * N) {
+            int idx = base + warp * NUM_SPLITS;
+            int logical = idx < n_sel ? sel[idx] : -1;
+            if (!lane) positions[buf][warp] = logical;
+            if (logical >= 0) {
+                int slot = resolve_kv_slot(logical, block_table);
+                int64_t head = static_cast<int64_t>(slot) * ModelConfig::ATTN_KV_HEADS + hkv;
+                float k[8], v[8];
+                load_mixed_kv<KV_MODE, true>(k_cache_void, v_cache_void, head, lane,
+                    f16_to_f32(k_scale[head]), f16_to_f32(v_scale[head]), lut_reg, k, v);
+                Token& dst = tile[buf][warp];
+                dst.k[0][lane] = {k[0], k[1], k[2], k[3]};
+                dst.k[1][lane] = {k[4], k[5], k[6], k[7]};
+                dst.v[0][lane] = {v[0], v[1], v[2], v[3]};
+                dst.v[1][lane] = {v[4], v[5], v[6], v[7]};
+            }
+            __syncthreads();
+#pragma unroll 1
+            for (int i = 0; i < N && base + i * NUM_SPLITS < n_sel; ++i) {
+                if (positions[buf][i] < 0) continue;
+                const Token& src = tile[buf][i];
+                update(src.k[0][lane], src.k[1][lane], src.v[0][lane], src.v[1][lane]);
+            }
+            buf ^= 1;
+        }
+    } else {
+        __shared__ float s_k[2][256];
+        __shared__ float s_v[2][256];
+        for (int idx = split_id; idx < n_sel; idx += NUM_SPLITS) {
+            int logical_pos = sel[idx];
+            if (logical_pos < 0) continue;
+            int slot = resolve_kv_slot(logical_pos, block_table);
+            int64_t head_slot = static_cast<int64_t>(slot) * ModelConfig::ATTN_KV_HEADS + hkv;
+
+            float* cur_k = s_k[buf];
+            float* cur_v = s_v[buf];
+            if constexpr (KV_MODE == 0) {
+                const __nv_bfloat16* kc = reinterpret_cast<const __nv_bfloat16*>(k_cache_void) + head_slot * 256;
+                const __nv_bfloat16* vc = reinterpret_cast<const __nv_bfloat16*>(v_cache_void) + head_slot * 256;
+                cur_k[tid] = __bfloat162float(kc[tid]);
+                cur_v[tid] = __bfloat162float(vc[tid]);
+            } else if constexpr (KV_MODE == 1) {
+                float ks = f16_to_f32(k_scale[head_slot]);
+                float vs = f16_to_f32(v_scale[head_slot]);
+                const int8_t* kc = reinterpret_cast<const int8_t*>(k_cache_void) + head_slot * 256;
+                const int8_t* vc = reinterpret_cast<const int8_t*>(v_cache_void) + head_slot * 256;
+                cur_k[tid] = static_cast<float>(kc[tid]) * ks;
+                cur_v[tid] = static_cast<float>(vc[tid]) * vs;
+            } else if constexpr (KV_MODE >= 3) {
+                if (warp == 0) load_mixed_kv<KV_MODE>(k_cache_void, v_cache_void, head_slot, lane,
+                    f16_to_f32(k_scale[head_slot]), f16_to_f32(v_scale[head_slot]), lut_reg,
+                    cur_k + lane * 8, cur_v + lane * 8);
+            } else {
+                if (warp == 0) {
+                    float ks = f16_to_f32(k_scale[head_slot]);
+                    float vs = f16_to_f32(v_scale[head_slot]);
+                    const uint32_t* kc = reinterpret_cast<const uint32_t*>(reinterpret_cast<const uint8_t*>(k_cache_void) + head_slot * 128);
+                    const uint32_t* vc = reinterpret_cast<const uint32_t*>(reinterpret_cast<const uint8_t*>(v_cache_void) + head_slot * 128);
+                    uint32_t kp = kc[lane];
+                    uint32_t vp = vc[lane];
+#pragma unroll
+                    for (int i = 0; i < 8; ++i) {
+                        cur_k[lane * 8 + i] = cuda_engines::wht4_dequant_nibble(lut_reg, (kp >> (i * 4)) & 0xFu) * ks;
+                        cur_v[lane * 8 + i] = cuda_engines::wht4_dequant_nibble(lut_reg, (vp >> (i * 4)) & 0xFu) * vs;
+                    }
+                }
+            }
+            __syncthreads();
+
+            const auto* k = reinterpret_cast<const float4*>(cur_k + lane * 8);
+            const auto* v = reinterpret_cast<const float4*>(cur_v + lane * 8);
+            update(k[0], k[1], v[0], v[1]);
+            buf ^= 1;
+        }
     }
 
     float* dst = split_scratch + (static_cast<int64_t>(t * ModelConfig::ATTN_Q_HEADS + hq) * NUM_SPLITS + split_id) * 260;
-#pragma unroll
-    for (int i = 0; i < 8; ++i) dst[lane * 8 + i] = acc[i];
-    if (lane == 0) {
+    // The 260-float stride keeps both stores naturally aligned.
+    reinterpret_cast<float4*>(dst)[lane * 2] = {acc[0], acc[1], acc[2], acc[3]};
+    reinterpret_cast<float4*>(dst)[lane * 2 + 1] = {acc[4], acc[5], acc[6], acc[7]};
+    if (!lane) {
         dst[256] = m_run;
         dst[257] = l_run;
     }
 }
 
-template <int KV_MODE, int NUM_SPLITS = 32>
+template <int KV_MODE, int NUM_SPLITS = 32, bool PARALLEL = false>
 __global__ void qsa_sparse_gqa_splitk_merge_kernel(
     const float* __restrict__ split_scratch,
     const __nv_bfloat16* __restrict__ gate,
@@ -4437,37 +4484,78 @@ __global__ void qsa_sparse_gqa_splitk_merge_kernel(
     if (t >= T || hq >= ModelConfig::ATTN_Q_HEADS) return;
 
     const float* base = split_scratch + static_cast<int64_t>(t * ModelConfig::ATTN_Q_HEADS + hq) * NUM_SPLITS * 260;
-    float m_all = -FLT_MAX;
-    for (int s = 0; s < NUM_SPLITS; ++s) {
-        m_all = fmaxf(m_all, base[s * 260 + 256]);
-    }
-    float l_run = 0.0f;
     float acc[8];
+    if constexpr (PARALLEL) {
+        // One warp computes the split factors in parallel. Keep both
+        // the denominator and each output channel in ascending split
+        // order so the FP32 sums match the one-warp reference exactly.
+        static_assert(NUM_SPLITS >= 32 && NUM_SPLITS <= 64);
+        __shared__ float output[256], factor[NUM_SPLITS], inv_sum;
+        const int tid = threadIdx.x;
+        if (tid < 32) {
+            const float* a = base + tid * 260;
+            const float* b = base + (tid + 32 < NUM_SPLITS ? tid + 32 : tid) * 260;
+            float hi = warp_reduce_max(fmaxf(a[256], b[256]));
+            float ls0 = a[257];
+            float weight0 = ls0 > 0.0f ? expf(a[256] - hi) : 0.0f;
+            float ls1 = 0.0f, weight1 = 0.0f;
+            if (tid + 32 < NUM_SPLITS) {
+                ls1 = b[257];
+                weight1 = ls1 > 0.0f ? expf(b[256] - hi) : 0.0f;
+                factor[tid + 32] = weight1;
+            }
+            factor[tid] = weight0;
+            float sum = 0.0f;
 #pragma unroll
-    for (int i = 0; i < 8; ++i) acc[i] = 0.0f;
-
-    for (int s = 0; s < NUM_SPLITS; ++s) {
-        const float* sp = base + s * 260;
-        float ls = sp[257];
-        if (ls > 0.0f) {
-            float rescale = expf(sp[256] - m_all);
-            l_run += ls * rescale;
-            float4 a0 = *reinterpret_cast<const float4*>(&sp[lane * 8 + 0]);
-            float4 a1 = *reinterpret_cast<const float4*>(&sp[lane * 8 + 4]);
-            acc[0] = fmaf(a0.x, rescale, acc[0]);
-            acc[1] = fmaf(a0.y, rescale, acc[1]);
-            acc[2] = fmaf(a0.z, rescale, acc[2]);
-            acc[3] = fmaf(a0.w, rescale, acc[3]);
-            acc[4] = fmaf(a1.x, rescale, acc[4]);
-            acc[5] = fmaf(a1.y, rescale, acc[5]);
-            acc[6] = fmaf(a1.z, rescale, acc[6]);
-            acc[7] = fmaf(a1.w, rescale, acc[7]);
+            for (int s = 0; s < 32; ++s)
+                sum += __shfl_sync(~0u, ls0, s) * __shfl_sync(~0u, weight0, s);
+#pragma unroll
+            for (int s = 0; s < NUM_SPLITS - 32; ++s)
+                sum += __shfl_sync(~0u, ls1, s) * __shfl_sync(~0u, weight1, s);
+            if (!tid) inv_sum = sum > 0.0f ? 1.0f / sum : 0.0f;
         }
-    }
-
-    float inv_l = (l_run > 0.0f) ? (1.0f / l_run) : 0.0f;
+        __syncthreads();
+        float value = 0.0f;
 #pragma unroll
-    for (int i = 0; i < 8; ++i) acc[i] *= inv_l;
+        for (int s = 0; s < NUM_SPLITS; ++s)
+            value = fmaf(base[s * 260 + tid], factor[s], value);
+        output[tid] = value * inv_sum;
+        __syncthreads();
+        if (tid >= 32) return;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) acc[i] = output[lane * 8 + i];
+    } else {
+        float m_all = -FLT_MAX;
+        for (int s = 0; s < NUM_SPLITS; ++s) {
+            m_all = fmaxf(m_all, base[s * 260 + 256]);
+        }
+        float l_run = 0.0f;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) acc[i] = 0.0f;
+
+        for (int s = 0; s < NUM_SPLITS; ++s) {
+            const float* sp = base + s * 260;
+            float ls = sp[257];
+            if (ls > 0.0f) {
+                float rescale = expf(sp[256] - m_all);
+                l_run += ls * rescale;
+                float4 a0 = *reinterpret_cast<const float4*>(&sp[lane * 8 + 0]);
+                float4 a1 = *reinterpret_cast<const float4*>(&sp[lane * 8 + 4]);
+                acc[0] = fmaf(a0.x, rescale, acc[0]);
+                acc[1] = fmaf(a0.y, rescale, acc[1]);
+                acc[2] = fmaf(a0.z, rescale, acc[2]);
+                acc[3] = fmaf(a0.w, rescale, acc[3]);
+                acc[4] = fmaf(a1.x, rescale, acc[4]);
+                acc[5] = fmaf(a1.y, rescale, acc[5]);
+                acc[6] = fmaf(a1.z, rescale, acc[6]);
+                acc[7] = fmaf(a1.w, rescale, acc[7]);
+            }
+        }
+
+        float inv_l = (l_run > 0.0f) ? (1.0f / l_run) : 0.0f;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) acc[i] *= inv_l;
+    }
 
     if constexpr (KV_MODE >= 2) {
         cuda_engines::wht256_rademacher_warp(acc, lane);
@@ -4538,15 +4626,17 @@ void launch_qsa_sparse_gqa_wht4(
         if (T <= 0) return;
         if (split_scratch != nullptr && T <= 8) {
             constexpr int NS = 40;
-            qsa_sparse_gqa_splitk_kernel<M, NS><<<dim3(ModelConfig::ATTN_KV_HEADS, NS, T), 256, 0, s>>>(
+            constexpr bool tiled = M == 4;
+            qsa_sparse_gqa_splitk_kernel<M, NS, tiled><<<dim3(ModelConfig::ATTN_KV_HEADS, NS, T), 256, 0, s>>>(
                 q, k_cache, v_cache, k_scale, v_scale, selected_indices, num_selected,
                 T, max_sel_stride, split_scratch, block_table);
-            qsa_sparse_gqa_splitk_merge_kernel<M, NS><<<dim3(ModelConfig::ATTN_Q_HEADS, T), 32, 0, s>>>(
+            qsa_sparse_gqa_splitk_merge_kernel<M, NS, tiled><<<dim3(ModelConfig::ATTN_Q_HEADS, T), tiled ? 256 : 32, 0, s>>>(
                 split_scratch, gate, T, out);
             return;
         }
-        dim3 grid(ModelConfig::ATTN_Q_HEADS, T);
-        qsa_sparse_gqa_kernel<M><<<grid, 256, 0, s>>>(
+        constexpr int heads = M == 4 ? 4 : 1;
+        dim3 grid(ModelConfig::ATTN_Q_HEADS / heads, T);
+        qsa_sparse_gqa_kernel<M, 8, heads><<<grid, 256, 0, s>>>(
             q, gate, k_cache, v_cache, k_scale, v_scale, selected_indices, num_selected,
             T, max_sel_stride, out, block_table);
     };

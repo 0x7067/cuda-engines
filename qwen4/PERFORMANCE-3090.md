@@ -63,7 +63,7 @@ Text outside the shortlist can reduce acceptance. Each request starts
 with one credit, adds emitted tokens minus two per verification, caps at
 four and pauses for 24 ordinary target steps at −2 before retrying.
 
-On 2026-12-12 the RTX 3090 at 300 W, CUDA 13.2, radix QSA, W4 routed
+On 2026-12-12 at `66dde35` the RTX 3090 at 300 W, CUDA 13.2, radix QSA, W4 routed
 experts, W8 projections and PLE, K8V5, `--ctx 8192`, `xhigh` produced
 these greedy rates. Each cell covers a single 128-token generation,
 excluding prompt processing. Depths in parentheses indicate the best
@@ -206,6 +206,36 @@ Score kernels used 36 registers for one row and 39 for four. All had
 zero spills. The attention timing excludes top-k and GQA. It measures
 only scoring at the indicated position. The benchmark uses synthetic
 BF16 inputs and a 128-row score tile.
+
+### Swift K8V5 attention
+
+On 2026-12-12 the same SM86 setup ran CUDA event measurements on
+synthetic K8V5 data. Each row shows median microseconds over five
+samples, with 2,051 selected positions, 16 query heads and two KV heads.
+The split and merge rows use 40 splits and exclude indexer selection.
+
+| Operation | Previous | Optimized |
+|---|---:|---:|
+| Prefill, 64 rows | 960.83 | 697.86 |
+| Split, one decode row | 52.91 | 20.03 |
+| Merge, one decode row | 9.50 | 3.75 |
+| Split, three verification rows | 66.89 | 31.02 |
+| Merge, three verification rows | 10.55 | 4.30 |
+
+Four query heads share each unpacked KV pair in prefill. During short
+verification, eight warps unpack eight positions into alternating tiles.
+The merge computes the rescaling factors in parallel and accumulates
+the 40 partial sums in the original order. The compiler reported
+112, 40 and 44 registers for prefill, split and merge with zero spills.
+Both flat and paged tests matched BF16 output and FP32 split buffers
+byte for byte, including masked positions, empty splits and partial tiles.
+
+The mixed 12-prompt qualification above now measured 193.6 tok/s plain,
+188.0 with suffix and 222.3 with adaptive DFlash (230.9 greedy and
+214.2 sampled). Both 256K workers retained their exact and aligned
+checkpoints, with 356 MiB free. All token IDs and final sampling states
+matched their controls. All 508 full-vocabulary logit rows and all 60
+greedy hashes across the two 8K suites matched the previous build.
 
 ### Earlier cache and concurrency measurements
 

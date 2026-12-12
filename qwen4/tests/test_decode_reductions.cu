@@ -198,7 +198,9 @@ template<int MODE> static void test_attention(std::mt19937& rng) {
     Buffer<__nv_bfloat16> dq(q.size()), dg(gate.size()), dk(kv.size()), tuned(T*H), ref(T*H);
     Buffer<uint8_t> dc(codes.size()); Buffer<uint16_t> ds(scales.size());
     Buffer<int32_t> dns(T), dsel(sel.size()), dt(table.size());
-    Buffer<float> dsplit(T * 16 * 32 * 260);
+    constexpr int splits = MODE == 4 ? 40 : 32;
+    constexpr int split_size = T * 16 * splits * 260;
+    Buffer<float> dsplit(split_size);
     dq.put(q); dg.put(gate); dk.put(kv); dc.put(codes); ds.put(scales); dns.put(ns); dsel.put(sel); dt.put(table);
     const void* cache = MODE == 0 ? static_cast<void*>(dk.p) : static_cast<void*>(dc.p);
     for (bool paged : {false, true}) {
@@ -206,9 +208,36 @@ template<int MODE> static void test_attention(std::mt19937& rng) {
         qsa_sparse_gqa_kernel<MODE,8><<<dim3(16,T),256>>>(dq.p,dg.p,cache,cache,ds.p,ds.p,dsel.p,dns.p,T,S,tuned.p,bt);
         qsa_sparse_gqa_kernel<MODE,1><<<dim3(16,T),32>>>(dq.p,dg.p,cache,cache,ds.p,ds.p,dsel.p,dns.p,T,S,ref.p,bt);
         CHECK(cudaDeviceSynchronize()); compare("striped QSA vs serial reference", tuned, ref, T*H);
-        qsa_sparse_gqa_splitk_kernel<MODE,32><<<dim3(2,32,T),256>>>(dq.p,cache,cache,ds.p,ds.p,dsel.p,dns.p,T,S,dsplit.p,bt);
-        qsa_sparse_gqa_splitk_merge_kernel<MODE,32><<<dim3(16,T),32>>>(dsplit.p,dg.p,T,tuned.p);
+        if constexpr (MODE == 4) {
+            auto a = tuned.get(T*H);
+            qsa_sparse_gqa_kernel<MODE,8,4><<<dim3(4,T),256>>>(
+                dq.p,dg.p,cache,cache,ds.p,ds.p,dsel.p,dns.p,T,S,tuned.p,bt);
+            auto b = tuned.get(T*H);
+            if (std::memcmp(a.data(), b.data(), T*H*sizeof(a[0]))) {
+                fprintf(stderr, "K8V5 grouped prefill differs (paged=%d)\n", paged);
+                std::exit(1);
+            }
+            CHECK(cudaMemset(dsplit.p, 0, split_size*sizeof(float)));
+        }
+        qsa_sparse_gqa_splitk_kernel<MODE,splits><<<dim3(2,splits,T),256>>>(dq.p,cache,cache,ds.p,ds.p,dsel.p,dns.p,T,S,dsplit.p,bt);
+        qsa_sparse_gqa_splitk_merge_kernel<MODE,splits><<<dim3(16,T),32>>>(dsplit.p,dg.p,T,tuned.p);
         CHECK(cudaDeviceSynchronize()); compare("split-K GQA QSA vs serial reference", tuned, ref, T*H);
+        if constexpr (MODE == 4) {
+            // Include masked slots, empty splits, partial tiles and a full
+            // 2,051-token selection. Zero the two padding floats per split.
+            Buffer<float> actual(split_size);
+            CHECK(cudaMemset(actual.p, 0, split_size*sizeof(float)));
+            launch_qsa_sparse_gqa_wht4(dq.p, dg.p, dc.p, dc.p, ds.p, ds.p, dsel.p,
+                dns.p, T, S, ref.p, 0, bt, actual.p, KvCacheMode::K8V5);
+            auto partials = dsplit.get(split_size), tiles = actual.get(split_size);
+            auto a = tuned.get(T*H), b = ref.get(T*H);
+            if (std::memcmp(partials.data(), tiles.data(), split_size*sizeof(float)) ||
+                std::memcmp(a.data(), b.data(), T*H*sizeof(a[0]))) {
+                fprintf(stderr, "K8V5 tiled splits or parallel merge differ (paged=%d)\n", paged);
+                std::exit(1);
+            }
+            printf("K8V5 grouped prefill, tiled 40 splits and parallel merge paged=%d EXACT\n", paged);
+        }
     }
 }
 
@@ -515,5 +544,6 @@ int main() {
     test_attention<0>(rng); test_attention<1>(rng); test_attention<2>(rng);
     test_expert_offsets(); test_paired_experts(rng); test_indexer_grid(rng, false); test_indexer_grid(rng, true);
     test_compact_commit(rng); test_w8_prompt_tiles(); test_w8_verify(rng);
+    test_attention<3>(rng); test_attention<4>(rng);
     puts("ALL DECODE REDUCTION TESTS PASSED");
 }
