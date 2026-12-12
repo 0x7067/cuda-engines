@@ -171,22 +171,35 @@ struct Workers {
     std::mutex mutex;
     std::condition_variable available;
     bool busy[2] = {};
+    int last_used = 1;
 };
 
 class WorkerLease {
 public:
-    WorkerLease(Workers& pool, bool primary_only) : pool_(pool) {
+    WorkerLease(Workers& pool, bool primary_only, const std::vector<int32_t>* ids = nullptr) : pool_(pool) {
         std::unique_lock lock(pool_.mutex);
         pool_.available.wait(lock, [&] {
             return !pool_.busy[0] || (pool_.secondary && !primary_only && !pool_.busy[1]);
         });
         index_ = pool_.busy[0] ? 1 : 0;
+        // Only inspect idle models under the lease lock. Longer misses stay
+        // on the primary for its host LRU. Sub-chunk prompts have no host
+        // checkpoint, so replace the least recently used GPU entry.
+        const auto& cfg = pool_.primary.cfg;
+        if (ids && !primary_only && pool_.secondary && !pool_.busy[0] && !pool_.busy[1] &&
+            cfg.reuse_prefix && cfg.prefix_cache_slots > 0 && cfg.prefix_cache_max_mb &&
+            cfg.default_mtp_steps == 0 && !pool_.primary.model.has_prompt(*ids)) {
+            if (pool_.secondary->model.has_prompt(*ids)) index_ = 1;
+            else if (ids->size() < static_cast<size_t>(pool_.primary.model.prefill_chunk_size()))
+                index_ = 1 - pool_.last_used;
+        }
         pool_.busy[index_] = true;
     }
     WorkerLease(const WorkerLease&) = delete;
     WorkerLease& operator=(const WorkerLease&) = delete;
     ~WorkerLease() {
         std::lock_guard lock(pool_.mutex);
+        pool_.last_used = index_;
         pool_.busy[index_] = false;
         pool_.available.notify_all();
     }
@@ -319,7 +332,17 @@ void handle_chat_completions(int fd, Workers& pool, const std::string& body) {
     if (const auto* mct = req.get("max_completion_tokens"); mct && mct->is_number()) max_tokens = static_cast<int>(mct->as_int(32768));
     if (max_tokens < 1) max_tokens = 1;
 
-    if (!lease) lease.emplace(pool, false);
+    // Encode prompt with Qwen4 anti-injection segment encoder (allow_special=true for vision placeholders if images present)
+    std::vector<int32_t> prompt_ids;
+    if (images.empty()) {
+        prompt_ids = pool.primary.tokenizer.encode_chat_tokens(messages, fmt);
+    } else {
+        // Vision tags were inserted inside user content; encode with special tokens enabled on vision tags
+        std::string flat = pool.primary.tokenizer.format_chat_ex(messages, fmt);
+        prompt_ids = pool.primary.tokenizer.encode(flat, /*parse_special=*/true);
+    }
+
+    if (!lease) lease.emplace(pool, false, &prompt_ids);
     auto& st = lease->state();
     int reasoning_budget = st.cfg.default_reasoning_budget;
     if (const auto* rb = req.get("reasoning_budget"); rb && rb->is_number()) {
@@ -367,16 +390,6 @@ void handle_chat_completions(int fd, Workers& pool, const std::string& body) {
                 if (s.is_string() && !s.str_val.empty()) stops.push_back(s.str_val);
             }
         }
-    }
-
-    // Encode prompt with Qwen4 anti-injection segment encoder (allow_special=true for vision placeholders if images present)
-    std::vector<int32_t> prompt_ids;
-    if (images.empty()) {
-        prompt_ids = st.tokenizer.encode_chat_tokens(messages, fmt);
-    } else {
-        // Vision tags were inserted inside user content; encode with special tokens enabled on vision tags
-        std::string flat = st.tokenizer.format_chat_ex(messages, fmt);
-        prompt_ids = st.tokenizer.encode(flat, /*parse_special=*/true);
     }
 
     max_tokens = completion_limit(st.model.state().max_seq, prompt_ids.size(), max_tokens);
@@ -437,7 +450,7 @@ void handle_chat_completions(int fd, Workers& pool, const std::string& body) {
         st.prefix_pool.push_back(PrefixCacheSlot{toks, std::move(snap), ++st.prefix_lru_clock});
     };
 
-    const bool resident = cacheable && st.cfg.prefix_cache_slots > 0 && max_pool_bytes &&
+    const bool resident = cacheable && pool.primary.cfg.prefix_cache_slots > 0 && max_pool_bytes &&
                           st.cfg.default_mtp_steps == 0;
     int32_t cur_tok = 0;
     const bool replay = resident && st.model.replay_prompt(prompt_ids, cur_tok);
@@ -792,7 +805,7 @@ bool run_http_server(Qwen4Model& model, const Tokenizer& tokenizer,
     ServerState st{model, tokenizer, vision, cfg, {1}, {}, 0, 0, im_end_id, think_close_id};
     ServerState secondary{second ? *second : model, tokenizer, nullptr, cfg, {1}, {}, 0, 0, im_end_id, think_close_id};
     // Keep the configured host snapshot budget on the primary worker.
-    // The overflow worker performs cold prefill with the same chunk grid.
+    // Both workers can still retain one GPU prompt when reuse is enabled.
     secondary.cfg.prefix_cache_slots = 0;
     Workers pool{st, second ? &secondary : nullptr, {}, {}, {}};
     while (true) {

@@ -3140,8 +3140,10 @@ __global__ void __launch_bounds__(128, 4) gated_deltanet_recurrent_m1_norm_fast_
     float beta = sigmoidf_fast(__bfloat162float(b_in[hv]));
 
     float* st = ssm_state + static_cast<int64_t>(hv) * 16384 + v_idx;
+    // SM86: issue eight state loads at a time and fully unroll the two
+    // dependent dot products to schedule shared loads ahead of each FMA.
     // Pass 1: 4 warps cooperatively load all 128 rows (coalesced 128B/warp) into smem
-#pragma unroll 4
+#pragma unroll 8
     for (int k = warp; k < 128; k += 4) {
         s_tile[k][lane] = __fmul_rn(st[k * 128], decay);
     }
@@ -3150,7 +3152,7 @@ __global__ void __launch_bounds__(128, 4) gated_deltanet_recurrent_m1_norm_fast_
     // Exact sequential k=0..127 dot in smem (zero DRAM reads!)
     if (warp == 0) {
         float kv_mem = 0.0f;
-#pragma unroll 4
+#pragma unroll 128
         for (int k = 0; k < 128; ++k) {
             kv_mem += s_tile[k][lane] * k_sh[k];
         }
@@ -3161,7 +3163,7 @@ __global__ void __launch_bounds__(128, 4) gated_deltanet_recurrent_m1_norm_fast_
 
     // Pass 2: 4 warps cooperatively update smem & write coalesced 128B/warp to DRAM
     float delta = delta_sh[lane];
-#pragma unroll 4
+#pragma unroll 8
     for (int k = warp; k < 128; k += 4) {
         float s = s_tile[k][lane] + k_sh[k] * delta;
         s_tile[k][lane] = s;
@@ -3172,7 +3174,7 @@ __global__ void __launch_bounds__(128, 4) gated_deltanet_recurrent_m1_norm_fast_
     __shared__ int is_last;
     if (warp == 0) {
         float out_v = 0.0f;
-#pragma unroll 4
+#pragma unroll 128
         for (int k = 0; k < 128; ++k) {
             out_v += s_tile[k][lane] * q_sh[k];
         }
@@ -6030,6 +6032,55 @@ __global__ void moe_gate_up_routed_shared_w4a16_m1_kernel(
     }
 }
 
+__global__ void __launch_bounds__(288) moe_down_top8_kernel(
+    const __nv_bfloat16* __restrict__ interm_buf,
+    const int32_t* __restrict__ topk_ids,
+    const float* __restrict__ topk_weights,
+    const uint32_t* __restrict__ down_packed,
+    const uint16_t* __restrict__ down_scale,
+    const __nv_bfloat16* __restrict__ sh_act,
+    const uint32_t* __restrict__ shared_down_packed,
+    const uint16_t* __restrict__ shared_down_scale,
+    const float* __restrict__ sh_gate_scalar,
+    __nv_bfloat16* __restrict__ out,
+    int hidden, int interm, int top_k) {
+    interm_buf += blockIdx.y * top_k * interm;
+    topk_ids += blockIdx.y * top_k;
+    topk_weights += blockIdx.y * top_k;
+    sh_act += blockIdx.y * interm;
+    sh_gate_scalar += blockIdx.y;
+    out += blockIdx.y * hidden;
+
+    // Nine half-warps per output channel. Keep the same half-warp dot
+    // reduction and accumulate routed experts in the original top-k order.
+    constexpr int rows = 2;
+    const int k = threadIdx.x / (16 * rows);
+    const int row = (threadIdx.x / 16) % rows;
+    const int lane = threadIdx.x & 15;
+    const int n = blockIdx.x * rows + row;
+    __shared__ float partial[9][rows];
+    const int e = k == 8 ? 0 : topk_ids[k];
+    const int off = e * hidden + n;
+    const uint4* x = reinterpret_cast<const uint4*>(k == 8 ? sh_act : interm_buf + k * interm) + lane * 4;
+    const uint4* w = reinterpret_cast<const uint4*>(k == 8 ? shared_down_packed : down_packed);
+    const uint16_t* sc = k == 8 ? shared_down_scale : down_scale;
+    uint4 pw = w[off * 16 + lane];
+    float scale = f16_to_f32(sc[off * 4 + lane / 4]);
+    float acc = (dot8_bf16_u4_q4(x[0],pw.x) + dot8_bf16_u4_q4(x[1],pw.y)
+               + dot8_bf16_u4_q4(x[2],pw.z) + dot8_bf16_u4_q4(x[3],pw.w)) * scale;
+    acc = half_warp_reduce_sum(acc);
+    if (!lane) partial[k][row] = acc;
+    __syncthreads();
+    if (threadIdx.x < rows) {
+        int r = threadIdx.x;
+        float total = 0;
+#pragma unroll
+        for (int j = 0; j < 8; ++j) total = fmaf(topk_weights[j], partial[j][r], total);
+        float routed = __bfloat162float(__float2bfloat16(total));
+        out[blockIdx.x * rows + r] = __float2bfloat16(fmaf(sh_gate_scalar[0], partial[8][r], routed));
+    }
+}
+
 __global__ void __launch_bounds__(128, 8) moe_down_routed_shared_w4a16_m1_kernel(
     const __nv_bfloat16* __restrict__ interm_buf,
     const int32_t* __restrict__ topk_ids,
@@ -6048,9 +6099,6 @@ __global__ void __launch_bounds__(128, 8) moe_down_routed_shared_w4a16_m1_kernel
     sh_act += blockIdx.y * interm;
     sh_gate_scalar += blockIdx.y;
     out += blockIdx.y * hidden;
-    // 512 blocks x 128 threads = 4 warps/block = 4 output dims/block.
-    // Each warp splits top_k=8 across 2 half-warps (half 0: k=0..3, half 1: k=4..7 + shared),
-    // pipelining 2 experts in flight per half-warp while keeping <= 48 regs & exact fmaf order.
     __shared__ int32_t s_ids[16];
     __shared__ float s_wts[16];
     __shared__ float s_sh_gate;
@@ -6062,7 +6110,6 @@ __global__ void __launch_bounds__(128, 8) moe_down_routed_shared_w4a16_m1_kernel
     __syncthreads();
 
     int warp = threadIdx.x >> 5;
-    int lane = threadIdx.x & 31;
     int half = (threadIdx.x >> 4) & 1;
     int hlane = threadIdx.x & 15;
     int n = blockIdx.x * 4 + warp;
@@ -6072,70 +6119,6 @@ __global__ void __launch_bounds__(128, 8) moe_down_routed_shared_w4a16_m1_kernel
     int scales_per_row = interm >> 7;
     int n_u4 = interm >> 5;
     int wbase = hlane << 2;
-
-    if (top_k == 8) {
-        int k0 = half * 4;
-        float a[4];
-#pragma unroll
-        for (int p = 0; p < 2; ++p) {
-            int ka = k0 + p * 2;
-            int kb = ka + 1;
-            uint4 pwa = {}, pwb = {};
-            float sca = 0.0f, scb = 0.0f;
-            if (hlane < n_u4) {
-                int ea = s_ids[ka], eb = s_ids[kb];
-                const uint4* wpa = reinterpret_cast<const uint4*>(
-                    down_packed + (static_cast<int64_t>(ea) * hidden + n) * words_per_row);
-                const uint4* wpb = reinterpret_cast<const uint4*>(
-                    down_packed + (static_cast<int64_t>(eb) * hidden + n) * words_per_row);
-                pwa = __ldg(&wpa[hlane]);
-                pwb = __ldg(&wpb[hlane]);
-                sca = f16_to_f32(__ldg(&down_scale[(static_cast<int64_t>(ea) * hidden + n) * scales_per_row + (hlane >> 2)]));
-                scb = f16_to_f32(__ldg(&down_scale[(static_cast<int64_t>(eb) * hidden + n) * scales_per_row + (hlane >> 2)]));
-            }
-            float acc_a = 0.0f, acc_b = 0.0f;
-            if (hlane < n_u4) {
-                const uint4* ika = reinterpret_cast<const uint4*>(interm_buf + static_cast<int64_t>(ka) * interm);
-                const uint4* ikb = reinterpret_cast<const uint4*>(interm_buf + static_cast<int64_t>(kb) * interm);
-                acc_a = (dot8_bf16_u4_q4(__ldg(&ika[wbase + 0]), pwa.x) + dot8_bf16_u4_q4(__ldg(&ika[wbase + 1]), pwa.y)
-                       + dot8_bf16_u4_q4(__ldg(&ika[wbase + 2]), pwa.z) + dot8_bf16_u4_q4(__ldg(&ika[wbase + 3]), pwa.w)) * sca;
-                acc_b = (dot8_bf16_u4_q4(__ldg(&ikb[wbase + 0]), pwb.x) + dot8_bf16_u4_q4(__ldg(&ikb[wbase + 1]), pwb.y)
-                       + dot8_bf16_u4_q4(__ldg(&ikb[wbase + 2]), pwb.z) + dot8_bf16_u4_q4(__ldg(&ikb[wbase + 3]), pwb.w)) * scb;
-            }
-            a[p * 2 + 0] = half_warp_reduce_sum(acc_a);
-            a[p * 2 + 1] = half_warp_reduce_sum(acc_b);
-        }
-        float acc_sh = 0.0f;
-        if (half == 1 && hlane < n_u4) {
-            const uint4* a4 = reinterpret_cast<const uint4*>(sh_act);
-            const uint4* w4 = reinterpret_cast<const uint4*>(shared_down_packed + static_cast<int64_t>(n) * words_per_row);
-            const uint16_t* ws = shared_down_scale + static_cast<int64_t>(n) * scales_per_row;
-            uint4 pw = __ldg(&w4[hlane]);
-            float sc = f16_to_f32(__ldg(&ws[hlane >> 2]));
-            acc_sh = (dot8_bf16_u4_q4(__ldg(&a4[wbase + 0]), pw.x) + dot8_bf16_u4_q4(__ldg(&a4[wbase + 1]), pw.y)
-                    + dot8_bf16_u4_q4(__ldg(&a4[wbase + 2]), pw.z) + dot8_bf16_u4_q4(__ldg(&a4[wbase + 3]), pw.w)) * sc;
-        }
-        acc_sh = half_warp_reduce_sum(acc_sh);
-
-        float a4v = __shfl_xor_sync(0xffffffff, a[0], 16);
-        float a5v = __shfl_xor_sync(0xffffffff, a[1], 16);
-        float a6v = __shfl_xor_sync(0xffffffff, a[2], 16);
-        float a7v = __shfl_xor_sync(0xffffffff, a[3], 16);
-        float shv = __shfl_xor_sync(0xffffffff, acc_sh, 16);
-        if (lane == 0) {
-            float total = fmaf(s_wts[0], a[0], 0.0f);
-            total = fmaf(s_wts[1], a[1], total);
-            total = fmaf(s_wts[2], a[2], total);
-            total = fmaf(s_wts[3], a[3], total);
-            total = fmaf(s_wts[4], a4v, total);
-            total = fmaf(s_wts[5], a5v, total);
-            total = fmaf(s_wts[6], a6v, total);
-            total = fmaf(s_wts[7], a7v, total);
-            float routed_r = __bfloat162float(__float2bfloat16(total));
-            out[n] = __float2bfloat16(fmaf(s_sh_gate, shv, routed_r));
-        }
-        return;
-    }
 
     if (half == 0) {
         float total = 0.0f;
@@ -6200,10 +6183,17 @@ void launch_moe_routed_and_shared_w4a16_m1(
         shared_gate_packed, shared_gate_scale, shared_up_packed, shared_up_scale,
         shared_gate_w, d_interm_buf, d_sh_act, d_sh_gate_scalar,
         hidden, interm, top_k);
-    moe_down_routed_shared_w4a16_m1_kernel<<<dim3((hidden + 3) >> 2, rows), 128, 0, s>>>(
-        d_interm_buf, topk_ids, topk_weights, down_packed, down_scale,
-        d_sh_act, shared_down_packed, shared_down_scale, d_sh_gate_scalar,
-        out, hidden, interm, top_k);
+    if (top_k == 8 && interm == 512 && hidden == 2048) {
+        moe_down_top8_kernel<<<dim3(hidden / 2, rows), 288, 0, s>>>(
+            d_interm_buf, topk_ids, topk_weights, down_packed, down_scale,
+            d_sh_act, shared_down_packed, shared_down_scale, d_sh_gate_scalar,
+            out, hidden, interm, top_k);
+    } else {
+        moe_down_routed_shared_w4a16_m1_kernel<<<dim3((hidden + 3) >> 2, rows), 128, 0, s>>>(
+            d_interm_buf, topk_ids, topk_weights, down_packed, down_scale,
+            d_sh_act, shared_down_packed, shared_down_scale, d_sh_gate_scalar,
+            out, hidden, interm, top_k);
+    }
 }
 
 // ============================================================================

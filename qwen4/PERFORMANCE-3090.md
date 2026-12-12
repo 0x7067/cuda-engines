@@ -32,7 +32,42 @@ one-token request and the median of three exact-prompt retries. The retries
 time 128 greedy decode steps over HTTP after the cached first token, with
 reasoning and penalties disabled.
 
-### Swift measurements
+### Swift decode and alternating prompts, 2026-12-11
+
+The RTX 3090 at 300 W with CUDA 13.2 used the same W4A16 pack, W8 PLE,
+WHT4 KV and radix QSA as `9b4d3db`. No vision weights were loaded.
+The single-load suite below used 8,192 positions and the same base DFlash 2
+drafter. Greedy decode after 128 and 4,096 prompt tokens rose from 211.2
+and 189.4 to **216.3 and 193.8 tok/s** respectively. The 1,024-token
+prefill measured 1,355.8 tok/s. Chat, code and math measured 219.0, 216.8
+and 216.1 tok/s without drafting. All 21 sequence comparisons plus sparse
+restore and rollback passed again.
+
+The GDN decode kernel unrolls the sequential reductions and issues eight
+state loads at a time. The MoE down projection now assigns one warp to
+each of eight routed experts and the shared expert for two output channels.
+The final weighted sum preserves expert order and BF16 rounding. The
+kernels use 44 and 37 registers respectively with zero spills on SM86.
+
+For the HTTP comparison, run `qwen4/swift.sh serve --port 18749 --prefix-cache-slots 2`
+and `python3 qwen4/tests/bench_swift_alternating.py 18749`. Pass
+`--baseline` to the Python script for the old server. Both runs used
+262,144 positions, two workers, suffix speculation, greedy decoding with
+reasoning off and no penalties. After one request per prompt, the median
+of six alternating requests (401 input and 32 output tokens each) fell
+from **439.4 to 144.5 ms**. Response hashes matched across builds. The
+test also checks seeded sampling against cold replay. On the separate
+`bench_swift.py` counting test, cached 185- and 4,154-token prompts went
+from 198.9 and 180.9 to 202.9 and 184.2 tok/s.
+
+The 3.04× latency improvement requires reuse. Each idle worker can restore
+one prompt and its logits, then generate a new response. That costs up to
+62 MiB additional VRAM on the second worker. When both workers are idle,
+a miss shorter than 512 tokens replaces the least recently used entry.
+Longer misses prefer the primary for host checkpoint reuse. Busy workers
+are skipped. Cold prompts still incur prefill.
+
+### Swift measurements at `9b4d3db`
 
 On the RTX 3090 at 300 W with CUDA 13.2, WHT4 KV, W4A16 weights,
 W8 PLE, no vision, `--ctx 8192 --radix-qsa --effort xhigh` and the
@@ -113,7 +148,7 @@ All 15 digits matched the control. The primary restores the exact prompt's
 mutable device state and logits before generating a new answer. A changed
 727-token follow-up reused 512 tokens in 177 ms versus 559 ms cold.
 The 32-token follow-up and seeded retry checks matched cold responses.
-The overflow worker still starts cold. For the same four prompts with 512
+The overflow worker started cold in this measurement. For the same four prompts with 512
 total output tokens, serial throughput including prefill went from 185.80
 to 190.98 tok/s and concurrent SSE from 215.98 to 223.54 tok/s. Text,
 finish reasons and counts matched. Single runs cannot establish a sustained

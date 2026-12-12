@@ -115,6 +115,7 @@ public:
 
     void reset_state();
     void remember_prompt(const std::vector<int32_t>& ids, int32_t greedy);
+    bool has_prompt(const std::vector<int32_t>& ids) const { return !ids.empty() && ids == prompt_ids_; }
     bool replay_prompt(const std::vector<int32_t>& ids, int32_t& greedy);
     bool capture_state_snapshot(Qwen4StateSnapshot& out) const;
     bool restore_state_snapshot(const Qwen4StateSnapshot& snap);

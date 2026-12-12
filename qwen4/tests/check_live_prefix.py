@@ -84,10 +84,11 @@ print("Exact retry matches cold replay.")
 # then invalidate the resident entry and reproduce the sampled run cold.
 short = [user("Invent ten playful names for a pet owl.")]
 greedy, _, _ = chat(short, 32)
-params = dict(temperature=0.9, top_k=32, seed=42, repetition_penalty=1.1)
+params = {"temperature": 0.9, "top_k": 32, "seed": 42, "repetition_penalty": 1.1}
 hit, usage, _ = chat(short, 32, **params)
 assert usage["prompt_tokens_details"]["cached_tokens"] == usage["prompt_tokens"], usage
 chat([user("Different prompt.")], 1)
+chat([user("Another distinct prompt.")], 1)
 cold, usage, _ = chat(short, 32, **params)
 assert usage["prompt_tokens_details"]["cached_tokens"] == 0, usage
 assert hit == cold and hit != greedy, (hit, cold, greedy)
