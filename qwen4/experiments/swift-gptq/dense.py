@@ -82,7 +82,11 @@ if __name__ == "__main__":
     parser.add_argument("out", type=Path)
     parser.add_argument("--root", type=Path, default=ROOT)
     parser.add_argument("--rebuild", action="store_true")
-    parser.add_argument("--check", action="store_true", help="Verify the cached overlay without loading NumPy")
+    parser.add_argument(
+        "--check",
+        action="store_true",
+        help="Verify the cached overlay without loading NumPy",
+    )
     args = parser.parse_args()
     if args.check:
         raise SystemExit(0 if cached(args.out / "dense.w8") else 1)

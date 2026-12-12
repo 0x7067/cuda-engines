@@ -90,6 +90,42 @@ static void test_long_row(std::mt19937& rng) {
     }
 }
 
+static void test_w8_prompt_tiles() {
+    using namespace qwen4;
+    // Select one weight per output, including partial M and N tiles. Each
+    // byte lane sees every code and both groups have different FP16 scales.
+    constexpr int M = 257, N = 2049, K = 256;
+    std::vector<__nv_bfloat16> x(M*K, __float2bfloat16(0.f));
+    for (int m = 0; m < M; ++m) x[m*K + m%K] = __float2bfloat16(1.f);
+    std::vector<uint32_t> weights(N*K/4);
+    std::vector<uint16_t> scale(N*2);
+    auto code = [](int row, int col) { return (row + col * 17) & 255; };
+    for (int n = 0; n < N; ++n) {
+        for (int k = 0; k < K; ++k)
+            weights[(n*K+k)/4] |= uint32_t(code(n,k)) << (8*(k%4));
+        for (int g = 0; g < 2; ++g)
+            scale[n*2+g] = __half_as_ushort(__float2half(0.0007f * (1 + n%29 + 5*g)));
+    }
+    Buffer<__nv_bfloat16> dx(x.size()), dy(M*N);
+    Buffer<uint32_t> dw(weights.size());
+    Buffer<uint16_t> ds(scale.size());
+    dx.put(x); dw.put(weights); ds.put(scale);
+    for (int rows : {32, 65, M}) {
+        launch_w8a16_linear(dx.p, dw.p, ds.p, dy.p, rows, N, K, 0);
+        auto y = dy.get(rows*N);
+        for (int m = 0; m < rows; ++m) for (int n = 0; n < N; ++n) {
+            int k = m % K;
+            float s = __half2float(__ushort_as_half(scale[n*2+k/128]));
+            auto expected = __float2bfloat16((code(n,k) - 128) * s);
+            if (__bfloat16_as_ushort(y[m*N+n]) != __bfloat16_as_ushort(expected)) {
+                fprintf(stderr, "W8 tile mismatch M=%d m=%d n=%d\n", rows, m, n);
+                std::exit(1);
+            }
+        }
+    }
+    puts("W8 prompt tiles, all offset-binary codes and ragged edges: EXACT");
+}
+
 static void test_router(std::mt19937& rng) {
     using namespace qwen4;
     const int H = 2048, E = 256, T = 8;
@@ -230,6 +266,45 @@ static void test_paired_experts(std::mt19937& rng) {
     puts("Tensor Core expert tiles vs scalar on exactly representable inputs: EXACT");
 }
 
+// Independent scalar load path for the vectorized score kernels.
+namespace qwen4 {
+__global__ void scalar_indexer_scores(
+    const __nv_bfloat16* __restrict__ q_idx,
+    const __nv_bfloat16* __restrict__ compressed_k_cache,
+    const int32_t* __restrict__ d_pos_arr, int host_pos_start, int T,
+    float* __restrict__ score_scratch, int max_blocks_stride, int budget_blocks) {
+    // 1 warp per (t, block b)
+    int t = blockIdx.y;
+    int b = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
+    int lane = threadIdx.x & 31;
+    if (t >= T) return;
+
+    int pos_t = ((d_pos_arr != nullptr) ? d_pos_arr[0] : host_pos_start) + t;
+    int num_complete = (pos_t + 1) >> 2;
+    if (num_complete <= budget_blocks) return;
+    for (; b < num_complete; b += gridDim.x * (blockDim.x >> 5)) {
+        const __nv_bfloat16* kb = compressed_k_cache + static_cast<int64_t>(b) * 128;
+        float kv[4];
+#pragma unroll
+        for (int i = 0; i < 4; ++i) kv[i] = __bfloat162float(kb[lane * 4 + i]);
+
+        float total_score = 0.0f;
+#pragma unroll
+        for (int h = 0; h < ModelConfig::IDX_Q_HEADS; ++h) {
+            const __nv_bfloat16* qh = q_idx + (static_cast<int64_t>(t) * ModelConfig::IDX_Q_HEADS + h) * 128;
+            float dot = 0.0f;
+#pragma unroll
+            for (int i = 0; i < 4; ++i) dot += __bfloat162float(qh[lane * 4 + i]) * kv[i];
+            dot = warp_reduce_sum(dot);
+            if (dot > 0.0f) total_score += dot;
+        }
+        if (lane == 0) {
+            score_scratch[static_cast<int64_t>(t) * max_blocks_stride + b] = total_score * 0.08838834764831845f; // 1/sqrt(128)
+        }
+    }
+}
+}
+
 static void test_indexer_grid(std::mt19937& rng, bool radix) {
     using namespace qwen4;
     constexpr int blocks = 65536, T = 513, pos = 3;
@@ -278,7 +353,7 @@ static void test_indexer_grid(std::mt19937& rng, bool radix) {
         if (n/4 <= 512) {
             if (!std::isnan(scores.get(1)[0])) std::exit(1);
         } else {
-            qsa_indexer_score_kernel<<<blocks/4,128>>>(qk.p, keys.p, nullptr, n-1, 1, reference.p, blocks, 512);
+            scalar_indexer_scores<<<blocks/4,128>>>(qk.p, keys.p, nullptr, n-1, 1, reference.p, blocks, 512);
             if (scores.get(n/4) != reference.get(n/4)) std::exit(1);
         }
         if (radix) {
@@ -315,15 +390,24 @@ static void test_indexer_grid(std::mt19937& rng, bool radix) {
         // sparse position and both sides of the 65,536-token CTA switch.
         constexpr int rows = 17, slots = rows * ModelConfig::IDX_MAX_SELECTED;
         Buffer<int> full(slots), tiled(slots), a(rows), b(rows);
-        Buffer<float> big(rows * blocks), small(3 * blocks);
+        Buffer<float> big(rows * blocks), old(rows * blocks), small(3 * blocks);
+        // Non-uniform BF16 keys exercise the low and high halves of every vector.
+        std::vector<__nv_bfloat16> random_keys(blocks * 128);
+        for (auto& v : random_keys) v = __float2bfloat16((int(rng()%2001)-1000)/1000.f);
+        keys.put(random_keys);
         for (int end : {2057, 65539, 131071, 262144}) {
+            CHECK(cudaMemset(big.p, 0, rows * blocks * sizeof(float)));
+            CHECK(cudaMemset(old.p, 0, rows * blocks * sizeof(float)));
+            scalar_indexer_scores<<<dim3(blocks/4, rows), 128>>>(
+                qk.p, keys.p, nullptr, end - rows, rows, old.p, blocks, 512);
             CHECK(cudaMemset(full.p, 0xff, slots * sizeof(int)));
             CHECK(cudaMemset(tiled.p, 0xff, slots * sizeof(int)));
             launch_qsa_indexer_score_topk(qk.p, keys.p, nullptr, end - rows, rows, 512,
                                           big.p, full.p, a.p, blocks, 0, true);
             launch_qsa_indexer_score_topk(qk.p, keys.p, nullptr, end - rows, rows, 512,
                                           small.p, tiled.p, b.p, blocks, 0, true, 3 * (end / 4));
-            if (a.get(rows) != b.get(rows) || full.get(slots) != tiled.get(slots)) {
+            if (big.get(rows * blocks) != old.get(rows * blocks) ||
+                a.get(rows) != b.get(rows) || full.get(slots) != tiled.get(slots)) {
                 fprintf(stderr, "Tiled selection mismatch ending at %d tokens\n", end);
                 std::exit(1);
             }
@@ -370,6 +454,6 @@ int main() {
     test_argmax(); test_long_row(rng); test_router(rng);
     test_attention<0>(rng); test_attention<1>(rng); test_attention<2>(rng);
     test_expert_offsets(); test_paired_experts(rng); test_indexer_grid(rng, false); test_indexer_grid(rng, true);
-    test_compact_commit(rng);
+    test_compact_commit(rng); test_w8_prompt_tiles();
     puts("ALL DECODE REDUCTION TESTS PASSED");
 }

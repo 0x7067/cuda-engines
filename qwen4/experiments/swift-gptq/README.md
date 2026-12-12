@@ -103,8 +103,7 @@ of the two GPTQ packers produced identical bytes on the synthetic fixture.
 Shared expert reconstruction error (sum of squared errors divided by sum
 of squared reference outputs across layers) fell from 0.06114 to 0.04300.
 That did not improve shared-only KL. The combined candidate gained three
-response matches but increased KL across the entire trace. Keep the original
-pack as the default. Perplexity here measures how much probability each
+response matches but increased KL across the entire trace. The serving pack therefore omits these GPTQ changes. Perplexity here measures how much probability each
 model assigned to this specific hand-written sequence. A value below the
 BF16 reference does not establish better generation quality.
 

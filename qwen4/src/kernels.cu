@@ -853,6 +853,19 @@ __global__ void w8a16_linear_m1_shortk_kernel(
     }
 }
 
+// At 2^23, a float ULP is 1. Insert the unsigned weight byte directly
+// into the mantissa, then subtract 2^23 + the offset-binary zero point.
+// All 256 integers are exact before scaling and the original BF16 round.
+__device__ __forceinline__ uint2 w8_scaled_bf16x4(uint32_t w, float scale) {
+    float v0 = __uint_as_float(__byte_perm(w, 0x4b000000u, 0x7650)) - 8388736.f;
+    float v1 = __uint_as_float(__byte_perm(w, 0x4b000000u, 0x7651)) - 8388736.f;
+    float v2 = __uint_as_float(__byte_perm(w, 0x4b000000u, 0x7652)) - 8388736.f;
+    float v3 = __uint_as_float(__byte_perm(w, 0x4b000000u, 0x7653)) - 8388736.f;
+    auto lo = __floats2bfloat162_rn(v0 * scale, v1 * scale);
+    auto hi = __floats2bfloat162_rn(v2 * scale, v3 * scale);
+    return make_uint2(*reinterpret_cast<const uint32_t*>(&lo), *reinterpret_cast<const uint32_t*>(&hi));
+}
+
 template <int BM>
 __global__ void w8a16_gemm_wmma_kernel(
     const __nv_bfloat16* __restrict__ x,
@@ -865,9 +878,15 @@ __global__ void w8a16_gemm_wmma_kernel(
     constexpr int BK = 64;
     constexpr int LDA = 72;
 
-    __shared__ __nv_bfloat16 s_A[BM][LDA];
-    __shared__ __nv_bfloat16 s_B[BN][LDA];
-    __shared__ float s_C[BM][BN];
+    constexpr int threads = BM == 64 ? 256 : 128;
+    // The output tile is written only after the last A/B barrier. Reuse
+    // their shared memory to keep the larger tile under 19 KiB per CTA.
+    constexpr int words = (BM + BN) * LDA / 2;
+    static_assert(words >= BM * BN);
+    __shared__ __align__(32) float storage[words];
+    auto* s_A = reinterpret_cast<__nv_bfloat16 (*)[LDA]>(storage);
+    auto* s_B = s_A + BM;
+    auto* s_C = reinterpret_cast<float (*)[BN]>(storage);
 
     int tid = threadIdx.x;
     int warp = tid >> 5;
@@ -880,7 +899,7 @@ __global__ void w8a16_gemm_wmma_kernel(
 
     wmma::fragment<wmma::accumulator, 16, 16, 16, float> acc0, acc1;
     wmma::fill_fragment(acc0, 0.0f);
-    if constexpr (BM == 32) wmma::fill_fragment(acc1, 0.0f);
+    if constexpr (BM >= 32) wmma::fill_fragment(acc1, 0.0f);
 
     int K_u4 = K >> 4;
     int n_groups = K >> 7;
@@ -889,7 +908,8 @@ __global__ void w8a16_gemm_wmma_kernel(
 
     constexpr int A_U4S = BM * 8;
     for (int k0 = 0; k0 < K; k0 += BK) {
-        for (int i = tid; i < A_U4S; i += 128) {
+#pragma unroll
+        for (int i = tid; i < A_U4S; i += threads) {
             int rm = i >> 3;
             int ck = (i & 7) * 8;
             int gm = m0 + rm;
@@ -898,7 +918,8 @@ __global__ void w8a16_gemm_wmma_kernel(
                 : make_uint4(0, 0, 0, 0);
             *reinterpret_cast<uint4*>(&s_A[rm][ck]) = val;
         }
-        for (int i = tid; i < 256; i += 128) {
+#pragma unroll
+        for (int i = tid; i < 256; i += threads) {
             int rn = i >> 2;
             int qk = i & 3;
             int gn = n0 + rn;
@@ -906,28 +927,11 @@ __global__ void w8a16_gemm_wmma_kernel(
             if (gn < N) {
                 uint4 w4 = W_u4[static_cast<int64_t>(gn) * K_u4 + (k0 >> 4) + qk];
                 float s = __half2float(S_h[static_cast<int64_t>(gn) * n_groups + (k0 >> 7)]);
-                uint32_t words[4] = {w4.x, w4.y, w4.z, w4.w};
-#pragma unroll
-                for (int p = 0; p < 2; ++p) {
-                    uint32_t w_lo = words[p * 2];
-                    uint32_t w_hi = words[p * 2 + 1];
-                    uint32_t u02 = (w_lo & 0x00FF00FFu) | 0x64006400u;
-                    uint32_t u13 = ((w_lo >> 8) & 0x00FF00FFu) | 0x64006400u;
-                    uint32_t u46 = (w_hi & 0x00FF00FFu) | 0x64006400u;
-                    uint32_t u57 = ((w_hi >> 8) & 0x00FF00FFu) | 0x64006400u;
-                    float2 q02 = __half22float2(*reinterpret_cast<const __half2*>(&u02));
-                    float2 q13 = __half22float2(*reinterpret_cast<const __half2*>(&u13));
-                    float2 q46 = __half22float2(*reinterpret_cast<const __half2*>(&u46));
-                    float2 q57 = __half22float2(*reinterpret_cast<const __half2*>(&u57));
-                    dst[p * 8 + 0] = __float2bfloat16((q02.x - 1152.0f) * s);
-                    dst[p * 8 + 1] = __float2bfloat16((q13.x - 1152.0f) * s);
-                    dst[p * 8 + 2] = __float2bfloat16((q02.y - 1152.0f) * s);
-                    dst[p * 8 + 3] = __float2bfloat16((q13.y - 1152.0f) * s);
-                    dst[p * 8 + 4] = __float2bfloat16((q46.x - 1152.0f) * s);
-                    dst[p * 8 + 5] = __float2bfloat16((q57.x - 1152.0f) * s);
-                    dst[p * 8 + 6] = __float2bfloat16((q46.y - 1152.0f) * s);
-                    dst[p * 8 + 7] = __float2bfloat16((q57.y - 1152.0f) * s);
-                }
+                auto* packed = reinterpret_cast<uint4*>(dst);
+                uint2 a = w8_scaled_bf16x4(w4.x, s), b = w8_scaled_bf16x4(w4.y, s);
+                uint2 c = w8_scaled_bf16x4(w4.z, s), d = w8_scaled_bf16x4(w4.w, s);
+                packed[0] = make_uint4(a.x, a.y, b.x, b.y);
+                packed[1] = make_uint4(c.x, c.y, d.x, d.y);
             } else {
                 uint4 zero4 = make_uint4(0, 0, 0, 0);
                 *reinterpret_cast<uint4*>(dst + 0) = zero4;
@@ -943,7 +947,7 @@ __global__ void w8a16_gemm_wmma_kernel(
             wmma::load_matrix_sync(fa, &s_A[wm][ks], LDA);
             wmma::load_matrix_sync(fb0, &s_B[wn][ks], LDA);
             wmma::mma_sync(acc0, fa, fb0, acc0);
-            if constexpr (BM == 32) {
+            if constexpr (BM >= 32) {
                 wmma::load_matrix_sync(fb1, &s_B[wn + 16][ks], LDA);
                 wmma::mma_sync(acc1, fa, fb1, acc1);
             }
@@ -952,12 +956,12 @@ __global__ void w8a16_gemm_wmma_kernel(
     }
 
     wmma::store_matrix_sync(&s_C[wm][wn], acc0, BN, wmma::mem_row_major);
-    if constexpr (BM == 32) {
+    if constexpr (BM >= 32) {
         wmma::store_matrix_sync(&s_C[wm][wn + 16], acc1, BN, wmma::mem_row_major);
     }
     __syncthreads();
 
-    for (int i = tid; i < BM * BN; i += 128) {
+    for (int i = tid; i < BM * BN; i += threads) {
         int rm = i / BN;
         int cn = i % BN;
         int gm = m0 + rm;
@@ -993,9 +997,14 @@ void launch_w8a16_linear(
     } else if (M < 16 || (K & 63) != 0 || ((N + 63) / 64) * ((M + 31) / 32) < 16) {
         dim3 grid((N + 3) / 4, (M + 7) / 8);
         w8a16_linear_kernel<8><<<grid, 128, 0, s>>>(x, W_packed, scales_f16, out, M, N, K);
-    } else if (M == 16 || (N <= 512 && M >= 32)) {
+    } else if (M <= 32 || N <= 512 || (M <= 128 && N <= 2048)) {
         dim3 grid((N + 63) / 64, (M + 15) / 16);
         w8a16_gemm_wmma_kernel<16><<<grid, 128, 0, s>>>(x, W_packed, scales_f16, out, M, N, K);
+    } else if (M >= 128 && ((N + 63) / 64) * ((M + 63) / 64) >= 128) {
+        // Amortize each weight unpack across twice as many prompt rows
+        // once there are enough tiles to keep the 3090 busy.
+        dim3 grid((N + 63) / 64, (M + 63) / 64);
+        w8a16_gemm_wmma_kernel<64><<<grid, 256, 0, s>>>(x, W_packed, scales_f16, out, M, N, K);
     } else {
         dim3 grid((N + 63) / 64, (M + 31) / 32);
         w8a16_gemm_wmma_kernel<32><<<grid, 128, 0, s>>>(x, W_packed, scales_f16, out, M, N, K);
@@ -3804,38 +3813,59 @@ void launch_qsa_indexer_qk_and_compress(
         rope_theta, eps, commit_tail, positions, d_rope_delta);
 }
 
+// Each lane owns four consecutive BF16 elements from an aligned 128-wide
+// head. Keep the original FP32 dot order and XOR warp reduction exactly.
+__device__ __forceinline__ float4 indexer_load4(const __nv_bfloat16* row, int lane) {
+    uint2 bits = reinterpret_cast<const uint2*>(row)[lane];
+    const auto* p = reinterpret_cast<const __nv_bfloat162*>(&bits);
+    float2 a = __bfloat1622float2(p[0]), b = __bfloat1622float2(p[1]);
+    return {a.x, a.y, b.x, b.y};
+}
+
+template<int Rows>
 __global__ void qsa_indexer_score_kernel(
     const __nv_bfloat16* __restrict__ q_idx,
     const __nv_bfloat16* __restrict__ compressed_k_cache,
     const int32_t* __restrict__ d_pos_arr, int host_pos_start, int T,
     float* __restrict__ score_scratch, int max_blocks_stride, int budget_blocks) {
-    // 1 warp per (t, block b)
-    int t = blockIdx.y;
+    using C = ModelConfig;
+    static_assert(C::IDX_HEAD_DIM == 128 && C::IDX_Q_HEADS == 4);
+    const int t0 = blockIdx.y * Rows, lane = threadIdx.x & 31;
+    const int pos = (d_pos_arr ? d_pos_arr[0] : host_pos_start) + t0;
+    const int limit = (pos + min(Rows, T - t0)) / 4;
     int b = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
-    int lane = threadIdx.x & 31;
-    if (t >= T) return;
+    if (limit <= budget_blocks || b >= limit) return;
 
-    int pos_t = ((d_pos_arr != nullptr) ? d_pos_arr[0] : host_pos_start) + t;
-    int num_complete = (pos_t + 1) >> 2;
-    if (num_complete <= budget_blocks) return;
-    for (; b < num_complete; b += gridDim.x * (blockDim.x >> 5)) {
-        const __nv_bfloat16* kb = compressed_k_cache + static_cast<int64_t>(b) * 128;
-        float kv[4];
+    // A captured decode can visit many keys per warp. Load Q once.
+    float4 query[4];
+    if constexpr (Rows == 1) {
 #pragma unroll
-        for (int i = 0; i < 4; ++i) kv[i] = __bfloat162float(kb[lane * 4 + i]);
-
-        float total_score = 0.0f;
+        for (int h = 0; h < 4; ++h) query[h] = indexer_load4(q_idx + (t0 * 4 + h) * 128, lane);
+    }
+    for (; b < limit; b += gridDim.x * (blockDim.x >> 5)) {
+        float4 key = indexer_load4(compressed_k_cache + b * 128, lane);
+        // During prefill, reuse the same key across adjacent queries. Test
+        // each causal boundary, including the tail of a partial row tile.
 #pragma unroll
-        for (int h = 0; h < ModelConfig::IDX_Q_HEADS; ++h) {
-            const __nv_bfloat16* qh = q_idx + (static_cast<int64_t>(t) * ModelConfig::IDX_Q_HEADS + h) * 128;
-            float dot = 0.0f;
+        for (int j = 0; j < Rows; ++j) {
+            const int t = t0 + j;
+            if constexpr (Rows > 1) {
+                int blocks = (pos + j + 1) / 4;
+                if (t >= T || blocks <= budget_blocks || b >= blocks) continue;
+            }
+            float total = 0.0f;
 #pragma unroll
-            for (int i = 0; i < 4; ++i) dot += __bfloat162float(qh[lane * 4 + i]) * kv[i];
-            dot = warp_reduce_sum(dot);
-            if (dot > 0.0f) total_score += dot;
-        }
-        if (lane == 0) {
-            score_scratch[static_cast<int64_t>(t) * max_blocks_stride + b] = total_score * 0.08838834764831845f; // 1/sqrt(128)
+            for (int h = 0; h < 4; ++h) {
+                float4 q = Rows == 1 ? query[h] : indexer_load4(q_idx + (t * 4 + h) * 128, lane);
+                float dot = q.x * key.x;
+                dot += q.y * key.y;
+                dot += q.z * key.z;
+                dot += q.w * key.w;
+                dot = warp_reduce_sum(dot);
+                if (dot > 0.0f) total += dot;
+            }
+            if (!lane) score_scratch[static_cast<int64_t>(t) * max_blocks_stride + b] =
+                total * 0.08838834764831845f; // 1/sqrt(128)
         }
     }
 }
@@ -4060,10 +4090,17 @@ static void score_topk_rows(
     int blocks = d_pos_arr ? max_blocks_stride : (host_pos_start + T) / 4;
     if (blocks > budget_blocks) {
         int grid = (blocks + warps - 1) / warps;
-        if (d_pos_arr && grid > 512) grid = 512;
-        qsa_indexer_score_kernel<<<dim3(grid, T), warps * 32, 0, s>>>(
-            q_idx, compressed_k_cache, d_pos_arr, host_pos_start, T, score_scratch,
-            max_blocks_stride, budget_blocks);
+        if (d_pos_arr || T < 4) {
+            if (d_pos_arr && grid > 1024) grid = 1024;
+            qsa_indexer_score_kernel<1><<<dim3(grid, T), warps * 32, 0, s>>>(
+                q_idx, compressed_k_cache, d_pos_arr, host_pos_start, T, score_scratch,
+                max_blocks_stride, budget_blocks);
+        } else {
+            constexpr int rows = 4;
+            qsa_indexer_score_kernel<rows><<<dim3(grid, (T + rows - 1) / rows), warps * 32, 0, s>>>(
+                q_idx, compressed_k_cache, nullptr, host_pos_start, T, score_scratch,
+                max_blocks_stride, budget_blocks);
+        }
     }
     if (radix_qsa && blocks > budget_blocks) {
         launch_qsa_indexer_radix(score_scratch, d_pos_arr, host_pos_start, T, budget_blocks,

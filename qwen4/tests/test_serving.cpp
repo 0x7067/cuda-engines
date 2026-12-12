@@ -34,6 +34,51 @@ static std::string drain(int fd) {
     return result;
 }
 
+static void check_chunk_replay(Workers& pool) {
+    auto& a = pool.primary.model;
+    auto& b = pool.secondary->model;
+    a.reset_state();
+    b.reset_state();
+    std::vector<int32_t> x(83, 301), y(83, 302);
+    auto warm = [](Qwen4Model& m, const std::vector<int32_t>& ids) {
+        m.prefill_prefix(ids.data(), 64);
+        m.remember_chunk(ids);
+        int32_t next = m.forward_tokens(ids.data() + 64, ids.size() - 64);
+        m.remember_prompt(ids, next);
+        for (int i = 0; i < 4; ++i) next = m.forward_tokens(&next, 1);
+        assert(m.replay_prompt(ids, next));
+    };
+    warm(a, x);
+    // The other idle worker can keep a second long conversation.
+    {
+        WorkerLease lease(pool, false, &y);
+        assert(&lease.state().model == &b);
+        warm(b, y);
+    }
+    for (int i : {0, 1}) {
+        auto& m = i ? b : a;
+        auto original = i ? y : x;
+        auto longer = original;
+        longer.insert(longer.end(), 35, 303);
+        WorkerLease lease(pool, false, &longer);
+        assert(&lease.state().model == &m);
+        assert(!m.replay_chunk(std::vector<int32_t>(64, original[0])));
+        auto changed = longer;
+        changed[63]++;
+        assert(!m.replay_chunk(changed));
+        assert(m.matching_chunk(longer) == 64 && m.replay_chunk(longer));
+        assert(!m.has_prompt(original));
+        std::vector<float> hit, cold;
+        m.forward_tokens(longer.data() + 64, longer.size() - 64, &hit);
+        m.reset_state();
+        assert(!m.has_chunk() && !m.replay_chunk(longer));
+        m.forward_tokens(longer.data(), longer.size(), &cold);
+        assert(!cold.empty() && hit.size() == cold.size());
+        assert(!std::memcmp(hit.data(), cold.data(), cold.size() * sizeof(float)));
+    }
+    puts("PASS [two independent aligned GPU prefixes, divergent suffix, cold logits EXACT]");
+}
+
 int main() {
     alarm(60);
     ModelWeights weights;
@@ -57,7 +102,11 @@ int main() {
     cfg.prefix_cache_slots = 2;
     ServerState primary{a, tokenizer, nullptr, cfg, {1}, {}};
     ServerState secondary{b, tokenizer, nullptr, cfg, {1}, {}};
+    secondary.cfg.prefix_cache_slots = 0;
     Workers pool{primary, &secondary, {}, {}, {}};
+    check_chunk_replay(pool);
+    a.reset_state();
+    b.reset_state();
     std::future<void> first, second, short_request, overflow;
     int one = stalled_socket(pool, 64, first);
     int two = stalled_socket(pool, 64, second);

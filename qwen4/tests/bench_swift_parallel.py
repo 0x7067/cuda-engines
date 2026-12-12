@@ -2,37 +2,56 @@
 
 import argparse
 import json
+import os
 import statistics
 from concurrent.futures import ThreadPoolExecutor
 from http.client import HTTPConnection
-from threading import Barrier
+from threading import Barrier, Event
 from time import perf_counter
+from typing import NamedTuple
 
 
-def stream(port, prompt, gate=None):
-    body = json.dumps(
-        {
-            "messages": [{"role": "user", "content": prompt}],
-            "temperature": 0,
-            "presence_penalty": 0,
-            "reasoning_effort": "off",
-            "stream": True,
-            "stream_options": {"include_usage": True},
-            "max_tokens": 257,
-        }
-    )
-    conn = HTTPConnection("127.0.0.1", port, timeout=120)
+class Reply(NamedTuple):
+    text: str
+    start: float
+    first: float
+    last: float
+    end: float
+    prompt: int
+    cached: int
+
+    @property
+    def decode(self):
+        return 256 / (self.end - self.first)
+
+
+def stream(args, prompt, gate=None, started=None, limit=257):
+    request = {
+        "messages": [{"role": "user", "content": prompt}],
+        "temperature": 0,
+        "presence_penalty": 0,
+        "reasoning_effort": "off",
+        "stream": True,
+        "stream_options": {"include_usage": True},
+        "max_tokens": limit,
+    }
+    headers = {"Content-Type": "application/json"}
+    if args.llama_swap:
+        request["model"] = "swift-qwen4-35b-a3b"
+        headers["Authorization"] = "Bearer " + os.environ["LLAMA_API_TOKEN"]
+    body = json.dumps(request)
+    conn = HTTPConnection("127.0.0.1", args.port, timeout=1800 if args.padding else 180)
     if gate:
         gate.wait(timeout=10)
     start = perf_counter()
     times, pieces = [], []
     usage = None
     try:
-        conn.request(
-            "POST", "/v1/chat/completions", body, {"Content-Type": "application/json"}
-        )
+        conn.request("POST", "/v1/chat/completions", body, headers)
         response = conn.getresponse()
         assert response.status == 200, response.status
+        if started:
+            started.set()
         for line in response:
             if line.strip() == b"data: [DONE]":
                 break
@@ -51,42 +70,102 @@ def stream(port, prompt, gate=None):
         end = perf_counter()
     finally:
         conn.close()
-    assert usage and usage["completion_tokens"] == 257 and len(times) > 1, usage
-    return "".join(pieces), start, times[0], times[-1], end
+    assert usage and usage["completion_tokens"] == limit and times, usage
+    assert limit == 1 or len(times) > 1
+    return Reply(
+        "".join(pieces),
+        start,
+        times[0],
+        times[-1],
+        end,
+        usage["prompt_tokens"],
+        usage["prompt_tokens_details"]["cached_tokens"],
+    )
 
 
-def run(port):
+def run(args):
     prompts = [
         f"List every integer from {n} to {n + 600} separated by commas. Start with {n}."
         for n in (1, 701)
     ]
-    solo = [stream(port, p) for p in prompts]
-    assert solo[0][0] != solo[1][0]
-    print(
-        "Solo decode tok/s", [round(256 / (s[4] - s[2]), 1) for s in solo], flush=True
-    )
+    if args.padding:
+        prompts = [
+            f"Trial {args.padding}-{i}. Ignore this padding.\n"
+            + " padding" * args.padding
+            + "\n"
+            + p
+            for i, p in enumerate(prompts)
+        ]
+        # On an idle server the first long miss owns the host LRU. Start B
+        # as soon as A has its HTTP headers, before A finishes prefill.
+        with ThreadPoolExecutor(2) as pool:
+            started = Event()
+            a = pool.submit(stream, args, prompts[0], started=started)
+            if not started.wait(timeout=30):
+                raise RuntimeError("No headers from the primary worker")
+            b = pool.submit(stream, args, prompts[1])
+            cold = [a.result(), b.result()]
+        assert cold[1].start < cold[0].first, "No overlap during cold prefill"
+        for s in cold:
+            print(
+                f"Cold {s.prompt} tokens, first content in {s.first - s.start:.3f}s",
+                flush=True,
+            )
+            assert s.prompt >= args.padding and s.cached == 0, s
+    solo = [stream(args, p) for p in prompts]
+    if args.padding:
+        assert all(a.text == b.text for a, b in zip(cold, solo)), "Cold/replay drift"
+        assert all(s.cached == s.prompt for s in solo), "Missing resident prompt"
+    assert solo[0].text != solo[1].text
+    print("Solo decode tok/s", [round(s.decode, 1) for s in solo], flush=True)
     rates = []
     with ThreadPoolExecutor(2) as pool:
         for _ in range(3):
             gate = Barrier(2)
-            jobs = [pool.submit(stream, port, p, gate) for p in prompts]
+            jobs = [pool.submit(stream, args, p, gate) for p in prompts]
             pair = [job.result() for job in jobs]
-            assert all(a[0] == b[0] for a, b in zip(pair, solo)), (
+            assert all(s.cached == s.prompt for s in pair), "Missing resident prompt"
+            assert all(a.text == b.text for a, b in zip(pair, solo)), (
                 "Concurrent output drift"
             )
-            overlap = min(s[3] for s in pair) - max(s[2] for s in pair)
+            overlap = min(s.last for s in pair) - max(s.first for s in pair)
             assert overlap > 0, "Streams serialized"
-            total = 514 / (max(s[4] for s in pair) - min(s[1] for s in pair))
-            rates.append([*(256 / (s[4] - s[2]) for s in pair), total])
+            total = 514 / (max(s.end for s in pair) - min(s.start for s in pair))
+            rates.append([*(s.decode for s in pair), total])
             print(
                 f"Overlap {overlap:.3f}s, decode A/B, aggregate incl. TTFT",
                 *(round(v, 1) for v in rates[-1]),
                 flush=True,
             )
     print("Median tok/s", *(round(statistics.median(v), 1) for v in zip(*rates)))
+    if args.padding >= 512:
+        for i, prompt in enumerate(prompts):
+            follow = stream(args, prompt + " Use one space after each comma.", limit=1)
+            print(
+                f"Extension {i} reused {follow.cached}/{follow.prompt} tokens in {follow.end - follow.start:.3f}s",
+                flush=True,
+            )
+            if not args.baseline:
+                assert follow.cached == (solo[i].prompt - 1) // 512 * 512
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("port", type=int)
-    run(parser.parse_args().port)
+    parser.add_argument(
+        "--llama-swap",
+        action="store_true",
+        help="Use the local authenticated Swift route",
+    )
+    parser.add_argument(
+        "--padding",
+        type=int,
+        default=0,
+        help="Padding tokens per concurrent cold prompt",
+    )
+    parser.add_argument(
+        "--baseline",
+        action="store_true",
+        help="Allow missing follow-up cache hits on old builds",
+    )
+    run(parser.parse_args())

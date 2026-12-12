@@ -224,8 +224,10 @@ void Qwen4Model::free_all() {
     state_.free_all();
     for (void* p : scratch_allocs_) cudaFree(p);
     scratch_allocs_.clear();
-    prompt_state_ = nullptr;
-    prompt_ids_.clear();
+    dflash2_ = nullptr;
+    d_df_taps_ = nullptr;
+    prompt_ = {};
+    chunk_ = {};
     if (h_sample_buf_) { cudaFreeHost(h_sample_buf_); h_sample_buf_ = nullptr; }
     if (stream_) { cudaStreamDestroy(stream_); stream_ = nullptr; }
     w_ = nullptr;
@@ -256,17 +258,15 @@ bool Qwen4Model::init(const ModelWeights& weights, int max_seq_len, int max_chun
     d_rope_delta_ = reinterpret_cast<int32_t*>(alloc_scratch(sizeof(int32_t)));
     d_argmax_     = reinterpret_cast<int32_t*>(alloc_scratch(sizeof(int32_t)));
     d_argmax_batch_ = reinterpret_cast<int32_t*>(alloc_scratch(MAX_MTP_VERIFY * sizeof(int32_t)));
-    d_embed_      = reinterpret_cast<__nv_bfloat16*>(alloc_scratch(C * ModelConfig::HIDDEN_SIZE * 2));
     d_H_          = reinterpret_cast<__nv_bfloat16*>(alloc_scratch(C * ModelConfig::HC_HIDDEN_SIZE * 2));
     d_H_norm_     = reinterpret_cast<__nv_bfloat16*>(alloc_scratch(C * ModelConfig::HC_HIDDEN_SIZE * 2));
     d_hc_mid_     = reinterpret_cast<__nv_bfloat16*>(alloc_scratch(C * ModelConfig::HC_LOWRANK * 2));
-    d_hc_up_      = reinterpret_cast<__nv_bfloat16*>(alloc_scratch(C * ModelConfig::HC_HIDDEN_SIZE * 2));
     d_x_in_       = reinterpret_cast<__nv_bfloat16*>(alloc_scratch(C * ModelConfig::HIDDEN_SIZE * 2));
     d_blk_out_    = reinterpret_cast<__nv_bfloat16*>(alloc_scratch(C * ModelConfig::HIDDEN_SIZE * 2));
     d_inject_w_   = reinterpret_cast<float*>(alloc_scratch(C * ModelConfig::HC_COUNT * 4));
 
     d_ple_rows_   = reinterpret_cast<int64_t*>(alloc_scratch(C * ModelConfig::NGRAM_HEADS * 8));
-    // These four stages execute sequentially on this worker's stream. Only
+    // These stages execute sequentially on this worker's stream. Only
     // temporary activations alias here. Recurrent state, cached KV, selected
     // indices, graph rollback data and the other worker have separate storage.
     using M = ModelConfig;
@@ -277,6 +277,9 @@ bool Qwen4Model::init(const ModelWeights& weights, int max_seq_len, int max_chun
     d_moe_accum_ = static_cast<float*>(alloc_scratch(workspace_floats_ * sizeof(float)));
     if (!d_moe_accum_) return false;
     auto* workspace = reinterpret_cast<__nv_bfloat16*>(d_moe_accum_);
+    static_assert(M::HC_HIDDEN_SIZE <= 2 * moe_width);
+    d_embed_ = workspace;  // expanded into H before PLE
+    d_hc_up_ = workspace;  // consumed by each HC mixer before starting the next block
     d_ple_emb_ = workspace;
     d_ple_v_   = d_ple_emb_ + C * M::PLE_EMBED_DIM;
     d_ple_k_   = d_ple_v_ + C * M::HIDDEN_SIZE;
@@ -290,13 +293,17 @@ bool Qwen4Model::init(const ModelWeights& weights, int max_seq_len, int max_chun
     d_gdn_a_ = reinterpret_cast<__nv_bfloat16*>(alloc_scratch(C * M::LIN_V_HEADS * 2));
     d_gdn_b_ = reinterpret_cast<__nv_bfloat16*>(alloc_scratch(C * M::LIN_V_HEADS * 2));
 
-    d_q_gate_     = reinterpret_cast<__nv_bfloat16*>(alloc_scratch(C * ModelConfig::ATTN_Q_GATE_DIM * 2));
-    d_k_in_       = reinterpret_cast<__nv_bfloat16*>(alloc_scratch(C * ModelConfig::ATTN_KV_DIM * 2));
-    d_v_in_       = reinterpret_cast<__nv_bfloat16*>(alloc_scratch(C * ModelConfig::ATTN_KV_DIM * 2));
+    // QKV and raw indexer inputs are consumed before score selection.
+    // Attention output replaces the score workspace after selection.
+    static_assert(M::ATTN_Q_GATE_DIM + 2 * M::ATTN_KV_DIM + M::IDX_QK_DIM <= 2 * moe_width);
+    static_assert(M::ATTN_Q_DIM <= 2 * moe_width);
+    d_q_gate_ = workspace;
+    d_k_in_ = d_q_gate_ + C * M::ATTN_Q_GATE_DIM;
+    d_v_in_ = d_k_in_ + C * M::ATTN_KV_DIM;
+    d_idx_qk_ = d_v_in_ + C * M::ATTN_KV_DIM;
+    d_attn_out_ = workspace;
     d_q_          = reinterpret_cast<__nv_bfloat16*>(alloc_scratch(C * ModelConfig::ATTN_Q_DIM * 2));
     d_gate_       = reinterpret_cast<__nv_bfloat16*>(alloc_scratch(C * ModelConfig::ATTN_Q_DIM * 2));
-    d_attn_out_   = reinterpret_cast<__nv_bfloat16*>(alloc_scratch(C * ModelConfig::ATTN_Q_DIM * 2));
-    d_idx_qk_     = reinterpret_cast<__nv_bfloat16*>(alloc_scratch(C * ModelConfig::IDX_QK_DIM * 2));
     d_idx_q_      = reinterpret_cast<__nv_bfloat16*>(alloc_scratch(C * ModelConfig::IDX_Q_HEADS * ModelConfig::IDX_HEAD_DIM * 2));
     d_idx_sel_    = reinterpret_cast<int32_t*>(alloc_scratch(C * ModelConfig::IDX_MAX_SELECTED * 4));
     d_idx_nsel_   = reinterpret_cast<int32_t*>(alloc_scratch(C * 4));
@@ -310,14 +317,16 @@ bool Qwen4Model::init(const ModelWeights& weights, int max_seq_len, int max_chun
     d_moe_interm_ = reinterpret_cast<__nv_bfloat16*>(alloc_scratch(C * ModelConfig::TOP_K * ModelConfig::MOE_INTERM_SIZE * 2));
     d_moe_exp_offsets_ = reinterpret_cast<int32_t*>(alloc_scratch((ModelConfig::NUM_EXPERTS + 1) * sizeof(int32_t)));
     d_moe_sorted_tk_ = reinterpret_cast<int32_t*>(alloc_scratch(C * ModelConfig::TOP_K * sizeof(int32_t)));
-    d_sh_gu_      = reinterpret_cast<__nv_bfloat16*>(alloc_scratch(C * 2 * ModelConfig::SHARED_INTERM_SIZE * 2));
-    d_sh_act_     = reinterpret_cast<__nv_bfloat16*>(alloc_scratch(C * ModelConfig::SHARED_INTERM_SIZE * 2));
-    d_sh_out_     = reinterpret_cast<__nv_bfloat16*>(alloc_scratch(C * ModelConfig::HIDDEN_SIZE * 2));
+    // The shared expert runs after routed accumulation. Fused decode uses
+    // d_moe_interm_ and the shared activation, without the accumulator.
+    static_assert(3 * M::SHARED_INTERM_SIZE + M::HIDDEN_SIZE <= 2 * moe_width);
+    d_sh_gu_ = workspace;
+    d_sh_act_ = d_sh_gu_ + C * 2 * M::SHARED_INTERM_SIZE;
+    d_sh_out_ = d_sh_act_ + C * M::SHARED_INTERM_SIZE;
     d_sh_gate_scalar_ = reinterpret_cast<float*>(alloc_scratch(C * sizeof(float)));
 
     d_logits_     = reinterpret_cast<__nv_bfloat16*>(alloc_scratch(static_cast<size_t>(MAX_MTP_VERIFY) * w_->vocab_size * 2));
     d_mtp_H_      = reinterpret_cast<__nv_bfloat16*>(alloc_scratch(ModelConfig::HC_HIDDEN_SIZE * 2));
-    d_df_taps_    = reinterpret_cast<__nv_bfloat16*>(alloc_scratch(C * 5 * ModelConfig::HIDDEN_SIZE * 2));
     d_seen_mask_  = reinterpret_cast<uint8_t*>(alloc_scratch(static_cast<size_t>(w_->vocab_size)));
     d_sample_hist_ = reinterpret_cast<int32_t*>(alloc_scratch(4096 * sizeof(int32_t)));
     d_sample_meta_ = reinterpret_cast<int32_t*>(alloc_scratch(4 * sizeof(int32_t)));
@@ -350,6 +359,18 @@ bool Qwen4Model::init(const ModelWeights& weights, int max_seq_len, int max_chun
     return cudaGetLastError() == cudaSuccess;
 }
 
+bool Qwen4Model::attach_dflash2(DFlash2Drafter* df) {
+    // Only an attached drafter consumes target-layer taps. Allocate them
+    // before any graph captures the address, using its actual layer count.
+    if (!df || !df->loaded() || df->num_taps() <= 0 || dflash2_ || decode_graph_ || decode_sample_graph_)
+        return false;
+    size_t elements = size_t(max_chunk_) * df->num_taps() * ModelConfig::HIDDEN_SIZE;
+    d_df_taps_ = static_cast<__nv_bfloat16*>(alloc_scratch(elements * sizeof(__nv_bfloat16)));
+    if (!d_df_taps_) return false;
+    dflash2_ = df;
+    return true;
+}
+
 void Qwen4Model::select_qsa(const __nv_bfloat16* keys, const int32_t* device_pos, int pos, int rows) {
     launch_qsa_indexer_score_topk(d_idx_q_, keys, device_pos, pos, rows,
         ModelConfig::IDX_BUDGET_BLOCKS, d_moe_accum_, d_idx_sel_, d_idx_nsel_,
@@ -357,7 +378,8 @@ void Qwen4Model::select_qsa(const __nv_bfloat16* keys, const int32_t* device_pos
 }
 
 void Qwen4Model::reset_state() {
-    prompt_ids_.clear();
+    prompt_.ids.clear();
+    chunk_.ids.clear();
     state_.reset(stream_);
     if (dflash2_ && dflash2_->loaded()) dflash2_->reset(stream_);
     rope_delta_ = 0;
@@ -370,7 +392,7 @@ void Qwen4Model::reset_state() {
 // Within one worker, decode only appends to prompt KV and completed index
 // blocks. Save the mutable state and first-token logits before any sampling.
 // Reset and host snapshot restore invalidate the resident prefix.
-bool Qwen4Model::copy_prompt_state(bool restore) {
+bool Qwen4Model::copy_prompt_state(ResidentState& slot, bool restore) {
     using C = ModelConfig;
     const size_t linear = state_.num_linear;
     const size_t tails = static_cast<size_t>(state_.num_full) * C::IDX_COMPRESS_RATIO;
@@ -379,24 +401,24 @@ bool Qwen4Model::copy_prompt_state(bool restore) {
     const Region regions[] = {
         {state_.gdn_conv_state, linear * C::LIN_QKV_DIM * 3 * sizeof(__nv_bfloat16)},
         {state_.gdn_ssm_state, linear * C::LIN_V_HEADS * 128 * 128 * sizeof(float)},
-        {state_.ple_ctx_ids, sizeof(prompt_ctx_)},
+        {state_.ple_ctx_ids, sizeof(slot.ple_ctx)},
         {state_.ple_conv_state, hc * C::PLE_CONV_STATE_LEN},
         {state_.idx_tail_k, tails * C::IDX_HEAD_DIM * sizeof(__nv_bfloat16)},
         {state_.idx_tail_pos, tails * sizeof(int3)},
         {state_.last_hc_hidden, hc},
-        {d_logits_, static_cast<size_t>(w_->vocab_size) * sizeof(__nv_bfloat16)},
+        {d_logits_, &slot == &prompt_ ? size_t(w_->vocab_size) * sizeof(__nv_bfloat16) : 0},
     };
-    if (!prompt_state_) {
+    if (!slot.data) {
         if (restore) return false;
         size_t size = 0;
         for (auto r : regions) size += r.bytes;
-        prompt_state_ = static_cast<uint8_t*>(alloc_scratch(size));
-        if (!prompt_state_) {
+        slot.data = static_cast<uint8_t*>(alloc_scratch(size));
+        if (!slot.data) {
             cudaGetLastError();  // optional allocation, fall back to host checkpoints
             return false;
         }
     }
-    uint8_t* saved = prompt_state_;
+    uint8_t* saved = slot.data;
     for (auto r : regions) {
         if (!r.bytes) continue;
         if (cudaMemcpyAsync(restore ? r.ptr : saved, restore ? saved : r.ptr,
@@ -404,24 +426,49 @@ bool Qwen4Model::copy_prompt_state(bool restore) {
             return false;
         saved += r.bytes;
     }
+    if (restore) {
+        state_.cur_pos = static_cast<int>(slot.ids.size());
+        std::copy_n(slot.ple_ctx, 2, ple_ctx_host_);
+    } else {
+        std::copy_n(ple_ctx_host_, 2, slot.ple_ctx);
+    }
     return true;
 }
 
 void Qwen4Model::remember_prompt(const std::vector<int32_t>& ids, int32_t greedy) {
-    prompt_ids_.clear();
+    prompt_.ids.clear();
     if (ids.empty() || state_.cur_pos != static_cast<int>(ids.size()) || rope_delta_ ||
-        !copy_prompt_state(false)) return;
-    prompt_ids_ = ids;
+        !copy_prompt_state(prompt_, false)) return;
+    prompt_.ids = ids;
     prompt_greedy_ = greedy;
-    std::copy_n(ple_ctx_host_, 2, prompt_ctx_);
 }
 
 bool Qwen4Model::replay_prompt(const std::vector<int32_t>& ids, int32_t& greedy) {
-    if (ids.empty() || ids != prompt_ids_ || !copy_prompt_state(true)) return false;
-    state_.cur_pos = static_cast<int>(ids.size());
-    std::copy_n(prompt_ctx_, 2, ple_ctx_host_);
+    if (!has_prompt(ids) || !copy_prompt_state(prompt_, true)) return false;
     greedy = prompt_greedy_;
     return true;
+}
+
+void Qwen4Model::remember_chunk(const std::vector<int32_t>& ids) {
+    chunk_.ids.clear();
+    const int pos = state_.cur_pos;
+    if (pos <= 0 || pos % max_chunk_ || size_t(pos) >= ids.size() || rope_delta_ ||
+        !copy_prompt_state(chunk_, false)) return;
+    chunk_.ids.assign(ids.begin(), ids.begin() + pos);
+}
+
+size_t Qwen4Model::matching_chunk(const std::vector<int32_t>& ids) const {
+    const auto& prefix = chunk_.ids;
+    if (prefix.empty() || prefix.size() >= ids.size() ||
+        !std::equal(prefix.begin(), prefix.end(), ids.begin())) return 0;
+    return prefix.size();
+}
+
+bool Qwen4Model::replay_chunk(const std::vector<int32_t>& ids) {
+    if (!matching_chunk(ids)) return false;
+    // The new suffix overwrites KV belonging to the previous exact reply.
+    prompt_.ids.clear();
+    return copy_prompt_state(chunk_, true);
 }
 
 // Size of the host cache payload, excluding the fixed-size snapshot header.
@@ -533,7 +580,8 @@ bool Qwen4Model::capture_state_snapshot(Qwen4StateSnapshot& out) const {
 }
 
 bool Qwen4Model::restore_state_snapshot(const Qwen4StateSnapshot& snap) {
-    prompt_ids_.clear();
+    prompt_.ids.clear();
+    chunk_.ids.clear();
     const int total_full = state_.num_full + (state_.has_mtp ? 1 : 0);
     if (!w_ || snap.cur_pos <= 0 || snap.cur_pos > state_.max_seq ||
         snap.num_linear != state_.num_linear || snap.total_full != total_full ||
@@ -1110,6 +1158,40 @@ int32_t Qwen4Model::forward_multimodal(
         return next_tok;
     }
 
+    enqueue_prefill(tokens, T, pos_3d, images, image_starts, vision, decode_rope_delta);
+    // Final hyper_connection_mixer on last token -> lm_head -> argmax
+    launch_grouped_gemma_rmsnorm(state_.last_hc_hidden, w_->hc_mixer.hc_norm, d_H_norm_, 1, ModelConfig::HC_COUNT, ModelConfig::HIDDEN_SIZE, ModelConfig::RMS_EPS, stream_);
+    launch_hc_mix_and_inject_w8(
+        d_H_norm_, w_->hc_mixer.down.packed, w_->hc_mixer.down.scale, w_->hc_mixer.up.packed, w_->hc_mixer.up.scale,
+        nullptr, d_hc_mid_, d_hc_up_, d_x_in_, nullptr,
+        1, ModelConfig::HC_COUNT, ModelConfig::HIDDEN_SIZE, ModelConfig::HC_LOWRANK, stream_);
+
+    launch_w8a16_linear(d_x_in_, w_->lm_head.packed, w_->lm_head.scale, d_logits_, 1, w_->vocab_size, ModelConfig::HIDDEN_SIZE, stream_);
+    launch_argmax_bf16(d_logits_, w_->vocab_size, d_argmax_, stream_);
+
+    int32_t next_tok = 0;
+    cudaMemcpyAsync(&next_tok, d_argmax_, sizeof(int32_t), cudaMemcpyDeviceToHost, stream_);
+    if (out_logits_host) {
+        std::vector<uint16_t> tmp(w_->vocab_size);
+        cudaMemcpyAsync(tmp.data(), d_logits_, static_cast<size_t>(w_->vocab_size) * 2, cudaMemcpyDeviceToHost, stream_);
+        cudaStreamSynchronize(stream_);
+        out_logits_host->resize(w_->vocab_size);
+        for (int i = 0; i < w_->vocab_size; ++i) {
+            (*out_logits_host)[i] = __bfloat162float(__ushort_as_bfloat16(tmp[i]));
+        }
+    } else {
+        cudaStreamSynchronize(stream_);
+    }
+    return next_tok;
+}
+
+void Qwen4Model::enqueue_prefill(
+    const int32_t* tokens, int T,
+    const int3* pos_3d,
+    const std::vector<PreprocessedImage>* images,
+    const std::vector<int>* image_starts,
+    const VisionEncoder* vision,
+    int decode_rope_delta) {
     // Encode any images up front on GPU
     std::vector<__nv_bfloat16*> img_embs;
     if (images && !images->empty() && vision && vision->loaded()) {
@@ -1192,31 +1274,6 @@ int32_t Qwen4Model::forward_multimodal(
     for (auto* p : img_embs) {
         if (p) cudaFree(p);
     }
-
-    // Final hyper_connection_mixer on last token -> lm_head -> argmax
-    launch_grouped_gemma_rmsnorm(state_.last_hc_hidden, w_->hc_mixer.hc_norm, d_H_norm_, 1, ModelConfig::HC_COUNT, ModelConfig::HIDDEN_SIZE, ModelConfig::RMS_EPS, stream_);
-    launch_hc_mix_and_inject_w8(
-        d_H_norm_, w_->hc_mixer.down.packed, w_->hc_mixer.down.scale, w_->hc_mixer.up.packed, w_->hc_mixer.up.scale,
-        nullptr, d_hc_mid_, d_hc_up_, d_x_in_, nullptr,
-        1, ModelConfig::HC_COUNT, ModelConfig::HIDDEN_SIZE, ModelConfig::HC_LOWRANK, stream_);
-
-    launch_w8a16_linear(d_x_in_, w_->lm_head.packed, w_->lm_head.scale, d_logits_, 1, w_->vocab_size, ModelConfig::HIDDEN_SIZE, stream_);
-    launch_argmax_bf16(d_logits_, w_->vocab_size, d_argmax_, stream_);
-
-    int32_t next_tok = 0;
-    cudaMemcpyAsync(&next_tok, d_argmax_, sizeof(int32_t), cudaMemcpyDeviceToHost, stream_);
-    if (out_logits_host) {
-        std::vector<uint16_t> tmp(w_->vocab_size);
-        cudaMemcpyAsync(tmp.data(), d_logits_, static_cast<size_t>(w_->vocab_size) * 2, cudaMemcpyDeviceToHost, stream_);
-        cudaStreamSynchronize(stream_);
-        out_logits_host->resize(w_->vocab_size);
-        for (int i = 0; i < w_->vocab_size; ++i) {
-            (*out_logits_host)[i] = __bfloat162float(__ushort_as_bfloat16(tmp[i]));
-        }
-    } else {
-        cudaStreamSynchronize(stream_);
-    }
-    return next_tok;
 }
 
 int32_t Qwen4Model::mtp_step(int32_t next_token_id, int mtp_pos, std::vector<float>* out_logits_host) {

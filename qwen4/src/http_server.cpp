@@ -174,6 +174,19 @@ struct Workers {
     int last_used = 1;
 };
 
+// Called only while idle under the pool lock, or by the worker's lease holder.
+PrefixCacheSlot* best_host_prefix(ServerState& st, const std::vector<int32_t>& ids, size_t length) {
+    PrefixCacheSlot* best = nullptr;
+    for (auto& slot : st.prefix_pool) {
+        if (slot.tokens.size() > length && slot.tokens.size() < ids.size() &&
+            std::equal(slot.tokens.begin(), slot.tokens.end(), ids.begin())) {
+            best = &slot;
+            length = slot.tokens.size();
+        }
+    }
+    return best;
+}
+
 class WorkerLease {
 public:
     WorkerLease(Workers& pool, bool primary_only, const std::vector<int32_t>* ids = nullptr) : pool_(pool) {
@@ -182,16 +195,24 @@ public:
             return !pool_.busy[0] || (pool_.secondary && !primary_only && !pool_.busy[1]);
         });
         index_ = pool_.busy[0] ? 1 : 0;
-        // Only inspect idle models under the lease lock. Longer misses stay
-        // on the primary for its host LRU. Sub-chunk prompts have no host
-        // checkpoint, so replace the least recently used GPU entry.
+        // Never inspect a busy worker. Prefer exact retries, then the longest
+        // usable checkpoint. A resident match wins a tie with the host LRU.
         const auto& cfg = pool_.primary.cfg;
         if (ids && !primary_only && pool_.secondary && !pool_.busy[0] && !pool_.busy[1] &&
             cfg.reuse_prefix && cfg.prefix_cache_slots > 0 && cfg.prefix_cache_max_mb &&
             cfg.default_mtp_steps == 0 && !pool_.primary.model.has_prompt(*ids)) {
-            if (pool_.secondary->model.has_prompt(*ids)) index_ = 1;
-            else if (ids->size() < static_cast<size_t>(pool_.primary.model.prefill_chunk_size()))
+            auto& a = pool_.primary.model;
+            auto& b = pool_.secondary->model;
+            if (b.has_prompt(*ids)) {
+                index_ = 1;
+            } else if (ids->size() < size_t(a.prefill_chunk_size())) {
                 index_ = 1 - pool_.last_used;
+            } else {
+                size_t first = a.matching_chunk(*ids), second = b.matching_chunk(*ids);
+                if (second > first && !best_host_prefix(pool_.primary, *ids, second)) index_ = 1;
+                else if (!first && !second && a.has_chunk() && !b.has_chunk() &&
+                         !best_host_prefix(pool_.primary, *ids, 0)) index_ = 1;
+            }
         }
         pool_.busy[index_] = true;
     }
@@ -455,21 +476,17 @@ void handle_chat_completions(int fd, Workers& pool, const std::string& body) {
     int32_t cur_tok = 0;
     const bool replay = resident && st.model.replay_prompt(prompt_ids, cur_tok);
     size_t cached = 0;
-    PrefixCacheSlot* best_slot = nullptr;
-    if (cacheable && !replay) {
-        for (auto& slot : st.prefix_pool) {
-            if (slot.tokens.size() < prompt_ids.size() &&
-                (!best_slot || slot.tokens.size() > best_slot->tokens.size()) &&
-                std::equal(slot.tokens.begin(), slot.tokens.end(), prompt_ids.begin())) {
-                best_slot = &slot;
-            }
-        }
-    }
+    bool restored_chunk = false;
+    const size_t local = resident && !replay ? st.model.matching_chunk(prompt_ids) : 0;
+    auto* best_slot = cacheable && !replay ? best_host_prefix(st, prompt_ids, local) : nullptr;
     if (replay) {
         cached = prompt_ids.size();
     } else if (best_slot && st.model.restore_state_snapshot(best_slot->snap)) {
         best_slot->lru_tick = ++st.prefix_lru_clock;
         cached = best_slot->tokens.size();
+    } else if (local && st.model.replay_chunk(prompt_ids)) {
+        cached = local;
+        restored_chunk = true;
     } else {
         st.model.reset_state();
     }
@@ -492,7 +509,8 @@ void handle_chat_completions(int fd, Workers& pool, const std::string& body) {
         // decode state changes GDN rounding relative to cold prefill and can
         // flip greedy tokens. Keep at least one prompt token for the logits.
         const size_t chunk = st.model.prefill_chunk_size();
-        size_t boundary = (prompt_ids.size() - 1) / chunk * chunk;
+        const size_t aligned = (prompt_ids.size() - 1) / chunk * chunk;
+        size_t boundary = aligned;
         size_t offset = cached;
         const bool save_prefix = cacheable && st.cfg.prefix_cache_slots > 0 && max_pool_bytes;
         // A long prompt can exceed the entire host pool. Save the largest
@@ -501,7 +519,7 @@ void handle_chat_completions(int fd, Workers& pool, const std::string& body) {
             boundary -= chunk;
         if (save_prefix && boundary > cached) {
             auto checkpoint = [&](size_t end) {
-                st.model.forward_tokens(prompt_ids.data() + offset, static_cast<int>(end - offset));
+                st.model.prefill_prefix(prompt_ids.data() + offset, static_cast<int>(end - offset));
                 offset = end;
                 save_current_to_pool({prompt_ids.begin(), prompt_ids.begin() + end});
             };
@@ -520,6 +538,16 @@ void handle_chat_completions(int fd, Workers& pool, const std::string& body) {
                 }
             }
             checkpoint(boundary);
+        }
+        // KV and completed index blocks are append-only until a different
+        // prompt replaces them. Keep just the mutable chunk state on each GPU
+        // worker, including the one without a host pool.
+        if (resident && aligned && (aligned > cached || !restored_chunk)) {
+            if (offset < aligned) {
+                st.model.prefill_prefix(prompt_ids.data() + offset, static_cast<int>(aligned - offset));
+                offset = aligned;
+            }
+            st.model.remember_chunk(prompt_ids);
         }
         cur_tok = st.model.forward_tokens(prompt_ids.data() + offset,
                                           static_cast<int>(prompt_ids.size() - offset));

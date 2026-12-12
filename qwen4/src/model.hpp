@@ -111,14 +111,24 @@ public:
 
     void reset_state();
     void remember_prompt(const std::vector<int32_t>& ids, int32_t greedy);
-    bool has_prompt(const std::vector<int32_t>& ids) const { return !ids.empty() && ids == prompt_ids_; }
+    bool has_prompt(const std::vector<int32_t>& ids) const { return !ids.empty() && ids == prompt_.ids; }
     bool replay_prompt(const std::vector<int32_t>& ids, int32_t& greedy);
+    void remember_chunk(const std::vector<int32_t>& ids);
+    size_t matching_chunk(const std::vector<int32_t>& ids) const;
+    bool replay_chunk(const std::vector<int32_t>& ids);
+    bool has_chunk() const { return !chunk_.ids.empty(); }
     bool capture_state_snapshot(Qwen4StateSnapshot& out) const;
     bool restore_state_snapshot(const Qwen4StateSnapshot& snap);
 
     // Run forward pass on `tokens` [T], updating KV/GDN/PLE states, returning greedy next token ID
     // (and writing last-token logits to `out_logits_host` if non-null).
     int32_t forward_tokens(const int32_t* tokens, int T, std::vector<float>* out_logits_host = nullptr);
+
+    // Intermediate text chunks need no vocabulary projection, argmax, or
+    // host synchronization. Keep the input alive until the final forward.
+    void prefill_prefix(const int32_t* tokens, int count) {
+        enqueue_prefill(tokens, count, nullptr, nullptr, nullptr, nullptr, rope_delta_);
+    }
 
     // Fast GPU Top-K sampling helpers (exact match to sample_logits_cpu without 500 KB D2H copy).
     void reset_sampling_seen();
@@ -151,7 +161,7 @@ public:
     std::vector<int32_t> decode_step_mtp_greedy(int32_t cur_token, int num_draft);
 
     // Attach an initialized DFlash 2 drafter (non-owning pointer)
-    void attach_dflash2(DFlash2Drafter* df) { dflash2_ = df; }
+    bool attach_dflash2(DFlash2Drafter* df);
     DFlash2Drafter* dflash2() const { return dflash2_; }
 
     // Run 1 speculative greedy decode step using DFlash 2 (num_draft in 1..7).
@@ -339,7 +349,7 @@ private:
     // Logits & MTP scratch
     __nv_bfloat16* d_logits_ = nullptr;        // [MAX_MTP_VERIFY, vocab_size]
     __nv_bfloat16* d_mtp_H_ = nullptr;         // [HC_HIDDEN_SIZE]
-    __nv_bfloat16* d_df_taps_ = nullptr;       // [max_chunk, 5, HIDDEN_SIZE]
+    __nv_bfloat16* d_df_taps_ = nullptr;       // [max_chunk, num_taps, HIDDEN_SIZE]
 
     // GPU sampling scratch
     uint8_t* d_seen_mask_ = nullptr;           // [vocab_size]
@@ -362,14 +372,23 @@ private:
 
     std::vector<void*> scratch_allocs_;
     int32_t* gdn_completion_ = nullptr;
-    bool copy_prompt_state(bool restore);
-    uint8_t* prompt_state_ = nullptr;
-    std::vector<int32_t> prompt_ids_;
-    int32_t prompt_ctx_[2] = {};
+    struct ResidentState {
+        uint8_t* data = nullptr;  // owned by scratch_allocs_
+        std::vector<int32_t> ids;
+        int32_t ple_ctx[2] = {};
+    };
+    // A completed prompt can include a partial chunk. Keep the last aligned
+    // boundary separately so a follow-up uses the same arithmetic as cold prefill.
+    ResidentState prompt_, chunk_;
+    bool copy_prompt_state(ResidentState& slot, bool restore);
     int32_t prompt_greedy_ = 0;
 
     void* alloc_scratch(size_t bytes);
     void enqueue_decode_m1_body();
+    void enqueue_prefill(const int32_t* tokens, int count, const int3* pos_3d,
+                         const std::vector<PreprocessedImage>* images,
+                         const std::vector<int>* image_starts, const VisionEncoder* vision,
+                         int decode_rope_delta);
     int32_t finish_sample_from_host_buf(const SamplingParams& p, int k,
                                         const std::vector<int32_t>& gen_history,
                                         uint64_t& rng_state);

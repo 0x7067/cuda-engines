@@ -44,12 +44,55 @@ The serving loader substitutes W8 projections directly into the device pool.
 This avoids holding 691 MiB of superseded W4 weights. Each worker also reuses
 scratch across PLE, GDN, QSA scores and MoE, tiling long score rows as needed.
 The single-load `--qualify` check matched all 127 full-vocabulary rows for
-each of four KV modes byte for byte. On SM86 with CUDA 13.2, 300 W, the
+each of four KV modes byte for byte. At `8fedab5` on SM86 with CUDA 13.2, 300 W, the
 17.69 GiB of GPU weights and 19.85 GiB host table left 650 MiB of GPU memory
 free **after** both 256K workers had captured greedy and sampling graphs
 and saved short resident prompts. This is an allocation and replay check.
 The host cache saves the longest whole-chunk prefix within its 2048 MiB
 budget when a full checkpoint would be too large.
+
+### Swift prompt processing and follow-ups
+
+On the same RTX 3090, each worker can retain the final prompt for an exact
+retry and the last completed 512-token boundary for edited or extended
+prompts. A checkpoint contains the GDN and PLE states and indexer tails.
+KV and complete index blocks stay in place. The exact entry also saves
+logits for resampling. The two entries cost about 124 MiB per worker
+once used. In the two-worker qualification run with 2,079 prompt tokens,
+both saved states and both graph types, 600 MiB of GPU memory remained
+free. The scheduler compares only idle workers, favors exact hits,
+then chooses the longest usable prefix. The primary still owns the host
+LRU. A worker can overwrite a conversation on a miss.
+
+Use an idle server with two workers. The long case requests two cold
+prompts, checks each against a solo replay, then repeats the pair three
+times and extends both prompts separately. Prefix hits on the extensions
+must match the largest whole-chunk boundary. Use `--baseline` with the
+older server to measure missed extensions. From inside llama-swap use port
+8080 and `--llama-swap` to exercise its authenticated Swift route.
+
+```sh
+python3 qwen4/tests/bench_swift_parallel.py 18749 --padding 8192
+```
+
+Isolated kernel timings in microseconds, SM86, CUDA 13.2, 300 W, median of
+five samples. All output elements matched the original kernels. Input
+projection tiles use the same BF16 round and FP32 accumulator order. The
+sparse score kernel loads four adjacent BF16 elements per lane, reuses a
+key for four prefill rows and retains the query in registers during decode.
+
+| Operation | Before | After |
+|---|---:|---:|
+| W8 input projection, 512 rows, 8192 × 2048 | 529.7 | 355.8 |
+| W8 output projection, 512 rows, 2048 × 4096 | 310.0 | 216.8 |
+| QSA scores at 262,144, 128 rows | 5278.3 | 3222.2 |
+| QSA scores at 262,144, one dynamic row | 51.0 | 30.3 |
+
+The W8 kernels used 40 registers for 16 rows and 56 for 32 and 64.
+Score kernels used 36 registers for one row and 39 for four. All had
+zero spills. The attention timing excludes top-k and GQA. It measures
+only scoring at the indicated position. The benchmark uses synthetic
+BF16 inputs and a 128-row score tile.
 
 ### Earlier cache and concurrency measurements
 
@@ -106,7 +149,7 @@ positions and teacher-forced xhigh text, the combined shared and routed
 gate/up candidate matched BF16 greedy top-1 on 65/78 response positions
 versus 62/78 originally. Mean response KL fell from 0.25239 to 0.24876
 nats. Including the prompt raised KL from 0.28538 to 0.31063. This mixed
-result leaves the original pack as the default.
+result kept GPTQ out of the serving pack.
 
 ### Swift Python expression accuracy
 
@@ -186,8 +229,8 @@ extra projection savings and is omitted from the CLI.
 | Shortlist, seven drafts | 127.4 | 155.2 | 203.2 |
 
 All 15 DFlash cases matched greedy token IDs exactly. Sparse replay and
-rollback passed. The default DFlash benchmark now covers depths 1, 2, 3,
-4 and 7 in one model load. The two-worker HTTP profile remains unchanged.
+rollback passed. The DFlash benchmark covers depths 1, 2, 3,
+4 and 7 in one model load. These tests used the original W4 projections.
 On the separate 512-token sum-of-squares prompt below, the two-draft
 shortlist ran at 238.1 and 234.0 tokens/s against 215.7 and 212.5 greedy.
 The second pair produced byte-identical text after excluding the first
@@ -196,9 +239,14 @@ control omit all three DFlash options. Each command loads its own model,
 so these gains apply to decoding and exclude startup.
 
 ```sh
+cache=/data/development/model-cache
 df=/data/development/llama-serving/qwen4-cuda/dflash2
-qwen4/swift.sh bench --ctx 8192 --dflash2 "$df" --dflash2-shortlist
-qwen4/swift.sh generate 'Derive the sum of squares of the first n integers by telescoping consecutive cubes, then evaluate it for n=120.' \
+# Bash array for the historical W4 benchmark only
+base=(qwen4/build/qwen4-cuda --qbin "$cache/qwen4/swift-qwen4-35b-a3b-w4-ple-w8.qbin"
+      --tokenizer "$cache/swift-qwen4/tokenizer-compat/tokenizer.json"
+      --kv-cache wht4 --mtp 0 --effort xhigh --radix-qsa)
+"${base[@]}" --bench-suite --ctx 8192 --dflash2 "$df" --dflash2-shortlist
+"${base[@]}" --prompt 'Derive the sum of squares of the first n integers by telescoping consecutive cubes, then evaluate it for n=120.' \
     --ctx 8192 --max-tokens 512 --dflash2 "$df" --dflash2-drafts 2 --dflash2-shortlist
 ```
 
@@ -237,8 +285,10 @@ radix QSA, text only. Repeat the following commands with the flag removed
 for the corrected control. Run each engine separately on an idle GPU.
 
 ```sh
-qwen4/swift.sh bench --ctx 8192 --dflash2 /data/development/llama-serving/qwen4-cuda/dflash2 --tensor-prefill
-qwen4/swift.sh serve --port 18749 --prefix-cache-slots 2 --tensor-prefill
+# Use the historical W4 base array and df path from the previous section
+"${base[@]}" --bench-suite --ctx 8192 --dflash2 "$df" --tensor-prefill
+"${base[@]}" --serve --host 127.0.0.1 --port 18749 --ctx 262144 --parallel-text --reuse-prefix \
+    --spec-suffix --served-model-name ukisai/Swift-Qwen4-35B-A3B --prefix-cache-slots 2 --tensor-prefill
 # On the private server with 262,144 positions and two workers
 python3 qwen4/tests/bench_swift.py 18749 128 512 1024 4096
 python3 qwen4/tests/check_live_prefix.py 18749 2
@@ -288,8 +338,8 @@ each of eight routed experts and the shared expert for two output channels.
 The final weighted sum preserves expert order and BF16 rounding. The
 kernels use 44 and 37 registers respectively with zero spills on SM86.
 
-For the HTTP comparison, run `qwen4/swift.sh serve --port 18749 --prefix-cache-slots 2`
-and `python3 qwen4/tests/bench_swift_alternating.py 18749`. Pass
+For the historical HTTP comparison, use the W4 server command above
+without `--tensor-prefill` and run `python3 qwen4/tests/bench_swift_alternating.py 18749`. Pass
 `--baseline` to the Python script for the old server. Both runs used
 262,144 positions, two workers, suffix speculation, greedy decoding with
 reasoning off and no penalties. After one request per prompt, the median
@@ -312,9 +362,8 @@ On the RTX 3090 at 300 W with CUDA 13.2, WHT4 KV, W4A16 weights,
 W8 PLE, no vision, `--ctx 8192 --radix-qsa --effort xhigh` and the
 base Qwen4 DFlash 2 drafter attached, the single-load suite measured
 1,342.7 tok/s prefill at 1,024 tokens. Greedy decode measured 211.2 tok/s
-at 128 tokens and 189.4 tok/s at 4,096 tokens. Run
-`qwen4/swift.sh bench --ctx 8192 --dflash2 /data/development/llama-serving/qwen4-cuda/dflash2`
-to include both draft lengths.
+at 128 tokens and 189.4 tok/s at 4,096 tokens. Use the historical W4 benchmark command above without
+`--dflash2-shortlist` to include both draft lengths.
 
 | 128 generated tokens, greedy | Target alone | Best MTP (depth) | Best DFlash 2 (drafts) |
 |---|---:|---:|---:|

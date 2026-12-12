@@ -363,7 +363,10 @@ int main(int argc, char** argv) {
                 fprintf(stderr, "Failed to load DFlash 2 drafter from %s\n", dflash2_dir.c_str());
                 return 1;
             }
-            model.attach_dflash2(&dflash2);
+            if (!model.attach_dflash2(&dflash2)) {
+                fprintf(stderr, "Failed to allocate DFlash 2 target taps\n");
+                return 1;
+            }
         }
 
         VisionEncoder vision;

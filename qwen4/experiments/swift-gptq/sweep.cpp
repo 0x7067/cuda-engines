@@ -156,16 +156,21 @@ int main(int argc, char** argv) try {
             Qwen4Model workers[2];
             for (auto& m : workers)
                 check(m.init(w, 262144, 512, K::K8V5, true), "Dual K8V5 allocation failed");
+            constexpr int boundary = 2048;
+            std::vector<int32_t> prompt;
+            for (int i = 0; i < boundary + 31; ++i) prompt.push_back(ids[i % ids.size()]);
             std::vector<float> previous;
             for (auto& m : workers) {
                 std::vector<float> current;
-                int32_t token = m.forward_tokens(ids.data(), ids.size(), &current);
+                m.prefill_prefix(prompt.data(), boundary);
+                m.remember_chunk(prompt);
+                int32_t token = m.forward_tokens(prompt.data() + boundary, prompt.size() - boundary, &current);
                 check(current.size() == ModelConfig::VOCAB_SIZE, "Missing logits");
                 if (!previous.empty()) check(previous == current, "Worker prefill mismatch");
                 previous = std::move(current);
-                m.remember_prompt(ids, token);
+                m.remember_prompt(prompt, token);
                 int32_t next = m.forward_tokens(&token, 1), replay = -1;
-                check(m.replay_prompt(ids, replay) && replay == token &&
+                check(m.replay_prompt(prompt, replay) && replay == token &&
                       m.forward_tokens(&replay, 1) == next, "Resident replay mismatch");
                 SamplingParams sp;
                 sp.temperature = 1.0f;
@@ -175,6 +180,9 @@ int main(int argc, char** argv) try {
                 check(sampled >= 0 && sampled < ModelConfig::VOCAB_SIZE &&
                       cudaDeviceSynchronize() == cudaSuccess && cudaGetLastError() == cudaSuccess,
                       "Sampling failed");
+                check(m.replay_chunk(prompt) && m.state().cur_pos == boundary, "Lost aligned prefix");
+                m.forward_tokens(prompt.data() + boundary, prompt.size() - boundary, &current);
+                check(previous == current, "Chunk replay mismatch");
             }
             size_t free, total;
             check(cudaMemGetInfo(&free, &total) == cudaSuccess, "VRAM query failed");
