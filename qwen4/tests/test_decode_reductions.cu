@@ -90,6 +90,35 @@ static void test_long_row(std::mt19937& rng) {
     }
 }
 
+static void test_w8_verify(std::mt19937& rng) {
+    using namespace qwen4;
+    constexpr int K = 2048, M = 3;
+    for (int n : {2049, 16385}) {
+        std::vector<__nv_bfloat16> x(M*K);
+        for (auto& v : x) v = __float2bfloat16((int(rng()%2001)-1000)/1000.0f);
+        std::vector<uint32_t> w(n*K/4);
+        for (auto& v : w) v = rng();
+        std::vector<uint16_t> scales(n*K/128);
+        for (auto& v : scales) v = __half_as_ushort(__float2half((1 + rng()%511) * 1e-5f));
+        Buffer<__nv_bfloat16> dx(x.size()), tuned(M*n), ref(M*n);
+        Buffer<uint32_t> dw(w.size());
+        Buffer<uint16_t> ds(scales.size());
+        dx.put(x); dw.put(w); ds.put(scales);
+        for (int row = 0; row < M; ++row)
+            launch_w8a16_linear(dx.p + row*K, dw.p, ds.p, ref.p + row*n, 1, n, K, 0);
+        auto expected = ref.get(M*n);
+        for (int m : {2, 3}) {
+            launch_w8a16_linear(dx.p, dw.p, ds.p, tuned.p, m, n, K, 0, true);
+            auto actual = tuned.get(m*n);
+            if (std::memcmp(expected.data(), actual.data(), m*n*sizeof(__nv_bfloat16))) {
+                fprintf(stderr, "W8 verifier mismatch M=%d N=%d\n", m, n);
+                std::exit(1);
+            }
+        }
+    }
+    puts("W8 verification vs individual decode rows, body and output head: EXACT");
+}
+
 static void test_w8_prompt_tiles() {
     using namespace qwen4;
     // Select one weight per output, including partial M and N tiles. Each
@@ -417,28 +446,31 @@ static void test_indexer_grid(std::mt19937& rng, bool radix) {
 }
 
 static void test_compact_commit(std::mt19937& rng) {
-    constexpr int nk = 2, nv = 4, d = 128, steps = 8;
+    constexpr int nk = 2, nv = 4, d = 128, steps = 8, layers = 3;
     auto random = [&](size_t count) {
         std::vector<float> v(count);
         for (auto& f : v) f = std::uniform_real_distribution<float>(-1, 1)(rng);
         return v;
     };
-    auto initial = random(nv*d*d), decay = random(steps*nv);
-    auto keys = random(steps*nk*d), delta = random(steps*nv*d);
+    auto initial = random(layers*nv*d*d), decay = random(layers*steps*nv);
+    auto keys = random(layers*steps*nk*d), delta = random(layers*steps*nv*d);
     Buffer<float> src(initial.size()), dst(initial.size()), a(decay.size()), k(keys.size()), b(delta.size());
     a.put(decay); k.put(keys); b.put(delta);
     auto expected = initial;
     for (int t = 0; t < steps; ++t) {
-        for (int h = 0; h < nv; ++h)
-            for (int row = 0; row < d; ++row)
-                for (int v = 0; v < d; ++v) {
-                    float& cell = expected[(h*d + row)*d + v];
-                    cell = std::fma(keys[(t*nk + h/(nv/nk))*d + row],
-                                    delta[(t*nv + h)*d + v], cell * decay[t*nv + h]);
-                }
+        for (int l = 0; l < layers; ++l) {
+            int r = l*steps + t;
+            for (int h = 0; h < nv; ++h)
+                for (int row = 0; row < d; ++row)
+                    for (int v = 0; v < d; ++v) {
+                        float& cell = expected[((l*nv + h)*d + row)*d + v];
+                        cell = std::fma(keys[(r*nk + h/(nv/nk))*d + row],
+                                        delta[(r*nv + h)*d + v], cell * decay[r*nv + h]);
+                    }
+        }
         for (auto* out : {&dst, &src}) {
             src.put(initial);
-            qwen4::launch_commit_compact_gdn(src.p, a.p, k.p, b.p, out->p, nk, nv, d, t+1, nullptr);
+            qwen4::launch_commit_compact_gdn(src.p, a.p, k.p, b.p, out->p, nk, nv, d, t+1, nullptr, layers, steps);
             CHECK(cudaGetLastError());
             if (out->get(expected.size()) != expected) {
                 fprintf(stderr, "Compact GDN mismatch at %d steps, alias=%d\n", t+1, out == &src);
@@ -446,7 +478,35 @@ static void test_compact_commit(std::mt19937& rng) {
             }
         }
     }
-    puts("Compact GDN commit, separate and in-place, 1..8 steps EXACT");
+    constexpr int channels = 257;
+    for (int len : {3, 9}) {
+        std::vector<__nv_bfloat16> conv(layers*channels*len), raw(layers*steps*channels);
+        for (auto& v : conv) v = __float2bfloat16(float(rng()%243));
+        for (auto& v : raw) v = __float2bfloat16(float(rng()%243));
+        Buffer<__nv_bfloat16> backup(conv.size()), frames(raw.size()), committed(conv.size());
+        frames.put(raw);
+        for (int keep = 1; keep <= steps; ++keep) {
+            auto want = conv;
+            for (int l = 0; l < layers; ++l)
+                for (int c = 0; c < channels; ++c)
+                    for (int i = 0; i < len; ++i) {
+                        int base = (l*channels+c)*len;
+                        int idx = i+keep;
+                        want[base+i] = idx < len ? conv[base+idx] : raw[(l*steps+idx-len)*channels+c];
+                    }
+            for (auto* out : {&backup, &committed}) {
+                backup.put(conv);
+                qwen4::launch_commit_compact_conv(backup.p, frames.p, out->p, channels, len,
+                                                   keep, nullptr, layers, steps);
+                auto got = out->get(want.size());
+                if (std::memcmp(want.data(), got.data(), want.size()*sizeof(__nv_bfloat16))) {
+                    fprintf(stderr, "Convolution commit mismatch len=%d keep=%d\n", len, keep);
+                    std::exit(1);
+                }
+            }
+        }
+    }
+    puts("Multi-layer compact GDN and convolution commit, separate and in-place, 1..8 steps EXACT");
 }
 
 int main() {
@@ -454,6 +514,6 @@ int main() {
     test_argmax(); test_long_row(rng); test_router(rng);
     test_attention<0>(rng); test_attention<1>(rng); test_attention<2>(rng);
     test_expert_offsets(); test_paired_experts(rng); test_indexer_grid(rng, false); test_indexer_grid(rng, true);
-    test_compact_commit(rng); test_w8_prompt_tiles();
+    test_compact_commit(rng); test_w8_prompt_tiles(); test_w8_verify(rng);
     puts("ALL DECODE REDUCTION TESTS PASSED");
 }

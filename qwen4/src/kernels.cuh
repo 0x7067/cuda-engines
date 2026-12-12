@@ -563,11 +563,14 @@ void launch_mtp_hc_fuse_bf16(
 
 // Restore conv_state from backup and shift in the first `keep_n` frames of `raw_in` [T, channels].
 // Works for both GDN (state_len=3) and PLE dilated conv (state_len=9).
+// Layers are independent. Captured rows use a fixed stride of max_steps
+// even when verification accepts fewer tokens. Single-layer calls need no stride.
 void launch_commit_compact_conv(
     const __nv_bfloat16* conv_backup,    // [channels, state_len]
     const __nv_bfloat16* raw_in,         // [T, channels]
     __nv_bfloat16* conv_state,           // [channels, state_len]
-    int channels, int state_len, int keep_n, cudaStream_t s);
+    int channels, int state_len, int keep_n, cudaStream_t s,
+    int layers = 1, int max_steps = 0);
 
 // Commit the first `keep_n` rank-1 delta updates into ssm_state (ssm_backup may alias ssm_state).
 void launch_commit_compact_gdn(
@@ -576,6 +579,7 @@ void launch_commit_compact_gdn(
     const float* compact_knorm,          // [T, n_k_heads, head_dim]
     const float* compact_delta,          // [T, n_v_heads, head_dim]
     float* ssm_state,                    // [n_v_heads, head_dim, head_dim]
-    int n_k_heads, int n_v_heads, int head_dim, int keep_n, cudaStream_t s);
+    int n_k_heads, int n_v_heads, int head_dim, int keep_n, cudaStream_t s,
+    int layers = 1, int max_steps = 0);
 
 }  // namespace qwen4

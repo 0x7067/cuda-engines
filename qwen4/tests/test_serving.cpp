@@ -79,6 +79,57 @@ static void check_chunk_replay(Workers& pool) {
     puts("PASS [two independent aligned GPU prefixes, divergent suffix, cold logits EXACT]");
 }
 
+static void check_sampled_verification(Qwen4Model& model) {
+    const std::vector<int32_t> prompt{301, 379, 812, 912, 458, 390};
+    model.reset_state();
+    auto first = model.forward_tokens(prompt.data(), prompt.size());
+    model.remember_prompt(prompt, first);
+    // Reuse the same verify graph across sampling settings. A rejection
+    // must discard the speculative penalty mask and unused random draws.
+    for (int k : {20, 1, 64, 256, 300}) {
+        SamplingParams sp;
+        sp.temperature = k == 1 ? 0.0f : 0.95f;
+        sp.top_k = k;
+        if (k != 20) {
+            sp.presence_penalty = 0.75f;
+            sp.repetition_penalty = 1.1f;
+        }
+        std::vector<int32_t> ref;
+        uint64_t final_seed = 0;
+        for (int reject : {-1, 0, 1, 2}) {
+            int32_t token;
+            assert(model.replay_prompt(prompt, token) && token == first);
+            model.reset_sampling_seen();
+            std::vector<int32_t> ids{token};
+            model.mark_sampling_seen(token);
+            uint64_t seed = 301;
+            if (reject >= 0) {
+                std::vector<int32_t> drafts{ref[1], ref[2]};
+                if (reject < 2) drafts[reject] ^= 1;
+                auto got = model.verify_draft_tokens_sampled(token, drafts, sp, ids, seed);
+                assert(got.size() == static_cast<size_t>(reject + 1));
+                for (auto id : got) {
+                    ids.push_back(id);
+                    model.mark_sampling_seen(id);
+                }
+            }
+            while (ids.size() < 8) {
+                ids.push_back(model.forward_token_and_sample(ids.back(), sp, ids, seed));
+                model.mark_sampling_seen(ids.back());
+            }
+            assert(model.state().cur_pos == static_cast<int>(prompt.size() + ids.size() - 1));
+            if (reject < 0) {
+                assert(ids.size() == 8);
+                ref = ids;
+                final_seed = seed;
+            } else {
+                assert(ids == ref && seed == final_seed);
+            }
+        }
+    }
+    puts("PASS [seeded verification, penalties and RNG after acceptance or rejection EXACT]");
+}
+
 int main() {
     alarm(60);
     ModelWeights weights;
@@ -104,6 +155,7 @@ int main() {
     ServerState secondary{b, tokenizer, nullptr, cfg, {1}, {}};
     secondary.cfg.prefix_cache_slots = 0;
     Workers pool{primary, &secondary, {}, {}, {}};
+    check_sampled_verification(a);
     check_chunk_replay(pool);
     a.reset_state();
     b.reset_state();

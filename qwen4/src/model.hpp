@@ -91,12 +91,13 @@ struct Qwen4StateSnapshot {
     std::vector<uint8_t> idx_tail_k;
     std::vector<uint8_t> idx_tail_pos;
     std::vector<uint8_t> last_hc_hidden;
+    std::vector<uint8_t> draft_rings;
 
     size_t total_bytes() const {
         return gdn_conv.size() + gdn_ssm.size() + ple_conv.size() +
                k_cache.size() + v_cache.size() + k_scale.size() + v_scale.size() +
                idx_compressed_k.size() + idx_tail_k.size() + idx_tail_pos.size() +
-               last_hc_hidden.size();
+               last_hc_hidden.size() + draft_rings.size();
     }
 };
 
@@ -117,6 +118,9 @@ public:
     size_t matching_chunk(const std::vector<int32_t>& ids) const;
     bool replay_chunk(const std::vector<int32_t>& ids);
     bool has_chunk() const { return !chunk_.ids.empty(); }
+    size_t snapshot_bytes(int pos) const {
+        return state_.snapshot_bytes(pos) + (dflash2_ ? dflash2_->ring_bytes() : 0);
+    }
     bool capture_state_snapshot(Qwen4StateSnapshot& out) const;
     bool restore_state_snapshot(const Qwen4StateSnapshot& snap);
 
@@ -348,10 +352,10 @@ private:
 
     // Logits & MTP scratch
     __nv_bfloat16* d_logits_ = nullptr;        // [MAX_MTP_VERIFY, vocab_size]
-    __nv_bfloat16* d_mtp_H_ = nullptr;         // [HC_HIDDEN_SIZE]
     __nv_bfloat16* d_df_taps_ = nullptr;       // [max_chunk, num_taps, HIDDEN_SIZE]
 
     // GPU sampling scratch
+    uint8_t* d_verify_seen_ = nullptr;         // private speculative prefix mask
     uint8_t* d_seen_mask_ = nullptr;           // [vocab_size]
     int32_t* d_sample_hist_ = nullptr;         // [4096]
     int32_t* d_sample_meta_ = nullptr;         // [4]
@@ -391,20 +395,16 @@ private:
                          int decode_rope_delta);
     int32_t finish_sample_from_host_buf(const SamplingParams& p, int k,
                                         const std::vector<int32_t>& gen_history,
-                                        uint64_t& rng_state);
+                                        uint64_t& rng_state, int row = 0);
 
     std::vector<int32_t> verify_draft_tokens_impl(int32_t cur_token, const std::vector<int32_t>& drafts,
                                                   const SamplingParams* sp,
                                                   const std::vector<int32_t>* gen_history,
-                                                  uint64_t& rng);
-    std::vector<int32_t> decode_step_dflash2_impl(int32_t cur_token, int num_draft,
-                                                   const SamplingParams* sp,
-                                                   const std::vector<int32_t>* gen_history,
-                                                   uint64_t& rng);
+                                                  uint64_t& rng, int dflash_depth = 0);
 
     void run_layer(const LayerWeights& lw, int layer_idx, int lin_idx, int full_idx,
                    int T, int pos_start, bool capture_verify = false, const int3* d_pos_3d = nullptr,
-                   const int32_t* d_pos_start = nullptr);
+                   const int32_t* d_pos_start = nullptr, bool collect_taps = true);
 };
 
 }  // namespace qwen4

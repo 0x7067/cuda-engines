@@ -5,7 +5,9 @@
 
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
+#include <algorithm>
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -60,6 +62,9 @@ public:
 
     // Load BF16 drafter weights directly from HF dir (config.json + model.safetensors)
     bool load(const std::string& dir, int max_commit_chunk = 512, bool shortlist = false);
+    // Share the immutable device arena only. Each worker owns its KV,
+    // scratch, pinned transfer buffers and captured graphs.
+    bool init_worker(const DFlash2Drafter& source);
     bool loaded() const { return loaded_; }
     const DFlash2Config& config() const { return cfg_; }
     int num_taps() const { return static_cast<int>(cfg_.target_layer_ids.size()); }
@@ -80,10 +85,11 @@ public:
     void commit_taps(const __nv_bfloat16* d_taps, int n, int pos_start, cudaStream_t s);
 
     // Draft num_draft (1..block_size-1) tokens starting after anchor_tok at position pos.
-    // Writes num_draft token IDs to out_draft_ids (host pointer, synced on stream s).
-    void draft(int32_t anchor_tok, int pos, const ModelWeights& target_w,
-               __nv_bfloat16* d_shared_logits, int num_draft,
-               cudaStream_t s, int32_t* out_draft_ids);
+    // Feed the verifier directly on stream s. Read the returned pinned IDs
+    // only after synchronizing that stream and before enqueuing another draft.
+    const int32_t* enqueue_draft(int32_t anchor_tok, int pos, const ModelWeights& target_w,
+                                 __nv_bfloat16* d_shared_logits, int num_draft,
+                                 cudaStream_t s, int32_t* d_verify_ids);
 
     // Ring snapshot/restore for prefix cache
     size_t ring_bytes() const {
@@ -98,17 +104,21 @@ private:
     DFlash2Config cfg_;
     int max_commit_chunk_ = 512;
 
-    // Single contiguous GPU arena for all BF16 weights
-    void* d_weight_arena_ = nullptr;
-    size_t weight_arena_bytes_ = 0;
+    bool init_state();
+    int proposal_vocab() const { return shortlist_ ? std::min(98304, cfg_.vocab_size) : cfg_.vocab_size; }
 
-    // Weight pointers inside d_weight_arena_
+    // Device projections are W4. Norms and selector codebooks are BF16.
+    std::shared_ptr<void> d_weight_arena_;
+
+    std::shared_ptr<void> selector_host_;
+
+    // Device pointers into the two shared allocations
     QuantLinear fc_weight_;                               // W4 [2048, 10240]
     const __nv_bfloat16* hidden_norm_ = nullptr;          // [2048]
     const __nv_bfloat16* norm_ = nullptr;                 // [2048]
     const __nv_bfloat16* sel_hidden_proj_ = nullptr;      // [256, 2048]
     const __nv_bfloat16* sel_pred_cb_ = nullptr;          // [248320, 256]
-    const __nv_bfloat16* sel_succ_cb_ = nullptr;          // [248320, 256]
+    const __nv_bfloat16* sel_succ_cb_ = nullptr;          // [proposal_vocab(), 256]
     std::vector<DFlash2LayerWeights> layers_;
 
     // Single contiguous KV ring buffer: [num_layers, 2 (K/V), ring_cap, num_kv_heads * head_dim] BF16

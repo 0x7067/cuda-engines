@@ -1,5 +1,7 @@
 #include "../src/kernels.cuh"
 #include "../src/config.hpp"
+// Exercise the private sliding-window kernel without exporting test hooks.
+#include "../src/dflash2.cu"
 
 #include <algorithm>
 #include <cmath>
@@ -930,7 +932,56 @@ static void test_swift_decode_fusion() {
     printf("Swift W8 fused GDN, QSA and mixed MoE decode EXACT\n");
 }
 
+static void test_draft_window() {
+    constexpr int T = 3, H = 16, KV = 2, D = 128, window = 2048, cap = window + 64;
+    std::mt19937 rng(817);
+    std::vector<uint16_t> q(T*H*D), k(cap*KV*D), v(k.size()), result(q.size());
+    fill_rand_bf16(q, rng);
+    fill_rand_bf16(k, rng);
+    fill_rand_bf16(v, rng);
+    auto device = [](const std::vector<uint16_t>& src) {
+        __nv_bfloat16* ptr = nullptr;
+        CUDA_CHECK(cudaMalloc(&ptr, src.size()*2));
+        CUDA_CHECK(cudaMemcpy(ptr, src.data(), src.size()*2, cudaMemcpyHostToDevice));
+        return ptr;
+    };
+    auto *dq = device(q), *dk = device(k), *dv = device(v), *out = device(result);
+    int* pos = nullptr;
+    CUDA_CHECK(cudaMalloc(&pos, sizeof(int)));
+    for (int base : {0, 30, cap-1, cap+15, 262140}) {
+        CUDA_CHECK(cudaMemcpy(pos, &base, sizeof(int), cudaMemcpyHostToDevice));
+        dflash2_gqa_window_attn_kernel<<<dim3(H,T), 32*DRAFT_WARPS>>>(
+            dq, dk, dv, out, T, 0, pos, window, cap, H, KV, true);
+        CUDA_CHECK(cudaMemcpy(result.data(), out, result.size()*2, cudaMemcpyDeviceToHost));
+        for (int t = 0; t < T; ++t) for (int h = 0; h < H; ++h) {
+            const int qoff = (t*H+h)*D;
+            double sum = 0, acc[D] = {};
+            for (int p = std::max(0, base+t-window+1); p <= base+t; ++p) {
+                int off = ((p%cap)*KV + h/(H/KV))*D;
+                double score = 0;
+                for (int i = 0; i < D; ++i)
+                    score += bf16_to_f32_host(q[qoff+i]) * bf16_to_f32_host(k[off+i]);
+                double weight = std::exp(score/std::sqrt(double(D)));
+                sum += weight;
+                for (int i = 0; i < D; ++i) acc[i] += weight * bf16_to_f32_host(v[off+i]);
+            }
+            for (int i = 0; i < D; ++i) {
+                double expected = acc[i]/sum;
+                double got = bf16_to_f32_host(result[qoff+i]);
+                if (!std::isfinite(got) || std::abs(got-expected) > 0.004*std::abs(expected) + 1e-6) {
+                    fprintf(stderr, "Draft window mismatch pos=%d row=%d head=%d lane=%d\n", base, t, h, i);
+                    std::exit(1);
+                }
+            }
+        }
+    }
+    for (auto* ptr : {dq, dk, dv, out}) CUDA_CHECK(cudaFree(ptr));
+    CUDA_CHECK(cudaFree(pos));
+    puts("DFlash 2 three-row GQA vs CPU, start, wrap and 256K boundary PASS");
+}
+
 int main() {
+    test_draft_window();
     test_swift_decode_fusion();
     test_hyper_connections();
     test_ple_ngram_and_conv();
@@ -938,6 +989,6 @@ int main() {
     test_qsa_indexer_and_sparse_gqa();
     test_moe_router_and_experts();
     test_mtp_hc_fuse();
-    printf("ALL 7 QWEN4 KERNEL TESTS PASSED!\n");
+    printf("ALL 8 QWEN4 KERNEL TESTS PASSED!\n");
     return 0;
 }

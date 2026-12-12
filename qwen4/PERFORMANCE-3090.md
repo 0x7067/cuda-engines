@@ -9,13 +9,14 @@ Both workers have 262,144 positions, independent recurrent state and
 an independent KV cache with INT8 keys and rotated 5-bit values (K8V5).
 They share W4A16 routed experts, W8 GDN/QSA projections, W8 shared expert
 projections and a W8 host-mapped PLE table. Radix QSA and prefix reuse are
-enabled. Speculative decoding and tensor prefill are off. The server defaults
+enabled. Both workers share one DFlash 2 drafter with two proposals and
+independent state. MTP, suffix lookup and `--tensor-prefill` are off. The server defaults
 to `xhigh`, temperature 1, top-p 0.95, top-k 20 and no penalties.
 Clients can override `reasoning_effort` per request.
 
 The development volume also holds k3s images. Fresh preparation needs
-147 GiB plus 20% of the volume kept free. It uses `hf`, `uv` and the built
-engine. A cached pack, tokenizer and checksum-verified overlay skip network
+148 GiB plus 20% of the volume kept free. It uses `hf`, `uv` and the built
+engine. A cached pack, tokenizer, verified overlay and verified drafter skip network
 and quantization. With an existing pack and a missing overlay, only the
 index and seven source shards are needed. Reserve the GPU before running
 a benchmark or server and restore the serving deployment afterward.
@@ -51,6 +52,70 @@ and saved short resident prompts. This is an allocation and replay check.
 The host cache saves the longest whole-chunk prefix within its 2048 MiB
 budget when a full checkpoint would be too large.
 
+### Swift DFlash 2
+
+This profile uses [RadixArk DFlash 2](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2/tree/cb9d9b21871526620506c9a6fb4d3f5ffff1bdc7)
+with `--dflash2-drafts 2 --dflash2-shortlist --mtp 0`. The loader quantizes the
+five-layer drafter's linear projections to W4A16 in groups of 128. The
+proposal head scores the first 98,304 IDs. Every anchor can still use the
+full predecessor table and the target verifies against all 248,320 IDs.
+Text outside the shortlist can reduce acceptance. Each request starts
+with one credit, adds emitted tokens minus two per verification, caps at
+four and pauses for 24 ordinary target steps at −2 before retrying.
+
+On 2026-12-12 the RTX 3090 at 300 W, CUDA 13.2, radix QSA, W4 routed
+experts, W8 projections and PLE, K8V5, `--ctx 8192`, `xhigh` produced
+these greedy rates. Each cell covers a single 128-token generation,
+excluding prompt processing. Depths in parentheses indicate the best
+MTP setting among 1 to 4. The best DFlash depth varied by task.
+
+| Tokens/s | Target | Best MTP | DFlash 1 | DFlash 2 proposals | DFlash 3 | DFlash 4 | DFlash 7 |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Chat | 185.4 | 194.3 (1) | 202.1 | 187.4 | 172.0 | 146.3 | 104.4 |
+| Code | 177.2 | 201.2 (1) | 200.1 | 217.9 | 217.3 | 197.2 | 170.4 |
+| Math | 186.3 | 206.8 (1) | 209.5 | 218.6 | 207.3 | 187.1 | 153.6 |
+
+All 30 `--bench-suite` rows, including MTP depth zero, reported
+`parity=EXACT`, as did sparse verification, restore and rollback. The
+same 30 checks also passed separately with the original W4 projections,
+WHT4 KV and full DFlash vocabulary. Each suite compared against its own
+target. MTP and suffix remain available as offline controls for Swift.
+
+The [qualification run](experiments/swift-gptq/README.md#weight-and-kv-sweep-on-2026-12-12)
+used the 262,144-token profile with short prompts. It timed one stream
+at a time on chat, code and math with `xhigh`, then Portuguese, JSON and
+counting with reasoning off. Each generated 192 tokens, timing the last
+191. Sampled requests used seed 42, temperature 1, top-k 20, top-p 0.95
+and no penalties. Each rate is total timed tokens divided by total
+decode time across the indicated prompts, rounded from per-run rates.
+
+| Tokens/s | Plain | Suffix only | Adaptive DFlash, two proposals |
+|---|---:|---:|---:|
+| Greedy | 180.7 | 179.8 | 223.2 |
+| Sampled | 178.1 | 179.2 | 207.8 |
+| Both | 179.4 | 179.5 | 215.2 |
+
+All 12 DFlash outputs and all 12 suffix outputs matched plain token IDs
+and final RNG state. DFlash improved all 12 in this run, with the largest
+gains on counting. These single trials include warm-up variation and
+cannot predict gains on an arbitrary conversation.
+
+Two- and three-row verification specialize the W4 and W8 projections
+and use the target's fused MoE arithmetic. Commit launches for the 30
+GDN layers fell from 60 to two. Sampled verification batches candidate
+copies and consumes draws only through the accepted prefix and correction.
+The 2,048-token sliding-window attention uses 32 warps per head and
+vectorized KV loads. The compiler reported 63 registers per thread
+for this draft kernel and at most 52 for the short projection kernels,
+all with zero spills. Only draft proposals use this new attention reduction.
+
+Both workers share 132.7 MiB of GPU weights and 169.2 MiB of mapped BF16
+selector rows. Each has its own scratch and 10.3 MiB KV ring. With a
+2,591-token prompt, both 256K allocations, both resident checkpoints
+and greedy and sampled graphs, 356 MiB remained free. Exact, aligned
+and host restores reproduced the rings on both workers. The four
+127-row full-vocabulary logit checks still matched byte for byte.
+
 ### Swift prompt processing and follow-ups
 
 On the same RTX 3090, each worker can retain the final prompt for an exact
@@ -58,9 +123,10 @@ retry and the last completed 512-token boundary for edited or extended
 prompts. A checkpoint contains the GDN and PLE states and indexer tails.
 KV and complete index blocks stay in place. The exact entry also saves
 logits for resampling. The two entries cost about 124 MiB per worker
-once used. In the two-worker qualification run with 2,079 prompt tokens,
-both saved states and both graph types, 600 MiB of GPU memory remained
-free. The scheduler compares only idle workers, favors exact hits,
+plus 21 MiB when DFlash rings are included. At `9f3e769`, before adding
+the drafter, the two-worker qualification run left 600 MiB of GPU memory
+free with 2,079 prompt tokens, both saved states and both graph types.
+The scheduler compares only idle workers, favors exact hits,
 then chooses the longest usable prefix. The primary still owns the host
 LRU. A worker can overwrite a conversation on a miss.
 
@@ -189,7 +255,7 @@ also failed to improve seed 143 (7/12). The server defaults remain
 unchanged. These results cover one expression template and one sampling
 seed. They do not establish broader coding or reasoning gains.
 
-### Swift short speculative decoding, 2026-12-12
+### Earlier Swift short speculative decoding, 2026-12-12
 
 On the 300 W RTX 3090 with CUDA 13.2, W4A16 Swift, W8 PLE, WHT4 KV,
 radix QSA, `--ctx 8192` and `xhigh`, each row below is one greedy
@@ -376,8 +442,8 @@ token IDs, including MTP depths 0–4 and DFlash 2 lengths 4 and 7. Sparse
 replay and rollback also matched. The original verifier produced different
 sequences on Swift. Verification now uses the decode projection arithmetic,
 eight-warp router reduction, selected-logit normalization and fused
-routed/shared experts for each row. The launcher leaves both learned
-drafters off because neither improved these workloads.
+routed/shared experts for each row. Both learned drafters were off in
+the launcher at that revision.
 
 ### HTTP comparison during tuning
 

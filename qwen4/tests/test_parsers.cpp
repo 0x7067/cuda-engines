@@ -181,6 +181,18 @@ static void test_generation_limits() {
     assert(completion_limit(32, SIZE_MAX, 5) == 0);
     assert(completion_limit(32, 31, 8) == 1);
     assert(completion_limit(32, 10, 8) == 8);
+    DraftSchedule swift(2);
+    assert(swift.next(1) == 0 && swift.next(7) == 2);
+    for (int i = 0; i < 3; ++i) {
+        assert(swift.next(2) == 2);
+        swift.observe(1);
+    }
+    for (int i = 0; i < 24; ++i) assert(swift.next(7) == 0);
+    for (int i = 0; i < 64; ++i) {
+        assert(swift.next(7) == 2);
+        swift.observe(3);
+    }
+    assert(DraftSchedule(0).next(7) == 0);
     for (int left = 1; left <= 32; ++left) {
         assert(draft_limit(left) == std::min(7, left - 1));
         assert(draft_limit(left, true, 12, 11) == 0);

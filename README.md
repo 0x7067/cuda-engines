@@ -20,11 +20,11 @@ All measurements below are from an NVIDIA RTX 3090 (24 GiB, 300 W power limit, C
 
 Custom engine for Qwen4-35B-A3B (40-layer hybrid GDN + QSA sparse attention, 256-expert MoE + shared expert, Hyper-Connections, host-mapped PLE embeddings, native BF16 vision, multi-slot host-RAM LRU prefix cache, and optional MTP / native DFlash 2 speculative decoding).
 
-For [Swift Qwen4-35B-A3B](https://huggingface.co/ukisai/Swift-Qwen4-35B-A3B), use [one text profile](qwen4/PERFORMANCE-3090.md#swift-qwen4-on-sm86) on the 24 GiB RTX 3090. [The launcher](qwen4/swift.sh) serves two 262,144-token workers with W4 routed experts, W8 attention and shared projections, W8 PLE, INT8 keys and 5-bit values. It uses the checkpoint's tokenizer, `xhigh` reasoning, deterministic radix selection and prefix reuse. Both workers share a single copy of the weights.
+For [Swift Qwen4-35B-A3B](https://huggingface.co/ukisai/Swift-Qwen4-35B-A3B), use [one text profile](qwen4/PERFORMANCE-3090.md#swift-qwen4-on-sm86) on the 24 GiB RTX 3090. [The launcher](qwen4/swift.sh) serves two 262,144-token workers with W4 routed experts, W8 attention and shared projections, W8 PLE, INT8 keys and 5-bit values. It uses the checkpoint's tokenizer, `xhigh` reasoning, deterministic radix selection and prefix reuse. Both workers share one target and [one DFlash 2 drafter](qwen4/PERFORMANCE-3090.md#swift-dflash-2). Each worker proposes two tokens at a time and pauses drafting when acceptance falls.
 
 The [weight and cache comparison](qwen4/experiments/swift-gptq/README.md#weight-and-kv-sweep-on-2026-12-12) covers one coding trace and a four-prompt KV panel. [Earlier W8 decode measurements](qwen4/PERFORMANCE-3090.md#swift-w8-decode-fusion) used shorter windows and INT8 KV. The [optional Python expression helper](qwen4/swift_trace.py) improved exact matches from 35/48 to 43/48 on one list-processing template.
 
-For current Unbound serving results and the cold versus repeated prompt benchmark, see [RTX 3090 measurements](qwen4/PERFORMANCE-3090.md). With `--reuse-prefix --mtp 0`, this build keeps both an exact retry and a whole-chunk prefix on each GPU worker (about 124 MiB per worker for long prompts). The primary also keeps complete 512-token checkpoints in the host LRU. Sampling runs anew for each request. Before the expert routing fix, alternating two 401-token prompts with 32-token answers fell from 439.4 to 144.5 ms per request. Fresh greedy decode reached 216.3 tok/s at 128 tokens.
+For current Unbound serving results and the cold versus repeated prompt benchmark, see [RTX 3090 measurements](qwen4/PERFORMANCE-3090.md). With `--reuse-prefix --mtp 0`, this build keeps both an exact retry and a whole-chunk prefix on each GPU worker (about 124 MiB per worker for long prompts, plus 21 MiB with DFlash 2). The primary also keeps complete 512-token checkpoints in the host LRU. Sampling runs anew for each request. Before the expert routing fix, alternating two 401-token prompts with 32-token answers fell from 439.4 to 144.5 ms per request. Fresh greedy decode reached 216.3 tok/s at 128 tokens.
 
 #### Historical Optimization Campaign Progression (`qwen4-35b-a3b-w4.qbin`, `--mtp 0`, greedy)
 
@@ -55,7 +55,7 @@ Native 5-layer BF16 DFlash 2 drafter (`qwen4/src/dflash2.cu`) with CUDA-graphed 
 | Counting (`256 tok`, 262K WHT4 + vision) | ~195 tok/s | — | **292.0 tok/s** (`8.00 tok/step`) | **EXACT** |
 | Chat / prose (`95 tok`) | **195.9 tok/s** | 122.0 tok/s (auto-bypassed in HTTP) | 89.0 tok/s | **EXACT** |
 
-> Because verification overhead outweighs acceptance on general/sampled prose, production serving defaults to `--mtp 0` (DFlash 2 disabled) for consistent ~190–218 tok/s without variance.
+> The original W4A16 profile kept DFlash 2 off because verification cost outweighed acceptance on general and sampled prose. The Swift measurements above use a different verifier and draft depth.
 
 #### Reference Experiment: Strata + DFlash 2 (IQ3_XXS, `qwen4/strata/`)
 
@@ -110,7 +110,7 @@ Native W4A16 DFlash 2 now supports `terminal-rsi-27b`: on the RTX 3090 with `--c
 
 - [Shared JSON](common/json.hpp) serves all three engines. [Qwen parsers](common/qwen_parsers.hpp) handle stop sequences, reasoning and XML tool calls. See the [architecture audit](ARCHITECTURE.md) for the request lifecycle, verification boundaries and remaining work.
 
-Qwen4 supports `--serve --mtp 0 --parallel-text` for two concurrent text requests with shared weights and independent full-context state. Images use the primary worker. Each worker can replay its own exact prompt or a complete 512-token boundary. The primary also has a host cache. This mode requires extra VRAM and excludes DFlash. Slow SSE readers can buffer 256 KiB beyond the socket buffer before cancellation.
+Qwen4 supports `--serve --mtp 0 --parallel-text` for two concurrent text requests with shared weights and independent full-context state. Images use the primary worker. Each worker can replay its own exact prompt or a complete 512-token boundary, including its DFlash state when enabled. The primary also has a host cache. Slow SSE readers can buffer 256 KiB beyond the socket buffer before cancellation.
 
 Qwen4 checks the encoded prompt before opening an SSE stream. A prompt that fills or exceeds the context receives HTTP 400. A larger completion request is clipped to the remaining space.
 

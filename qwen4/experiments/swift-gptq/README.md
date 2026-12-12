@@ -120,7 +120,10 @@ of 127 positions per cache and stops on the first differing row. Use
 the same input trace and pack as the saved run. For a 24 GiB GPU use
 `--qualify` in place of `--check-dense` to also check the two 262,144-token
 K8V5 workers, prompt replay and both graph types in the same process.
-Run the checks below
+Use `--qualify "$cache/qwen4-dflash2"` to test the Swift serving policy.
+It loads the target once, checks greedy and seeded sampling against both
+plain and suffix decoding, then validates independent DFlash rings across
+exact, aligned and host restores on the two workers. Run the checks below
 from the repository root with the variables defined above.
 
 ```sh

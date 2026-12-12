@@ -319,7 +319,7 @@ __device__ __forceinline__ float dot4_bf16_u2_q8(uint2 xv, uint32_t pw) {
     return s;
 }
 
-template <int M_TILE>
+template <int M_TILE, bool FullTile = false>
 __global__ void w4a16_linear_kernel(
     const __nv_bfloat16* __restrict__ x,
     const uint32_t* __restrict__ W_packed,
@@ -329,7 +329,8 @@ __global__ void w4a16_linear_kernel(
     int warp = threadIdx.x >> 5;
     int lane = threadIdx.x & 31;
     int n = blockIdx.x * 4 + warp;
-    int m0 = blockIdx.y * M_TILE;
+    int m0 = FullTile ? 0 : blockIdx.y * M_TILE;
+    if constexpr (FullTile) M = M_TILE;
     if (n >= N || m0 >= M) return;
 
     const uint4* wn4 = reinterpret_cast<const uint4*>(W_packed + static_cast<int64_t>(n) * (K >> 3));
@@ -711,6 +712,10 @@ void launch_w4a16_linear(
     } else if (!match_decode && M >= 5 && M <= 15 && N >= 512 && (K & 127) == 0) {
         dim3 grid((N + 31) / 32, (M + 7) / 8);
         w4a16_mma_m8_kernel<<<grid, 64, 0, s>>>(x, W_packed, scales_f16, out, M, N, K);
+    } else if (M == 2) {
+        w4a16_linear_kernel<2, true><<<(N + 3) / 4, 128, 0, s>>>(x, W_packed, scales_f16, out, M, N, K);
+    } else if (M == 3) {
+        w4a16_linear_kernel<3, true><<<(N + 3) / 4, 128, 0, s>>>(x, W_packed, scales_f16, out, M, N, K);
     } else if (M <= 4) {
         dim3 grid((N + 3) / 4, 1);
         w4a16_linear_kernel<4><<<grid, 128, 0, s>>>(x, W_packed, scales_f16, out, M, N, K);
@@ -726,7 +731,7 @@ void launch_w4a16_linear(
     }
 }
 
-template <int M_TILE>
+template <int M_TILE, bool FullTile = false, int Unroll = 1>
 __global__ void w8a16_linear_kernel(
     const __nv_bfloat16* __restrict__ x,
     const uint32_t* __restrict__ W_packed,
@@ -736,7 +741,8 @@ __global__ void w8a16_linear_kernel(
     int warp = threadIdx.x >> 5;
     int lane = threadIdx.x & 31;
     int n = blockIdx.x * 4 + warp;
-    int m0 = blockIdx.y * M_TILE;
+    int m0 = FullTile ? 0 : blockIdx.y * M_TILE;
+    if constexpr (FullTile) M = M_TILE;
     if (n >= N || m0 >= M) return;
 
     const uint4* wn4 = reinterpret_cast<const uint4*>(W_packed + static_cast<int64_t>(n) * (K >> 2));
@@ -747,6 +753,7 @@ __global__ void w8a16_linear_kernel(
     for (int i = 0; i < M_TILE; ++i) acc[i] = 0.0f;
 
     int n_u4 = K >> 4;  // 16 INT8 weights (4 uint32 words) per uint4, all within one group-128
+#pragma unroll Unroll
     for (int idx = lane; idx < n_u4; idx += 32) {
         uint4 pw4 = wn4[idx];
         float sc = f16_to_f32(sn[idx >> 3]);
@@ -991,6 +998,15 @@ void launch_w8a16_linear(
     } else if (!match_decode && M >= 5 && M <= 15 && N >= 8192 && (K & 127) == 0) {
         dim3 grid((N + 31) / 32, (M + 7) / 8);
         w8a16_mma_m8_kernel<<<grid, 64, 0, s>>>(x, W_packed, scales_f16, out, M, N, K);
+    } else if (M == 2) {
+        w8a16_linear_kernel<2, true><<<(N + 3) / 4, 128, 0, s>>>(x, W_packed, scales_f16, out, M, N, K);
+    } else if (M == 3) {
+        // Two proposals plus the anchor. The full-vocabulary head benefits
+        // from keeping a second group of packed weights in flight.
+        if (N >= 16384)
+            w8a16_linear_kernel<3, true, 2><<<(N + 3) / 4, 128, 0, s>>>(x, W_packed, scales_f16, out, M, N, K);
+        else
+            w8a16_linear_kernel<3, true><<<(N + 3) / 4, 128, 0, s>>>(x, W_packed, scales_f16, out, M, N, K);
     } else if (M <= 4) {
         dim3 grid((N + 3) / 4, 1);
         w8a16_linear_kernel<4><<<grid, 128, 0, s>>>(x, W_packed, scales_f16, out, M, N, K);
@@ -6064,24 +6080,25 @@ void launch_mtp_hc_fuse_bf16(
 // ============================================================================
 
 __global__ void commit_compact_conv_kernel(
-    const __nv_bfloat16* __restrict__ conv_backup,
+    const __nv_bfloat16* conv_backup,
     const __nv_bfloat16* __restrict__ raw_in,
-    __nv_bfloat16* __restrict__ conv_state,
-    int channels, int state_len, int keep_n) {
+    __nv_bfloat16* conv_state,
+    int channels, int state_len, int keep_n, int max_steps) {
     int c = blockIdx.x * blockDim.x + threadIdx.x;
     if (c >= channels) return;
-    const __nv_bfloat16* src = conv_backup + static_cast<int64_t>(c) * state_len;
-    __nv_bfloat16* dst = conv_state + static_cast<int64_t>(c) * state_len;
+    raw_in += blockIdx.y * max_steps * channels;
+    const size_t offset = (blockIdx.y * channels + c) * state_len;
+    const __nv_bfloat16* src = conv_backup + offset;
+    __nv_bfloat16* dst = conv_state + offset;
 
-    // Buffer locally so conv_backup may alias conv_state safely.
-    __nv_bfloat16 tmp[16];
-    for (int i = 0; i < state_len; ++i) tmp[i] = src[i];
+    // Shift in ascending order. For an in-place commit, every source cell
+    // is ahead of the destination and still contains the old state.
 
     int start = keep_n;
     for (int i = 0; i < state_len; ++i) {
         int idx = start + i;
         if (idx < state_len) {
-            dst[i] = tmp[idx];
+            dst[i] = src[idx];
         } else {
             int t = idx - state_len;
             dst[i] = raw_in[static_cast<int64_t>(t) * channels + c];
@@ -6091,10 +6108,13 @@ __global__ void commit_compact_conv_kernel(
 
 void launch_commit_compact_conv(
     const __nv_bfloat16* conv_backup, const __nv_bfloat16* raw_in,
-    __nv_bfloat16* conv_state, int channels, int state_len, int keep_n, cudaStream_t s) {
+    __nv_bfloat16* conv_state, int channels, int state_len, int keep_n, cudaStream_t s,
+    int layers, int max_steps) {
+    if (layers <= 0) return;
+    assert(layers == 1 || max_steps >= keep_n);
     if (channels <= 0 || state_len <= 0) return;
-    commit_compact_conv_kernel<<<(channels + 255) / 256, 256, 0, s>>>(
-        conv_backup, raw_in, conv_state, channels, state_len, keep_n);
+    commit_compact_conv_kernel<<<dim3((channels + 255) / 256, layers), 256, 0, s>>>(
+        conv_backup, raw_in, conv_state, channels, state_len, keep_n, max_steps);
 }
 
 __global__ void commit_compact_gdn_kernel(
@@ -6103,17 +6123,22 @@ __global__ void commit_compact_gdn_kernel(
     const float* __restrict__ compact_knorm,
     const float* __restrict__ compact_delta,
     float* ssm_state,
-    int n_k_heads, int n_v_heads, int head_dim, int keep_n) {
+    int n_k_heads, int n_v_heads, int head_dim, int keep_n, int max_steps) {
     // Commit independent K rows in parallel. Each lane owns one state
     // cell, including when the backup and destination are the same buffer.
     int hv = blockIdx.y;
+    const int layer = blockIdx.z;
+    const int row = layer * max_steps;
+    compact_decay += row * n_v_heads;
+    compact_knorm += row * n_k_heads * head_dim;
+    compact_delta += row * n_v_heads * head_dim;
     int d_v = threadIdx.x;
     if (hv >= n_v_heads || d_v >= head_dim) return;
     int group = n_v_heads / n_k_heads;
     int hk = hv / group;
 
-    const float* sb = ssm_backup + static_cast<int64_t>(hv) * head_dim * head_dim;
-    float* sd = ssm_state + static_cast<int64_t>(hv) * head_dim * head_dim;
+    const float* sb = ssm_backup + static_cast<int64_t>(layer * n_v_heads + hv) * head_dim * head_dim;
+    float* sd = ssm_state + static_cast<int64_t>(layer * n_v_heads + hv) * head_dim * head_dim;
 
     int d_k = blockIdx.x * blockDim.y + threadIdx.y;
     if (d_k < head_dim) {
@@ -6132,11 +6157,14 @@ __global__ void commit_compact_gdn_kernel(
 void launch_commit_compact_gdn(
     const float* ssm_backup, const float* compact_decay,
     const float* compact_knorm, const float* compact_delta,
-    float* ssm_state, int n_k_heads, int n_v_heads, int head_dim, int keep_n, cudaStream_t s) {
+    float* ssm_state, int n_k_heads, int n_v_heads, int head_dim, int keep_n, cudaStream_t s,
+    int layers, int max_steps) {
+    if (layers <= 0) return;
+    assert(layers == 1 || max_steps >= keep_n);
     if (n_v_heads <= 0 || head_dim <= 0) return;
-    commit_compact_gdn_kernel<<<dim3((head_dim + 1) / 2, n_v_heads), dim3(head_dim, 2), 0, s>>>(
+    commit_compact_gdn_kernel<<<dim3((head_dim + 1) / 2, n_v_heads, layers), dim3(head_dim, 2), 0, s>>>(
         ssm_backup, compact_decay, compact_knorm, compact_delta, ssm_state,
-        n_k_heads, n_v_heads, head_dim, keep_n);
+        n_k_heads, n_v_heads, head_dim, keep_n, max_steps);
 }
 
 // ============================================================================

@@ -11,6 +11,8 @@ pack=$cache/qwen4/swift-qwen4-35b-a3b-w4-ple-w8.qbin
 tokenizer=$source_dir/tokenizer-compat/tokenizer.json
 dense=$root/qwen4/experiments/swift-gptq/dense.py
 overlay=$cache/swift-eval/dense.w8
+draft=$cache/qwen4-dflash2
+draft_revision=cb9d9b21871526620506c9a6fb4d3f5ffff1bdc7
 
 case ${1:-} in
     prepare)
@@ -28,7 +30,7 @@ case ${1:-} in
             fi
         }
         if [[ ! -s $pack ]]; then
-            check_space 147
+            check_space 148
             mkdir -p "$cache/qwen4"
             hf download "$model" --revision "$revision" --local-dir "$source_dir" \
                 --include '*.safetensors' --include '*.json' --max-workers 5
@@ -50,6 +52,16 @@ case ${1:-} in
             check_space 2
             uv run --no-project --with numpy python "$dense" "${overlay%/*}"
         fi
+        if [[ ! -s $draft/config.json || ! -s $draft/model.safetensors ]]; then
+            check_space 1
+            hf download RadixArk/Qwen4-35B-A3B-Dflash2 config.json model.safetensors \
+                --revision "$draft_revision" --local-dir "$draft"
+        fi
+        (cd "$draft" && sha256sum --check <<'SHA256'
+62812584d0cb5a1824a8141d7996cd546a97df952fe785a8e6e0c07e96a0801f  config.json
+50dd263ecee4e8e8ec26c1a7c3d3b9630450305483c35cad2f4b60cb7ad3dc9d  model.safetensors
+SHA256
+        )
         ;;
     serve|bench|generate)
         if [[ $1 == generate && -z ${2:-} ]]; then
@@ -62,7 +74,10 @@ case ${1:-} in
             exit 1
         fi
         [[ -s $overlay ]] || { echo "Missing Swift W8 overlay. Run swift.sh prepare." >&2; exit 1; }
+        [[ -s $draft/config.json && -s $draft/model.safetensors ]] ||
+            { echo "Missing DFlash 2. Run swift.sh prepare." >&2; exit 1; }
         args=(--qbin "$pack" --tokenizer "$tokenizer" --swift-dense-w8 "$overlay"
+              --dflash2 "$draft" --dflash2-drafts 2 --dflash2-shortlist
               --kv-cache k8v5 --ctx 262144 --mtp 0 --effort xhigh --radix-qsa)
         if [[ $1 == serve ]]; then
             args+=(--serve --host 127.0.0.1 --served-model-name "$model"

@@ -439,8 +439,7 @@ void handle_chat_completions(int fd, Workers& pool, const std::string& body) {
         if (!writer.push(make_sse_chunk(req_id, created, st.cfg.model_name, "{\"role\":\"assistant\"}"))) return;
     }
 
-    const bool cacheable = st.cfg.reuse_prefix && images.empty() &&
-                           !(st.model.dflash2() && st.model.dflash2()->loaded());
+    const bool cacheable = st.cfg.reuse_prefix && images.empty();
     const size_t max_pool_bytes = st.cfg.prefix_cache_max_mb * 1024ULL * 1024ULL;
 
     auto save_current_to_pool = [&](const std::vector<int32_t>& toks) {
@@ -515,7 +514,7 @@ void handle_chat_completions(int fd, Workers& pool, const std::string& body) {
         const bool save_prefix = cacheable && st.cfg.prefix_cache_slots > 0 && max_pool_bytes;
         // A long prompt can exceed the entire host pool. Save the largest
         // aligned prefix that fits instead of copying gigabytes and dropping it.
-        while (save_prefix && boundary > cached && st.model.state().snapshot_bytes(boundary) > max_pool_bytes)
+        while (save_prefix && boundary > cached && st.model.snapshot_bytes(boundary) > max_pool_bytes)
             boundary -= chunk;
         if (save_prefix && boundary > cached) {
             auto checkpoint = [&](size_t end) {
@@ -620,10 +619,7 @@ void handle_chat_completions(int fd, Workers& pool, const std::string& body) {
     const bool use_suffix = st.cfg.spec_suffix;
     const bool use_mtp = (!use_dflash2 && !needs_sampling &&
                           st.cfg.default_mtp_steps > 0 && st.model.state().has_mtp);
-    // Adaptive DFlash 2 gate: stay on DFlash 2 when acceptance >= 3.0 tok/step (code/math/structured),
-    // bypass to single-token CUDA-graphed decode for 16 tokens on high-entropy prose, then re-probe.
-    float df2_ema = 4.0f;
-    int df2_cooldown = 0;
+    DraftSchedule schedule(use_dflash2 ? st.cfg.dflash2_drafts : 0);
     Qwen4Model::SuffixMatcher suffix_matcher;
     std::vector<int32_t> suffix_drafts;
     int suffix_cooldown = 0;
@@ -681,17 +677,14 @@ void handle_chat_completions(int fd, Workers& pool, const std::string& body) {
             if (emitted.size() < 3) suffix_cooldown = 8;
         } else {
             if (suffix_cooldown > 0) --suffix_cooldown;
-            if (depth && use_dflash2 && df2_cooldown == 0) {
-                int drafts = std::min(depth, st.cfg.dflash2_drafts);
+            if (int drafts = schedule.next(depth)) {
                 emitted = needs_sampling
                     ? st.model.decode_step_dflash2_sampled(cur_tok, drafts, sp, gen_history, rng)
                     : st.model.decode_step_dflash2_greedy(cur_tok, drafts);
-                df2_ema = 0.6f * df2_ema + 0.4f * static_cast<float>(emitted.size());
-                if (df2_ema < 3.0f && emitted.size() < 3) df2_cooldown = 16;
+                schedule.observe(static_cast<int>(emitted.size()));
             } else if (depth && use_mtp) {
                 emitted = st.model.decode_step_mtp_greedy(cur_tok, std::min(depth, st.cfg.default_mtp_steps));
             } else {
-                if (df2_cooldown > 0) --df2_cooldown;
                 cur_tok = needs_sampling
                     ? st.model.forward_token_and_sample(cur_tok, sp, gen_history, rng)
                     : st.model.forward_tokens(&cur_tok, 1);

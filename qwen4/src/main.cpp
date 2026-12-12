@@ -316,17 +316,21 @@ int main(int argc, char** argv) {
         }
     }
 
+    if (dflash2_drafts < 1 || dflash2_drafts > 7) {
+        fprintf(stderr, "--dflash2-drafts must be between 1 and 7\n");
+        return 1;
+    }
     if (dflash2_shortlist && dflash2_dir.empty()) {
         fprintf(stderr, "--dflash2-shortlist requires --dflash2\n");
         return 1;
     }
-    if (!dense_path.empty() && (qbin_path.empty() || do_profile || do_bench_suite || spec_suffix ||
-                                 mtp_steps != 0 || !dflash2_dir.empty())) {
-        fprintf(stderr, "Swift W8 requires matching --qbin, --mtp 0 and no speculation, profile or suite\n");
+    if (!dense_path.empty() && (qbin_path.empty() || do_profile || spec_suffix || mtp_steps != 0 ||
+                                 (do_bench_suite && (serve || !prompt_text.empty())))) {
+        fprintf(stderr, "Swift W8 requires matching --qbin, --mtp 0 and no profile or suffix. Run --bench-suite separately.\n");
         return 1;
     }
-    if (parallel_text && (!serve || mtp_steps != 0 || !dflash2_dir.empty())) {
-        fprintf(stderr, "--parallel-text requires --serve --mtp 0 and no DFlash drafter\n");
+    if (parallel_text && (!serve || mtp_steps != 0)) {
+        fprintf(stderr, "--parallel-text requires --serve --mtp 0\n");
         return 1;
     }
     if (reuse_prefix && (!serve || mtp_steps != 0)) {
@@ -354,10 +358,10 @@ int main(int argc, char** argv) {
         // Both CLI generation and HTTP serving use the process-wide draft depth.
         const bool load_mtp = do_profile || do_bench_suite || (mtp_steps > 0 && (serve || !prompt_text.empty()));
         if (!w.load_from_qbin(qbin_path, load_mtp, dense_path)) return 1;
+        DFlash2Drafter dflash2;
         Qwen4Model model;
         if (!model.init(w, ctx, /*max_chunk=*/512, kv_mode, radix_qsa, tensor_prefill)) return 1;
 
-        DFlash2Drafter dflash2;
         if (!dflash2_dir.empty()) {
             if (!dflash2.load(dflash2_dir, /*max_commit_chunk=*/512, dflash2_shortlist)) {
                 fprintf(stderr, "Failed to load DFlash 2 drafter from %s\n", dflash2_dir.c_str());
@@ -401,10 +405,16 @@ int main(int argc, char** argv) {
             scfg.prefix_cache_slots = prefix_cache_slots;
             scfg.prefix_cache_max_mb = prefix_cache_max_mb;
             scfg.default_reasoning_budget = reasoning_budget;
+            DFlash2Drafter second_draft;
             Qwen4Model second;
             if (parallel_text && (!second.init(w, ctx, 512, kv_mode, radix_qsa, tensor_prefill) ||
                                   cudaGetLastError() != cudaSuccess)) {
                 fprintf(stderr, "Failed to allocate second text worker at context %d\n", ctx);
+                return 1;
+            }
+            if (parallel_text && dflash2.loaded() &&
+                (!second_draft.init_worker(dflash2) || !second.attach_dflash2(&second_draft))) {
+                fprintf(stderr, "Failed to initialize the second DFlash 2 worker\n");
                 return 1;
             }
             return run_http_server(model, tok, vision_ptr, scfg, parallel_text ? &second : nullptr) ? 0 : 1;
@@ -438,6 +448,7 @@ int main(int argc, char** argv) {
             StreamUtf8Decoder utf8;
             int generated = 0;
             int steps = 0;
+            DraftSchedule schedule(dflash2.loaded() ? dflash2_drafts : 0);
             Qwen4Model::SuffixMatcher suffix_matcher;
             std::vector<int32_t> suffix_drafts;
             int suffix_cooldown = 0;
@@ -458,9 +469,10 @@ int main(int argc, char** argv) {
                     if (emitted.size() < 3) suffix_cooldown = 8;
                 } else {
                     if (suffix_cooldown > 0) --suffix_cooldown;
-                    if (depth && dflash2.loaded() && dflash2_drafts > 0) {
-                        emitted = model.decode_step_dflash2_greedy(cur, std::min(depth, dflash2_drafts));
-                    } else if (depth && mtp_steps > 0 && w.mtp.loaded) {
+                    if (int drafts = schedule.next(depth)) {
+                        emitted = model.decode_step_dflash2_greedy(cur, drafts);
+                        schedule.observe(static_cast<int>(emitted.size()));
+                    } else if (depth && !dflash2.loaded() && mtp_steps > 0 && w.mtp.loaded) {
                         emitted = model.decode_step_mtp_greedy(cur, std::min(depth, mtp_steps));
                     } else {
                         cur = model.forward_tokens(&cur, 1);
@@ -634,14 +646,26 @@ int main(int argc, char** argv) {
             model.reset_state();
             int32_t tok = ModelConfig::BOS_TOKEN_ID;
             tok = model.forward_tokens(&tok, 1);
+            DraftSchedule schedule(dflash2.loaded() ? dflash2_drafts : 0);
+            int steps = 0;
             auto t0 = std::chrono::steady_clock::now();
-            for (int s = 0; s < bench_steps; ++s) {
-                tok = model.forward_tokens(&tok, 1);
+            for (int generated = 0; generated < bench_steps; ++steps) {
+                if (int drafts = schedule.next(draft_limit(bench_steps - generated))) {
+                    auto batch = model.decode_step_dflash2_greedy(tok, drafts);
+                    generated += static_cast<int>(batch.size());
+                    schedule.observe(static_cast<int>(batch.size()));
+                    tok = batch.back();
+                } else {
+                    tok = model.forward_tokens(&tok, 1);
+                    ++generated;
+                }
             }
             auto t1 = std::chrono::steady_clock::now();
             double sec = std::chrono::duration<double>(t1 - t0).count();
             printf("Bench: %d decode steps in %.3f s (%.2f tok/s, %.2f ms/tok, last_tok=%d)\n",
                    bench_steps, sec, bench_steps / sec, 1000.0 * sec / bench_steps, tok);
+            if (dflash2.loaded())
+                printf("DFlash 2: %d target passes, %.2f tokens/pass\n", steps, double(bench_steps) / steps);
         }
         return 0;
     }

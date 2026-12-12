@@ -1,5 +1,6 @@
 #include "swift_dense.hpp"
 // Single-process, single-model quantization sweep. All overlays are device-only.
+#include "generation.hpp"
 #include "model.hpp"
 #include "tokenizer.hpp"
 #include <algorithm>
@@ -106,11 +107,137 @@ static void recall(Qwen4Model& model, Tokenizer& tok, const std::string& name) {
     }
 }
 
+// Evaluate the actual short draft policy against a separate, drafter-free
+// target. Share the Swift weights and release the control state before
+// allocating the two serving workers, so the whole test needs one load.
+struct DraftRun {
+    std::vector<int32_t> ids;
+    uint64_t rng = 42;
+    int verified = 0, emitted = 0;
+    double rate = 0;
+};
+
+struct Trial {
+    const char* name;
+    const char* question;
+    const char* effort;
+};
+
+static constexpr Trial trials[] = {
+    {"chat", "Explain in two sentences why MoE transformers are fast at inference.", "xhigh"},
+    {"code", "Write a Python function that merges two sorted lists without modifying either input. Explain its time complexity.", "xhigh"},
+    {"math", "What is the sum of the first 75 positive odd numbers? Prove the formula you use.", "xhigh"},
+    {"pt", "Explique em português a diferença entre média e mediana, com três exemplos concretos.", "off"},
+    {"json", "Output an array of 20 JSON objects with id, city, country, population. No prose.", "off"},
+    {"count", "List every integer from 1 to 601 separated by commas. Start with 1.", "off"}
+};
+
+static DraftRun generate(Qwen4Model& m, const Tokenizer& tok, const Trial& trial,
+                         bool sample, int limit, bool suffix = false) {
+    ChatFormatOptions opts;
+    opts.reasoning_effort = trial.effort;
+    opts.add_generation_prompt = true;
+    auto prompt = tok.encode_chat_tokens({{"user", trial.question}}, opts);
+    m.reset_state();
+    m.reset_sampling_seen();
+    DraftRun result;
+    SamplingParams sp;
+    sp.temperature = sample ? 1.f : 0.f;
+    int32_t cur = m.forward_tokens(prompt.data(), prompt.size());
+    if (sample) cur = m.sample_last_logits_gpu(sp, {}, result.rng);
+    result.ids.push_back(cur);
+    if (sample) m.mark_sampling_seen(cur);
+    DraftSchedule schedule(2);
+    Qwen4Model::SuffixMatcher matcher;
+    std::vector<int32_t> proposals;
+    int cooldown = 0;
+    auto start = Clock::now();
+    if (suffix) {
+        matcher.reset(prompt);
+        matcher.push(cur);
+    }
+    while (int(result.ids.size()) < limit && !tok.is_eos(cur)) {
+        const int depth = draft_limit(limit - int(result.ids.size()));
+        const int drafts = m.dflash2() ? schedule.next(depth) : 0;
+        const bool match = suffix && !cooldown && matcher.propose(cur, depth, depth, proposals);
+        if (drafts || match) {
+            std::vector<int32_t> batch;
+            if (match) {
+                batch = sample
+                    ? m.verify_draft_tokens_sampled(cur, proposals, sp, result.ids, result.rng)
+                    : m.verify_draft_tokens_greedy(cur, proposals);
+                if (batch.size() < 3) cooldown = 8;
+            } else {
+                batch = sample
+                    ? m.decode_step_dflash2_sampled(cur, drafts, sp, result.ids, result.rng)
+                    : m.decode_step_dflash2_greedy(cur, drafts);
+                schedule.observe(int(batch.size()));
+            }
+            ++result.verified;
+            result.emitted += batch.size();
+            for (auto id : batch) {
+                result.ids.push_back(cur = id);
+                if (suffix) matcher.push(cur);
+                if (sample) m.mark_sampling_seen(cur);
+                if (tok.is_eos(cur)) break;
+            }
+        } else {
+            if (cooldown) --cooldown;
+            cur = sample ? m.forward_token_and_sample(cur, sp, result.ids, result.rng)
+                         : m.forward_tokens(&cur, 1);
+            result.ids.push_back(cur);
+            if (suffix) matcher.push(cur);
+            if (sample) m.mark_sampling_seen(cur);
+        }
+    }
+    result.rate = (result.ids.size() - 1) / std::chrono::duration<double>(Clock::now() - start).count();
+    check(cudaGetLastError() == cudaSuccess && int(result.ids.size()) <= limit, "Bad draft generation");
+    return result;
+}
+
+static std::vector<DraftRun> draft_baseline(const ModelWeights& w, const Tokenizer& tok) {
+    Qwen4Model control;
+    check(control.init(w, 262144, 512, KvCacheMode::K8V5, true), "Control allocation failed");
+    std::vector<DraftRun> baseline;
+    for (bool sampled : {false, true}) {
+        generate(control, tok, trials[0], sampled, 8);
+        for (const auto& trial : trials) {
+            const auto& ref = baseline.emplace_back(generate(control, tok, trial, sampled, 192));
+            auto suffix = generate(control, tok, trial, sampled, 192, true);
+            check(suffix.ids == ref.ids && suffix.rng == ref.rng, std::string(trial.name) + " suffix mismatch");
+            std::printf("%-5s %-7s suffix EXACT %5.1f tok/s  %d verifies\n", trial.name,
+                        sampled ? "sampled" : "greedy", suffix.rate, suffix.verified);
+            std::fflush(stdout);
+        }
+    }
+    return baseline;
+}
+
+static void compare_drafts(Qwen4Model& m, const Tokenizer& tok, const std::vector<DraftRun>& baseline) {
+    size_t i = 0;
+    for (bool sampled : {false, true}) {
+        generate(m, tok, trials[0], sampled, 8);
+        for (const auto& trial : trials) {
+            const auto& ref = baseline[i++];
+            auto test = generate(m, tok, trial, sampled, 192);
+            const auto label = std::string(trial.name) + (sampled ? " sampled" : " greedy");
+            auto mismatch = std::mismatch(ref.ids.begin(), ref.ids.end(), test.ids.begin(), test.ids.end());
+            check(ref.ids == test.ids && ref.rng == test.rng && test.verified,
+                  label + " draft mismatch at " + std::to_string(mismatch.first - ref.ids.begin()));
+            std::printf("%-14s %3zu IDs + RNG EXACT  target %5.1f  DFlash %5.1f tok/s  %d steps %.2f tok/verify\n",
+                        label.c_str(), test.ids.size(), ref.rate, test.rate, test.verified,
+                        double(test.emitted) / test.verified);
+            std::fflush(stdout);
+        }
+    }
+}
+
 int main(int argc, char** argv) try {
-    const bool qualify = argc == 5 && std::string(argv[4]) == "--qualify";
+    const bool qualify = (argc == 5 || argc == 6) && std::string(argv[4]) == "--qualify";
+    const bool with_draft = qualify && argc == 6;
     const bool verify = qualify || (argc == 5 && std::string(argv[4]) == "--check-dense");
     check(argc == 4 || verify || (argc == 5 && std::string(argv[4]) == "--long"),
-          "Usage: sweep_swift QBIN EVAL_DIR TOKENIZER [--long|--check-dense|--qualify]");
+          "Usage: sweep_swift QBIN EVAL_DIR TOKENIZER [--long|--check-dense|--qualify [DF2_DIR]]");
     fs::path root(argv[2]);
     Tokenizer tok;
     check(tok.load_from_json_file(argv[3]), "Tokenizer failed");
@@ -153,10 +280,21 @@ int main(int argc, char** argv) try {
         if (qualify) {
             // Check the serving footprint without a second load of the base
             // pack. Both workers retain their prompt and capture both graphs.
+            std::vector<DraftRun> baseline;
+            DFlash2Drafter drafts[2];
+            if (with_draft) {
+                std::cout << "Measuring Swift without a drafter" << std::endl;
+                baseline = draft_baseline(w, tok);
+                check(drafts[0].load(argv[5], 512, true) && drafts[1].init_worker(drafts[0]),
+                      "DFlash shared allocation failed");
+            }
             Qwen4Model workers[2];
             for (auto& m : workers)
                 check(m.init(w, 262144, 512, K::K8V5, true), "Dual K8V5 allocation failed");
-            constexpr int boundary = 2048;
+            if (with_draft)
+                for (int i = 0; i < 2; ++i)
+                    check(workers[i].attach_dflash2(&drafts[i]), "DFlash taps failed");
+            constexpr int boundary = 2560;
             std::vector<int32_t> prompt;
             for (int i = 0; i < boundary + 31; ++i) prompt.push_back(ids[i % ids.size()]);
             std::vector<float> previous;
@@ -164,12 +302,25 @@ int main(int argc, char** argv) try {
                 std::vector<float> current;
                 m.prefill_prefix(prompt.data(), boundary);
                 m.remember_chunk(prompt);
+                Qwen4StateSnapshot aligned;
+                if (with_draft)
+                    check(m.capture_state_snapshot(aligned) && !aligned.draft_rings.empty() &&
+                          aligned.total_bytes() == m.snapshot_bytes(boundary), "Draft snapshot size");
                 int32_t token = m.forward_tokens(prompt.data() + boundary, prompt.size() - boundary, &current);
                 check(current.size() == ModelConfig::VOCAB_SIZE, "Missing logits");
                 if (!previous.empty()) check(previous == current, "Worker prefill mismatch");
                 previous = std::move(current);
                 m.remember_prompt(prompt, token);
+                Qwen4StateSnapshot exact;
+                if (with_draft) check(m.capture_state_snapshot(exact), "Exact snapshot");
                 int32_t next = m.forward_tokens(&token, 1), replay = -1;
+                if (with_draft) {
+                    auto proposed = m.decode_step_dflash2_greedy(next, 2);
+                    check(!proposed.empty() && m.replay_prompt(prompt, replay), "Draft replay");
+                    Qwen4StateSnapshot saved;
+                    check(m.capture_state_snapshot(saved) && saved.draft_rings == exact.draft_rings,
+                          "Exact draft rings differ");
+                }
                 check(m.replay_prompt(prompt, replay) && replay == token &&
                       m.forward_tokens(&replay, 1) == next, "Resident replay mismatch");
                 SamplingParams sp;
@@ -181,8 +332,20 @@ int main(int argc, char** argv) try {
                       cudaDeviceSynchronize() == cudaSuccess && cudaGetLastError() == cudaSuccess,
                       "Sampling failed");
                 check(m.replay_chunk(prompt) && m.state().cur_pos == boundary, "Lost aligned prefix");
+                if (with_draft) {
+                    Qwen4StateSnapshot saved;
+                    check(m.capture_state_snapshot(saved) && saved.draft_rings == aligned.draft_rings,
+                          "Aligned draft rings differ");
+                    m.reset_state();
+                    check(m.restore_state_snapshot(aligned) && m.capture_state_snapshot(saved) &&
+                          saved.draft_rings == aligned.draft_rings, "Host draft rings differ");
+                }
                 m.forward_tokens(prompt.data() + boundary, prompt.size() - boundary, &current);
                 check(previous == current, "Chunk replay mismatch");
+            }
+            if (with_draft) {
+                std::cout << "Both workers, exact, aligned and host draft rings EXACT" << std::endl;
+                compare_drafts(workers[0], tok, baseline);
             }
             size_t free, total;
             check(cudaMemGetInfo(&free, &total) == cudaSuccess, "VRAM query failed");

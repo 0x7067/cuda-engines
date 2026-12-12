@@ -588,7 +588,7 @@ bool ModelWeights::load_from_qbin(const std::string& qbin_path, bool load_mtp,
     std::unordered_map<std::string, QbinEntry> replacements;
     if (!swift_dense_path.empty()) {
         dense.reset(std::fopen(swift_dense_path.c_str(), "rb"));
-        if (!dense || load_mtp || hdr.num_layers != ModelConfig::NUM_LAYERS ||
+        if (!dense || hdr.num_layers != ModelConfig::NUM_LAYERS ||
             !plan_swift_dense(fileno(dense.get()), replacements)) {
             fprintf(stderr, "Invalid or incompatible Swift W8 overlay: %s\n", swift_dense_path.c_str());
             ::close(fd);
