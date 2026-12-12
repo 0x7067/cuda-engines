@@ -97,7 +97,7 @@ int32_t sample_logits_cpu(std::vector<float>& logits, const SamplingParams& p,
     return idx[keep - 1];
 }
 
-void Qwen4State::allocate(int n_linear, int n_full, int max_seq_len, KvCacheMode mode, bool with_mtp) {
+bool Qwen4State::allocate(int n_linear, int n_full, int max_seq_len, KvCacheMode mode, bool with_mtp) {
     free_all();
     num_linear = n_linear;
     num_full = n_full;
@@ -109,12 +109,19 @@ void Qwen4State::allocate(int n_linear, int n_full, int max_seq_len, KvCacheMode
 
     int total_full = num_full + (has_mtp ? 1 : 0);
 
+    bool ok = true;
+    auto allocate_array = [&](auto** dst, size_t bytes) {
+        if (ok && cudaMalloc(dst, bytes) != cudaSuccess) {
+            fprintf(stderr, "Cannot allocate %zu bytes for Qwen4 state at context %d\n", bytes, max_seq_len);
+            ok = false;
+        }
+    };
     if (num_linear > 0) {
-        cudaMalloc(&gdn_conv_state, static_cast<size_t>(num_linear) * ModelConfig::LIN_QKV_DIM * 3 * sizeof(__nv_bfloat16));
-        cudaMalloc(&gdn_ssm_state, static_cast<size_t>(num_linear) * ModelConfig::LIN_V_HEADS * 128 * 128 * sizeof(float));
+        allocate_array(&gdn_conv_state, static_cast<size_t>(num_linear) * ModelConfig::LIN_QKV_DIM * 3 * sizeof(__nv_bfloat16));
+        allocate_array(&gdn_ssm_state, static_cast<size_t>(num_linear) * ModelConfig::LIN_V_HEADS * 128 * 128 * sizeof(float));
     }
-    cudaMalloc(&ple_ctx_ids, 2 * sizeof(int32_t));
-    cudaMalloc(&ple_conv_state, static_cast<size_t>(ModelConfig::HC_HIDDEN_SIZE) * ModelConfig::PLE_CONV_STATE_LEN * sizeof(__nv_bfloat16));
+    allocate_array(&ple_ctx_ids, 2 * sizeof(int32_t));
+    allocate_array(&ple_conv_state, static_cast<size_t>(ModelConfig::HC_HIDDEN_SIZE) * ModelConfig::PLE_CONV_STATE_LEN * sizeof(__nv_bfloat16));
 
     if (total_full > 0) {
         size_t head_slots = static_cast<size_t>(max_seq) * ModelConfig::ATTN_KV_HEADS;
@@ -132,20 +139,25 @@ void Qwen4State::allocate(int n_linear, int n_full, int max_seq_len, KvCacheMode
             kv_layer_bytes_v = head_slots * ModelConfig::ATTN_HEAD_DIM * value_bits / 8;
             kv_layer_scale_elems = head_slots;
         }
-        cudaMalloc(&k_cache, static_cast<size_t>(total_full) * kv_layer_bytes_k);
-        cudaMalloc(&v_cache, static_cast<size_t>(total_full) * kv_layer_bytes_v);
+        allocate_array(&k_cache, static_cast<size_t>(total_full) * kv_layer_bytes_k);
+        allocate_array(&v_cache, static_cast<size_t>(total_full) * kv_layer_bytes_v);
         if (kv_layer_scale_elems > 0) {
-            cudaMalloc(&k_scale, static_cast<size_t>(total_full) * kv_layer_scale_elems * sizeof(uint16_t));
-            cudaMalloc(&v_scale, static_cast<size_t>(total_full) * kv_layer_scale_elems * sizeof(uint16_t));
+            allocate_array(&k_scale, static_cast<size_t>(total_full) * kv_layer_scale_elems * sizeof(uint16_t));
+            allocate_array(&v_scale, static_cast<size_t>(total_full) * kv_layer_scale_elems * sizeof(uint16_t));
         }
 
-        cudaMalloc(&idx_compressed_k, static_cast<size_t>(total_full) * max_blocks * ModelConfig::IDX_HEAD_DIM * sizeof(__nv_bfloat16));
-        cudaMalloc(&idx_tail_k, static_cast<size_t>(total_full) * ModelConfig::IDX_COMPRESS_RATIO * ModelConfig::IDX_HEAD_DIM * sizeof(__nv_bfloat16));
-        cudaMalloc(&idx_tail_pos, static_cast<size_t>(total_full) * ModelConfig::IDX_COMPRESS_RATIO * sizeof(int3));
+        allocate_array(&idx_compressed_k, static_cast<size_t>(total_full) * max_blocks * ModelConfig::IDX_HEAD_DIM * sizeof(__nv_bfloat16));
+        allocate_array(&idx_tail_k, static_cast<size_t>(total_full) * ModelConfig::IDX_COMPRESS_RATIO * ModelConfig::IDX_HEAD_DIM * sizeof(__nv_bfloat16));
+        allocate_array(&idx_tail_pos, static_cast<size_t>(total_full) * ModelConfig::IDX_COMPRESS_RATIO * sizeof(int3));
     }
 
-    cudaMalloc(&last_hc_hidden, static_cast<size_t>(ModelConfig::HC_HIDDEN_SIZE) * sizeof(__nv_bfloat16));
+    allocate_array(&last_hc_hidden, static_cast<size_t>(ModelConfig::HC_HIDDEN_SIZE) * sizeof(__nv_bfloat16));
+    if (!ok) {
+        free_all();
+        return false;
+    }
     reset(0);
+    return true;
 }
 
 void Qwen4State::reset(cudaStream_t s) {
@@ -225,14 +237,14 @@ bool Qwen4Model::init(const ModelWeights& weights, int max_seq_len, int max_chun
     free_all();
     w_ = &weights;
     max_chunk_ = max_chunk;
-    cudaStreamCreate(&stream_);
+    if (cudaStreamCreate(&stream_) != cudaSuccess) return false;
 
     int n_lin = 0, n_full = 0;
     for (int l = 0; l < w_->num_layers; ++l) {
         if (w_->layers[l].is_full) ++n_full;
         else ++n_lin;
     }
-    state_.allocate(n_lin, n_full, max_seq_len, kv_mode, w_->mtp.loaded);
+    if (!state_.allocate(n_lin, n_full, max_seq_len, kv_mode, w_->mtp.loaded)) return false;
 
     size_t C = static_cast<size_t>(max_chunk_);
     gdn_completion_ = static_cast<int32_t*>(alloc_scratch(32 * sizeof(int32_t)));
@@ -254,18 +266,29 @@ bool Qwen4Model::init(const ModelWeights& weights, int max_seq_len, int max_chun
     d_inject_w_   = reinterpret_cast<float*>(alloc_scratch(C * ModelConfig::HC_COUNT * 4));
 
     d_ple_rows_   = reinterpret_cast<int64_t*>(alloc_scratch(C * ModelConfig::NGRAM_HEADS * 8));
-    d_ple_emb_    = reinterpret_cast<__nv_bfloat16*>(alloc_scratch(C * ModelConfig::PLE_EMBED_DIM * 2));
-    d_ple_k_      = reinterpret_cast<__nv_bfloat16*>(alloc_scratch(C * ModelConfig::HC_HIDDEN_SIZE * 2));
-    d_ple_v_      = reinterpret_cast<__nv_bfloat16*>(alloc_scratch(C * ModelConfig::HIDDEN_SIZE * 2));
-    d_ple_g_      = reinterpret_cast<__nv_bfloat16*>(alloc_scratch(C * ModelConfig::HC_HIDDEN_SIZE * 2));
-    d_ple_gn_     = reinterpret_cast<__nv_bfloat16*>(alloc_scratch(C * ModelConfig::HC_HIDDEN_SIZE * 2));
+    // These four stages execute sequentially on this worker's stream. Only
+    // temporary activations alias here. Recurrent state, cached KV, selected
+    // indices, graph rollback data and the other worker have separate storage.
+    using M = ModelConfig;
+    constexpr size_t moe_width = M::TOP_K * M::HIDDEN_SIZE;
+    static_assert(M::PLE_EMBED_DIM + M::HIDDEN_SIZE + 3 * M::HC_HIDDEN_SIZE <= 2 * moe_width);
+    static_assert(M::LIN_QKV_DIM + 3 * M::LIN_VAL_DIM <= 2 * moe_width);
+    workspace_floats_ = std::max(C * moe_width, size_t(MAX_MTP_VERIFY) * state_.max_blocks);
+    d_moe_accum_ = static_cast<float*>(alloc_scratch(workspace_floats_ * sizeof(float)));
+    if (!d_moe_accum_) return false;
+    auto* workspace = reinterpret_cast<__nv_bfloat16*>(d_moe_accum_);
+    d_ple_emb_ = workspace;
+    d_ple_v_   = d_ple_emb_ + C * M::PLE_EMBED_DIM;
+    d_ple_k_   = d_ple_v_ + C * M::HIDDEN_SIZE;
+    d_ple_g_   = d_ple_k_ + C * M::HC_HIDDEN_SIZE;
+    d_ple_gn_  = d_ple_g_ + C * M::HC_HIDDEN_SIZE;
 
-    d_gdn_qkv_    = reinterpret_cast<__nv_bfloat16*>(alloc_scratch(C * ModelConfig::LIN_QKV_DIM * 2));
-    d_gdn_z_      = reinterpret_cast<__nv_bfloat16*>(alloc_scratch(C * ModelConfig::LIN_VAL_DIM * 2));
-    d_gdn_a_      = reinterpret_cast<__nv_bfloat16*>(alloc_scratch(C * ModelConfig::LIN_V_HEADS * 2));
-    d_gdn_b_      = reinterpret_cast<__nv_bfloat16*>(alloc_scratch(C * ModelConfig::LIN_V_HEADS * 2));
-    d_gdn_core_   = reinterpret_cast<__nv_bfloat16*>(alloc_scratch(C * ModelConfig::LIN_VAL_DIM * 2));
-    d_gdn_norm_   = reinterpret_cast<__nv_bfloat16*>(alloc_scratch(C * ModelConfig::LIN_VAL_DIM * 2));
+    d_gdn_qkv_  = workspace;
+    d_gdn_z_    = d_gdn_qkv_ + C * M::LIN_QKV_DIM;
+    d_gdn_core_ = d_gdn_z_ + C * M::LIN_VAL_DIM;
+    d_gdn_norm_ = d_gdn_core_ + C * M::LIN_VAL_DIM;
+    d_gdn_a_ = reinterpret_cast<__nv_bfloat16*>(alloc_scratch(C * M::LIN_V_HEADS * 2));
+    d_gdn_b_ = reinterpret_cast<__nv_bfloat16*>(alloc_scratch(C * M::LIN_V_HEADS * 2));
 
     d_q_gate_     = reinterpret_cast<__nv_bfloat16*>(alloc_scratch(C * ModelConfig::ATTN_Q_GATE_DIM * 2));
     d_k_in_       = reinterpret_cast<__nv_bfloat16*>(alloc_scratch(C * ModelConfig::ATTN_KV_DIM * 2));
@@ -275,7 +298,6 @@ bool Qwen4Model::init(const ModelWeights& weights, int max_seq_len, int max_chun
     d_attn_out_   = reinterpret_cast<__nv_bfloat16*>(alloc_scratch(C * ModelConfig::ATTN_Q_DIM * 2));
     d_idx_qk_     = reinterpret_cast<__nv_bfloat16*>(alloc_scratch(C * ModelConfig::IDX_QK_DIM * 2));
     d_idx_q_      = reinterpret_cast<__nv_bfloat16*>(alloc_scratch(C * ModelConfig::IDX_Q_HEADS * ModelConfig::IDX_HEAD_DIM * 2));
-    d_idx_scores_ = reinterpret_cast<float*>(alloc_scratch(C * static_cast<size_t>(state_.max_blocks) * 4));
     d_idx_sel_    = reinterpret_cast<int32_t*>(alloc_scratch(C * ModelConfig::IDX_MAX_SELECTED * 4));
     d_idx_nsel_   = reinterpret_cast<int32_t*>(alloc_scratch(C * 4));
     d_qsa_split_  = reinterpret_cast<float*>(alloc_scratch(static_cast<size_t>(MAX_MTP_VERIFY) * ModelConfig::ATTN_Q_HEADS * 40 * 260 * sizeof(float)));
@@ -288,7 +310,6 @@ bool Qwen4Model::init(const ModelWeights& weights, int max_seq_len, int max_chun
     d_moe_interm_ = reinterpret_cast<__nv_bfloat16*>(alloc_scratch(C * ModelConfig::TOP_K * ModelConfig::MOE_INTERM_SIZE * 2));
     d_moe_exp_offsets_ = reinterpret_cast<int32_t*>(alloc_scratch((ModelConfig::NUM_EXPERTS + 1) * sizeof(int32_t)));
     d_moe_sorted_tk_ = reinterpret_cast<int32_t*>(alloc_scratch(C * ModelConfig::TOP_K * sizeof(int32_t)));
-    d_moe_accum_ = reinterpret_cast<float*>(alloc_scratch(C * ModelConfig::TOP_K * ModelConfig::HIDDEN_SIZE * sizeof(float)));
     d_sh_gu_      = reinterpret_cast<__nv_bfloat16*>(alloc_scratch(C * 2 * ModelConfig::SHARED_INTERM_SIZE * 2));
     d_sh_act_     = reinterpret_cast<__nv_bfloat16*>(alloc_scratch(C * ModelConfig::SHARED_INTERM_SIZE * 2));
     d_sh_out_     = reinterpret_cast<__nv_bfloat16*>(alloc_scratch(C * ModelConfig::HIDDEN_SIZE * 2));
@@ -302,7 +323,7 @@ bool Qwen4Model::init(const ModelWeights& weights, int max_seq_len, int max_chun
     d_sample_meta_ = reinterpret_cast<int32_t*>(alloc_scratch(4 * sizeof(int32_t)));
     d_sample_params_ = reinterpret_cast<GpuSampleParams*>(alloc_scratch(sizeof(GpuSampleParams)));
     d_sample_buf_ = reinterpret_cast<GpuSampleCandBuf*>(alloc_scratch(sizeof(GpuSampleCandBuf)));
-    cudaHostAlloc(&h_sample_buf_, sizeof(GpuSampleCandBuf), cudaHostAllocDefault);
+    if (cudaHostAlloc(&h_sample_buf_, sizeof(GpuSampleCandBuf), cudaHostAllocDefault) != cudaSuccess) return false;
     cudaMemsetAsync(d_seen_mask_, 0, static_cast<size_t>(w_->vocab_size), stream_);
 
     // Speculative verification rollback buffers
@@ -326,7 +347,13 @@ bool Qwen4Model::init(const ModelWeights& weights, int max_seq_len, int max_chun
     ple_ctx_host_[1] = ModelConfig::EOS_TOKEN_ID;
     int32_t zero_delta = 0;
     cudaMemcpyAsync(d_rope_delta_, &zero_delta, sizeof(int32_t), cudaMemcpyHostToDevice, stream_);
-    return true;
+    return cudaGetLastError() == cudaSuccess;
+}
+
+void Qwen4Model::select_qsa(const __nv_bfloat16* keys, const int32_t* device_pos, int pos, int rows) {
+    launch_qsa_indexer_score_topk(d_idx_q_, keys, device_pos, pos, rows,
+        ModelConfig::IDX_BUDGET_BLOCKS, d_moe_accum_, d_idx_sel_, d_idx_nsel_,
+        state_.max_blocks, stream_, radix_qsa_, workspace_floats_);
 }
 
 void Qwen4Model::reset_state() {
@@ -395,6 +422,20 @@ bool Qwen4Model::replay_prompt(const std::vector<int32_t>& ids, int32_t& greedy)
     std::copy_n(prompt_ctx_, 2, ple_ctx_host_);
     greedy = prompt_greedy_;
     return true;
+}
+
+// Size of the host cache payload, excluding the fixed-size snapshot header.
+size_t Qwen4State::snapshot_bytes(int pos) const {
+    using C = ModelConfig;
+    const size_t hc = C::HC_HIDDEN_SIZE * sizeof(__nv_bfloat16);
+    const size_t recurrent = size_t(num_linear) * (C::LIN_QKV_DIM * 3 * sizeof(__nv_bfloat16)
+        + C::LIN_V_HEADS * 128 * 128 * sizeof(float)) + hc * (C::PLE_CONV_STATE_LEN + 1);
+    const size_t blocks = (pos + C::IDX_COMPRESS_RATIO - 1) / C::IDX_COMPRESS_RATIO;
+    const size_t index = (blocks + C::IDX_COMPRESS_RATIO) * C::IDX_HEAD_DIM * sizeof(__nv_bfloat16)
+                       + C::IDX_COMPRESS_RATIO * sizeof(int3);
+    const size_t kv = (kv_layer_bytes_k + kv_layer_bytes_v + 2 * kv_layer_scale_elems * sizeof(uint16_t))
+                    / max_seq * pos;
+    return recurrent + (num_full + int(has_mtp)) * (index + kv);
 }
 
 bool Qwen4Model::capture_state_snapshot(Qwen4StateSnapshot& out) const {
@@ -712,9 +753,7 @@ void Qwen4Model::run_layer(const LayerWeights& lw, int layer_idx, int lin_idx, i
             d_idx_qk_, lw.full.indexer.q_layernorm, lw.full.indexer.k_layernorm,
             d_pos_start, pos_start, T, d_idx_q_, idx_ck, idx_tk, idx_tp,
             ModelConfig::ROPE_THETA, ModelConfig::RMS_EPS, true, stream_, d_pos_3d, delta_ptr);
-        launch_qsa_indexer_score_topk(
-            d_idx_q_, idx_ck, d_pos_start, pos_start, T, ModelConfig::IDX_BUDGET_BLOCKS,
-            d_idx_scores_, d_idx_sel_, d_idx_nsel_, state_.max_blocks, stream_, radix_qsa_);
+        select_qsa(idx_ck, d_pos_start, pos_start, T);
 
         if (state_.kv_mode == KvCacheMode::BF16) {
             launch_qsa_sparse_gqa_bf16(
@@ -1801,8 +1840,7 @@ void Qwen4Model::profile_breakdown(int long_ctx_pos) {
                     launch_qsa_indexer_qk_and_compress(d_idx_qk_, lw.full.indexer.q_layernorm, lw.full.indexer.k_layernorm,
                                                        nullptr, pos_start, T, d_idx_q_, idx_ck, idx_tk, idx_tp,
                                                        ModelConfig::ROPE_THETA, ModelConfig::RMS_EPS, true, stream_, nullptr, d_rope_delta_);
-                    launch_qsa_indexer_score_topk(d_idx_q_, idx_ck, nullptr, pos_start, T, ModelConfig::IDX_BUDGET_BLOCKS,
-                                                  d_idx_scores_, d_idx_sel_, d_idx_nsel_, state_.max_blocks, stream_, radix_qsa_);
+                    select_qsa(idx_ck, nullptr, pos_start, T);
                 });
                 t_qsa_attn += timed([&] {
                     if (state_.kv_mode == KvCacheMode::BF16)

@@ -6,7 +6,7 @@
 #include <stdexcept>
 
 namespace qwen4 {
-// The model owns the original pack. Keep this overlay alive for both workers.
+// Offline ablations switch between the original pack and W8 in a single load.
 class SwiftDenseOverlay {
     static void check(bool ok, const char* what) {
         if (!ok) throw std::runtime_error(what);

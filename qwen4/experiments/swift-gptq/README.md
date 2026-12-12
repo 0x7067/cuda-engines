@@ -116,9 +116,12 @@ checkpoint transfer and model loads.
 
 Use `make -C qwen4 swift-sweep-report` with NumPy to read cached results.
 For kernel changes, start with the read-only check against the previous
-INT8 and WHT4 dense results. It checks all 248,320 FP32 logits at each
+INT8, WHT4, K8V4 and K8V5 dense results. It checks all 248,320 FP32 logits at each
 of 127 positions per cache and stops on the first differing row. Use
-the same input trace and pack as the saved run. Run the checks below
+the same input trace and pack as the saved run. For a 24 GiB GPU use
+`--qualify` in place of `--check-dense` to also check the two 262,144-token
+K8V5 workers, prompt replay and both graph types in the same process.
+Run the checks below
 from the repository root with the variables defined above.
 
 ```sh
@@ -151,8 +154,9 @@ make -C qwen4 swift-sweep-report
 Dense W8 promotes GDN QKV, Z and output, QSA Q/K/V and output, and shared
 expert gate/up/down from BF16 source weights using symmetric int8 with one
 FP16 scale per 128 weights. The routed experts remain W4, the PLE and index
-projection remain W8. The engine keeps the original W4 allocations and adds
-one 1,361 MiB overlay shared between workers. W8 also replaces some fused
+projection remain W8. The offline sweep keeps the original W4 allocations for ablations and adds
+one 1,361 MiB overlay. The serving loader replaces those W4 projections
+during load and shares one set of active weights between both workers. W8 also replaces some fused
 kernels, so differences include arithmetic and dispatch changes. This sweep
 uses the original routed weights without the experimental GPTQ edits.
 

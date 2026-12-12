@@ -4,51 +4,54 @@
 
 [Swift Qwen4-35B-A3B](https://huggingface.co/ukisai/Swift-Qwen4-35B-A3B/tree/b4be5d497ee6c2ac6312aa32f88fdfead364422e)
 is a reasoning fine-tune. Its published task-time results include changes in
-generated token count. The local profile quantizes BF16 weights to W4A16
-with a W8 host-mapped PLE table. The packer appends the 128 packed shards
-to one aligned entry, keeping only the scales across shards.
+generated token count. The launcher has a single text profile for the 24 GiB RTX 3090.
+Both workers have 262,144 positions, independent recurrent state and
+an independent KV cache with INT8 keys and rotated 5-bit values (K8V5).
+They share W4A16 routed experts, W8 GDN/QSA projections, W8 shared expert
+projections and a W8 host-mapped PLE table. Radix QSA and prefix reuse are
+enabled. Speculative decoding and tensor prefill are off. The server defaults
+to `xhigh`, temperature 1, top-p 0.95, top-k 20 and no penalties.
+Clients can override `reasoning_effort` per request.
 
-The development volume also holds k3s container images. Preparation
-requires 145 GiB for weights plus 20% of volume capacity kept free for k3s
-(about 270 GiB free before starting on denguinho-server). An existing
-pack and tokenizer skip the download. Run from the repository root. The benchmark
-and server each need the GPU exclusively. Unload the current model first
-and restore it after the run.
+The development volume also holds k3s images. Fresh preparation needs
+147 GiB plus 20% of the volume kept free. It uses `hf`, `uv` and the built
+engine. A cached pack, tokenizer and checksum-verified overlay skip network
+and quantization. With an existing pack and a missing overlay, only the
+index and seven source shards are needed. Reserve the GPU before running
+a benchmark or server and restore the serving deployment afterward.
 
 ```sh
 make all && make check
 qwen4/swift.sh prepare
 qwen4/swift.sh bench
 qwen4/swift.sh serve --port 18749
+# From another shell
+python3 qwen4/tests/bench_swift_parallel.py 18749
+python3 qwen4/tests/bench_swift.py 18749 128 4096 16384 65536
 ```
-
-The text endpoint binds to loopback with 262,144 positions, WHT4 KV, two
-workers, prefix reuse and suffix speculation. The HTTP default follows
-`--effort xhigh` with temperature 1, top-p 0.95, top-k 20 and no penalties.
-Requests can override `reasoning_effort`. Use
-`python3 qwen4/tests/bench_swift.py 18749 128 4096 16384 65536` on a
-fresh server. It checks a seeded arithmetic response, then measures a cold
-one-token request and the median of three exact-prompt retries. The retries
-time 128 greedy decode steps over HTTP after the cached first token, with
-reasoning and penalties disabled.
 
 ### Swift mixed precision and concurrent streams
 
-The [weight and KV sweep](experiments/swift-gptq/README.md#weight-and-kv-sweep-on-2026-12-12)
-used the original W4 routed experts and W8 PLE. Promoting the shared expert
-and GDN/QSA projections to W8 with INT8 KV raised greedy agreement with CPU
-BF16 from 62 to 69 out of 78 assistant positions versus the W4/WHT4 default.
-Mean KL fell from 0.2524 to 0.1409 nats. These results cover one coding trace.
-The two workers share the W8 overlay. Each has independent KV and recurrent
-state. MTP, DFlash and suffix speculation are disabled in this profile.
+On 2026-12-12, the [weight and KV sweep](experiments/swift-gptq/README.md#weight-and-kv-sweep-on-2026-12-12)
+measured 0.1273 nats mean KL and 67/78 greedy matches against CPU BF16
+for the selected W8/K8V5 combination on a single coding trace, versus
+0.2524 and 62/78 with the original W4/WHT4 setup. With W4 weights fixed,
+K8V5 matched 123/128 BF16-cache choices across four short prompts.
+That small panel cannot establish general superiority over INT8 (122/128).
+K8V5 saves 480 MiB per 256K worker compared with INT8 KV.
 
-After building the matching overlay as described in the sweep, reserve the
-GPU and run the server and benchmark from separate shells.
+The serving loader substitutes W8 projections directly into the device pool.
+This avoids holding 691 MiB of superseded W4 weights. Each worker also reuses
+scratch across PLE, GDN, QSA scores and MoE, tiling long score rows as needed.
+The single-load `--qualify` check matched all 127 full-vocabulary rows for
+each of four KV modes byte for byte. On SM86 with CUDA 13.2, 300 W, the
+17.69 GiB of GPU weights and 19.85 GiB host table left 650 MiB of GPU memory
+free **after** both 256K workers had captured greedy and sampling graphs
+and saved short resident prompts. This is an allocation and replay check.
+The host cache saves the longest whole-chunk prefix within its 2048 MiB
+budget when a full checkpoint would be too large.
 
-```sh
-SWIFT_QUALITY=1 qwen4/swift.sh serve --port 18789 --prefix-cache-slots 2
-python3 qwen4/tests/bench_swift_parallel.py 18789
-```
+### Earlier cache and concurrency measurements
 
 On the RTX 3090 at 300 W, CUDA 13.2, 2026-12-12, the benchmark used
 two short counting prompts with reasoning off, temperature zero and 257
@@ -64,10 +67,6 @@ did not fill the windows. Additional text requests wait for a worker.
 |---|---:|---:|---:|---:|---:|
 | INT8 | 131,072 | 163.0 / 162.3 | 102.8 / 102.8 | 206.3 | 1515 |
 | WHT4 | 262,144 | 162.6 / 162.1 | 102.7 / 102.7 | 206.2 | 1211 |
-
-Use INT8 for the smaller cache error measured on the W4 panel. For two
-256K allocations, append `--kv-cache wht4 --ctx 262144` to the quality
-server command. These profiles are text-only and share one overlay.
 
 ### Swift W8 decode fusion
 

@@ -1,4 +1,3 @@
-#include "swift_dense.hpp"
 #include "generation.hpp"
 #include "http_server.hpp"
 #include "model.hpp"
@@ -120,7 +119,8 @@ static int run_self_test() {
         model.reset_state();
         model.forward_tokens(prompt.data(), 5);
         Qwen4StateSnapshot snap;
-        bool snap_ok = model.capture_state_snapshot(snap);
+        bool snap_ok = model.capture_state_snapshot(snap) &&
+                       snap.total_bytes() == model.state().snapshot_bytes(snap.cur_pos);
         // Compare identical chunk shapes to isolate restore from prefill rounding.
         std::vector<float> logits_split;
         int32_t tok_split = model.forward_tokens(prompt.data() + 5, static_cast<int>(prompt.size() - 5), &logits_split);
@@ -353,17 +353,7 @@ int main(int argc, char** argv) {
         ModelWeights w;
         // Both CLI generation and HTTP serving use the process-wide draft depth.
         const bool load_mtp = do_profile || do_bench_suite || (mtp_steps > 0 && (serve || !prompt_text.empty()));
-        if (!w.load_from_qbin(qbin_path, load_mtp)) return 1;
-        SwiftDenseOverlay dense;
-        if (!dense_path.empty()) {
-            try {
-                dense.load(dense_path, w.layers);
-                w.layers.swap(dense.layers);
-            } catch (const std::exception& e) {
-                fprintf(stderr, "Swift overlay failed: %s\n", e.what());
-                return 1;
-            }
-        }
+        if (!w.load_from_qbin(qbin_path, load_mtp, dense_path)) return 1;
         Qwen4Model model;
         if (!model.init(w, ctx, /*max_chunk=*/512, kv_mode, radix_qsa, tensor_prefill)) return 1;
 

@@ -4,6 +4,7 @@
 
 #include <mma.h>
 #include <cooperative_groups.h>
+#include <algorithm>
 #include <cassert>
 #include <cmath>
 #include <cfloat>
@@ -4046,7 +4047,7 @@ void launch_qsa_indexer_radix(const float* scores, const int32_t* d_pos,
     }
 }
 
-void launch_qsa_indexer_score_topk(
+static void score_topk_rows(
     const __nv_bfloat16* q_idx, const __nv_bfloat16* compressed_k_cache,
     const int32_t* d_pos_arr, int host_pos_start, int T,
     int budget_blocks, float* score_scratch,
@@ -4072,6 +4073,32 @@ void launch_qsa_indexer_score_topk(
     qsa_indexer_topk_select_kernel<<<T, 256, 0, s>>>(
         score_scratch, d_pos_arr, host_pos_start, T, budget_blocks, max_blocks_stride,
         out_indices, out_num_selected);
+}
+
+void launch_qsa_indexer_score_topk(
+    const __nv_bfloat16* queries, const __nv_bfloat16* keys,
+    const int32_t* device_pos, int pos, int rows, int budget, float* scores,
+    int32_t* selected, int32_t* counts, int max_blocks, cudaStream_t stream,
+    bool radix, size_t workspace_floats) {
+    using M = ModelConfig;
+    if (rows <= 0) return;
+    // Graph replay reads the position on the GPU. Its entire verification
+    // batch must fit in one tile at maximum stride. A host prefill only
+    // needs scores for completed blocks, and can tile across query rows.
+    if (!workspace_floats || device_pos) {
+        assert(!workspace_floats || workspace_floats >= size_t(rows) * max_blocks);
+        score_topk_rows(queries, keys, device_pos, pos, rows, budget, scores,
+                        selected, counts, max_blocks, stream, radix);
+        return;
+    }
+    const int stride = std::max(1, (pos + rows) / M::IDX_COMPRESS_RATIO);
+    const int tile = static_cast<int>(std::min(workspace_floats / stride, size_t(rows)));
+    assert(tile > 0);
+    for (int start = 0; start < rows; start += tile) {
+        score_topk_rows(queries + start * M::IDX_Q_HEADS * M::IDX_HEAD_DIM, keys,
+                        nullptr, pos + start, std::min(tile, rows - start), budget, scores,
+                        selected + start * M::IDX_MAX_SELECTED, counts + start, stride, stream, radix);
+    }
 }
 
 // ============================================================================

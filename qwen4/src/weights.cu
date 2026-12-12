@@ -12,6 +12,8 @@
 #include <cstring>
 #include <fcntl.h>
 #include <random>
+#include <memory>
+#include <unordered_map>
 #include <sys/mman.h>
 #include <thread>
 #include <unistd.h>
@@ -517,7 +519,52 @@ bool ModelWeights::pack_to_qbin(
     return true;
 }
 
-bool ModelWeights::load_from_qbin(const std::string& qbin_path, bool load_mtp) {
+// Keep only the active format in VRAM. The Swift file stores each projection
+// as a count, offset-binary bytes and group-128 FP16 scales. Map these spans
+// into the normal QBN4 device plan so the same pinned buffers handle both.
+static bool plan_swift_dense(int fd, std::unordered_map<std::string, QbinEntry>& spans) {
+    using C = ModelConfig;
+    char magic[8];
+    if (!pread_all(fd, magic, sizeof(magic), 0) || memcmp(magic, "SWIFTW8\x01", 8)) return false;
+    uint64_t offset = sizeof(magic);
+    auto span = [&](const std::string& name, uint64_t bytes) {
+        auto& e = spans[name];
+        std::snprintf(e.name, sizeof(e.name), "%s", name.c_str());
+        e.offset = offset;
+        e.size = bytes;
+        offset += bytes;
+    };
+    for (int i = 0; i < C::NUM_LAYERS; ++i) {
+        auto prefix = "L" + std::to_string(i) + ".";
+        auto projection = [&](const char* suffix, int n, int k) {
+            uint32_t count;
+            if (!pread_all(fd, &count, sizeof(count), offset) || count != uint32_t(n * k)) return false;
+            offset += sizeof(count);
+            span(prefix + suffix + ".p", count);
+            span(prefix + suffix + ".s", count / C::GROUP_SIZE * sizeof(uint16_t));
+            return true;
+        };
+        if (C::is_full_attn(i)) {
+            if (!projection("qp", C::ATTN_Q_GATE_DIM, C::HIDDEN_SIZE) ||
+                !projection("kp", C::ATTN_KV_DIM, C::HIDDEN_SIZE) ||
+                !projection("vp", C::ATTN_KV_DIM, C::HIDDEN_SIZE) ||
+                !projection("op", C::HIDDEN_SIZE, C::ATTN_Q_DIM)) return false;
+        } else {
+            if (!projection("iqkv", C::LIN_QKV_DIM, C::HIDDEN_SIZE) ||
+                !projection("iz", C::LIN_VAL_DIM, C::HIDDEN_SIZE) ||
+                !projection("op", C::HIDDEN_SIZE, C::LIN_VAL_DIM)) return false;
+        }
+        if (!projection("sg", 2 * C::SHARED_INTERM_SIZE, C::HIDDEN_SIZE) ||
+            !projection("sd", C::HIDDEN_SIZE, C::SHARED_INTERM_SIZE)) return false;
+        // Gate and up are contiguous in sg, so discard the original up entry.
+        span(prefix + "su.p", 0);
+        span(prefix + "su.s", 0);
+    }
+    return ::lseek(fd, 0, SEEK_END) == static_cast<off_t>(offset);
+}
+
+bool ModelWeights::load_from_qbin(const std::string& qbin_path, bool load_mtp,
+                                  const std::string& swift_dense_path) {
     free_all();
     auto t_start = std::chrono::steady_clock::now();
     int fd = ::open(qbin_path.c_str(), O_RDONLY);
@@ -537,8 +584,20 @@ bool ModelWeights::load_from_qbin(const std::string& qbin_path, bool load_mtp) {
         return false;
     }
 
+    std::unique_ptr<FILE, decltype(&std::fclose)> dense(nullptr, &std::fclose);
+    std::unordered_map<std::string, QbinEntry> replacements;
+    if (!swift_dense_path.empty()) {
+        dense.reset(std::fopen(swift_dense_path.c_str(), "rb"));
+        if (!dense || load_mtp || hdr.num_layers != ModelConfig::NUM_LAYERS ||
+            !plan_swift_dense(fileno(dense.get()), replacements)) {
+            fprintf(stderr, "Invalid or incompatible Swift W8 overlay: %s\n", swift_dense_path.c_str());
+            ::close(fd);
+            return false;
+        }
+    }
     auto align64 = [](size_t x) -> size_t { return (x + 63u) & ~size_t(63u); };
     struct PlannedEntry {
+        int source;
         QbinEntry e;
         size_t pool_off = 0;
     };
@@ -548,12 +607,30 @@ bool ModelWeights::load_from_qbin(const std::string& qbin_path, bool load_mtp) {
         bool is_mtp_entry = (std::strncmp(e.name, "mtp.", 4) == 0);
         if (is_mtp_entry && !(load_mtp && hdr.has_mtp)) continue;
         if (e.is_uva) {
-            uva_plan.push_back({e, uva_total});
+            uva_plan.push_back({fd, e, uva_total});
             uva_total = align64(uva_total + e.size);
         } else {
-            gpu_plan.push_back({e, gpu_total});
+            if (dense) {
+                auto it = replacements.find(e.name);
+                if (it != replacements.end()) {
+                    const auto& replacement = it->second;
+                    if (replacement.size) {
+                        gpu_plan.push_back({fileno(dense.get()), replacement, gpu_total});
+                        gpu_total = align64(gpu_total + replacement.size);
+                    }
+                    replacements.erase(it);
+                    continue;
+                }
+            }
+            gpu_plan.push_back({fd, e, gpu_total});
             gpu_total = align64(gpu_total + e.size);
         }
+    }
+
+    if (!replacements.empty()) {
+        fprintf(stderr, "Swift base pack lacks projection %s\n", replacements.begin()->first.c_str());
+        ::close(fd);
+        return false;
     }
 
     uint8_t* gpu_pool = gpu_total ? reinterpret_cast<uint8_t*>(alloc_device(gpu_total)) : nullptr;
@@ -604,7 +681,7 @@ bool ModelWeights::load_from_qbin(const std::string& qbin_path, bool load_mtp) {
     }
 
     constexpr size_t STAGE_BYTES = 32ULL * 1024 * 1024;
-    struct GpuPiece { uint64_t file_off; size_t stg_off; size_t len; };
+    struct GpuPiece { int source; uint64_t file_off; size_t stg_off; size_t len; };
     struct GpuBatch { size_t pool_off; size_t total_len; std::vector<GpuPiece> pieces; };
     std::vector<GpuBatch> gpu_batches;
     if (!gpu_plan.empty()) {
@@ -617,7 +694,7 @@ bool ModelWeights::load_from_qbin(const std::string& qbin_path, bool load_mtp) {
                     GpuBatch b;
                     b.pool_off = p.pool_off + off;
                     b.total_len = len;
-                    b.pieces.push_back({p.e.offset + off, 0, len});
+                    b.pieces.push_back({p.source, p.e.offset + off, 0, len});
                     gpu_batches.push_back(std::move(b));
                 }
                 ++idx;
@@ -638,7 +715,7 @@ bool ModelWeights::load_from_qbin(const std::string& qbin_path, bool load_mtp) {
             b.pieces.reserve(idx - batch_start);
             for (size_t j = batch_start; j < idx; ++j) {
                 const auto& p = gpu_plan[j];
-                b.pieces.push_back({p.e.offset, p.pool_off - base_pool, static_cast<size_t>(p.e.size)});
+                b.pieces.push_back({p.source, p.e.offset, p.pool_off - base_pool, static_cast<size_t>(p.e.size)});
             }
             gpu_batches.push_back(std::move(b));
         }
@@ -711,7 +788,7 @@ bool ModelWeights::load_from_qbin(const std::string& qbin_path, bool load_mtp) {
                     const auto& b = gpu_batches[bi];
                     uint8_t* buf = res.stg[iter & 1];
                     for (const auto& pc : b.pieces) {
-                        if (!pread_all(fd, buf + pc.stg_off, pc.len, pc.file_off)) {
+                        if (!pread_all(pc.source, buf + pc.stg_off, pc.len, pc.file_off)) {
                             io_ok.store(false);
                             break;
                         }
@@ -869,8 +946,10 @@ bool ModelWeights::load_from_qbin(const std::string& qbin_path, bool load_mtp) {
         lw.moe.experts_gate_up_scale = reinterpret_cast<const uint16_t*>(load_entry(qp + ".mgu.s"));
         lw.moe.experts_down_packed = reinterpret_cast<const uint32_t*>(load_entry(qp + ".mdn.p"));
         lw.moe.experts_down_scale = reinterpret_cast<const uint16_t*>(load_entry(qp + ".mdn.s"));
-        if (!load_ql(qp + ".sg", lw.moe.shared_gate_proj, ModelConfig::SHARED_INTERM_SIZE, ModelConfig::HIDDEN_SIZE)) { ::close(fd); return false; }
-        if (!load_ql(qp + ".su", lw.moe.shared_up_proj, ModelConfig::SHARED_INTERM_SIZE, ModelConfig::HIDDEN_SIZE)) { ::close(fd); return false; }
+        lw.shared_w8 = lw.attention_w8 = bool(dense);
+        const int gate_rows = (dense ? 2 : 1) * ModelConfig::SHARED_INTERM_SIZE;
+        if (!load_ql(qp + ".sg", lw.moe.shared_gate_proj, gate_rows, ModelConfig::HIDDEN_SIZE)) { ::close(fd); return false; }
+        if (!dense && !load_ql(qp + ".su", lw.moe.shared_up_proj, ModelConfig::SHARED_INTERM_SIZE, ModelConfig::HIDDEN_SIZE)) { ::close(fd); return false; }
         if (!load_ql(qp + ".sd", lw.moe.shared_down_proj, ModelConfig::HIDDEN_SIZE, ModelConfig::SHARED_INTERM_SIZE)) { ::close(fd); return false; }
         lw.moe.shared_expert_gate = reinterpret_cast<const uint16_t*>(load_entry(qp + ".seg"));
     }

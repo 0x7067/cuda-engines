@@ -6,8 +6,6 @@ import json
 import struct
 from pathlib import Path
 
-import numpy as np
-
 ROOT = Path("/data/development/model-cache/swift-qwen4")
 
 
@@ -23,6 +21,8 @@ def cached(path):
 
 
 def quantize(matrix):
+    import numpy as np
+
     groups = (matrix.astype(np.uint32) << 16).view(np.float32).reshape(-1, 128)
     scales = np.maximum(np.abs(groups).max(1) / 127, 1e-7).astype("<f2")
     values = groups * np.reciprocal(scales.astype(np.float32))[:, None]
@@ -31,6 +31,8 @@ def quantize(matrix):
 
 
 def build(root, out):
+    import numpy as np
+
     index = json.loads((root / "model.safetensors.index.json").read_text())[
         "weight_map"
     ]
@@ -70,6 +72,8 @@ def build(root, out):
                 packed.tofile(f)
                 scale.tofile(f)
             print("packed", i, flush=True)
+    if root == ROOT and not cached(out / "dense.tmp"):
+        raise ValueError("New overlay differs from the pinned Swift checksum")
     (out / "dense.tmp").replace(out / "dense.w8")
 
 
@@ -78,7 +82,10 @@ if __name__ == "__main__":
     parser.add_argument("out", type=Path)
     parser.add_argument("--root", type=Path, default=ROOT)
     parser.add_argument("--rebuild", action="store_true")
+    parser.add_argument("--check", action="store_true", help="Verify the cached overlay without loading NumPy")
     args = parser.parse_args()
+    if args.check:
+        raise SystemExit(0 if cached(args.out / "dense.w8") else 1)
     args.out.mkdir(exist_ok=True, parents=True)
     if not args.rebuild and args.root == ROOT and cached(args.out / "dense.w8"):
         print("Reusing verified Swift W8 overlay")

@@ -492,9 +492,14 @@ void handle_chat_completions(int fd, Workers& pool, const std::string& body) {
         // decode state changes GDN rounding relative to cold prefill and can
         // flip greedy tokens. Keep at least one prompt token for the logits.
         const size_t chunk = st.model.prefill_chunk_size();
-        const size_t boundary = (prompt_ids.size() - 1) / chunk * chunk;
+        size_t boundary = (prompt_ids.size() - 1) / chunk * chunk;
         size_t offset = cached;
-        if (cacheable && st.cfg.prefix_cache_slots > 0 && max_pool_bytes && boundary > cached) {
+        const bool save_prefix = cacheable && st.cfg.prefix_cache_slots > 0 && max_pool_bytes;
+        // A long prompt can exceed the entire host pool. Save the largest
+        // aligned prefix that fits instead of copying gigabytes and dropping it.
+        while (save_prefix && boundary > cached && st.model.state().snapshot_bytes(boundary) > max_pool_bytes)
+            boundary -= chunk;
+        if (save_prefix && boundary > cached) {
             auto checkpoint = [&](size_t end) {
                 st.model.forward_tokens(prompt_ids.data() + offset, static_cast<int>(end - offset));
                 offset = end;

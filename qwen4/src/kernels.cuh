@@ -358,11 +358,12 @@ void launch_qsa_indexer_score_topk(
     const int32_t* d_pos_arr,            // [1] or nullptr
     int host_pos_start, int T,
     int budget_blocks,                   // 512 (2048 tokens)
-    float* score_scratch,                // [T, max_blocks_hint] FP32
+    float* score_scratch,                // [T, max_blocks_stride] or a bounded workspace
     int32_t* out_indices,                // [T, IDX_MAX_SELECTED]
     int32_t* out_num_selected,           // [T]
     int max_blocks_stride,
-    cudaStream_t s, bool radix_qsa = false);
+    cudaStream_t s, bool radix_qsa = false,
+    size_t workspace_floats = 0);        // 0 keeps the full stride for callers inspecting scores
 
 // QSA Sparse GQA Attention (16 Q / 2 KV heads, head_dim=256) over `selected_indices`,
 // fused with `* sigmoid(gate)`.

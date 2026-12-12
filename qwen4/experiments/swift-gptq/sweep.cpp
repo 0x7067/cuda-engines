@@ -107,9 +107,10 @@ static void recall(Qwen4Model& model, Tokenizer& tok, const std::string& name) {
 }
 
 int main(int argc, char** argv) try {
-    const bool verify = argc == 5 && std::string(argv[4]) == "--check-dense";
+    const bool qualify = argc == 5 && std::string(argv[4]) == "--qualify";
+    const bool verify = qualify || (argc == 5 && std::string(argv[4]) == "--check-dense");
     check(argc == 4 || verify || (argc == 5 && std::string(argv[4]) == "--long"),
-          "Usage: sweep_swift QBIN EVAL_DIR TOKENIZER [--long|--check-dense]");
+          "Usage: sweep_swift QBIN EVAL_DIR TOKENIZER [--long|--check-dense|--qualify]");
     fs::path root(argv[2]);
     Tokenizer tok;
     check(tok.load_from_json_file(argv[3]), "Tokenizer failed");
@@ -119,7 +120,7 @@ int main(int argc, char** argv) try {
     check(tokens && tokens.peek()==EOF, "Invalid trace");
     for (auto t: ids) check(t>=0 && t<ModelConfig::VOCAB_SIZE, "Invalid token");
     ModelWeights w;
-    check(w.load_from_qbin(argv[1],false), "Weight load failed");
+    check(w.load_from_qbin(argv[1], false, verify ? (root/"dense.w8").string() : ""), "Weight load failed");
     auto original = w.layers;
     using K = KvCacheMode;
     auto run = [&](const std::string& name, K mode, bool panel) {
@@ -129,12 +130,10 @@ int main(int argc, char** argv) try {
     };
     if (verify) {
         // Compare directly with the previous run without overwriting its results.
-        SwiftDenseOverlay overlay;
-        overlay.load(root / "dense.w8", original);
-        w.layers = overlay.layers;
         std::vector<float> logits, expected(ModelConfig::VOCAB_SIZE);
-        for (auto mode : {K::INT8, K::WHT4}) {
-            std::string name = mode == K::INT8 ? "dense8-int8" : "dense8";
+        for (auto mode : {K::INT8, K::WHT4, K::K8V4, K::K8V5}) {
+            std::string name = mode == K::INT8 ? "dense8-int8" : mode == K::WHT4 ? "dense8" :
+                               mode == K::K8V4 ? "dense8-k8v4" : "dense8-k8v5";
             std::ifstream ref(root / (name + ".f32"), std::ios::binary);
             Qwen4Model m;
             check(m.init(w,512,128,mode,true) && cudaGetLastError()==cudaSuccess, "Init failed");
@@ -150,6 +149,37 @@ int main(int argc, char** argv) try {
             }
             check(ref.peek() == EOF, "Trailing reference bytes");
             std::cout << name << " 127 full-vocabulary rows EXACT" << std::endl;
+        }
+        if (qualify) {
+            // Check the serving footprint without a second load of the base
+            // pack. Both workers retain their prompt and capture both graphs.
+            Qwen4Model workers[2];
+            for (auto& m : workers)
+                check(m.init(w, 262144, 512, K::K8V5, true), "Dual K8V5 allocation failed");
+            std::vector<float> previous;
+            for (auto& m : workers) {
+                std::vector<float> current;
+                int32_t token = m.forward_tokens(ids.data(), ids.size(), &current);
+                check(current.size() == ModelConfig::VOCAB_SIZE, "Missing logits");
+                if (!previous.empty()) check(previous == current, "Worker prefill mismatch");
+                previous = std::move(current);
+                m.remember_prompt(ids, token);
+                int32_t next = m.forward_tokens(&token, 1), replay = -1;
+                check(m.replay_prompt(ids, replay) && replay == token &&
+                      m.forward_tokens(&replay, 1) == next, "Resident replay mismatch");
+                SamplingParams sp;
+                sp.temperature = 1.0f;
+                uint64_t seed = 42;
+                m.reset_sampling_seen();
+                auto sampled = m.forward_token_and_sample(next, sp, {token, next}, seed);
+                check(sampled >= 0 && sampled < ModelConfig::VOCAB_SIZE &&
+                      cudaDeviceSynchronize() == cudaSuccess && cudaGetLastError() == cudaSuccess,
+                      "Sampling failed");
+            }
+            size_t free, total;
+            check(cudaMemGetInfo(&free, &total) == cudaSuccess, "VRAM query failed");
+            std::cout << "Dual K8V5 262144 prefill and replay EXACT, greedy + sampled graphs, "
+                      << (free >> 20) << "/" << (total >> 20) << " MiB free" << std::endl;
         }
         return 0;
     }

@@ -9,32 +9,47 @@ model=ukisai/Swift-Qwen4-35B-A3B
 revision=b4be5d497ee6c2ac6312aa32f88fdfead364422e
 pack=$cache/qwen4/swift-qwen4-35b-a3b-w4-ple-w8.qbin
 tokenizer=$source_dir/tokenizer-compat/tokenizer.json
+dense=$root/qwen4/experiments/swift-gptq/dense.py
+overlay=$cache/swift-eval/dense.w8
 
 case ${1:-} in
     prepare)
         # Serialize the space check and the temporary pack on this volume.
         exec 9<"$cache"
         flock -n 9 || { echo "Model cache is busy." >&2; exit 1; }
-        if [[ -s $pack && -s $tokenizer ]]; then exit 0; fi
         export HF_HOME=$cache/swift-hf HF_XET_CHUNK_CACHE_SIZE_BYTES=0
-        if [[ -s $pack ]]; then
+        # Include the W8 overlay and preserve the k3s disk reserve.
+        check_space() {
+            local size free
+            read -r size free < <(df -B1 --output=size,avail "$cache" | awk 'NR==2 {print $1, $2}')
+            if (( free < $1 * 1024**3 + size / 5 )); then
+                echo "Insufficient space on $cache for Swift plus the k3s disk reserve." >&2
+                exit 1
+            fi
+        }
+        if [[ ! -s $pack ]]; then
+            check_space 147
+            mkdir -p "$cache/qwen4"
+            hf download "$model" --revision "$revision" --local-dir "$source_dir" \
+                --include '*.safetensors' --include '*.json' --max-workers 5
+            "$engine" --model "$source_dir" --ple-quant w8 --pack "$pack.tmp"
+            mv "$pack.tmp" "$pack"
+        elif [[ ! -s $tokenizer ]]; then
             hf download "$model" tokenizer-compat/tokenizer.json --revision "$revision" --local-dir "$source_dir"
-            test -s "$tokenizer"
-            exit 0
         fi
-        # k3s stores its container images on this volume. Leave 20% free
-        # in addition to the pinned source (106 GiB) and W8 pack (38 GiB).
-        read -r size free < <(df -B1 --output=size,avail "$cache" | awk 'NR==2 {print $1, $2}')
-        if (( free < 145 * 1024**3 + size / 5 )); then
-            echo "Insufficient space on $cache for Swift plus the k3s disk reserve." >&2
-            exit 1
-        fi
-        mkdir -p "$cache/qwen4"
-        hf download "$model" --revision "$revision" --local-dir "$source_dir" \
-            --include '*.safetensors' --include '*.json' --max-workers 5
         test -s "$tokenizer"
-        "$engine" --model "$source_dir" --ple-quant w8 --pack "$pack.tmp"
-        mv "$pack.tmp" "$pack"
+        if ! python3 "$dense" "${overlay%/*}" --check; then
+            shards=(model.safetensors.index.json model-000{19,20,27,28,31,32,33}-of-00033.safetensors)
+            for file in "${shards[@]}"; do
+                if [[ ! -s $source_dir/$file ]]; then
+                    check_space 32
+                    hf download "$model" "${shards[@]}" --revision "$revision" --local-dir "$source_dir"
+                    break
+                fi
+            done
+            check_space 2
+            uv run --no-project --with numpy python "$dense" "${overlay%/*}"
+        fi
         ;;
     serve|bench|generate)
         if [[ $1 == generate && -z ${2:-} ]]; then
@@ -46,24 +61,17 @@ case ${1:-} in
             echo "GPU 0 has $used MiB in use. Swift needs exclusive model access." >&2
             exit 1
         fi
-        args=(--qbin "$pack" --tokenizer "$tokenizer" --mtp 0 --effort xhigh --radix-qsa)
-        if [[ ${SWIFT_QUALITY:-0} == 1 ]]; then
-            [[ $1 != bench ]] || { echo "Quality mode supports serve and generate." >&2; exit 2; }
-            overlay=$cache/swift-eval/dense.w8
-            [[ -s $overlay ]] || { echo "Missing Swift overlay $overlay" >&2; exit 1; }
-            args+=(--swift-dense-w8 "$overlay" --kv-cache int8 --ctx 131072)
-        else
-            args+=(--kv-cache wht4 --ctx 262144)
-        fi
+        [[ -s $overlay ]] || { echo "Missing Swift W8 overlay. Run swift.sh prepare." >&2; exit 1; }
+        args=(--qbin "$pack" --tokenizer "$tokenizer" --swift-dense-w8 "$overlay"
+              --kv-cache k8v5 --ctx 262144 --mtp 0 --effort xhigh --radix-qsa)
         if [[ $1 == serve ]]; then
             args+=(--serve --host 127.0.0.1 --served-model-name "$model"
                    --parallel-text --reuse-prefix)
-            if [[ ${SWIFT_QUALITY:-0} != 1 ]]; then args+=(--spec-suffix); fi
         elif [[ $1 == generate ]]; then
             args+=(--prompt "$2")
             shift
         else
-            args+=(--bench-suite)
+            args+=(--bench 128)
         fi
         shift
         exec "$engine" "${args[@]}" "$@"

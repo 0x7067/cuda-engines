@@ -266,7 +266,7 @@ static void test_indexer_grid(std::mt19937& rng, bool radix) {
     cudaGraphExec_t exec;
     CHECK(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal));
     launch_qsa_indexer_score_topk(qk.p, keys.p, position.p, 0, 1, 512, scores.p,
-                                  sel.p, nsel.p, blocks, stream, radix);
+                                  sel.p, nsel.p, blocks, stream, radix, blocks);
     CHECK(cudaStreamEndCapture(stream, &graph));
     CHECK(cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0));
     for (int n : {128,2051,2052,2053,2054,2055,8196,262144,2051}) {
@@ -310,6 +310,26 @@ static void test_indexer_grid(std::mt19937& rng, bool radix) {
     }
     CHECK(cudaGraphExecDestroy(exec)); CHECK(cudaGraphDestroy(graph)); CHECK(cudaStreamDestroy(stream));
     puts("Parallel key compression and dynamic score grid through 262144 tokens: EXACT");
+    if (radix) {
+        // Force an uneven last tile, including groups straddling the first
+        // sparse position and both sides of the 65,536-token CTA switch.
+        constexpr int rows = 17, slots = rows * ModelConfig::IDX_MAX_SELECTED;
+        Buffer<int> full(slots), tiled(slots), a(rows), b(rows);
+        Buffer<float> big(rows * blocks), small(3 * blocks);
+        for (int end : {2057, 65539, 131071, 262144}) {
+            CHECK(cudaMemset(full.p, 0xff, slots * sizeof(int)));
+            CHECK(cudaMemset(tiled.p, 0xff, slots * sizeof(int)));
+            launch_qsa_indexer_score_topk(qk.p, keys.p, nullptr, end - rows, rows, 512,
+                                          big.p, full.p, a.p, blocks, 0, true);
+            launch_qsa_indexer_score_topk(qk.p, keys.p, nullptr, end - rows, rows, 512,
+                                          small.p, tiled.p, b.p, blocks, 0, true, 3 * (end / 4));
+            if (a.get(rows) != b.get(rows) || full.get(slots) != tiled.get(slots)) {
+                fprintf(stderr, "Tiled selection mismatch ending at %d tokens\n", end);
+                std::exit(1);
+            }
+        }
+        puts("Tiled vs full radix selection through 262144 tokens: EXACT");
+    }
 }
 
 static void test_compact_commit(std::mt19937& rng) {

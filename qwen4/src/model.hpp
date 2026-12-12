@@ -59,7 +59,8 @@ struct Qwen4State {
     // Last 4-stream HC hidden state [HC_HIDDEN_SIZE] (for MTP input!)
     __nv_bfloat16* last_hc_hidden = nullptr;
 
-    void allocate(int n_linear, int n_full, int max_seq_len, KvCacheMode mode, bool with_mtp);
+    bool allocate(int n_linear, int n_full, int max_seq_len, KvCacheMode mode, bool with_mtp);
+    size_t snapshot_bytes(int pos) const;
     void reset(cudaStream_t s = 0);
     void free_all();
     ~Qwen4State() { free_all(); }
@@ -315,7 +316,8 @@ private:
     __nv_bfloat16* d_attn_out_ = nullptr;      // [max_chunk, 4096]
     __nv_bfloat16* d_idx_qk_ = nullptr;        // [max_chunk, 640]
     __nv_bfloat16* d_idx_q_ = nullptr;         // [max_chunk, 512]
-    float* d_idx_scores_ = nullptr;            // [max_chunk, max_blocks]
+    size_t workspace_floats_ = 0;
+    void select_qsa(const __nv_bfloat16* keys, const int32_t* device_pos, int pos, int rows);
     int32_t* d_idx_sel_ = nullptr;             // [max_chunk, IDX_MAX_SELECTED]
     int32_t* d_idx_nsel_ = nullptr;            // [max_chunk]
     float* d_qsa_split_ = nullptr;             // [MAX_MTP_VERIFY, 16, 32, 260] split-K GQA scratch
@@ -328,7 +330,7 @@ private:
     __nv_bfloat16* d_moe_interm_ = nullptr;    // [max_chunk, 8, 512]
     int32_t* d_moe_exp_offsets_ = nullptr;     // [NUM_EXPERTS + 1]
     int32_t* d_moe_sorted_tk_ = nullptr;       // [max_chunk * TOP_K]
-    float* d_moe_accum_ = nullptr;             // [max_chunk * HIDDEN_SIZE]
+    float* d_moe_accum_ = nullptr;             // shared scratch, see init
     __nv_bfloat16* d_sh_gu_ = nullptr;         // [max_chunk, 1024]
     __nv_bfloat16* d_sh_act_ = nullptr;        // [max_chunk, 512]
     __nv_bfloat16* d_sh_out_ = nullptr;        // [max_chunk, 2048]

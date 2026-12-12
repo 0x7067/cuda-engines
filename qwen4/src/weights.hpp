@@ -83,7 +83,7 @@ struct MoeWeights {
 };
 
 struct LayerWeights {
-    // Offline overlays only. Native QBN4 loads keep the fused W4 paths.
+    // A Swift overlay replaces the dense W4 projections in the serving pool.
     bool attention_w8 = false;
     bool shared_w8 = false;  // shared_gate_proj holds concatenated gate and up
 
@@ -117,7 +117,8 @@ public:
         bool ple_w4 = true);
 
     // Load .qbin v1 into GPU VRAM + host-pinned UVA (embed_tokens + PLE table)
-    bool load_from_qbin(const std::string& qbin_path, bool load_mtp = true);
+    bool load_from_qbin(const std::string& qbin_path, bool load_mtp = true,
+                        const std::string& swift_dense_path = {});
 
     // Initialize deterministic synthetic weights for end-to-end --self-test (< 256 MiB VRAM)
     bool init_synthetic(
