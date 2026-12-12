@@ -71,3 +71,11 @@ $(BUILD_DIR)/test_serving.o: tests/test_serving.cpp $(BUILD_DIR)/http_server.o |
 
 $(BUILD_DIR)/test_serving: $(BUILD_DIR)/test_serving.o $(BUILD_DIR)/model.o $(BUILD_DIR)/dflash2.o $(BUILD_DIR)/weights.o $(BUILD_DIR)/kernels.o $(BUILD_DIR)/vision.o $(BUILD_DIR)/safetensors.o $(BUILD_DIR)/tokenizer.o | $(BUILD_DIR)
 	$(NVCC) -arch=sm_86 -cudart static $^ -o "$@" $(LDFLAGS)
+
+# Opt-in research target, separate from the serving binary and correctness suite.
+.PHONY: bench-qsa-select
+bench-qsa-select: $(BUILD_DIR)/bench_qsa_select
+	./$<
+
+$(BUILD_DIR)/bench_qsa_select: tests/bench_qsa_select.cu $(BUILD_DIR)/kernels.o | $(BUILD_DIR)
+	$(NVCC) $(NVCCFLAGS) --ptxas-options=-v -Isrc $^ -o "$@" $(LDFLAGS)

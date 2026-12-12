@@ -259,3 +259,69 @@ engine: the compatible Strata recipe was found late in this investigation.
 Use the small kernel reference tests to reject numerical regressions before
 loading the 28 GB pack (14–17 seconds per load), then run the single-load
 profile/benchmark suite. Keep progress visible for model downloads and builds.
+
+## Research follow-up on fdf7c56 — sparse selection
+
+Run `make -C qwen4 bench-qsa-select` on SM86. This opt-in target links
+the existing selector from kernels.o and two experimental implementations.
+It leaves serving unchanged. No weights or KV cache are loaded by this test.
+
+### Measurements
+
+RTX 3090, 300 W, CUDA 13.2, resident idle server. Times in microseconds per
+selector launch, median of five CUDA event samples of 50 launches for one row
+or five launches for 512 rows. Synthetic scores sum four rectified normal
+variates. Two rows per batch of 512 explicitly test all zeros and five-way
+score buckets. Each row selects 512 complete four-token blocks plus its tail.
+
+| Last context length | One row, current | One row, radix | 512 rows, current | 512 rows, radix |
+|---:|---:|---:|---:|---:|
+| 2,563 | 14.97 | 8.13 | 33.61 | 15.97 |
+| 4,096 | 16.59 | 7.66 | 38.50 | 18.43 |
+| 16,384 | 37.13 | 12.16 | 108.10 | 45.63 |
+| 65,536 | 117.13 | 35.72 | 1408.00 | 251.64 |
+| 262,144 | 1291.93 | 124.93 | 5702.28 | 979.35 |
+
+The serving selector scans every row 31 times to locate a threshold.
+Inspired by [RadiK](https://arxiv.org/abs/2501.14336), the prototype
+uses four byte histograms, then counts and emits winners in contiguous
+warp ranges. Both variants used 39 registers, 8,200 shared bytes and zero
+spills. Combining matching lanes before histogram updates lost every case.
+Below the sparse cutoff the existing all-blocks path needs no selector change.
+
+### Correctness and rollout boundary
+
+The prototype matched a CPU partial sort on every tested row, including
+output order, count, tail and lowest-index tie breaking. It emits blocks
+above the threshold in ascending index order, then boundary ties in ascending
+index order. Inputs here are finite nonnegative scores.
+
+The existing atomic output cursor changed the order or membership of 477
+of 512 rows across two identical launches at length 2,563. Sorting the
+results still left 105 different sets (110 on another run). Many rows
+include zeros at the threshold. This demonstrates a reproducibility issue
+on synthetic inputs. Its incidence on production prompts is unknown.
+
+Sparse GQA consumes the list in order. Changing it can change floating-point
+rounding even with identical membership. Before promoting, capture real score
+rows and compare selected blocks, attention outputs, and greedy IDs across
+cold, restored and speculative runs. Include the 2,051/2,052 transition,
+ties, partial tails, graph replay and full context. Measure whole-model
+latency separately. The table excludes score computation and attention.
+
+### Other experiments ranked after selection
+
+1. **Shared-prefix follow-ups.** The current host snapshots copy all prompt
+   KV back to the GPU, even when the primary worker still holds the same
+   prefix. Retain an aligned recurrent checkpoint with a worker generation
+   counter and restore only mutable state while the KV prefix is intact.
+   Invalidate on overwrite, multimodal input or host restore. Compare changed
+   follow-ups against cold replay and measure extra VRAM under two workers.
+   [vLLM's hybrid cache design](https://docs.vllm.ai/en/stable/design/hybrid_kv_cache_manager/)
+   also requires compatible state boundaries across attention types.
+2. **Expert down projection.** A 512-token chunk with eight routes and
+   256 experts averages 16 routes per expert. Measure the actual distribution
+   and compare grouped short-K against tiled weight reuse on busy experts.
+   [Marlin](https://arxiv.org/abs/2408.11743) motivates testing small-batch
+   W4A16 tiling on Ampere. The existing WMMA path rounds dequantized values
+   differently, so test numerical equivalence before switching dispatch.
