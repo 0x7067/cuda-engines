@@ -218,7 +218,8 @@ void Qwen4Model::free_all() {
     w_ = nullptr;
 }
 
-bool Qwen4Model::init(const ModelWeights& weights, int max_seq_len, int max_chunk, KvCacheMode kv_mode) {
+bool Qwen4Model::init(const ModelWeights& weights, int max_seq_len, int max_chunk, KvCacheMode kv_mode, bool radix_qsa) {
+    radix_qsa_ = radix_qsa;
     free_all();
     w_ = &weights;
     max_chunk_ = max_chunk;
@@ -571,9 +572,9 @@ void Qwen4Model::run_layer(const LayerWeights& lw, int layer_idx, int lin_idx, i
                                  d_ple_emb_, T, ModelConfig::NGRAM_HEADS, ModelConfig::NGRAM_HEAD_DIM, stream_);
         }
         launch_w8a16_linear(d_ple_emb_, lw.ple.key_proj.packed, lw.ple.key_proj.scale,
-                            d_ple_k_, T, ModelConfig::HC_HIDDEN_SIZE, ModelConfig::PLE_EMBED_DIM, stream_);
+                            d_ple_k_, T, ModelConfig::HC_HIDDEN_SIZE, ModelConfig::PLE_EMBED_DIM, stream_, capture_verify);
         launch_w8a16_linear(d_ple_emb_, lw.ple.value_proj.packed, lw.ple.value_proj.scale,
-                            d_ple_v_, T, ModelConfig::HIDDEN_SIZE, ModelConfig::PLE_EMBED_DIM, stream_);
+                            d_ple_v_, T, ModelConfig::HIDDEN_SIZE, ModelConfig::PLE_EMBED_DIM, stream_, capture_verify);
         launch_ple_gate_and_norm(d_H_, d_ple_k_, d_ple_v_, lw.ple.norm_key, lw.ple.norm_query, lw.ple.norm_conv,
                                  d_ple_g_, d_ple_gn_, T, ModelConfig::HC_COUNT, ModelConfig::HIDDEN_SIZE, ModelConfig::RMS_EPS, stream_);
         if (capture_verify) {
@@ -646,7 +647,7 @@ void Qwen4Model::run_layer(const LayerWeights& lw, int layer_idx, int lin_idx, i
                 lw.lin.in_proj_z.packed, lw.lin.in_proj_z.scale, d_gdn_z_, ModelConfig::LIN_VAL_DIM,
                 lw.lin.in_proj_a, d_gdn_a_, ModelConfig::LIN_V_HEADS,
                 lw.lin.in_proj_b, d_gdn_b_, ModelConfig::LIN_V_HEADS,
-                T, ModelConfig::HIDDEN_SIZE, stream_);
+                T, ModelConfig::HIDDEN_SIZE, stream_, nullptr, nullptr, capture_verify);
 
             __nv_bfloat16* raw_in = capture_verify ? (d_gdn_conv_raw_ + static_cast<size_t>(lin_idx) * MAX_MTP_VERIFY * ModelConfig::LIN_QKV_DIM) : nullptr;
             float* c_decay = capture_verify ? (d_gdn_c_decay_ + static_cast<size_t>(lin_idx) * MAX_MTP_VERIFY * ModelConfig::LIN_V_HEADS) : nullptr;
@@ -663,7 +664,7 @@ void Qwen4Model::run_layer(const LayerWeights& lw, int layer_idx, int lin_idx, i
                 T, ModelConfig::LIN_V_HEADS, ModelConfig::LIN_HEAD_DIM, ModelConfig::RMS_EPS, stream_);
         }
         launch_w4a16_linear(d_gdn_norm_, lw.lin.out_proj.packed, lw.lin.out_proj.scale,
-                            d_blk_out_, T, ModelConfig::HIDDEN_SIZE, ModelConfig::LIN_VAL_DIM, stream_);
+                            d_blk_out_, T, ModelConfig::HIDDEN_SIZE, ModelConfig::LIN_VAL_DIM, stream_, capture_verify);
     } else {
         launch_qsa_qkv_idx_fused(
             d_x_in_,
@@ -671,7 +672,7 @@ void Qwen4Model::run_layer(const LayerWeights& lw, int layer_idx, int lin_idx, i
             lw.full.k_proj.packed, lw.full.k_proj.scale, d_k_in_, ModelConfig::ATTN_KV_DIM,
             lw.full.v_proj.packed, lw.full.v_proj.scale, d_v_in_, ModelConfig::ATTN_KV_DIM,
             lw.full.indexer.index_qk_proj.packed, lw.full.indexer.index_qk_proj.scale, d_idx_qk_, ModelConfig::IDX_QK_DIM,
-            T, ModelConfig::HIDDEN_SIZE, stream_);
+            T, ModelConfig::HIDDEN_SIZE, stream_, capture_verify);
 
         uint8_t* kc_base = reinterpret_cast<uint8_t*>(state_.k_cache) + static_cast<size_t>(full_idx) * state_.kv_layer_bytes_k;
         uint8_t* vc_base = reinterpret_cast<uint8_t*>(state_.v_cache) + static_cast<size_t>(full_idx) * state_.kv_layer_bytes_v;
@@ -713,7 +714,7 @@ void Qwen4Model::run_layer(const LayerWeights& lw, int layer_idx, int lin_idx, i
             ModelConfig::ROPE_THETA, ModelConfig::RMS_EPS, true, stream_, d_pos_3d, delta_ptr);
         launch_qsa_indexer_score_topk(
             d_idx_q_, idx_ck, d_pos_start, pos_start, T, ModelConfig::IDX_BUDGET_BLOCKS,
-            d_idx_scores_, d_idx_sel_, d_idx_nsel_, state_.max_blocks, stream_);
+            d_idx_scores_, d_idx_sel_, d_idx_nsel_, state_.max_blocks, stream_, radix_qsa_);
 
         if (state_.kv_mode == KvCacheMode::BF16) {
             launch_qsa_sparse_gqa_bf16(
@@ -730,7 +731,7 @@ void Qwen4Model::run_layer(const LayerWeights& lw, int layer_idx, int lin_idx, i
         }
 
         launch_w4a16_linear(d_attn_out_, lw.full.o_proj.packed, lw.full.o_proj.scale,
-                                d_blk_out_, T, ModelConfig::HIDDEN_SIZE, ModelConfig::ATTN_Q_DIM, stream_);
+                                d_blk_out_, T, ModelConfig::HIDDEN_SIZE, ModelConfig::ATTN_Q_DIM, stream_, capture_verify);
     }
 
     // 4 & 5. Fused inject attention output into 4-stream H + MLP Hyper-Connection norm (+ fused MoE router at T==1)
@@ -758,9 +759,9 @@ void Qwen4Model::run_layer(const LayerWeights& lw, int layer_idx, int lin_idx, i
 
     // 6. Sparse MoE (256->top8 routed + 1 gated shared expert)
     if (T != 1) {
-        launch_moe_router_topk8(d_x_in_, lw.moe.gate_w, d_moe_ids_, d_moe_wts_, T, ModelConfig::HIDDEN_SIZE, lw.moe.num_experts, ModelConfig::TOP_K, stream_, d_router_logits_, d_router_done_);
+        launch_moe_router_topk8(d_x_in_, lw.moe.gate_w, d_moe_ids_, d_moe_wts_, T, ModelConfig::HIDDEN_SIZE, lw.moe.num_experts, ModelConfig::TOP_K, stream_, d_router_logits_, d_router_done_, capture_verify);
     }
-    if (T == 1 && ModelConfig::MOE_INTERM_SIZE == ModelConfig::SHARED_INTERM_SIZE && ModelConfig::MOE_INTERM_SIZE <= 512) {
+    if ((T == 1 || capture_verify) && ModelConfig::MOE_INTERM_SIZE == ModelConfig::SHARED_INTERM_SIZE && ModelConfig::MOE_INTERM_SIZE <= 512) {
         launch_moe_routed_and_shared_w4a16_m1(
             d_x_in_, d_moe_ids_, d_moe_wts_,
             lw.moe.experts_gate_up_packed, lw.moe.experts_gate_up_scale,
@@ -770,7 +771,7 @@ void Qwen4Model::run_layer(const LayerWeights& lw, int layer_idx, int lin_idx, i
             lw.moe.shared_down_proj.packed, lw.moe.shared_down_proj.scale,
             lw.moe.shared_expert_gate,
             d_moe_interm_, d_sh_act_, d_sh_gate_scalar_, d_blk_out_,
-            ModelConfig::HIDDEN_SIZE, ModelConfig::MOE_INTERM_SIZE, ModelConfig::TOP_K, stream_);
+            ModelConfig::HIDDEN_SIZE, ModelConfig::MOE_INTERM_SIZE, ModelConfig::TOP_K, stream_, T);
     } else {
         launch_moe_experts_w4a16(
             d_x_in_, d_moe_ids_, d_moe_wts_,
@@ -1275,7 +1276,7 @@ std::vector<int32_t> Qwen4Model::decode_step_mtp_greedy(int32_t cur_token, int n
         d_H_norm_, w_->hc_mixer.down.packed, w_->hc_mixer.down.scale, w_->hc_mixer.up.packed, w_->hc_mixer.up.scale,
         nullptr, d_hc_mid_, d_hc_up_, d_x_in_, nullptr,
         T, ModelConfig::HC_COUNT, ModelConfig::HIDDEN_SIZE, ModelConfig::HC_LOWRANK, stream_);
-    launch_w8a16_linear(d_x_in_, w_->lm_head.packed, w_->lm_head.scale, d_logits_, T, w_->vocab_size, ModelConfig::HIDDEN_SIZE, stream_);
+    launch_w8a16_linear(d_x_in_, w_->lm_head.packed, w_->lm_head.scale, d_logits_, T, w_->vocab_size, ModelConfig::HIDDEN_SIZE, stream_, true);
 
     std::vector<int32_t> target_preds(T);
     for (int j = 0; j < T; ++j) {
@@ -1458,7 +1459,7 @@ std::vector<int32_t> Qwen4Model::verify_draft_tokens_impl(
             d_H_norm_, w_->hc_mixer.down.packed, w_->hc_mixer.down.scale, w_->hc_mixer.up.packed, w_->hc_mixer.up.scale,
             nullptr, d_hc_mid_, d_hc_up_, d_x_in_, nullptr,
             T, ModelConfig::HC_COUNT, ModelConfig::HIDDEN_SIZE, ModelConfig::HC_LOWRANK, stream_);
-        launch_w8a16_linear(d_x_in_, w_->lm_head.packed, w_->lm_head.scale, d_logits_, T, w_->vocab_size, ModelConfig::HIDDEN_SIZE, stream_);
+        launch_w8a16_linear(d_x_in_, w_->lm_head.packed, w_->lm_head.scale, d_logits_, T, w_->vocab_size, ModelConfig::HIDDEN_SIZE, stream_, true);
 
         for (int j = 0; j < T; ++j) {
             launch_argmax_bf16(d_logits_ + static_cast<size_t>(j) * w_->vocab_size, w_->vocab_size, d_argmax_batch_ + j, stream_);
@@ -1795,7 +1796,7 @@ void Qwen4Model::profile_breakdown(int long_ctx_pos) {
                                                        nullptr, pos_start, T, d_idx_q_, idx_ck, idx_tk, idx_tp,
                                                        ModelConfig::ROPE_THETA, ModelConfig::RMS_EPS, true, stream_, nullptr, d_rope_delta_);
                     launch_qsa_indexer_score_topk(d_idx_q_, idx_ck, nullptr, pos_start, T, ModelConfig::IDX_BUDGET_BLOCKS,
-                                                  d_idx_scores_, d_idx_sel_, d_idx_nsel_, state_.max_blocks, stream_);
+                                                  d_idx_scores_, d_idx_sel_, d_idx_nsel_, state_.max_blocks, stream_, radix_qsa_);
                 });
                 t_qsa_attn += timed([&] {
                     if (state_.kv_mode == KvCacheMode::BF16)

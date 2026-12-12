@@ -697,7 +697,7 @@ __global__ void __launch_bounds__(64, 8) w8a16_mma_m8_kernel(
 
 void launch_w4a16_linear(
     const __nv_bfloat16* x, const uint32_t* W_packed, const uint16_t* scales_f16,
-    __nv_bfloat16* out, int M, int N, int K, cudaStream_t s) {
+    __nv_bfloat16* out, int M, int N, int K, cudaStream_t s, bool match_decode) {
     if (M <= 0 || N <= 0) return;
     if (M == 1) {
         if (K <= 512 && (K & 31) == 0) {
@@ -706,7 +706,7 @@ void launch_w4a16_linear(
             dim3 grid((N + 3) / 4, 1);
             w4a16_linear_kernel<1><<<grid, 128, 0, s>>>(x, W_packed, scales_f16, out, M, N, K);
         }
-    } else if (M >= 5 && M <= 15 && N >= 512 && (K & 127) == 0) {
+    } else if (!match_decode && M >= 5 && M <= 15 && N >= 512 && (K & 127) == 0) {
         dim3 grid((N + 31) / 32, (M + 7) / 8);
         w4a16_mma_m8_kernel<<<grid, 64, 0, s>>>(x, W_packed, scales_f16, out, M, N, K);
     } else if (M <= 4) {
@@ -968,7 +968,7 @@ __global__ void w8a16_gemm_wmma_kernel(
 
 void launch_w8a16_linear(
     const __nv_bfloat16* x, const uint32_t* W_packed, const uint16_t* scales_f16,
-    __nv_bfloat16* out, int M, int N, int K, cudaStream_t s) {
+    __nv_bfloat16* out, int M, int N, int K, cudaStream_t s, bool match_decode) {
     if (M <= 0 || N <= 0) return;
     if (N <= 512 && K >= 4096 && M <= 8) {
         w8a16_long_row_kernel<<<dim3(N, M), 256, 0, s>>>(x, W_packed, scales_f16, out, N, K);
@@ -979,10 +979,10 @@ void launch_w8a16_linear(
             dim3 grid((N + 3) / 4, 1);
             w8a16_linear_kernel<1><<<grid, 128, 0, s>>>(x, W_packed, scales_f16, out, M, N, K);
         }
-    } else if (M >= 4 && M <= 16 && N >= 16384 && (K & 63) == 0) {
+    } else if (!match_decode && M >= 4 && M <= 16 && N >= 16384 && (K & 63) == 0) {
         dim3 grid((N + 63) / 64, 1);
         w8a16_gemm_wmma_kernel<16><<<grid, 128, 0, s>>>(x, W_packed, scales_f16, out, M, N, K);
-    } else if (M >= 5 && M <= 15 && N >= 8192 && (K & 127) == 0) {
+    } else if (!match_decode && M >= 5 && M <= 15 && N >= 8192 && (K & 127) == 0) {
         dim3 grid((N + 31) / 32, (M + 7) / 8);
         w8a16_mma_m8_kernel<<<grid, 64, 0, s>>>(x, W_packed, scales_f16, out, M, N, K);
     } else if (M <= 4) {
@@ -1648,6 +1648,60 @@ void launch_hc_inject_and_gemma_rmsnorm(
     }
 }
 
+// Normalize just the selected logits in both single-token and batched
+// verification paths. A full softmax followed by renormalization rounds twice.
+__device__ __forceinline__ void decode_topk_256(
+    const float* router_logits, int* router_topk_ids, float* router_topk_weights, int router_top_k) {
+    int lane = threadIdx.x & 31;
+    float v[8];
+#pragma unroll
+    for (int i = 0; i < 8; ++i) v[i] = router_logits[i * 32 + lane];
+    float max_top = -FLT_MAX;
+    float w_sum = 0.0f;
+    for (int k = 0; k < router_top_k; ++k) {
+        float best_l = -FLT_MAX;
+        int best_e = 256;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            int idx_e = i * 32 + lane;
+            if (v[i] > best_l || (v[i] == best_l && idx_e < best_e)) {
+                best_l = v[i];
+                best_e = idx_e;
+            }
+        }
+        for (int off = 16; off > 0; off >>= 1) {
+            float ol = __shfl_xor_sync(0xffffffffu, best_l, off);
+            int oe = __shfl_xor_sync(0xffffffffu, best_e, off);
+            if (ol > best_l || (ol == best_l && oe < best_e)) {
+                best_l = ol;
+                best_e = oe;
+            }
+        }
+        if (lane == 0) {
+            if (k == 0) max_top = best_l;
+            float w = __expf(best_l - max_top);
+            router_topk_ids[k] = best_e;
+            router_topk_weights[k] = w;
+            w_sum += w;
+        }
+        if ((best_e & 31) == lane) {
+            int slot = best_e >> 5;
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                if (i == slot) v[i] = -FLT_MAX;
+            }
+        }
+    }
+    if (lane == 0 && w_sum > 0.0f) {
+        float inv_w = 1.0f / w_sum;
+        for (int k = 0; k < router_top_k; ++k) router_topk_weights[k] *= inv_w;
+    }
+}
+
+__global__ void moe_router_verify_topk_kernel(const float* logits, int* ids, float* weights, int k) {
+    decode_topk_256(logits + blockIdx.x * 256, ids + blockIdx.x * k, weights + blockIdx.x * k, k);
+}
+
 __global__ void __launch_bounds__(256, 4) hc_full_m1_coop_kernel(
     __nv_bfloat16* __restrict__ H,
     const __nv_bfloat16* __restrict__ block_out,
@@ -1904,49 +1958,7 @@ __global__ void __launch_bounds__(256, 4) hc_full_m1_coop_kernel(
         }
         grid.sync();
         if (blockIdx.x == 0 && warp == 0) {
-            float v[8];
-#pragma unroll
-            for (int i = 0; i < 8; ++i) v[i] = router_logits[i * 32 + lane];
-            float max_top = -FLT_MAX;
-            float w_sum = 0.0f;
-            for (int k = 0; k < router_top_k; ++k) {
-                float best_l = -FLT_MAX;
-                int best_e = 256;
-#pragma unroll
-                for (int i = 0; i < 8; ++i) {
-                    int idx_e = i * 32 + lane;
-                    if (v[i] > best_l || (v[i] == best_l && idx_e < best_e)) {
-                        best_l = v[i];
-                        best_e = idx_e;
-                    }
-                }
-                for (int off = 16; off > 0; off >>= 1) {
-                    float ol = __shfl_xor_sync(0xffffffffu, best_l, off);
-                    int oe = __shfl_xor_sync(0xffffffffu, best_e, off);
-                    if (ol > best_l || (ol == best_l && oe < best_e)) {
-                        best_l = ol;
-                        best_e = oe;
-                    }
-                }
-                if (lane == 0) {
-                    if (k == 0) max_top = best_l;
-                    float w = __expf(best_l - max_top);
-                    router_topk_ids[k] = best_e;
-                    router_topk_weights[k] = w;
-                    w_sum += w;
-                }
-                if ((best_e & 31) == lane) {
-                    int slot = best_e >> 5;
-#pragma unroll
-                    for (int i = 0; i < 8; ++i) {
-                        if (i == slot) v[i] = -FLT_MAX;
-                    }
-                }
-            }
-            if (lane == 0 && w_sum > 0.0f) {
-                float inv_w = 1.0f / w_sum;
-                for (int k = 0; k < router_top_k; ++k) router_topk_weights[k] *= inv_w;
-            }
+            decode_topk_256(router_logits, router_topk_ids, router_topk_weights, router_top_k);
         }
     }
 }
@@ -2164,9 +2176,9 @@ void launch_gdn_in_proj_fused(
     const uint16_t* a_bf16, __nv_bfloat16* out_a, int n_a,
     const uint16_t* b_bf16, __nv_bfloat16* out_b, int n_b,
     int T, int K, cudaStream_t s,
-    __nv_bfloat16* conv_state, const uint16_t* conv_w) {
+    __nv_bfloat16* conv_state, const uint16_t* conv_w, bool match_decode) {
     if (T <= 0) return;
-    if (T <= 4 && K <= 2048 && (K & 31) == 0) {
+    if (T <= (match_decode ? 8 : 4) && K <= 2048 && (K & 31) == 0) {
         int total_n = n_qkv + n_z + n_a + n_b;
         int gx = (total_n + 3) / 4;
         if (T == 1) {
@@ -2325,9 +2337,9 @@ void launch_qsa_qkv_idx_fused(
     const uint32_t* k_packed, const uint16_t* k_scale, __nv_bfloat16* out_k, int n_k,
     const uint32_t* v_packed, const uint16_t* v_scale, __nv_bfloat16* out_v, int n_v,
     const uint32_t* idx_packed, const uint16_t* idx_scale, __nv_bfloat16* out_idx, int n_idx,
-    int T, int K, cudaStream_t s) {
+    int T, int K, cudaStream_t s, bool match_decode) {
     if (T <= 0) return;
-    if (T <= 4 && K <= 2048 && (K & 31) == 0) {
+    if (T <= (match_decode ? 8 : 4) && K <= 2048 && (K & 31) == 0) {
         int total_n = n_q + n_k + n_v + n_idx;
         int gx = (total_n + 3) / 4;
         if (T == 1) {
@@ -3810,12 +3822,119 @@ __global__ void qsa_indexer_topk_select_kernel(
     }
 }
 
+// One CTA per row. Nonnegative ReLU sums sort by their IEEE
+// bits. Refine the Kth largest key one byte per pass instead of 31 scans.
+template<int threads>
+__global__ void qsa_indexer_radix_kernel(const float* scores, const int32_t* d_pos,
+                                          int pos, int K, int stride,
+                                          int32_t* dst, int32_t* counts) {
+    constexpr int unroll_factor = threads == 1024 ? 4 : 1;
+    const int t = blockIdx.x, tid = threadIdx.x, warp = tid / 32, lane = tid % 32;
+    const int len = (d_pos ? d_pos[0] : pos) + t + 1;
+    const int n = len / 4;
+    dst += static_cast<int64_t>(t) * ModelConfig::IDX_MAX_SELECTED;
+    if (n <= K) {
+        for (int i = tid; i < len; i += threads) dst[i] = i;
+        if (!tid) counts[t] = len;
+        return;
+    }
+    scores += static_cast<int64_t>(t) * stride;
+    __shared__ unsigned hist[8][256], prefix, rank;
+    if (!tid) { prefix = 0; rank = K; }
+    for (int shift = 24; shift >= 0; shift -= 8) {
+        for (int i = tid; i < 8 * 256; i += threads) hist[i / 256][i % 256] = 0;
+        __syncthreads();
+        unsigned mask = ~(0xffffffffu >> (24 - shift));
+#pragma unroll unroll_factor
+        for (int i = tid; i < n; i += threads) {
+            unsigned key = __float_as_uint(scores[i]);
+            if ((key & mask) != prefix) continue;
+            unsigned digit = (key >> shift) & 255;
+            atomicAdd(&hist[warp % 8][digit], 1u);
+        }
+        __syncthreads();
+        if (warp == 0) {
+            unsigned left = rank;
+            for (int base = 255; base >= 0; base -= 32) {
+                int digit = base - lane;
+                unsigned sum = 0;
+                for (int w = 0; w < 8; ++w) sum += hist[w][digit];
+                unsigned inclusive = sum;
+                for (int d = 1; d < 32; d *= 2) {
+                    unsigned v = __shfl_up_sync(~0u, inclusive, d);
+                    if (lane >= d) inclusive += v;
+                }
+                unsigned total = __shfl_sync(~0u, inclusive, 31);
+                if (left <= total) {
+                    if (inclusive >= left && inclusive - sum < left) {
+                        prefix |= unsigned(digit) << shift;
+                        rank = left - (inclusive - sum);
+                    }
+                    break;
+                }
+                left -= total;
+            }
+        }
+        __syncthreads();
+    }
+    // Two ordered lists. Contiguous warp ranges give lower indices priority
+    // on ties and fix the accumulation order within each list.
+    const int span = (n + threads - 1) / threads * 32;
+    int start = warp * span, end = min(n, start + span);
+    unsigned threshold = prefix;
+    int gt = 0, eq = 0;
+#pragma unroll unroll_factor
+    for (int i = start + lane; i < end; i += 32) {
+        unsigned key = __float_as_uint(scores[i]);
+        gt += key > threshold;
+        eq += key == threshold;
+    }
+    gt = __reduce_add_sync(~0u, gt);
+    eq = __reduce_add_sync(~0u, eq);
+    if (!lane) { hist[0][warp] = gt; hist[1][warp] = eq; }
+    __syncthreads();
+    gt = 0;
+    eq = K - rank;
+    for (int w = 0; w < warp; ++w) { gt += hist[0][w]; eq += hist[1][w]; }
+#pragma unroll unroll_factor
+    for (int i = start; i < end; i += 32) {
+        int b = i + lane;
+        unsigned key = b < end ? __float_as_uint(scores[b]) : 0;
+        unsigned high = __ballot_sync(~0u, b < end && key > threshold);
+        unsigned ties = __ballot_sync(~0u, b < end && key == threshold);
+        unsigned lower = (1u << lane) - 1;
+        int slot = key > threshold ? gt + __popc(high & lower) : eq + __popc(ties & lower);
+        if (b < end && key >= threshold && slot < K)
+            for (int j = 0; j < 4; ++j) dst[4*slot+j] = 4*b+j;
+        gt += __popc(high);
+        eq += __popc(ties);
+    }
+    if (!tid) {
+        counts[t] = 4*K + len%4;
+        for (int j = 0; j < len%4; ++j) dst[4*K+j] = 4*n+j;
+    }
+}
+
+// Large blocks expose more independent loads on long rows. Short
+// prefills benefit from running multiple CTAs per SM. A captured graph
+// uses the allocation limit because the position changes on replay.
+void launch_qsa_indexer_radix(const float* scores, const int32_t* d_pos,
+                              int pos, int T, int budget, int stride,
+                              int32_t* dst, int32_t* counts, cudaStream_t s) {
+    const int length = d_pos ? stride * 4 : pos + T;
+    if (length >= (T <= 8 ? 16384 : 65536)) {
+        qsa_indexer_radix_kernel<1024><<<T, 1024, 0, s>>>(scores, d_pos, pos, budget, stride, dst, counts);
+    } else {
+        qsa_indexer_radix_kernel<256><<<T, 256, 0, s>>>(scores, d_pos, pos, budget, stride, dst, counts);
+    }
+}
+
 void launch_qsa_indexer_score_topk(
     const __nv_bfloat16* q_idx, const __nv_bfloat16* compressed_k_cache,
     const int32_t* d_pos_arr, int host_pos_start, int T,
     int budget_blocks, float* score_scratch,
     int32_t* out_indices, int32_t* out_num_selected,
-    int max_blocks_stride, cudaStream_t s) {
+    int max_blocks_stride, cudaStream_t s, bool radix_qsa) {
     if (T <= 0) return;
     // Prefill positions are known on the host. For captured decode graphs
     // the position is dynamic, so use a bounded grid and stride over long KV.
@@ -3827,6 +3946,11 @@ void launch_qsa_indexer_score_topk(
         qsa_indexer_score_kernel<<<dim3(grid, T), warps * 32, 0, s>>>(
             q_idx, compressed_k_cache, d_pos_arr, host_pos_start, T, score_scratch,
             max_blocks_stride, budget_blocks);
+    }
+    if (radix_qsa && blocks > budget_blocks) {
+        launch_qsa_indexer_radix(score_scratch, d_pos_arr, host_pos_start, T, budget_blocks,
+                                 max_blocks_stride, out_indices, out_num_selected, s);
+        return;
     }
     qsa_indexer_topk_select_kernel<<<T, 256, 0, s>>>(
         score_scratch, d_pos_arr, host_pos_start, T, budget_blocks, max_blocks_stride,
@@ -4252,6 +4376,39 @@ __global__ void moe_router_logits_kernel(
     if (lane == 0) logits[t * experts + e] = acc;
 }
 
+// Match the eight-warp reduction in hc_full_m1_coop_kernel for verification.
+__global__ void moe_router_verify_logits_kernel(
+    const __nv_bfloat16* x, const uint16_t* W, float* logits, int hidden, int experts) {
+    int t = blockIdx.y, e = blockIdx.x;
+    int lane = threadIdx.x & 31;
+    if (e >= experts) return;
+    const uint4* xt4 = reinterpret_cast<const uint4*>(x + static_cast<int64_t>(t) * hidden);
+    const uint4* we = reinterpret_cast<const uint4*>(W + static_cast<int64_t>(e) * hidden);
+    float acc = 0.0f;
+    for (int idx = threadIdx.x; idx < (hidden >> 3); idx += blockDim.x) {
+        uint4 xv = xt4[idx];
+        uint4 wv = we[idx];
+        const __nv_bfloat162* xp = reinterpret_cast<const __nv_bfloat162*>(&xv);
+        const __nv_bfloat162* wp = reinterpret_cast<const __nv_bfloat162*>(&wv);
+        float2 x0 = __bfloat1622float2(xp[0]), f0 = __bfloat1622float2(wp[0]);
+        float2 x1 = __bfloat1622float2(xp[1]), f1 = __bfloat1622float2(wp[1]);
+        float2 x2 = __bfloat1622float2(xp[2]), f2 = __bfloat1622float2(wp[2]);
+        float2 x3 = __bfloat1622float2(xp[3]), f3 = __bfloat1622float2(wp[3]);
+        acc = fmaf(x0.x, f0.x, acc); acc = fmaf(x0.y, f0.y, acc);
+        acc = fmaf(x1.x, f1.x, acc); acc = fmaf(x1.y, f1.y, acc);
+        acc = fmaf(x2.x, f2.x, acc); acc = fmaf(x2.y, f2.y, acc);
+        acc = fmaf(x3.x, f3.x, acc); acc = fmaf(x3.y, f3.y, acc);
+    }
+    __shared__ float sums[8];
+    acc = warp_reduce_sum(acc);
+    if (lane == 0) sums[threadIdx.x >> 5] = acc;
+    __syncthreads();
+    if (threadIdx.x < 32) {
+        float total = warp_reduce_sum(lane < 8 ? sums[lane] : 0.0f);
+        if (lane == 0) logits[t * experts + e] = total;
+    }
+}
+
 __global__ void moe_router_topk8_kernel(
     const __nv_bfloat16* __restrict__ x,
     const uint16_t* __restrict__ W_gate_bf16,
@@ -4601,7 +4758,7 @@ void launch_moe_router_topk8(
     const __nv_bfloat16* x, const uint16_t* W_gate_bf16,
     int32_t* topk_ids, float* topk_weights,
     int T, int hidden, int num_experts, int top_k, cudaStream_t s,
-    float* logits_scratch, int32_t* done_counter) {
+    float* logits_scratch, int32_t* done_counter, bool match_decode) {
     if (T <= 0) return;
     if (logits_scratch && done_counter && T == 1 && num_experts == 256) {
         moe_router_fused_m1_256_kernel<<<128, 64, 0, s>>>(
@@ -4609,7 +4766,12 @@ void launch_moe_router_topk8(
         return;
     }
     if (logits_scratch && T <= 8) {
-        // 2 warps/block -> 128 blocks for 256 experts (saturates all 82 SMs on RTX 3090!)
+        if (match_decode && num_experts == 256) {
+            moe_router_verify_logits_kernel<<<dim3(num_experts, T), 256, 0, s>>>(
+                x, W_gate_bf16, logits_scratch, hidden, num_experts);
+            moe_router_verify_topk_kernel<<<T, 32, 0, s>>>(logits_scratch, topk_ids, topk_weights, top_k);
+            return;
+        }
         moe_router_logits_kernel<<<dim3((num_experts + 1) / 2, T), 64, 0, s>>>(
             x, W_gate_bf16, logits_scratch, hidden, num_experts);
         if (num_experts == 256) {
@@ -5778,6 +5940,11 @@ __global__ void moe_gate_up_routed_shared_w4a16_m1_kernel(
     __nv_bfloat16* __restrict__ sh_act,
     float* __restrict__ sh_gate_scalar,
     int hidden, int interm, int top_k) {
+    x += blockIdx.y * hidden;
+    topk_ids += blockIdx.y * top_k;
+    interm_buf += blockIdx.y * top_k * interm;
+    sh_act += blockIdx.y * interm;
+    sh_gate_scalar += blockIdx.y;
     int blocks_per_exp = (interm + 3) >> 2;
     int total_routed_blocks = top_k * blocks_per_exp;
     int total_shared_blocks = total_routed_blocks + blocks_per_exp;
@@ -5875,6 +6042,12 @@ __global__ void __launch_bounds__(128, 8) moe_down_routed_shared_w4a16_m1_kernel
     const float* __restrict__ sh_gate_scalar,
     __nv_bfloat16* __restrict__ out,
     int hidden, int interm, int top_k) {
+    interm_buf += blockIdx.y * top_k * interm;
+    topk_ids += blockIdx.y * top_k;
+    topk_weights += blockIdx.y * top_k;
+    sh_act += blockIdx.y * interm;
+    sh_gate_scalar += blockIdx.y;
+    out += blockIdx.y * hidden;
     // 512 blocks x 128 threads = 4 warps/block = 4 output dims/block.
     // Each warp splits top_k=8 across 2 half-warps (half 0: k=0..3, half 1: k=4..7 + shared),
     // pipelining 2 experts in flight per half-warp while keeping <= 48 regs & exact fmaf order.
@@ -6019,15 +6192,15 @@ void launch_moe_routed_and_shared_w4a16_m1(
     __nv_bfloat16* d_sh_act,
     float* d_sh_gate_scalar,
     __nv_bfloat16* out,
-    int hidden, int interm, int top_k, cudaStream_t s) {
+    int hidden, int interm, int top_k, cudaStream_t s, int rows) {
     int blocks_per_exp = (interm + 3) >> 2;
     int grid_gu = (top_k + 1) * blocks_per_exp;
-    moe_gate_up_routed_shared_w4a16_m1_kernel<<<grid_gu, 128, 0, s>>>(
+    moe_gate_up_routed_shared_w4a16_m1_kernel<<<dim3(grid_gu, rows), 128, 0, s>>>(
         x, topk_ids, gate_up_packed, gate_up_scale,
         shared_gate_packed, shared_gate_scale, shared_up_packed, shared_up_scale,
         shared_gate_w, d_interm_buf, d_sh_act, d_sh_gate_scalar,
         hidden, interm, top_k);
-    moe_down_routed_shared_w4a16_m1_kernel<<<(hidden + 3) >> 2, 128, 0, s>>>(
+    moe_down_routed_shared_w4a16_m1_kernel<<<dim3((hidden + 3) >> 2, rows), 128, 0, s>>>(
         d_interm_buf, topk_ids, topk_weights, down_packed, down_scale,
         d_sh_act, shared_down_packed, shared_down_scale, d_sh_gate_scalar,
         out, hidden, interm, top_k);

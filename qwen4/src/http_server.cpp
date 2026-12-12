@@ -291,6 +291,7 @@ void handle_chat_completions(int fd, Workers& pool, const std::string& body) {
 
     ChatFormatOptions fmt;
     fmt.add_generation_prompt = true;
+    fmt.reasoning_effort = pool.primary.cfg.default_effort;
     if (const auto* re = req.get("reasoning_effort"); re && re->is_string()) fmt.reasoning_effort = re->str_val;
     if (const auto* et = req.get("enable_thinking"); et && et->is_bool()) {
         fmt.has_enable_thinking = true;

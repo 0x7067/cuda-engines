@@ -28,14 +28,16 @@ void launch_grouped_gemma_rmsnorm(
     __nv_bfloat16* out, int T, int groups, int group_size, float eps, cudaStream_t s);
 
 // W4A16 (INT4 packed 8/u32, offset 8, group_size 128, F16 scales)
+// Verification needs decode's reduction order. Tensor-core tiles round
+// dequantized weights to BF16 before accumulation and can flip greedy IDs.
 void launch_w4a16_linear(
     const __nv_bfloat16* x, const uint32_t* W_packed, const uint16_t* scales_f16,
-    __nv_bfloat16* out, int M, int N, int K, cudaStream_t s);
+    __nv_bfloat16* out, int M, int N, int K, cudaStream_t s, bool match_decode = false);
 
 // W8A16 (INT8 packed 4/u32, offset 128, group_size 128, F16 scales)
 void launch_w8a16_linear(
     const __nv_bfloat16* x, const uint32_t* W_packed, const uint16_t* scales_f16,
-    __nv_bfloat16* out, int M, int N, int K, cudaStream_t s);
+    __nv_bfloat16* out, int M, int N, int K, cudaStream_t s, bool match_decode = false);
 
 // BF16 linear: out[M, N] = x[M, K] @ W[N, K]^T
 void launch_bf16_linear(
@@ -141,7 +143,7 @@ void launch_gdn_in_proj_fused(
     const uint16_t* a_bf16, __nv_bfloat16* out_a, int n_a,
     const uint16_t* b_bf16, __nv_bfloat16* out_b, int n_b,
     int T, int K, cudaStream_t s,
-    __nv_bfloat16* conv_state = nullptr, const uint16_t* conv_w = nullptr);
+    __nv_bfloat16* conv_state = nullptr, const uint16_t* conv_w = nullptr, bool match_decode = false);
 
 // Fused QSA input projections (T <= 8): q (W4) + k (W4) + v (W4) + idx_qk (W8) in 1 launch.
 void launch_qsa_qkv_idx_fused(
@@ -150,7 +152,7 @@ void launch_qsa_qkv_idx_fused(
     const uint32_t* k_packed, const uint16_t* k_scale, __nv_bfloat16* out_k, int n_k,
     const uint32_t* v_packed, const uint16_t* v_scale, __nv_bfloat16* out_v, int n_v,
     const uint32_t* idx_packed, const uint16_t* idx_scale, __nv_bfloat16* out_idx, int n_idx,
-    int T, int K, cudaStream_t s);
+    int T, int K, cudaStream_t s, bool match_decode = false);
 
 // ============================================================================
 // PLE / N-gram Embeddings (layer 1)
@@ -357,7 +359,7 @@ void launch_qsa_indexer_score_topk(
     int32_t* out_indices,                // [T, IDX_MAX_SELECTED]
     int32_t* out_num_selected,           // [T]
     int max_blocks_stride,
-    cudaStream_t s);
+    cudaStream_t s, bool radix_qsa = false);
 
 // QSA Sparse GQA Attention (16 Q / 2 KV heads, head_dim=256) over `selected_indices`,
 // fused with `* sigmoid(gate)`.
@@ -406,7 +408,7 @@ void launch_moe_router_topk8(
     float* topk_weights,                 // [T, top_k]
     int T, int hidden, int num_experts, int top_k, cudaStream_t s,
     float* logits_scratch = nullptr,     // optional [T, num_experts], enables multi-SM decode
-    int32_t* done_counter = nullptr);    // optional 1-int device counter (initialized to 0) for fused T==1 topk
+    int32_t* done_counter = nullptr, bool match_decode = false);    // optional 1-int device counter (initialized to 0) for fused T==1 topk
 
 // Routed experts (W4A16 g128):
 //   gate_up_packed: [num_experts, 2*interm, hidden/8] uint32
@@ -473,9 +475,9 @@ void launch_moe_shared_gate_add(
 
 // Fused T==1 routed + shared MoE (2 kernels instead of 4; bit-exact with unfused path)
 void launch_moe_routed_and_shared_w4a16_m1(
-    const __nv_bfloat16* x,              // [1, hidden]
-    const int32_t* topk_ids,             // [top_k]
-    const float* topk_weights,           // [top_k]
+    const __nv_bfloat16* x,              // [rows, hidden]
+    const int32_t* topk_ids,             // [rows, top_k]
+    const float* topk_weights,           // [rows, top_k]
     const uint32_t* gate_up_packed,
     const uint16_t* gate_up_scale,
     const uint32_t* down_packed,
@@ -487,11 +489,11 @@ void launch_moe_routed_and_shared_w4a16_m1(
     const uint32_t* shared_down_packed,
     const uint16_t* shared_down_scale,
     const uint16_t* shared_gate_w,
-    __nv_bfloat16* d_interm_buf,         // [top_k, interm]
-    __nv_bfloat16* d_sh_act,             // [interm]
-    float* d_sh_gate_scalar,             // [1]
-    __nv_bfloat16* out,                  // [1, hidden]
-    int hidden, int interm, int top_k, cudaStream_t s);
+    __nv_bfloat16* d_interm_buf,         // [rows, top_k, interm]
+    __nv_bfloat16* d_sh_act,             // [rows, interm]
+    float* d_sh_gate_scalar,             // [rows]
+    __nv_bfloat16* out,                  // [rows, hidden]
+    int hidden, int interm, int top_k, cudaStream_t s, int rows = 1);
 
 // GPU Top-K sampling candidate extraction (12-bit order-preserving radix histogram).
 struct GpuSampleCandBuf {

@@ -11,6 +11,9 @@
 #include <vector>
 
 namespace qwen4 {
+void launch_qsa_indexer_radix(const float* scores, const int32_t* d_pos,
+                              int pos, int T, int budget, int stride,
+                              int32_t* dst, int32_t* counts, cudaStream_t s);
 __global__ void qsa_indexer_topk_select_kernel(const float*, const int*, int, int,
                                                int, int, int*, int*);
 }
@@ -20,90 +23,6 @@ constexpr int stride = 65536;
 
 #define CHECK(call) do { auto err = (call); if (err != cudaSuccess) { \
     fprintf(stderr, "%d: %s\n", __LINE__, cudaGetErrorString(err)); exit(1); } } while (0)
-
-// Only rows above the dense cutoff. Scores are nonnegative ReLU sums.
-// Find the Kth largest IEEE-754 key, one byte at a time.
-template<bool combine>
-__global__ void radix(const float* scores, int pos, int* dst, int* counts) {
-    int t = blockIdx.x, tid = threadIdx.x, warp = tid / 32, lane = tid % 32;
-    int len = pos + t + 1, n = len / 4;
-    scores += t * stride;
-    dst += t * S;
-    __shared__ unsigned hist[8][256], prefix, rank;
-    if (!tid) { prefix = 0; rank = K; }
-    for (int shift = 24; shift >= 0; shift -= 8) {
-        for (int i = 0; i < 8; ++i) hist[i][tid] = 0;
-        __syncthreads();
-        unsigned mask = ~(0xffffffffu >> (24 - shift));
-        for (int i = tid; i < n; i += 256) {
-            unsigned key = __float_as_uint(scores[i]);
-            if ((key & mask) != prefix) continue;
-            unsigned digit = (key >> shift) & 255;
-            if constexpr (combine) {
-                unsigned peers = __match_any_sync(__activemask(), digit);
-                if (lane == __ffs(peers) - 1) atomicAdd(&hist[warp][digit], __popc(peers));
-            } else atomicAdd(&hist[warp][digit], 1u);
-        }
-        __syncthreads();
-        if (warp == 0) {
-            unsigned left = rank;
-            for (int base = 255; base >= 0; base -= 32) {
-                int digit = base - lane;
-                unsigned sum = 0;
-                for (int w = 0; w < 8; ++w) sum += hist[w][digit];
-                unsigned inclusive = sum;
-                for (int d = 1; d < 32; d *= 2) {
-                    unsigned v = __shfl_up_sync(~0u, inclusive, d);
-                    if (lane >= d) inclusive += v;
-                }
-                unsigned total = __shfl_sync(~0u, inclusive, 31);
-                if (left <= total) {
-                    if (inclusive >= left && inclusive - sum < left) {
-                        prefix |= unsigned(digit) << shift;
-                        rank = left - (inclusive - sum);
-                    }
-                    break;
-                }
-                left -= total;
-            }
-        }
-        __syncthreads();
-    }
-    // Two ordered lists. Contiguous warp ranges give lower indices priority
-    // on ties and fix the accumulation order within each list.
-    int span = (n + 255) / 256 * 32;
-    int start = warp * span, end = min(n, start + span);
-    unsigned threshold = prefix;
-    int gt = 0, eq = 0;
-    for (int i = start + lane; i < end; i += 32) {
-        unsigned key = __float_as_uint(scores[i]);
-        gt += key > threshold;
-        eq += key == threshold;
-    }
-    gt = __reduce_add_sync(~0u, gt);
-    eq = __reduce_add_sync(~0u, eq);
-    if (!lane) { hist[0][warp] = gt; hist[1][warp] = eq; }
-    __syncthreads();
-    gt = 0;
-    eq = K - rank;
-    for (int w = 0; w < warp; ++w) { gt += hist[0][w]; eq += hist[1][w]; }
-    for (int i = start; i < end; i += 32) {
-        int b = i + lane;
-        unsigned key = b < end ? __float_as_uint(scores[b]) : 0;
-        unsigned high = __ballot_sync(~0u, b < end && key > threshold);
-        unsigned ties = __ballot_sync(~0u, b < end && key == threshold);
-        unsigned lower = (1u << lane) - 1;
-        int slot = key > threshold ? gt + __popc(high & lower) : eq + __popc(ties & lower);
-        if (b < end && key >= threshold && slot < K)
-            for (int j = 0; j < 4; ++j) dst[4*slot+j] = 4*b+j;
-        gt += __popc(high);
-        eq += __popc(ties);
-    }
-    if (!tid) {
-        counts[t] = 4*K + len%4;
-        for (int j = 0; j < len%4; ++j) dst[4*K+j] = 4*n+j;
-    }
-}
 
 int main() {
     constexpr int rows = 512;
@@ -183,12 +102,12 @@ int main() {
                 for (int j=4*K; j<sizes[t]; ++j) assert(first[j]==len/4*4+j-4*K);
             }
         };
-        float plain = measure([&]{radix<false><<<batch,256>>>(scores,pos,dst,counts);});
+        float plain = measure([&]{
+            qwen4::launch_qsa_indexer_radix(scores,nullptr,pos,batch,K,stride,dst,counts,nullptr);
+        });
         validate();
-        float combined = measure([&]{radix<true><<<batch,256>>>(scores,pos,dst,counts);});
-        validate();
-        printf("rows=%d ctx=%d us baseline=%.2f radix=%.2f combined=%.2f CPU exact, baseline changed rows=%d sets=%d\n",
-               batch,context,old,plain,combined,changed,changed_set);
+        printf("rows=%d ctx=%d us baseline=%.2f radix=%.2f CPU exact, baseline changed rows=%d sets=%d\n",
+               batch,context,old,plain,changed,changed_set);
     }
     CHECK(cudaEventDestroy(a));
     CHECK(cudaEventDestroy(b));

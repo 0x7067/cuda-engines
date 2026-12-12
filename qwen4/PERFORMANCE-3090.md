@@ -1,5 +1,97 @@
 # Qwen4 on RTX 3090: measured tuning and DFlash 2 research
 
+## Swift Qwen4 on SM86
+
+[Swift Qwen4-35B-A3B](https://huggingface.co/ukisai/Swift-Qwen4-35B-A3B/tree/b4be5d497ee6c2ac6312aa32f88fdfead364422e)
+is a reasoning fine-tune. Its published task-time results include changes in
+generated token count. The local profile quantizes BF16 weights to W4A16
+with a W8 host-mapped PLE table. The packer appends the 128 packed shards
+to one aligned entry, keeping only the scales across shards.
+
+The development volume also holds k3s container images. Preparation
+requires 145 GiB for weights plus 20% of volume capacity kept free for k3s
+(about 270 GiB free before starting on denguinho-server). An existing
+pack and tokenizer skip the download. Run from the repository root. The benchmark
+and server each need the GPU exclusively. Unload the current model first
+and restore it after the run.
+
+```sh
+make all && make check
+qwen4/swift.sh prepare
+qwen4/swift.sh bench
+qwen4/swift.sh serve --port 18749
+```
+
+The text endpoint binds to loopback with 262,144 positions, WHT4 KV, two
+workers, prefix reuse and suffix speculation. The HTTP default follows
+`--effort xhigh` with temperature 1, top-p 0.95, top-k 20 and no penalties.
+Requests can override `reasoning_effort`. Use
+`python3 qwen4/tests/bench_swift.py 18749 128 4096 16384 65536` on a
+fresh server. It checks a seeded arithmetic response, then measures a cold
+one-token request and the median of three exact-prompt retries. The retries
+time 128 greedy decode steps over HTTP after the cached first token, with
+reasoning and penalties disabled.
+
+### Swift measurements
+
+On the RTX 3090 at 300 W with CUDA 13.2, WHT4 KV, W4A16 weights,
+W8 PLE, no vision, `--ctx 8192 --radix-qsa --effort xhigh` and the
+base Qwen4 DFlash 2 drafter attached, the single-load suite measured
+1,342.7 tok/s prefill at 1,024 tokens. Greedy decode measured 211.2 tok/s
+at 128 tokens and 189.4 tok/s at 4,096 tokens. Run
+`qwen4/swift.sh bench --ctx 8192 --dflash2 /data/development/llama-serving/qwen4-cuda/dflash2`
+to include both draft lengths.
+
+| 128 generated tokens, greedy | Target alone | Best MTP (depth) | Best DFlash 2 (drafts) |
+|---|---:|---:|---:|
+| Chat | 212.7 | 166.4 (1) | 130.0 (4) |
+| Code | 211.1 | 167.2 (1) | 178.1 (4) |
+| Math | 211.2 | 182.6 (2) | 174.5 (4) |
+
+All rates are tokens/s. All 21 sequences matched the corresponding greedy
+token IDs, including MTP depths 0–4 and DFlash 2 lengths 4 and 7. Sparse
+replay and rollback also matched. The original verifier produced different
+sequences on Swift. Verification now uses the decode projection arithmetic,
+eight-warp router reduction, selected-logit normalization and fused
+routed/shared experts for each row. The launcher leaves both learned
+drafters off because neither improved these workloads.
+
+### HTTP comparison during tuning
+
+An earlier build compared the original and radix selectors on the same
+RTX 3090 with the Swift serving profile above and `--prefix-cache-slots 2`.
+The speculative verifier was subsequently corrected. These measurements
+describe that tuning run, while the suite above uses the final verifier.
+
+| Prompt tokens | Cold request, original / radix (s) | Cached greedy decode, original / radix (tok/s) |
+|---:|---:|---:|
+| 185 | 0.146 / 0.147 | 203.3 / 199.3 |
+| 4,154 | 3.478 / 3.508 | 181.6 / 179.9 |
+| 16,443 | 14.293 / 14.552 | 175.2 / 177.1 |
+| 65,595 | 60.869 / 61.391 | 153.2 / 170.4 |
+
+The largest gain was 11.2% on the longest cached prompt. Cold requests
+were slightly slower. Generated text hashes matched on this counting task.
+Neither this test nor the greedy suite measures reasoning quality against BF16.
+
+### Sparse selection
+
+`--radix-qsa` uses four histogram passes over nonnegative scores and
+emits blocks above the cutoff in index order, then cutoff ties in index
+order. Short prefills use 256 threads per row. Long rows use 1,024 threads
+and four-way loop unrolling. Captured graphs choose the launch size using
+the allocated context and read the active position on device. Both paths
+use 40 registers and zero spills on SM86. The default selector remains
+available because its atomic output order can change attention rounding
+and which tied blocks are selected.
+
+On the 300 W RTX 3090 with CUDA 13.2, `make -C qwen4 bench-qsa-select`
+measured 1,276.23 → 46.12 µs for one synthetic row at 262,144 positions
+and 5,704.70 → 841.45 µs for 512 rows. The radix outputs matched CPU
+partial sort. These times cover selection alone. `make check` also exercises
+graph replay through full context and speculative acceptance, rejection
+and snapshot restore across the first sparse row.
+
 ## Unbound HTTP prefill and retries, 2026-12-11
 
 RTX 3090 at 300 W, CUDA 13.2, Qwen4-35B-A3B Unbound W4A16, W8 PLE, vision loaded,
@@ -262,9 +354,9 @@ profile/benchmark suite. Keep progress visible for model downloads and builds.
 
 ## Research follow-up on fdf7c56 — sparse selection
 
-Run `make -C qwen4 bench-qsa-select` on SM86. This opt-in target links
-the existing selector from kernels.o and two experimental implementations.
-It leaves serving unchanged. No weights or KV cache are loaded by this test.
+The following historical experiment compared two prototype selectors with
+the original implementation. The current `make -C qwen4 bench-qsa-select`
+compares the original and tuned radix paths without loading model weights.
 
 ### Measurements
 

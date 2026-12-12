@@ -5,6 +5,7 @@
 #include <cstdio>
 #include <cstring>
 #include <cstdlib>
+#include <numeric>
 #include <random>
 #include <vector>
 
@@ -173,7 +174,7 @@ static void test_paired_experts(std::mt19937& rng) {
     puts("Paired expert projection vs grouped reference, skewed and odd counts: EXACT");
 }
 
-static void test_indexer_grid(std::mt19937& rng) {
+static void test_indexer_grid(std::mt19937& rng, bool radix) {
     using namespace qwen4;
     constexpr int blocks = 65536, T = 513, pos = 3;
     Buffer<__nv_bfloat16> qk(T*640), tail(512), ref_tail(512), keys(blocks*128), ref_keys(129*128);
@@ -209,10 +210,10 @@ static void test_indexer_grid(std::mt19937& rng) {
     cudaGraphExec_t exec;
     CHECK(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal));
     launch_qsa_indexer_score_topk(qk.p, keys.p, position.p, 0, 1, 512, scores.p,
-                                  sel.p, nsel.p, blocks, stream);
+                                  sel.p, nsel.p, blocks, stream, radix);
     CHECK(cudaStreamEndCapture(stream, &graph));
     CHECK(cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0));
-    for (int n : {128,2051,2052,8196,262144}) {
+    for (int n : {128,2051,2052,2053,2054,2055,8196,262144,2051}) {
         position.put({n-1});
         CHECK(cudaMemset(scores.p, 0xff, blocks*sizeof(float)));
         CHECK(cudaGraphLaunch(exec, stream));
@@ -224,6 +225,32 @@ static void test_indexer_grid(std::mt19937& rng) {
             qsa_indexer_score_kernel<<<blocks/4,128>>>(qk.p, keys.p, nullptr, n-1, 1, reference.p, blocks, 512);
             if (scores.get(n/4) != reference.get(n/4)) std::exit(1);
         }
+        if (radix) {
+            // The repeated keys create large threshold ties. Require the
+            // exact order consumed by GQA, including the uncompressed tail.
+            std::vector<int> ids(n / 4);
+            std::iota(ids.begin(), ids.end(), 0);
+            if (ids.size() > 512) {
+                auto values = scores.get(n / 4);
+                std::stable_sort(ids.begin(), ids.end(), [&](int a, int b) {
+                    return values[a] > values[b];
+                });
+                ids.resize(512);
+                const float cutoff = values[ids.back()];
+                auto ties = std::find_if(ids.begin(), ids.end(), [&](int i) {
+                    return values[i] == cutoff;
+                });
+                std::sort(ids.begin(), ties);
+            }
+            std::vector<int> want;
+            for (int id : ids)
+                for (int j = 0; j < 4; ++j) want.push_back(4 * id + j);
+            for (int j = n / 4 * 4; j < n; ++j) want.push_back(j);
+            if (sel.get(want.size()) != want) {
+                fprintf(stderr, "Radix selection mismatch at %d tokens\n", n);
+                std::exit(1);
+            }
+        }
     }
     CHECK(cudaGraphExecDestroy(exec)); CHECK(cudaGraphDestroy(graph)); CHECK(cudaStreamDestroy(stream));
     puts("Parallel key compression and dynamic score grid through 262144 tokens: EXACT");
@@ -233,6 +260,6 @@ int main() {
     std::mt19937 rng(721);
     test_argmax(); test_long_row(rng); test_router(rng);
     test_attention<0>(rng); test_attention<1>(rng); test_attention<2>(rng);
-    test_paired_experts(rng); test_indexer_grid(rng);
+    test_paired_experts(rng); test_indexer_grid(rng, false); test_indexer_grid(rng, true);
     puts("ALL DECODE REDUCTION TESTS PASSED");
 }

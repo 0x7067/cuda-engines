@@ -15,6 +15,37 @@
 
 using namespace qwen4;
 
+// Cross the first sparse row (2,052 tokens) inside a verification graph.
+// Feed known greedy drafts, then force a rejection to check rollback as well.
+static bool check_sparse_replay(Qwen4Model& model) {
+    std::vector<int32_t> prompt(2050);
+    for (int i = 0; i < 2050; ++i) prompt[i] = 100 + i;
+    model.reset_state();
+    int32_t first = model.forward_tokens(prompt.data(), prompt.size());
+    Qwen4StateSnapshot snap;
+    if (!model.capture_state_snapshot(snap)) return false;
+    std::vector<int32_t> expected;
+    int32_t token = first;
+    for (int i = 0; i < 16; ++i) {
+        token = model.forward_tokens(&token, 1);
+        expected.push_back(token);
+        if (token == ModelConfig::EOS_TOKEN_ID) break;
+    }
+    if (expected.size() < 8) return false;
+    for (int reject : {7, 2}) {
+        if (!model.restore_state_snapshot(snap)) return false;
+        std::vector<int32_t> drafts(expected.begin(), expected.begin() + 7);
+        if (reject < 7) drafts[reject] ^= 1;
+        auto actual = model.verify_draft_tokens_greedy(first, drafts);
+        if (actual.size() != static_cast<size_t>(reject + 1)) return false;
+        while (actual.size() < expected.size()) {
+            actual.push_back(model.forward_tokens(&actual.back(), 1));
+        }
+        if (actual != expected) return false;
+    }
+    return true;
+}
+
 static int run_self_test() {
     printf("=== Qwen4-35B-A3B End-to-End Self-Test ===\n");
     ModelWeights w;
@@ -126,6 +157,12 @@ static int run_self_test() {
         printf("PASS\n");
     }
 
+    Qwen4Model sparse;
+    if (!sparse.init(w, 2112, 128, KvCacheMode::WHT4, true) || !check_sparse_replay(sparse)) {
+        fprintf(stderr, "Radix sparse verification or rollback mismatch\n");
+        return 1;
+    }
+    printf("  Radix QSA sparse verification, restore and rollback: EXACT\n");
     printf("QWEN4 SELF-TEST PASSED!\n");
     return 0;
 }
@@ -146,6 +183,7 @@ static void print_usage(const char* prog) {
            "  --prefix-cache-mb <MB>      Max host-RAM prefix cache budget in MiB (default: 2048)\n"
            "  --reasoning-budget <N>      Force </think> after N thinking tokens (default: 0 = unlimited)\n"
            "  --host <addr>               Server bind host (default: 0.0.0.0)\n"
+           "  --served-model-name <name>  Model ID returned by HTTP endpoints\n"
            "  --port <port>               Server port (default: 8080)\n"
            "  --prompt <text>             Generate response for a user prompt (uses Qwen4 chat encoder)\n"
            "  --effort <xhigh|high|low|off>  Reasoning effort (default: high)\n"
@@ -157,6 +195,7 @@ static void print_usage(const char* prog) {
            "  --kv-cache <bf16|int8|wht4> KV cache format (default: int8)\n"
            "  --bench <N>                 Run N decode steps benchmark on loaded model\n"
            "  --profile                   Run CUDA-event per-component profiling breakdown\n"
+           "  --radix-qsa                 Use deterministic radix selection for sparse attention\n"
            "  --bench-suite               Run single-load full benchmark suite (prefill, decode, MTP 0..4)\n",
            prog);
 }
@@ -169,9 +208,10 @@ int main(int argc, char** argv) {
     bool reuse_prefix = false;
     bool spec_suffix = false;
     bool do_profile = false;
+    bool radix_qsa = false;
     bool do_bench_suite = false;
     std::string model_dir, pack_out, pack_vision_out, qbin_path, vision_path, tokenizer_path, prompt_text, dflash2_dir;
-    std::string effort = "high";
+    std::string effort = "high", served_name;
     std::string host = "0.0.0.0";
     int port = 8080;
     int ctx = 32768;
@@ -204,6 +244,8 @@ int main(int argc, char** argv) {
             reasoning_budget = std::atoi(argv[++i]);
         } else if (arg == "--host" && i + 1 < argc) {
             host = argv[++i];
+        } else if (arg == "--served-model-name" && i + 1 < argc) {
+            served_name = argv[++i];
         } else if (arg == "--port" && i + 1 < argc) {
             port = std::atoi(argv[++i]);
         } else if (arg == "--vision" && i + 1 < argc) {
@@ -247,6 +289,8 @@ int main(int argc, char** argv) {
             bench_steps = std::atoi(argv[++i]);
         } else if (arg == "--profile") {
             do_profile = true;
+        } else if (arg == "--radix-qsa") {
+            radix_qsa = true;
         } else if (arg == "--bench-suite") {
             do_bench_suite = true;
         } else if (arg == "-h" || arg == "--help") {
@@ -289,7 +333,7 @@ int main(int argc, char** argv) {
         const bool load_mtp = do_profile || do_bench_suite || (mtp_steps > 0 && (serve || !prompt_text.empty()));
         if (!w.load_from_qbin(qbin_path, load_mtp)) return 1;
         Qwen4Model model;
-        if (!model.init(w, ctx, /*max_chunk=*/512, kv_mode)) return 1;
+        if (!model.init(w, ctx, /*max_chunk=*/512, kv_mode, radix_qsa)) return 1;
 
         DFlash2Drafter dflash2;
         if (!dflash2_dir.empty()) {
@@ -321,6 +365,8 @@ int main(int argc, char** argv) {
                 return 1;
             }
             ServerConfig scfg;
+            if (!served_name.empty()) scfg.model_name = served_name;
+            scfg.default_effort = effort;
             scfg.host = host;
             scfg.port = port;
             scfg.default_mtp_steps = mtp_steps;
@@ -331,7 +377,7 @@ int main(int argc, char** argv) {
             scfg.prefix_cache_max_mb = prefix_cache_max_mb;
             scfg.default_reasoning_budget = reasoning_budget;
             Qwen4Model second;
-            if (parallel_text && (!second.init(w, ctx, 512, kv_mode) ||
+            if (parallel_text && (!second.init(w, ctx, 512, kv_mode, radix_qsa) ||
                                   cudaGetLastError() != cudaSuccess)) {
                 fprintf(stderr, "Failed to allocate second text worker at context %d\n", ctx);
                 return 1;
@@ -454,6 +500,13 @@ int main(int argc, char** argv) {
                     printf("  DECODE  ctx=%-4d tg=%d (mtp=0) : %7.2f ms (%6.2f ms/tok, %6.1f tok/s) [tok=%d]\n",
                            pp, tg, dms, dms / tg, 1000.0 * tg / std::max(dms, 1e-3), cur);
                 }
+            }
+
+            if (radix_qsa && ctx >= 2066) {
+                bool exact = check_sparse_replay(model);
+                printf("  Radix QSA sparse verification, restore and rollback: %s\n",
+                       exact ? "EXACT" : "MISMATCH!");
+                suite_ok = suite_ok && exact;
             }
 
             // 2. Real prompt MTP sweep (0..4) with exact greedy token parity check

@@ -257,7 +257,7 @@ bool ModelWeights::pack_to_qbin(
     uint64_t cur_off = TABLE_RESERVE;
     std::vector<QbinEntry> entries;
 
-    auto emit_blob = [&](const std::string& name, const void* data, size_t bytes, bool is_uva) -> bool {
+    auto begin_blob = [&](const std::string& name, bool is_uva) -> bool {
         // 64-byte align
         uint64_t pad = (64 - (cur_off & 63)) & 63;
         if (pad) {
@@ -268,12 +268,19 @@ bool ModelWeights::pack_to_qbin(
         QbinEntry e{};
         snprintf(e.name, sizeof(e.name), "%s", name.c_str());
         e.offset = cur_off;
-        e.size = bytes;
         e.is_uva = is_uva ? 1u : 0u;
         entries.push_back(e);
+        return true;
+    };
+    auto append_blob = [&](const void* data, size_t bytes) -> bool {
         if (!write_all(fd, data, bytes)) return false;
+        entries.back().size += bytes;
         cur_off += bytes;
         return true;
+    };
+
+    auto emit_blob = [&](const std::string& name, const void* data, size_t bytes, bool is_uva) -> bool {
+        return begin_blob(name, is_uva) && append_blob(data, bytes);
     };
 
     auto emit_raw = [&](const std::string& qname, const std::string& st_name, bool is_uva = false) -> bool {
@@ -387,10 +394,10 @@ bool ModelWeights::pack_to_qbin(
             if (!emit_raw("ple.nc", psp + ".norm_conv.weight")) return false;
             if (!emit_raw("ple.cw", psp + ".conv1d.weight")) return false;
 
-            // Stream-quantize 128 PLE shards into one contiguous packed + scale blob
-            std::vector<uint32_t> ple_p_all;
+            // The packed table is up to 19 GiB. Append shards without padding
+            // and retain only the scales until the second contiguous entry.
+            if (!begin_blob("ple.tbl.p", true)) return false;
             std::vector<uint16_t> ple_s_all;
-            ple_p_all.reserve(160003584ULL * (ple_w4 ? 16ULL : 32ULL));
             ple_s_all.reserve(160003584ULL);
             for (int sh = 0; sh < 128; ++sh) {
                 if ((sh % 16) == 0) { printf("    PLE shard %d/128...\n", sh); fflush(stdout); }
@@ -403,11 +410,10 @@ bool ModelWeights::pack_to_qbin(
                 std::vector<uint16_t> ss_v;
                 if (ple_w4) quantize_bf16_to_w4(reinterpret_cast<const uint16_t*>(raw.data()), rows, dim, sp_v, ss_v);
                 else quantize_bf16_to_w8(reinterpret_cast<const uint16_t*>(raw.data()), rows, dim, false, sp_v, ss_v);
-                ple_p_all.insert(ple_p_all.end(), sp_v.begin(), sp_v.end());
+                if (!append_blob(sp_v.data(), sp_v.size() * sizeof(uint32_t))) return false;
                 ple_s_all.insert(ple_s_all.end(), ss_v.begin(), ss_v.end());
                 ple_total_rows += static_cast<uint64_t>(rows);
             }
-            if (!emit_blob("ple.tbl.p", ple_p_all.data(), ple_p_all.size() * 4, true)) return false;
             if (!emit_blob("ple.tbl.s", ple_s_all.data(), ple_s_all.size() * 2, true)) return false;
         }
 

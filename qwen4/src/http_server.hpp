@@ -12,6 +12,7 @@ struct ServerConfig {
     std::string host = "0.0.0.0";
     int port = 8080;
     std::string model_name = "Qwen4-35B-A3B";
+    std::string default_effort = "high";
     int default_mtp_steps = 1;
     int dflash2_drafts = 4;
     bool spec_suffix = false;
