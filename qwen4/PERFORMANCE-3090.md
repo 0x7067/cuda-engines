@@ -139,7 +139,54 @@ older server to measure missed extensions. From inside llama-swap use port
 
 ```sh
 python3 qwen4/tests/bench_swift_parallel.py 18749 --padding 8192
+# Long stress run on an idle server with the default 2 GiB host cache
+python3 qwen4/tests/bench_swift_parallel.py 18749 --padding 261632
 ```
+
+### Swift through llama-swap
+
+On 2026-12-12 the authenticated loopback endpoint on the RTX 3090 used
+the 300 W profile with +1,500 MHz memory offset, CUDA 13.2 and two
+262,144-token workers. Both builds used the same W4 routed experts,
+W8 dense projections and PLE, K8V5 and radix QSA. The second build
+includes the prefill and cache changes at `9f3e769` and DFlash 2 at
+`66dde35`. The comparison measures the combined changes.
+
+Two different counting prompts used temperature zero, no penalties,
+reasoning off and 257 output tokens per stream. Each solo rate measures
+the last 256 tokens from first content to completion. Concurrent rates
+are medians over three pairs with full cache hits. Combined throughput
+includes HTTP and time to first content. Concurrent output text matched
+solo replay and both streams overlapped. Repetitive counting favors
+speculation. See the mixed prompts above for a separate decode test.
+
+| Build | Prompt tokens A / B | Solo tok/s A / B | Concurrent tok/s A / B | Combined tok/s |
+|---|---|---:|---:|---:|
+| `8fedab5` | Short | 189.4 / 189.1 | 110.4 / 110.4 | 221.6 |
+| `66dde35` | Short | 268.8 / 269.3 | 159.1 / 158.8 | 318.3 |
+| `8fedab5` | 8,250 / 8,255 | 167.7 / 168.2 | 103.1 / 103.1 | 206.8 |
+| `66dde35` | 8,250 / 8,255 | 249.6 / 249.7 | 148.8 / 148.8 | 297.3 |
+| `66dde35` | 261,692 / 261,697 | 222.3 / 222.5 | 133.7 / 133.7 | 259.8 |
+
+At 8K, first content for both cold requests arrived in 15.006 / 15.049 s,
+previously 15.826 / 15.802 s. A short edit followed by one generated
+token took 80 / 82 ms with 8,192 reused tokens on each worker. The
+previous build took 101 ms / 7.273 s and reused 8,192 / 0 tokens.
+A separate cold switch from Unbound to Swift, including a 16-token
+arithmetic answer, took 26.653 s. Both Swift aliases reused all 39
+prompt tokens and produced the same seeded result as the canonical ID.
+
+The two near-full prompts used repeated padding. Cold first content took
+566.916 / 565.127 s. Both edits hit 261,632 tokens and took 146 / 158 ms
+for a one-token response. GPU memory free after the run was 359 MiB.
+With one through eight slots left on each worker, requests for 16 tokens
+stopped at exactly 262,144 total tokens and produced identical retries.
+A shorter 235,565-token prompt hit the primary's 228,864-token checkpoint
+in the 2 GiB host pool and finished in 8.093 s. A prompt over capacity
+returned HTTP 400. These checks establish capacity and replay behavior.
+They do not measure long-document retrieval accuracy.
+
+### W8 prefill and sparse scoring
 
 Isolated kernel timings in microseconds, SM86, CUDA 13.2, 300 W, median of
 five samples. All output elements matched the original kernels. Input

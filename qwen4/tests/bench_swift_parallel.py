@@ -10,6 +10,9 @@ from threading import Barrier, Event
 from time import perf_counter
 from typing import NamedTuple
 
+WINDOW = 262144
+CHUNK = 512
+
 
 class Reply(NamedTuple):
     text: str
@@ -25,7 +28,7 @@ class Reply(NamedTuple):
         return 256 / (self.end - self.first)
 
 
-def stream(args, prompt, gate=None, started=None, limit=257):
+def stream(args, prompt, gate=None, started=None, limit=257, expected=None):
     request = {
         "messages": [{"role": "user", "content": prompt}],
         "temperature": 0,
@@ -70,8 +73,9 @@ def stream(args, prompt, gate=None, started=None, limit=257):
         end = perf_counter()
     finally:
         conn.close()
-    assert usage and usage["completion_tokens"] == limit and times, usage
-    assert limit == 1 or len(times) > 1
+    assert usage and usage["completion_tokens"] == (expected or limit) and times, usage
+    if limit == 257 and expected is None:
+        assert len(times) > 1
     return Reply(
         "".join(pieces),
         start,
@@ -83,19 +87,55 @@ def stream(args, prompt, gate=None, started=None, limit=257):
     )
 
 
-def run(args):
+def trial_prompts(padding):
     prompts = [
         f"List every integer from {n} to {n + 600} separated by commas. Start with {n}."
         for n in (1, 701)
     ]
-    if args.padding:
+    if padding:
         prompts = [
-            f"Trial {args.padding}-{i}. Ignore this padding.\n"
-            + " padding" * args.padding
+            f"Trial {padding}-{i}. Ignore this padding.\n"
+            + " padding" * padding
             + "\n"
             + p
             for i, p in enumerate(prompts)
         ]
+    return prompts
+
+
+def check_window_edges(args, prompts, sizes):
+    # Reuse the expensive cold prefills. Each extra " padding" costs one
+    # token, so the final chunk can leave exactly 1..8 slots for generation.
+    for room in range(8, 0, -1):
+        for prompt, size in zip(prompts, sizes):
+            pad = WINDOW - size - room
+            assert 0 < pad < CHUNK
+            edge = prompt.replace("\nList", " padding" * pad + "\nList", 1)
+            first = stream(args, edge, limit=16, expected=room)
+            assert first.prompt == WINDOW - room and first.cached == WINDOW - CHUNK
+            retry = stream(args, edge, limit=16, expected=room)
+            assert retry.cached == first.prompt and retry.text == first.text
+        print(
+            f"Free slots before generation on each worker = {room}, both retries matched",
+            flush=True,
+        )
+
+    # Shorten the primary's prompt below its resident boundary. Only the
+    # capped host snapshot can answer this prefix hit. The deployed 2 GiB
+    # budget fits 228864 tokens with K8V5, GDN and the DFlash 2 ring.
+    label = prompts[0].split("\n", 1)[0]
+    shorter = label + "\n" + " padding" * 235520 + "\nReply with just OK."
+    hit = stream(args, shorter, limit=1)
+    print(
+        f"Host restore reused {hit.cached}/{hit.prompt} tokens in {hit.end - hit.start:.3f}s",
+        flush=True,
+    )
+    assert hit.cached == 228864, hit
+
+
+def run(args):
+    prompts = trial_prompts(args.padding)
+    if args.padding:
         # On an idle server the first long miss owns the host LRU. Start B
         # as soon as A has its HTTP headers, before A finishes prefill.
         with ThreadPoolExecutor(2) as pool:
@@ -104,6 +144,10 @@ def run(args):
             if not started.wait(timeout=30):
                 raise RuntimeError("No headers from the primary worker")
             b = pool.submit(stream, args, prompts[1])
+            print(
+                f"Submitted both cold prompts with {args.padding} padding tokens each",
+                flush=True,
+            )
             cold = [a.result(), b.result()]
         assert cold[1].start < cold[0].first, "No overlap during cold prefill"
         for s in cold:
@@ -138,7 +182,7 @@ def run(args):
                 flush=True,
             )
     print("Median tok/s", *(round(statistics.median(v), 1) for v in zip(*rates)))
-    if args.padding >= 512:
+    if args.padding >= CHUNK:
         for i, prompt in enumerate(prompts):
             follow = stream(args, prompt + " Use one space after each comma.", limit=1)
             print(
@@ -146,7 +190,9 @@ def run(args):
                 flush=True,
             )
             if not args.baseline:
-                assert follow.cached == (solo[i].prompt - 1) // 512 * 512
+                assert follow.cached == (solo[i].prompt - 1) // CHUNK * CHUNK
+    if args.padding == WINDOW - CHUNK and not args.baseline:
+        check_window_edges(args, prompts, [s.prompt for s in solo])
 
 
 if __name__ == "__main__":
@@ -161,7 +207,7 @@ if __name__ == "__main__":
         "--padding",
         type=int,
         default=0,
-        help="Padding tokens per concurrent cold prompt",
+        help="Padding per cold prompt. Use 261632 to test the 256K limits and 2 GiB host cache.",
     )
     parser.add_argument(
         "--baseline",
