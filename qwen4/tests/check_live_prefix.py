@@ -6,13 +6,14 @@ import time
 from http.client import HTTPConnection
 
 
-def chat(messages, limit):
+def chat(messages, limit, **sampling):
     body = json.dumps(
         {
             "messages": messages,
             "reasoning_effort": "off",
             "temperature": 0,
             "max_tokens": limit,
+            **sampling,
         }
     ).encode()
     conn = HTTPConnection("127.0.0.1", int(sys.argv[1]), timeout=60)
@@ -75,6 +76,21 @@ cold, usage, _ = chat(longer, 8)
 if usage["prompt_tokens_details"]["cached_tokens"]:
     cold, usage, _ = cold_replay(longer, 8)
 hit, usage, _ = chat(longer, 8)
-assert usage["prompt_tokens_details"]["cached_tokens"] > cached, usage
+assert usage["prompt_tokens_details"]["cached_tokens"] == usage["prompt_tokens"], usage
 assert hit == cold, (hit, cold)
-print("Longer checkpoint matches cold replay.")
+print("Exact retry matches cold replay.")
+
+# Short prompts have no host checkpoint. Vary sampling after greedy decode,
+# then invalidate the resident entry and reproduce the sampled run cold.
+short = [user("Invent ten playful names for a pet owl.")]
+greedy, _, _ = chat(short, 32)
+params = dict(temperature=0.9, top_k=32, seed=42, repetition_penalty=1.1)
+hit, usage, _ = chat(short, 32, **params)
+assert usage["prompt_tokens_details"]["cached_tokens"] == usage["prompt_tokens"], usage
+chat([user("Different prompt.")], 1)
+cold, usage, _ = chat(short, 32, **params)
+assert usage["prompt_tokens_details"]["cached_tokens"] == 0, usage
+assert hit == cold and hit != greedy, (hit, cold, greedy)
+again, usage, _ = chat(short, 32)
+assert again == greedy and usage["prompt_tokens_details"]["cached_tokens"] == usage["prompt_tokens"]
+print("Seeded sampling and greedy retries match cold replay.")

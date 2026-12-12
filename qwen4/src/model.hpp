@@ -114,6 +114,8 @@ public:
     void free_all();
 
     void reset_state();
+    void remember_prompt(const std::vector<int32_t>& ids, int32_t greedy);
+    bool replay_prompt(const std::vector<int32_t>& ids, int32_t& greedy);
     bool capture_state_snapshot(Qwen4StateSnapshot& out) const;
     bool restore_state_snapshot(const Qwen4StateSnapshot& snap);
 
@@ -360,6 +362,12 @@ private:
 
     std::vector<void*> scratch_allocs_;
     int32_t* gdn_completion_ = nullptr;
+    bool copy_prompt_state(bool restore);
+    uint8_t* prompt_state_ = nullptr;
+    std::vector<int32_t> prompt_ids_;
+    int32_t prompt_ctx_[2] = {};
+    int32_t prompt_greedy_ = 0;
+
     void* alloc_scratch(size_t bytes);
     void enqueue_decode_m1_body();
     int32_t finish_sample_from_host_buf(const SamplingParams& p, int k,

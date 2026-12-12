@@ -1,9 +1,51 @@
 # Qwen4 on RTX 3090: measured tuning and DFlash 2 research
 
+## Unbound HTTP prefill and retries, 2026-12-11
+
+RTX 3090 at 300 W, CUDA 13.2, Qwen4-35B-A3B Unbound W4A16, W8 PLE, vision loaded,
+`--ctx 262144 --kv-cache wht4 --mtp 0 --spec-suffix --parallel-text --reuse-prefix`.
+Loopback HTTP, reasoning off, temperature zero, default penalties. Each pair
+is the median of three cold requests and their immediate identical retries
+with one output token. Times include tokenization and HTTP. These are
+short prompts with the full context allocated.
+
+| Prompt tokens | e2395629192f cold / retry (ms) | fbfee36329e5 cold / retry (ms) |
+|---:|---:|---:|
+| 177 | 156.4 / 156.2 | 139.2 / 0.6 |
+| 561 | 488.4 / 67.4 | 442.9 / 0.6 |
+| 1,074 | 914.1 / 71.1 | 834.0 / 0.6 |
+| 2,098 | 1820.0 / 74.3 | 1678.0 / 0.7 |
+| 4,146 | 3711.4 / 76.5 | 3456.9 / 0.8 |
+
+All 15 digits matched the control. The primary restores the exact prompt's
+mutable device state and logits before generating a new answer. A changed
+727-token follow-up reused 512 tokens in 177 ms versus 559 ms cold.
+The 32-token follow-up and seeded retry checks matched cold responses.
+The overflow worker still starts cold. For the same four prompts with 512
+total output tokens, serial throughput including prefill went from 185.80
+to 190.98 tok/s and concurrent SSE from 215.98 to 223.54 tok/s. Text,
+finish reasons and counts matched. Single runs cannot establish a sustained
+decode gain or token-ID parity.
+
+Use `python3 qwen4/tests/bench_prefill.py PORT control.json --record` on the
+private control once, then reuse the file without `--record` for candidates.
+Use a fresh server for each run. Run `check_live_prefix.py PORT` separately
+for changed turns, eviction and sampling.
+
+The grouped gate/up kernel shares dequantization across two routes,
+cutting register count from 146 to 64 with zero spills. Independent warps
+compress index keys. Scoring skips rows where all blocks fit and uses
+the active context during prefill. Synthetic tests compare the grouped
+projection, index compression and dynamic score grid against references
+through 262,144 positions. LM head unpack variants and Hyper-Connection
+prefetch experiments showed no reliable benefit.
+
+## Historical deployment and experiments
+
 **Deployment update:** the user subsequently requested commit and deployment.
 The tuned custom engine is now committed on `main` in `qwen4/` (the temporary
 worktree was removed after verifying every source file matched the commit).
-Strata is served through authenticated llama-swap as `qwen4-35b-a3b` / `qwen4`.
+Strata was served through authenticated llama-swap as `qwen4-35b-a3b` / `qwen4`.
 Live counting measured 449–460 tok/s; arithmetic, aliases, auth and
 Qwen4 → Pi → Qwen4 switching passed. See `strata/README.md` for the
 production-compatible binary, committed checksums and raw deployment evidence.

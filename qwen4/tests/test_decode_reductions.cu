@@ -3,6 +3,7 @@
 #include "../src/kernels.cu"
 #include <algorithm>
 #include <cstdio>
+#include <cstring>
 #include <cstdlib>
 #include <random>
 #include <vector>
@@ -145,9 +146,93 @@ template<int MODE> static void test_attention(std::mt19937& rng) {
     }
 }
 
+static void test_paired_experts(std::mt19937& rng) {
+    using namespace qwen4;
+    constexpr int E = 8, T = 32, H = 2048, I = 512, K = 8;
+    Buffer<__nv_bfloat16> x(T*H), ref(T*K*I), got(T*K*I);
+    Buffer<uint32_t> w(E*2*I*H/8);
+    Buffer<uint16_t> scales(E*2*I*H/128);
+    Buffer<int> offsets(E+1), ids(T*K);
+    std::vector<__nv_bfloat16> hx(T*H);
+    std::vector<uint32_t> hw(E*2*I*H/8);
+    std::vector<uint16_t> hs(E*2*I*H/128);
+    for (auto& v : hx) v = __float2bfloat16((int(rng()%2001)-1000)/1000.f);
+    for (auto& v : hw) v = rng();
+    for (auto& v : hs) v = __half_as_ushort(__float2half((rng()%1000+1)*.00001f));
+    x.put(hx); w.put(hw); scales.put(hs);
+    std::vector<int> order(T*K);
+    for (int i = 0; i < T*K; ++i) order[i] = i;
+    std::shuffle(order.begin(), order.end(), rng);
+    ids.put(order);
+    offsets.put({0,0,1,3,6,13,44,76,T*K});
+    moe_grouped_gate_up_swiglu_w4a16_kernel<<<dim3(I/4,E),128>>>(
+        x.p, offsets.p, ids.p, w.p, scales.p, ref.p, H, I, K);
+    moe_gate_up_pair_kernel<<<dim3(I/4,E),128>>>(x.p, offsets.p, ids.p, w.p, scales.p, got.p);
+    auto a = ref.get(T*K*I), b = got.get(T*K*I);
+    if (std::memcmp(a.data(), b.data(), a.size()*sizeof(a[0]))) std::exit(1);
+    puts("Paired expert projection vs grouped reference, skewed and odd counts: EXACT");
+}
+
+static void test_indexer_grid(std::mt19937& rng) {
+    using namespace qwen4;
+    constexpr int blocks = 65536, T = 513, pos = 3;
+    Buffer<__nv_bfloat16> qk(T*640), tail(512), ref_tail(512), keys(blocks*128), ref_keys(129*128);
+    Buffer<int3> tp(4), ref_tp(4);
+    Buffer<uint16_t> ln(128);
+    std::vector<__nv_bfloat16> input(T*640);
+    for (auto& v : input) v = __float2bfloat16((int(rng()%2001)-1000)/1000.f);
+    qk.put(input);
+    CHECK(cudaMemset(ln.p, 0, 256));
+    CHECK(cudaMemset(keys.p, 0x3c, blocks*128*2));
+    for (int count : {509,510,511,512,513}) {
+        auto compress = [&](int grid, auto& dst, auto& k, auto& p) {
+            CHECK(cudaMemset(k.p, 0x3f, 1024));
+            CHECK(cudaMemset(p.p, 0, 4*sizeof(int3)));
+            qsa_indexer_k_compress_kernel<<<grid,32>>>(qk.p, ln.p, nullptr, pos, count,
+                dst.p, k.p, p.p, ModelConfig::ROPE_THETA, 1e-6f, true, nullptr, nullptr);
+        };
+        compress(1, ref_keys, ref_tail, ref_tp);
+        compress((count+3)/4, keys, tail, tp);
+        auto same = [](auto& a, auto& b, int n) {
+            auto x = a.get(n), y = b.get(n);
+            if (std::memcmp(x.data(), y.data(), n*sizeof(x[0]))) std::exit(1);
+        };
+        same(keys, ref_keys, (pos+count)/4*128);
+        same(tail, ref_tail, 512);
+        same(tp, ref_tp, 4);
+    }
+    Buffer<float> scores(blocks), reference(blocks);
+    Buffer<int> position(1), sel(ModelConfig::IDX_MAX_SELECTED), nsel(1);
+    cudaStream_t stream;
+    CHECK(cudaStreamCreate(&stream));
+    cudaGraph_t graph;
+    cudaGraphExec_t exec;
+    CHECK(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal));
+    launch_qsa_indexer_score_topk(qk.p, keys.p, position.p, 0, 1, 512, scores.p,
+                                  sel.p, nsel.p, blocks, stream);
+    CHECK(cudaStreamEndCapture(stream, &graph));
+    CHECK(cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0));
+    for (int n : {128,2051,2052,8196,262144}) {
+        position.put({n-1});
+        CHECK(cudaMemset(scores.p, 0xff, blocks*sizeof(float)));
+        CHECK(cudaGraphLaunch(exec, stream));
+        CHECK(cudaStreamSynchronize(stream));
+        if (nsel.get(1)[0] != std::min(n/4,512)*4+n%4) std::exit(1);
+        if (n/4 <= 512) {
+            if (!std::isnan(scores.get(1)[0])) std::exit(1);
+        } else {
+            qsa_indexer_score_kernel<<<blocks/4,128>>>(qk.p, keys.p, nullptr, n-1, 1, reference.p, blocks, 512);
+            if (scores.get(n/4) != reference.get(n/4)) std::exit(1);
+        }
+    }
+    CHECK(cudaGraphExecDestroy(exec)); CHECK(cudaGraphDestroy(graph)); CHECK(cudaStreamDestroy(stream));
+    puts("Parallel key compression and dynamic score grid through 262144 tokens: EXACT");
+}
+
 int main() {
     std::mt19937 rng(721);
     test_argmax(); test_long_row(rng); test_router(rng);
     test_attention<0>(rng); test_attention<1>(rng); test_attention<2>(rng);
+    test_paired_experts(rng); test_indexer_grid(rng);
     puts("ALL DECODE REDUCTION TESTS PASSED");
 }

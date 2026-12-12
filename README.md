@@ -20,7 +20,9 @@ All measurements below are from an NVIDIA RTX 3090 (24 GiB, 300 W power limit, C
 
 Custom engine for Qwen4-35B-A3B (40-layer hybrid GDN + QSA sparse attention, 256-expert MoE + shared expert, Hyper-Connections, host-mapped PLE embeddings, native BF16 vision, multi-slot host-RAM LRU prefix cache, and optional MTP / native DFlash 2 speculative decoding).
 
-#### Optimization Campaign Progression (`qwen4-35b-a3b-w4.qbin`, `--mtp 0`, greedy)
+For current Unbound serving results and the cold versus repeated prompt benchmark, see [RTX 3090 measurements](qwen4/PERFORMANCE-3090.md). With `--reuse-prefix`, the primary keeps one exact text prompt on the GPU (~62 MiB) and complete 512-token checkpoints in the host LRU. Sampling runs anew for each request. The second worker prefills independently.
+
+#### Historical Optimization Campaign Progression (`qwen4-35b-a3b-w4.qbin`, `--mtp 0`, greedy)
 
 | Benchmark | Original | Pre-campaign (`743931d`) | Round 1 (`260bb9b`) | Round 2 (`14da20b`) | Latest (`2093b92`, WHT-KV4) | Total Speedup |
 |---|---:|---:|---:|---:|---:|---:|
@@ -35,7 +37,7 @@ Key wins in `2093b92` & `00a5cb8`:
 - **Cooperative-grid Hyper-Connection fusion** (`hc_full_m1_coop`, `-160` launches/tok) + fused GDN/QSA/router decode kernels.
 - **Shared-memory GDN recurrence** (`gated_deltanet_recurrent_m1_norm_fast_kernel`): **2.19×** faster in isolation (`15.2 → 6.9 µs`).
 - **Dedicated sampled CUDA Graph** with device-resident sampling params: live `llama-swap` sampled decode hits **`184.8–189.9 tok/s`** (`seed`-deterministic) vs **`196.5 tok/s`** greedy.
-- **Multi-slot host-RAM LRU prefix cache** (16 slots / 2048 MiB, 0 extra VRAM): shared ~1.1K system prompt drops from `1.006 s` to **`0.111 s`** (**9× faster**, `1104/1123` cached); interleaved multi-tab restore takes **`0.128 s`** (`1131/1151` cached).
+- **Historical unaligned host-RAM LRU prefix cache** (16 slots / 2048 MiB, 0 extra VRAM): shared ~1.1K system prompt drops from `1.006 s` to **`0.111 s`** (**9× faster**, `1104/1123` cached); interleaved multi-tab restore takes **`0.128 s`** (`1131/1151` cached).
 - **Synthetic correctness** on RTX 3090, CUDA 13.2, context 256, four layers and greedy decode. MTP-3 matched all 12 baseline tokens and snapshot restore reproduced identical continuation logits in every KV mode. Maximum absolute logit differences against single-shot prefill were 0.01367 / 0.01562 / 0.03711 for token-by-token input and 0.01172 / 0.01355 / 0.03516 for split input (BF16 / INT8 / WHT4 respectively). Both comparisons use a 0.05 tolerance.
 
 #### Native SM86 DFlash 2 Speculative Decoding (`qwen4-cuda`, W4A16)

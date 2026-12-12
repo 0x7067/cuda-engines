@@ -436,9 +436,13 @@ void handle_chat_completions(int fd, Workers& pool, const std::string& body) {
         st.prefix_pool.push_back(PrefixCacheSlot{toks, std::move(snap), ++st.prefix_lru_clock});
     };
 
+    const bool resident = cacheable && st.cfg.prefix_cache_slots > 0 && max_pool_bytes &&
+                          st.cfg.default_mtp_steps == 0;
+    int32_t cur_tok = 0;
+    const bool replay = resident && st.model.replay_prompt(prompt_ids, cur_tok);
     size_t cached = 0;
     PrefixCacheSlot* best_slot = nullptr;
-    if (cacheable) {
+    if (cacheable && !replay) {
         for (auto& slot : st.prefix_pool) {
             if (slot.tokens.size() < prompt_ids.size() &&
                 (!best_slot || slot.tokens.size() > best_slot->tokens.size()) &&
@@ -447,7 +451,9 @@ void handle_chat_completions(int fd, Workers& pool, const std::string& body) {
             }
         }
     }
-    if (best_slot && st.model.restore_state_snapshot(best_slot->snap)) {
+    if (replay) {
+        cached = prompt_ids.size();
+    } else if (best_slot && st.model.restore_state_snapshot(best_slot->snap)) {
         best_slot->lru_tick = ++st.prefix_lru_clock;
         cached = best_slot->tokens.size();
     } else {
@@ -459,7 +465,6 @@ void handle_chat_completions(int fd, Workers& pool, const std::string& body) {
         st.model.reset_sampling_seen();
     }
 
-    int32_t cur_tok = 0;
     if (!images.empty() && st.vision && st.vision->loaded()) {
         ImageTokenLayout layout;
         std::unordered_map<uint64_t, int32_t> img_ids;
@@ -468,7 +473,7 @@ void handle_chat_completions(int fd, Workers& pool, const std::string& body) {
         cur_tok = st.model.forward_multimodal(
             prompt_ids.data(), static_cast<int>(prompt_ids.size()),
             layout.positions.data(), &images, &layout.starts, st.vision, decode_delta, nullptr);
-    } else {
+    } else if (!replay) {
         // Only checkpoint whole prefill chunks. Reusing a partial chunk or
         // decode state changes GDN rounding relative to cold prefill and can
         // flip greedy tokens. Keep at least one prompt token for the logits.
@@ -499,6 +504,7 @@ void handle_chat_completions(int fd, Workers& pool, const std::string& body) {
         }
         cur_tok = st.model.forward_tokens(prompt_ids.data() + offset,
                                           static_cast<int>(prompt_ids.size() - offset));
+        if (resident) st.model.remember_prompt(prompt_ids, cur_tok);
     }
 
     const uint64_t seed_base = has_seed

@@ -3563,8 +3563,8 @@ __global__ void qsa_indexer_k_compress_kernel(
     int3* __restrict__ tail_pos_buf,
     float rope_theta, float eps, bool commit_tail,
     const int3* __restrict__ positions, const int32_t* __restrict__ d_rope_delta) {
-    // Single warp (32 lanes, 4 elems/lane = 128 dims) processes completed blocks sequentially
-    // (for prefill T<=1024 there are at most 256 blocks, taking < 10 us).
+    // One warp per compressed key. Only warp zero reads the old tail,
+    // so it also owns committing the new tail after consuming the old one.
     int lane = threadIdx.x;
     int pos_start = (d_pos_arr != nullptr) ? d_pos_arr[0] : host_pos_start;
     int total_pos_end = pos_start + T;
@@ -3593,7 +3593,7 @@ __global__ void qsa_indexer_k_compress_kernel(
         return resolve_token_pos(t, d_pos_arr, host_pos_start, positions, d_rope_delta);
     };
 
-    for (int bi = 0; bi < num_blks_out; ++bi) {
+    for (int bi = blockIdx.x; bi < num_blks_out; bi += gridDim.x) {
         int b = first_blk + bi;
         int p0 = b * 4;
         float m[4] = {0.0f, 0.0f, 0.0f, 0.0f};
@@ -3639,7 +3639,7 @@ __global__ void qsa_indexer_k_compress_kernel(
         for (int i = 0; i < 4; ++i) dst[lane * 4 + i] = __float2bfloat16(m[i]);
     }
 
-    if (commit_tail) {
+    if (commit_tail && blockIdx.x == 0) {
         int new_tail_start = (total_pos_end >> 2) * 4;
         int new_tail_len = total_pos_end & 3;
         for (int j = 0; j < new_tail_len; ++j) {
@@ -3669,7 +3669,7 @@ void launch_qsa_indexer_qk_and_compress(
     dim3 qgrid(ModelConfig::IDX_Q_HEADS, T);
     qsa_indexer_q_kernel<<<qgrid, 32, 0, s>>>(
         qk_in, q_ln_w, d_pos_arr, host_pos_start, T, q_idx_out, rope_theta, eps, positions, d_rope_delta);
-    qsa_indexer_k_compress_kernel<<<1, 32, 0, s>>>(
+    qsa_indexer_k_compress_kernel<<<(T + 3) / 4, 32, 0, s>>>(
         qk_in, k_ln_w, d_pos_arr, host_pos_start, T, compressed_k_cache, tail_k_buf, tail_pos_buf,
         rope_theta, eps, commit_tail, positions, d_rope_delta);
 }
@@ -3678,7 +3678,7 @@ __global__ void qsa_indexer_score_kernel(
     const __nv_bfloat16* __restrict__ q_idx,
     const __nv_bfloat16* __restrict__ compressed_k_cache,
     const int32_t* __restrict__ d_pos_arr, int host_pos_start, int T,
-    float* __restrict__ score_scratch, int max_blocks_stride) {
+    float* __restrict__ score_scratch, int max_blocks_stride, int budget_blocks) {
     // 1 warp per (t, block b)
     int t = blockIdx.y;
     int b = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
@@ -3687,25 +3687,26 @@ __global__ void qsa_indexer_score_kernel(
 
     int pos_t = ((d_pos_arr != nullptr) ? d_pos_arr[0] : host_pos_start) + t;
     int num_complete = (pos_t + 1) >> 2;
-    if (b >= num_complete) return;
+    if (num_complete <= budget_blocks) return;
+    for (; b < num_complete; b += gridDim.x * (blockDim.x >> 5)) {
+        const __nv_bfloat16* kb = compressed_k_cache + static_cast<int64_t>(b) * 128;
+        float kv[4];
+#pragma unroll
+        for (int i = 0; i < 4; ++i) kv[i] = __bfloat162float(kb[lane * 4 + i]);
 
-    const __nv_bfloat16* kb = compressed_k_cache + static_cast<int64_t>(b) * 128;
-    float kv[4];
+        float total_score = 0.0f;
 #pragma unroll
-    for (int i = 0; i < 4; ++i) kv[i] = __bfloat162float(kb[lane * 4 + i]);
-
-    float total_score = 0.0f;
+        for (int h = 0; h < ModelConfig::IDX_Q_HEADS; ++h) {
+            const __nv_bfloat16* qh = q_idx + (static_cast<int64_t>(t) * ModelConfig::IDX_Q_HEADS + h) * 128;
+            float dot = 0.0f;
 #pragma unroll
-    for (int h = 0; h < ModelConfig::IDX_Q_HEADS; ++h) {
-        const __nv_bfloat16* qh = q_idx + (static_cast<int64_t>(t) * ModelConfig::IDX_Q_HEADS + h) * 128;
-        float dot = 0.0f;
-#pragma unroll
-        for (int i = 0; i < 4; ++i) dot += __bfloat162float(qh[lane * 4 + i]) * kv[i];
-        dot = warp_reduce_sum(dot);
-        if (dot > 0.0f) total_score += dot;
-    }
-    if (lane == 0) {
-        score_scratch[static_cast<int64_t>(t) * max_blocks_stride + b] = total_score * 0.08838834764831845f; // 1/sqrt(128)
+            for (int i = 0; i < 4; ++i) dot += __bfloat162float(qh[lane * 4 + i]) * kv[i];
+            dot = warp_reduce_sum(dot);
+            if (dot > 0.0f) total_score += dot;
+        }
+        if (lane == 0) {
+            score_scratch[static_cast<int64_t>(t) * max_blocks_stride + b] = total_score * 0.08838834764831845f; // 1/sqrt(128)
+        }
     }
 }
 
@@ -3816,10 +3817,17 @@ void launch_qsa_indexer_score_topk(
     int32_t* out_indices, int32_t* out_num_selected,
     int max_blocks_stride, cudaStream_t s) {
     if (T <= 0) return;
-    int warps_per_blk = 4;
-    dim3 sgrid((max_blocks_stride + warps_per_blk - 1) / warps_per_blk, T);
-    qsa_indexer_score_kernel<<<sgrid, warps_per_blk * 32, 0, s>>>(
-        q_idx, compressed_k_cache, d_pos_arr, host_pos_start, T, score_scratch, max_blocks_stride);
+    // Prefill positions are known on the host. For captured decode graphs
+    // the position is dynamic, so use a bounded grid and stride over long KV.
+    constexpr int warps = 4;
+    int blocks = d_pos_arr ? max_blocks_stride : (host_pos_start + T) / 4;
+    if (blocks > budget_blocks) {
+        int grid = (blocks + warps - 1) / warps;
+        if (d_pos_arr && grid > 512) grid = 512;
+        qsa_indexer_score_kernel<<<dim3(grid, T), warps * 32, 0, s>>>(
+            q_idx, compressed_k_cache, d_pos_arr, host_pos_start, T, score_scratch,
+            max_blocks_stride, budget_blocks);
+    }
     qsa_indexer_topk_select_kernel<<<T, 256, 0, s>>>(
         score_scratch, d_pos_arr, host_pos_start, T, budget_blocks, max_blocks_stride,
         out_indices, out_num_selected);
@@ -4805,6 +4813,59 @@ __global__ void moe_group_tokens_by_expert_kernel(
     }
 }
 
+// Native Qwen4 dimensions. Two routes share unpacked weights. Keeping only
+// one pair live leaves enough registers for more resident warps on SM86.
+__global__ void moe_gate_up_pair_kernel(
+    const __nv_bfloat16* __restrict__ x,
+    const int32_t* __restrict__ offsets, const int32_t* __restrict__ indices,
+    const uint32_t* __restrict__ weights, const uint16_t* __restrict__ scales,
+    __nv_bfloat16* __restrict__ out) {
+    constexpr int hidden = 2048, interm = 512, top_k = 8;
+    constexpr int packs = hidden / 32, groups = hidden / 128;
+    int e = blockIdx.y;
+    int lane = threadIdx.x & 31;
+    int row = blockIdx.x * 4 + (threadIdx.x >> 5);
+    int begin = offsets[e], end = offsets[e + 1];
+    if (begin == end) return;
+    int r = e * (2 * interm) + row;
+    const uint4* packed = reinterpret_cast<const uint4*>(weights) + r * packs;
+    scales += r * groups;
+    for (int pos = begin; pos < end; pos += 2) {
+        int tk[2] = {indices[pos], indices[min(pos + 1, end - 1)]};
+        float gate[2] = {}, up[2] = {};
+#pragma unroll 1
+        for (int i = lane; i < packs; i += 32) {
+            uint4 pg = packed[i], pu = packed[interm * packs + i];
+            uint32_t wg[] = {pg.x, pg.y, pg.z, pg.w};
+            uint32_t wu[] = {pu.x, pu.y, pu.z, pu.w};
+            float sg = f16_to_f32(scales[i / 4]);
+            float su = f16_to_f32(scales[interm * groups + i / 4]);
+            float gs[2] = {}, us[2] = {};
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                Deq8 g = dequant_q4_u32(wg[j]), u = dequant_q4_u32(wu[j]);
+#pragma unroll
+                for (int t = 0; t < 2; ++t) {
+                    uint4 a = reinterpret_cast<const uint4*>(x)[(tk[t] / top_k) * (hidden / 8) + i * 4 + j];
+                    gs[t] += dot8_bf16_u4_pre(a, g);
+                    us[t] += dot8_bf16_u4_pre(a, u);
+                }
+            }
+#pragma unroll
+            for (int t = 0; t < 2; ++t) {
+                gate[t] += gs[t] * sg;
+                up[t] += us[t] * su;
+            }
+        }
+#pragma unroll
+        for (int t = 0; t < 2; ++t) {
+            float g = warp_reduce_sum(gate[t]), u = warp_reduce_sum(up[t]);
+            if (lane == 0 && pos + t < end)
+                out[tk[t] * interm + row] = __float2bfloat16(siluf_fast(g) * u);
+        }
+    }
+}
+
 // Grouped MoE Stage 1 (prefill): loads each active expert's gate_up weights ONCE per 8 routed tokens!
 __global__ void moe_grouped_gate_up_swiglu_w4a16_kernel(
     const __nv_bfloat16* __restrict__ x,
@@ -5230,9 +5291,14 @@ void launch_moe_experts_w4a16(
         interm <= 512 && (interm & 31) == 0) {
         moe_group_tokens_by_expert_kernel<<<1, 256, 0, s>>>(
             topk_ids, T * top_k, num_experts, d_exp_offsets, d_sorted_tk);
-        moe_grouped_gate_up_swiglu_w4a16_kernel<<<dim3((interm + 3) / 4, num_experts), 128, 0, s>>>(
-            x, d_exp_offsets, d_sorted_tk, gate_up_packed, gate_up_scale, d_interm_buf,
-            hidden, interm, top_k);
+        if (hidden == 2048 && interm == 512 && top_k == 8) {
+            moe_gate_up_pair_kernel<<<dim3(128, num_experts), 128, 0, s>>>(
+                x, d_exp_offsets, d_sorted_tk, gate_up_packed, gate_up_scale, d_interm_buf);
+        } else {
+            moe_grouped_gate_up_swiglu_w4a16_kernel<<<dim3((interm + 3) / 4, num_experts), 128, 0, s>>>(
+                x, d_exp_offsets, d_sorted_tk, gate_up_packed, gate_up_scale, d_interm_buf,
+                hidden, interm, top_k);
+        }
         moe_grouped_down_w4a16_shortk_kernel<<<dim3((hidden + 7) / 8, num_experts), 128, 0, s>>>(
             d_interm_buf, d_exp_offsets, d_sorted_tk, topk_weights, down_packed, down_scale,
             d_down_partial, hidden, interm);

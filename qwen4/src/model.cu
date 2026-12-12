@@ -211,6 +211,8 @@ void Qwen4Model::free_all() {
     state_.free_all();
     for (void* p : scratch_allocs_) cudaFree(p);
     scratch_allocs_.clear();
+    prompt_state_ = nullptr;
+    prompt_ids_.clear();
     if (h_sample_buf_) { cudaFreeHost(h_sample_buf_); h_sample_buf_ = nullptr; }
     if (stream_) { cudaStreamDestroy(stream_); stream_ = nullptr; }
     w_ = nullptr;
@@ -325,6 +327,7 @@ bool Qwen4Model::init(const ModelWeights& weights, int max_seq_len, int max_chun
 }
 
 void Qwen4Model::reset_state() {
+    prompt_ids_.clear();
     state_.reset(stream_);
     if (dflash2_ && dflash2_->loaded()) dflash2_->reset(stream_);
     rope_delta_ = 0;
@@ -332,6 +335,63 @@ void Qwen4Model::reset_state() {
     cudaMemcpyAsync(d_rope_delta_, &zero_delta, sizeof(int32_t), cudaMemcpyHostToDevice, stream_);
     ple_ctx_host_[0] = ModelConfig::EOS_TOKEN_ID;
     ple_ctx_host_[1] = ModelConfig::EOS_TOKEN_ID;
+}
+
+// Within one worker, decode only appends to prompt KV and completed index
+// blocks. Save the mutable state and first-token logits before any sampling.
+// Reset and host snapshot restore invalidate the resident prefix.
+bool Qwen4Model::copy_prompt_state(bool restore) {
+    using C = ModelConfig;
+    const size_t linear = state_.num_linear;
+    const size_t tails = static_cast<size_t>(state_.num_full) * C::IDX_COMPRESS_RATIO;
+    const size_t hc = C::HC_HIDDEN_SIZE * sizeof(__nv_bfloat16);
+    struct Region { void* ptr; size_t bytes; };
+    const Region regions[] = {
+        {state_.gdn_conv_state, linear * C::LIN_QKV_DIM * 3 * sizeof(__nv_bfloat16)},
+        {state_.gdn_ssm_state, linear * C::LIN_V_HEADS * 128 * 128 * sizeof(float)},
+        {state_.ple_ctx_ids, sizeof(prompt_ctx_)},
+        {state_.ple_conv_state, hc * C::PLE_CONV_STATE_LEN},
+        {state_.idx_tail_k, tails * C::IDX_HEAD_DIM * sizeof(__nv_bfloat16)},
+        {state_.idx_tail_pos, tails * sizeof(int3)},
+        {state_.last_hc_hidden, hc},
+        {d_logits_, static_cast<size_t>(w_->vocab_size) * sizeof(__nv_bfloat16)},
+    };
+    if (!prompt_state_) {
+        if (restore) return false;
+        size_t size = 0;
+        for (auto r : regions) size += r.bytes;
+        prompt_state_ = static_cast<uint8_t*>(alloc_scratch(size));
+        if (!prompt_state_) {
+            cudaGetLastError();  // optional allocation, fall back to host checkpoints
+            return false;
+        }
+    }
+    uint8_t* saved = prompt_state_;
+    for (auto r : regions) {
+        if (!r.bytes) continue;
+        if (cudaMemcpyAsync(restore ? r.ptr : saved, restore ? saved : r.ptr,
+                            r.bytes, cudaMemcpyDeviceToDevice, stream_) != cudaSuccess)
+            return false;
+        saved += r.bytes;
+    }
+    return true;
+}
+
+void Qwen4Model::remember_prompt(const std::vector<int32_t>& ids, int32_t greedy) {
+    prompt_ids_.clear();
+    if (ids.empty() || state_.cur_pos != static_cast<int>(ids.size()) || rope_delta_ ||
+        !copy_prompt_state(false)) return;
+    prompt_ids_ = ids;
+    prompt_greedy_ = greedy;
+    std::copy_n(ple_ctx_host_, 2, prompt_ctx_);
+}
+
+bool Qwen4Model::replay_prompt(const std::vector<int32_t>& ids, int32_t& greedy) {
+    if (ids.empty() || ids != prompt_ids_ || !copy_prompt_state(true)) return false;
+    state_.cur_pos = static_cast<int>(ids.size());
+    std::copy_n(prompt_ctx_, 2, ple_ctx_host_);
+    greedy = prompt_greedy_;
+    return true;
 }
 
 bool Qwen4Model::capture_state_snapshot(Qwen4StateSnapshot& out) const {
@@ -429,6 +489,7 @@ bool Qwen4Model::capture_state_snapshot(Qwen4StateSnapshot& out) const {
 }
 
 bool Qwen4Model::restore_state_snapshot(const Qwen4StateSnapshot& snap) {
+    prompt_ids_.clear();
     const int total_full = state_.num_full + (state_.has_mtp ? 1 : 0);
     if (!w_ || snap.cur_pos <= 0 || snap.cur_pos > state_.max_seq ||
         snap.num_linear != state_.num_linear || snap.total_full != total_full ||
