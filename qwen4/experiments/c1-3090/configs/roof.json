@@ -1,0 +1,19 @@
+{
+  "bandwidth_gbs": 907.16,
+  "peak_tflops": 72.014,
+  "mfu": 0.5,
+  "dense_gb": 1.162811672,
+  "experts_gb": 16.60944384,
+  "lm_head_gb": 0.5165056,
+  "top_k": 8,
+  "n_experts": 256,
+  "active_params_b": 3,
+  "attn_layers": 10,
+  "attn_heads": 16,
+  "head_dim": 256,
+  "contexts": [
+    0,
+    4096,
+    32768
+  ]
+}

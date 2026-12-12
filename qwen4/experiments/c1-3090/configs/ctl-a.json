@@ -1,0 +1,39 @@
+{
+  "name": "ctl-a",
+  "model": "qwen4",
+  "base_url": "http://127.0.0.1:15897",
+  "concurrency": 1,
+  "require_ac": true,
+  "temperature": 0,
+  "extra_body": {
+    "reasoning_effort": "off"
+  },
+  "prefill_lengths": [
+    6500,
+    52000
+  ],
+  "reps": 6,
+  "argv": [
+    "/data/development/llama-serving/qwen4-cuda/qwen4-cuda-52ee2e605d55",
+    "--parallel-text",
+    "--qbin",
+    "/data/development/llama-serving/qwen4-cuda/qwen4-35b-a3b-unbound-w4-ple-w8.qbin",
+    "--vision",
+    "/data/development/llama-serving/qwen4-cuda/qwen4-35b-a3b-vision.vbin",
+    "--tokenizer",
+    "/data/development/llama-serving/qwen4-cuda/tokenizer.json",
+    "--ctx",
+    "262144",
+    "--kv-cache",
+    "wht4",
+    "--mtp",
+    "0",
+    "--spec-suffix",
+    "--reuse-prefix",
+    "--serve",
+    "--host",
+    "127.0.0.1",
+    "--port",
+    "15897"
+  ]
+}

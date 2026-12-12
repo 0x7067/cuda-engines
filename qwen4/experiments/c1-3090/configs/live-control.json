@@ -1,0 +1,32 @@
+{
+  "argv": [
+    "/opt/qwen4-cuda/qwen4-cuda-52ee2e605d55",
+    "--parallel-text",
+    "--qbin",
+    "/opt/qwen4-cuda/qwen4-35b-a3b-unbound-w4-ple-w8.qbin",
+    "--vision",
+    "/opt/qwen4-cuda/qwen4-35b-a3b-vision.vbin",
+    "--tokenizer",
+    "/opt/qwen4-cuda/tokenizer.json",
+    "--ctx",
+    "262144",
+    "--kv-cache",
+    "wht4",
+    "--mtp",
+    "0",
+    "--spec-suffix",
+    "--reuse-prefix",
+    "--serve",
+    "--host",
+    "127.0.0.1",
+    "--port",
+    "5897"
+  ],
+  "staged_binary_sha256": "52ee2e605d55157619de87d27748887d2b5190c2ba5056a075131def06193c63",
+  "gpu": "RTX 3090",
+  "driver": "595.91.07",
+  "power_limit_W": 300,
+  "context": 262144,
+  "concurrency": 1,
+  "temperature": 0
+}
