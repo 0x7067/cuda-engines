@@ -1,3 +1,4 @@
+#include "swift_dense.hpp"
 #include "generation.hpp"
 #include "http_server.hpp"
 #include "model.hpp"
@@ -59,10 +60,10 @@ static int run_self_test() {
            static_cast<double>(w.host_uva_bytes) / (1024.0 * 1024.0));
 
     const std::vector<int32_t> prompt = {12, 34, 56, 78, 90, 123, 234, 345, 456};
-    const char* mode_names[3] = {"bf16", "int8", "wht4"};
-    const KvCacheMode modes[3] = {KvCacheMode::BF16, KvCacheMode::INT8, KvCacheMode::WHT4};
+    const char* mode_names[] = {"bf16", "int8", "wht4", "k8v4", "k8v5"};
+    const KvCacheMode modes[] = {KvCacheMode::BF16, KvCacheMode::INT8, KvCacheMode::WHT4, KvCacheMode::K8V4, KvCacheMode::K8V5};
 
-    for (int m = 0; m < 3; ++m) {
+    for (int m = 0; m < static_cast<int>(std::size(modes)); ++m) {
         Qwen4Model model;
         if (!model.init(w, /*max_seq=*/256, /*max_chunk=*/32, modes[m])) {
             fprintf(stderr, "Model init failed for kv_mode=%s\n", mode_names[m]);
@@ -193,7 +194,8 @@ static void print_usage(const char* prog) {
            "  --dflash2-drafts <1..7>     Number of DFlash 2 parallel draft tokens (default: 7)\n"
            "  --max-tokens <N>            Max generated tokens (default: 512)\n"
            "  --ctx <N>                   Max context length (default: 32768)\n"
-           "  --kv-cache <bf16|int8|wht4> KV cache format (default: int8)\n"
+           "  --swift-dense-w8 <path>     Swift W8 projection overlay for the matching W4 pack\n"
+           "  --kv-cache <bf16|int8|wht4|k8v4|k8v5> KV cache format (default: int8)\n"
            "  --bench <N>                 Run N decode steps benchmark on loaded model\n"
            "  --profile                   Run CUDA-event per-component profiling breakdown\n"
            "  --tensor-prefill            Use BF16 Tensor Core expert prefill (changes rounding)\n"
@@ -212,7 +214,7 @@ int main(int argc, char** argv) {
     bool do_profile = false;
     bool radix_qsa = false, tensor_prefill = false;
     bool do_bench_suite = false;
-    std::string model_dir, pack_out, pack_vision_out, qbin_path, vision_path, tokenizer_path, prompt_text, dflash2_dir;
+    std::string dense_path, model_dir, pack_out, pack_vision_out, qbin_path, vision_path, tokenizer_path, prompt_text, dflash2_dir;
     std::string effort = "high", served_name;
     std::string host = "0.0.0.0";
     int port = 8080;
@@ -233,6 +235,8 @@ int main(int argc, char** argv) {
             self_test = true;
         } else if (arg == "--serve") {
             serve = true;
+        } else if (arg == "--swift-dense-w8" && i + 1 < argc) {
+            dense_path = argv[++i];
         } else if (arg == "--parallel-text") {
             parallel_text = true;
         } else if (arg == "--reuse-prefix") {
@@ -288,6 +292,8 @@ int main(int argc, char** argv) {
             std::string m = argv[++i];
             if (m == "bf16") kv_mode = KvCacheMode::BF16;
             else if (m == "int8") kv_mode = KvCacheMode::INT8;
+            else if (m == "k8v4") kv_mode = KvCacheMode::K8V4;
+            else if (m == "k8v5") kv_mode = KvCacheMode::K8V5;
             else if (m == "wht4") kv_mode = KvCacheMode::WHT4;
             else { fprintf(stderr, "Unknown --kv-cache: %s\n", m.c_str()); return 1; }
         } else if (arg == "--bench" && i + 1 < argc) {
@@ -312,6 +318,11 @@ int main(int argc, char** argv) {
 
     if (dflash2_shortlist && dflash2_dir.empty()) {
         fprintf(stderr, "--dflash2-shortlist requires --dflash2\n");
+        return 1;
+    }
+    if (!dense_path.empty() && (qbin_path.empty() || do_profile || do_bench_suite || spec_suffix ||
+                                 mtp_steps != 0 || !dflash2_dir.empty())) {
+        fprintf(stderr, "Swift W8 requires matching --qbin, --mtp 0 and no speculation, profile or suite\n");
         return 1;
     }
     if (parallel_text && (!serve || mtp_steps != 0 || !dflash2_dir.empty())) {
@@ -343,6 +354,16 @@ int main(int argc, char** argv) {
         // Both CLI generation and HTTP serving use the process-wide draft depth.
         const bool load_mtp = do_profile || do_bench_suite || (mtp_steps > 0 && (serve || !prompt_text.empty()));
         if (!w.load_from_qbin(qbin_path, load_mtp)) return 1;
+        SwiftDenseOverlay dense;
+        if (!dense_path.empty()) {
+            try {
+                dense.load(dense_path, w.layers);
+                w.layers.swap(dense.layers);
+            } catch (const std::exception& e) {
+                fprintf(stderr, "Swift overlay failed: %s\n", e.what());
+                return 1;
+            }
+        }
         Qwen4Model model;
         if (!model.init(w, ctx, /*max_chunk=*/512, kv_mode, radix_qsa, tensor_prefill)) return 1;
 

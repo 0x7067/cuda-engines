@@ -32,6 +32,83 @@ one-token request and the median of three exact-prompt retries. The retries
 time 128 greedy decode steps over HTTP after the cached first token, with
 reasoning and penalties disabled.
 
+### Swift mixed precision and concurrent streams
+
+The [weight and KV sweep](experiments/swift-gptq/README.md#weight-and-kv-sweep-on-2026-12-12)
+used the original W4 routed experts and W8 PLE. Promoting the shared expert
+and GDN/QSA projections to W8 with INT8 KV raised greedy agreement with CPU
+BF16 from 62 to 69 out of 78 assistant positions versus the W4/WHT4 default.
+Mean KL fell from 0.2524 to 0.1409 nats. These results cover one coding trace.
+The two workers share the W8 overlay. Each has independent KV and recurrent
+state. MTP, DFlash and suffix speculation are disabled in this profile.
+
+After building the matching overlay as described in the sweep, reserve the
+GPU and run the server and benchmark from separate shells.
+
+```sh
+SWIFT_QUALITY=1 qwen4/swift.sh serve --port 18789 --prefix-cache-slots 2
+python3 qwen4/tests/bench_swift_parallel.py 18789
+```
+
+On the RTX 3090 at 300 W, CUDA 13.2, 2026-12-12, the benchmark used
+two short counting prompts with reasoning off, temperature zero and 257
+output tokens per stream. It ran each prompt alone, then both together
+three times with prefix reuse enabled. All concurrent replies matched their
+solo text exactly. Content overlapped for at least 2.489 s per pair.
+The per-stream rates exclude time to first visible content. Combined rates
+include both requests from first submission through last completion.
+These are median concurrent rates at the listed capacities. The prompts
+did not fill the windows. Additional text requests wait for a worker.
+
+| KV | Capacity per worker | Solo A/B tok/s | Concurrent A/B tok/s | Combined tok/s | Free GPU MiB after run |
+|---|---:|---:|---:|---:|---:|
+| INT8 | 131,072 | 163.0 / 162.3 | 102.8 / 102.8 | 206.3 | 1515 |
+| WHT4 | 262,144 | 162.6 / 162.1 | 102.7 / 102.7 | 206.2 | 1211 |
+
+Use INT8 for the smaller cache error measured on the W4 panel. For two
+256K allocations, append `--kv-cache wht4 --ctx 262144` to the quality
+server command. These profiles are text-only and share one overlay.
+
+### Swift W8 decode fusion
+
+On 2026-12-12, the W8 path combined GDN inputs and convolution into one
+kernel, QSA inputs and the indexer into one kernel, and routed W4 and shared
+W8 expert operations into two kernels. This removed 310 launches per
+single-token decode across 40 layers. BF16 rounding remains in the shared
+gate, up and down projections. The sigmoid reduction retains the original
+256-thread order. The four SM86 kernels used 42, 40, 80 and 42 registers
+respectively, with no spills.
+
+All 12 trace files and five KV panels matched their unfused counterparts
+byte for byte. On the same RTX 3090 at 300 W with CUDA 13.2 and radix QSA,
+the median of three forced 128-token runs after 128 tokens of prefill at
+capacity 512 rose from 167.0 to 191.2 tok/s with INT8 KV and from 165.6
+to 189.6 with WHT4. See the [sweep](experiments/swift-gptq/README.md#weight-and-kv-sweep-on-2026-12-12)
+for the read-only parity command.
+
+Using the same two short prompts and 128K per worker as above, INT8 KV,
+no speculation, temperature zero and reasoning off, both fused runs gave
+exact solo/concurrent text matches in all three pairs. Each pair consists
+of two 257-token streams. The final run had 1,519 MiB free. Rates vary
+between server starts. Neither run measured concurrent long prompt prefill.
+
+| Build | Solo A/B tok/s | Concurrent A/B median tok/s | Combined median incl. TTFT |
+|---|---:|---:|---:|
+| Before fusion | 163.0 / 162.3 | 102.8 / 102.8 | 206.3 |
+| First fused run | 175.4 / 182.2 | 107.1 / 106.8 | 214.0 |
+| Final fused dispatch | 191.0 / 191.0 | 111.2 / 111.2 | 223.2 |
+
+### Swift BF16 and GPTQ comparison, 2026-12-12
+
+The [offline calibration experiment](experiments/swift-gptq/README.md)
+compared the original Swift pack with two GPTQ variants on one held-out
+coding trace. On the 300 W RTX 3090 with W4A16, W8 PLE, WHT4 KV, 512
+positions and teacher-forced xhigh text, the combined shared and routed
+gate/up candidate matched BF16 greedy top-1 on 65/78 response positions
+versus 62/78 originally. Mean response KL fell from 0.25239 to 0.24876
+nats. Including the prompt raised KL from 0.28538 to 0.31063. This mixed
+result leaves the original pack as the default.
+
 ### Swift Python expression accuracy
 
 The optional client presents a Python expression as a fenced print call,

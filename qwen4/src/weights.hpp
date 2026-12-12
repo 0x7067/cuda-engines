@@ -83,6 +83,10 @@ struct MoeWeights {
 };
 
 struct LayerWeights {
+    // Offline overlays only. Native QBN4 loads keep the fused W4 paths.
+    bool attention_w8 = false;
+    bool shared_w8 = false;  // shared_gate_proj holds concatenated gate and up
+
     bool is_full = false;
     PleWeights ple;
     HyperConnWeights attn_hc;

@@ -46,11 +46,19 @@ case ${1:-} in
             echo "GPU 0 has $used MiB in use. Swift needs exclusive model access." >&2
             exit 1
         fi
-        args=(--qbin "$pack" --tokenizer "$tokenizer" --kv-cache wht4
-              --ctx 262144 --mtp 0 --effort xhigh --radix-qsa)
+        args=(--qbin "$pack" --tokenizer "$tokenizer" --mtp 0 --effort xhigh --radix-qsa)
+        if [[ ${SWIFT_QUALITY:-0} == 1 ]]; then
+            [[ $1 != bench ]] || { echo "Quality mode supports serve and generate." >&2; exit 2; }
+            overlay=$cache/swift-eval/dense.w8
+            [[ -s $overlay ]] || { echo "Missing Swift overlay $overlay" >&2; exit 1; }
+            args+=(--swift-dense-w8 "$overlay" --kv-cache int8 --ctx 131072)
+        else
+            args+=(--kv-cache wht4 --ctx 262144)
+        fi
         if [[ $1 == serve ]]; then
             args+=(--serve --host 127.0.0.1 --served-model-name "$model"
-                   --parallel-text --reuse-prefix --spec-suffix)
+                   --parallel-text --reuse-prefix)
+            if [[ ${SWIFT_QUALITY:-0} != 1 ]]; then args+=(--spec-suffix); fi
         elif [[ $1 == generate ]]; then
             args+=(--prompt "$2")
             shift

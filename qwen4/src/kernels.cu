@@ -4,6 +4,7 @@
 
 #include <mma.h>
 #include <cooperative_groups.h>
+#include <cassert>
 #include <cmath>
 #include <cfloat>
 #include <cstdio>
@@ -2026,8 +2027,27 @@ void launch_hc_full_m1_coop(
     }
 }
 
-// Fused GDN input projections (T <= 8, K == 2048): qkv (W4) + z (W4) + a (BF16) + b (BF16)
-template <int M_TILE>
+// One warp per W8 row. Keep the 16-element grouping and reduction order
+// of w8a16_linear_kernel<1>, including the BF16 boundary before nonlinearities.
+template<int K>
+__device__ __forceinline__ __nv_bfloat16 w8_decode_row(
+    const __nv_bfloat16* x, const uint32_t* packed, const uint16_t* scales, int row) {
+    const int lane = threadIdx.x & 31;
+    const uint4* w = reinterpret_cast<const uint4*>(packed) + row * (K / 16);
+    const uint2* in = reinterpret_cast<const uint2*>(x);
+    float acc = 0;
+#pragma unroll
+    for (int i = lane; i < K / 16; i += 32) {
+        uint4 p = w[i];
+        const uint2* a = in + 4 * i;
+        float v = dot4_bf16_u2_q8(a[0], p.x) + dot4_bf16_u2_q8(a[1], p.y)
+                + dot4_bf16_u2_q8(a[2], p.z) + dot4_bf16_u2_q8(a[3], p.w);
+        acc += v * f16_to_f32(scales[row * (K / 128) + i / 8]);
+    }
+    return __float2bfloat16(warp_reduce_sum(acc));
+}
+
+template <int M_TILE, bool W8 = false>
 __global__ void gdn_in_proj_fused_kernel(
     const __nv_bfloat16* __restrict__ x,
     const uint32_t* __restrict__ qkv_p, const uint16_t* __restrict__ qkv_s, __nv_bfloat16* __restrict__ out_qkv, int n_qkv,
@@ -2057,7 +2077,7 @@ __global__ void gdn_in_proj_fused_kernel(
     int lane = threadIdx.x & 31;
     int g_row = blockIdx.x * 4 + warp;
 
-    auto run_w4 = [&](const uint32_t* wp, const uint16_t* ws, __nv_bfloat16* dst, int row, int N_out, bool do_conv) {
+    auto run_projection = [&](const uint32_t* wp, const uint16_t* ws, __nv_bfloat16* dst, int row, int N_out, bool do_conv) {
         int words_per_row = K >> 3;
         int scales_per_row = K >> 7;
         const uint4* w4 = reinterpret_cast<const uint4*>(wp + static_cast<int64_t>(row) * words_per_row);
@@ -2065,7 +2085,10 @@ __global__ void gdn_in_proj_fused_kernel(
         float acc[M_TILE];
 #pragma unroll
         for (int tm = 0; tm < M_TILE; ++tm) acc[tm] = 0.0f;
-        for (int idx = lane; idx < (K >> 5); idx += 32) {
+        if constexpr (W8) {
+            acc[0] = __bfloat162float(w8_decode_row<2048>(x, wp, ws, row));
+        }
+        for (int idx = lane; !W8 && idx < (K >> 5); idx += 32) {
             uint4 pw = w4[idx];
             float sv = f16_to_f32(sc[idx >> 2]);
             int wb = idx << 2;
@@ -2097,7 +2120,7 @@ __global__ void gdn_in_proj_fused_kernel(
 #pragma unroll
         for (int tm = 0; tm < M_TILE; ++tm) {
             if (tm < m_cnt) {
-                float s = warp_reduce_sum(acc[tm]);
+                float s = W8 ? acc[0] : warp_reduce_sum(acc[tm]);
                 if (lane == 0) {
                     if constexpr (M_TILE == 1) {
                         if (do_conv && conv_state != nullptr && conv_w != nullptr) {
@@ -2159,9 +2182,9 @@ __global__ void gdn_in_proj_fused_kernel(
     };
 
     if (g_row < n_qkv) {
-        run_w4(qkv_p, qkv_s, out_qkv, g_row, n_qkv, true);
+        run_projection(qkv_p, qkv_s, out_qkv, g_row, n_qkv, true);
     } else if (g_row < n_qkv + n_z) {
-        run_w4(z_p, z_s, out_z, g_row - n_qkv, n_z, false);
+        run_projection(z_p, z_s, out_z, g_row - n_qkv, n_z, false);
     } else if (g_row < n_qkv + n_z + n_a) {
         run_bf16(a_w, out_a, g_row - n_qkv - n_z, n_a);
     } else if (g_row < n_qkv + n_z + n_a + n_b) {
@@ -2176,12 +2199,16 @@ void launch_gdn_in_proj_fused(
     const uint16_t* a_bf16, __nv_bfloat16* out_a, int n_a,
     const uint16_t* b_bf16, __nv_bfloat16* out_b, int n_b,
     int T, int K, cudaStream_t s,
-    __nv_bfloat16* conv_state, const uint16_t* conv_w, bool match_decode) {
+    __nv_bfloat16* conv_state, const uint16_t* conv_w, bool match_decode, bool w8) {
     if (T <= 0) return;
-    if (T <= (match_decode ? 8 : 4) && K <= 2048 && (K & 31) == 0) {
+    if (w8 ? (T == 1 && K == 2048) : (T <= (match_decode ? 8 : 4) && K <= 2048 && (K & 31) == 0)) {
         int total_n = n_qkv + n_z + n_a + n_b;
         int gx = (total_n + 3) / 4;
-        if (T == 1) {
+        if (w8) {
+            gdn_in_proj_fused_kernel<1, true><<<dim3(gx, 1), 128, 0, s>>>(
+                x, qkv_packed, qkv_scale, out_qkv, n_qkv, z_packed, z_scale, out_z, n_z,
+                a_bf16, out_a, n_a, b_bf16, out_b, n_b, T, K, conv_state, conv_w);
+        } else if (T == 1) {
             gdn_in_proj_fused_kernel<1><<<dim3(gx, 1), 128, 0, s>>>(
                 x, qkv_packed, qkv_scale, out_qkv, n_qkv, z_packed, z_scale, out_z, n_z,
                 a_bf16, out_a, n_a, b_bf16, out_b, n_b, T, K, conv_state, conv_w);
@@ -2196,14 +2223,15 @@ void launch_gdn_in_proj_fused(
         }
         return;
     }
-    launch_w4a16_linear(x, qkv_packed, qkv_scale, out_qkv, T, n_qkv, K, s);
-    launch_w4a16_linear(x, z_packed, z_scale, out_z, T, n_z, K, s);
+    auto project = w8 ? launch_w8a16_linear : launch_w4a16_linear;
+    project(x, qkv_packed, qkv_scale, out_qkv, T, n_qkv, K, s, w8 && match_decode);
+    project(x, z_packed, z_scale, out_z, T, n_z, K, s, w8 && match_decode);
     launch_bf16_linear(x, a_bf16, out_a, T, n_a, K, s);
     launch_bf16_linear(x, b_bf16, out_b, T, n_b, K, s);
 }
 
-// Fused QSA input projections (T <= 8, K == 2048): q (W4) + k (W4) + v (W4) + idx_qk (W8)
-template <int M_TILE>
+// Fused QSA inputs. The indexer stays W8 with either projection format.
+template <int M_TILE, bool W8 = false>
 __global__ void qsa_qkv_idx_fused_kernel(
     const __nv_bfloat16* __restrict__ x,
     const uint32_t* __restrict__ q_p, const uint16_t* __restrict__ q_s, __nv_bfloat16* __restrict__ out_q, int n_q,
@@ -2277,6 +2305,17 @@ __global__ void qsa_qkv_idx_fused_kernel(
         }
     };
 
+    if constexpr (W8) {
+        auto project = [&](const uint32_t* p, const uint16_t* sc, __nv_bfloat16* dst, int row) {
+            auto y = w8_decode_row<2048>(x, p, sc, row);
+            if (!lane) dst[row] = y;
+        };
+        if (g_row < n_q) project(q_p, q_s, out_q, g_row);
+        else if (g_row < n_q+n_k) project(k_p, k_s, out_k, g_row-n_q);
+        else if (g_row < n_q+n_k+n_v) project(v_p, v_s, out_v, g_row-n_q-n_k);
+        else if (g_row < n_q+n_k+n_v+n_idx) project(idx_p, idx_s, out_idx, g_row-n_q-n_k-n_v);
+        return;
+    }
     if (g_row < n_q) {
         run_w4(q_p, q_s, out_q, g_row, n_q);
     } else if (g_row < n_q + n_k) {
@@ -2337,12 +2376,16 @@ void launch_qsa_qkv_idx_fused(
     const uint32_t* k_packed, const uint16_t* k_scale, __nv_bfloat16* out_k, int n_k,
     const uint32_t* v_packed, const uint16_t* v_scale, __nv_bfloat16* out_v, int n_v,
     const uint32_t* idx_packed, const uint16_t* idx_scale, __nv_bfloat16* out_idx, int n_idx,
-    int T, int K, cudaStream_t s, bool match_decode) {
+    int T, int K, cudaStream_t s, bool match_decode, bool w8) {
     if (T <= 0) return;
-    if (T <= (match_decode ? 8 : 4) && K <= 2048 && (K & 31) == 0) {
+    if (w8 ? (T == 1 && K == 2048) : (T <= (match_decode ? 8 : 4) && K <= 2048 && (K & 31) == 0)) {
         int total_n = n_q + n_k + n_v + n_idx;
         int gx = (total_n + 3) / 4;
-        if (T == 1) {
+        if (w8) {
+            qsa_qkv_idx_fused_kernel<1, true><<<dim3(gx, 1), 128, 0, s>>>(
+                x, q_packed, q_scale, out_q, n_q, k_packed, k_scale, out_k, n_k,
+                v_packed, v_scale, out_v, n_v, idx_packed, idx_scale, out_idx, n_idx, T, K);
+        } else if (T == 1) {
             qsa_qkv_idx_fused_kernel<1><<<dim3(gx, 1), 128, 0, s>>>(
                 x, q_packed, q_scale, out_q, n_q, k_packed, k_scale, out_k, n_k,
                 v_packed, v_scale, out_v, n_v, idx_packed, idx_scale, out_idx, n_idx, T, K);
@@ -2357,10 +2400,11 @@ void launch_qsa_qkv_idx_fused(
         }
         return;
     }
-    launch_w4a16_linear(x, q_packed, q_scale, out_q, T, n_q, K, s);
-    launch_w4a16_linear(x, k_packed, k_scale, out_k, T, n_k, K, s);
-    launch_w4a16_linear(x, v_packed, v_scale, out_v, T, n_v, K, s);
-    launch_w8a16_linear(x, idx_packed, idx_scale, out_idx, T, n_idx, K, s);
+    auto project = w8 ? launch_w8a16_linear : launch_w4a16_linear;
+    project(x, q_packed, q_scale, out_q, T, n_q, K, s, w8 && match_decode);
+    project(x, k_packed, k_scale, out_k, T, n_k, K, s, w8 && match_decode);
+    project(x, v_packed, v_scale, out_v, T, n_v, K, s, w8 && match_decode);
+    launch_w8a16_linear(x, idx_packed, idx_scale, out_idx, T, n_idx, K, s, w8 && match_decode);
 }
 
 void launch_hc_inject_add(
@@ -3282,6 +3326,64 @@ void launch_rmsnorm_gated_sigmoid(
 // QSA QK-Norm + M-RoPE + Split Gate (BF16, INT8, WHT-KV4)
 // ============================================================================
 
+// K8V4 and K8V5 keep keys and queries in their original basis. Only
+// values are rotated, so the inverse transform follows the weighted sum.
+// K8V5 stores 32 low-nibble words then one high-bit byte per lane.
+template<int M>
+__device__ __forceinline__ void store_mixed_kv(
+    float k[8], float v[8], int lane, int64_t slot, void* keys, void* values,
+    uint16_t* k_scale, uint16_t* v_scale) {
+    cuda_engines::wht256_rademacher_warp(v, lane);
+    float peak = 0, stat = 0;
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        peak = fmaxf(peak, fabsf(k[i]));
+        if constexpr (M == 3) stat += v[i] * v[i];
+        else stat = fmaxf(stat, fabsf(v[i]));
+    }
+    float ks = fmaxf(warp_reduce_max(peak) / 127.f, 1e-8f);
+    float vs;
+    if constexpr (M == 3) vs = sqrtf(warp_reduce_sum(stat) / 256.f);
+    else vs = warp_reduce_max(stat) / 15.f;
+    vs = fmaxf(vs, 1e-8f);
+    if (!lane) {
+        k_scale[slot] = __half_as_ushort(__float2half(ks));
+        v_scale[slot] = __half_as_ushort(__float2half(vs));
+    }
+    auto* kc = static_cast<int8_t*>(keys) + slot * 256;
+    auto* vc = static_cast<uint8_t*>(values) + slot * (M == 3 ? 128 : 160);
+    uint32_t lo = 0, hi = 0;
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        kc[lane*8+i] = max(-127, min(127, __float2int_rn(k[i] * (1.f / ks))));
+        if constexpr (M == 4) {
+            unsigned q = 16 + max(-15, min(15, __float2int_rn(v[i] * (1.f / vs))));
+            lo |= (q & 15u) << (4*i);
+            hi |= (q >> 4) << i;
+        }
+    }
+    if constexpr (M == 3) lo = cuda_engines::pack_wht4_8(v, 1.f / vs);
+    else vc[128 + lane] = hi;
+    reinterpret_cast<uint32_t*>(vc)[lane] = lo;
+}
+
+template<int M>
+__device__ __forceinline__ void load_mixed_kv(
+    const void* keys, const void* values, int64_t slot, int lane, float ks,
+    float vs, float lut, float* k, float* v) {
+    auto* kc = static_cast<const int8_t*>(keys) + slot * 256;
+    auto* vc = static_cast<const uint8_t*>(values) + slot * (M == 3 ? 128 : 160);
+    unsigned lo = reinterpret_cast<const uint32_t*>(vc)[lane];
+    unsigned hi = M == 4 ? vc[128 + lane] : 0;
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        k[i] = kc[lane*8+i] * ks;
+        unsigned code = (lo >> (4*i)) & 15u;
+        if constexpr (M == 3) v[i] = cuda_engines::wht4_dequant_nibble(lut, code) * vs;
+        else v[i] = (int(code | (((hi >> i) & 1u) << 4)) - 16) * vs;
+    }
+}
+
 template <int KV_MODE>
 __global__ void qk_norm_rope_split_gate_kernel(
     const __nv_bfloat16* __restrict__ q_gate_in,
@@ -3443,6 +3545,8 @@ __global__ void qk_norm_rope_split_gate_kernel(
                 kc[lane * 8 + i] = static_cast<int8_t>(max(-127, min(127, qi)));
                 vc[lane * 8 + i] = static_cast<int8_t>(max(-127, min(127, vi8)));
             }
+        } else if constexpr (KV_MODE >= 3) {
+            store_mixed_kv<KV_MODE>(kx, vx, lane, head_slot, k_cache_void, v_cache_void, k_scale, v_scale);
         } else {
             // WHT-KV4 via common/wht4.cuh
             cuda_engines::wht256_rademacher_warp(kx, lane);
@@ -3507,15 +3611,20 @@ void launch_qk_norm_rope_split_gate_wht4(
     const uint16_t* q_norm_w, const uint16_t* k_norm_w,
     const int32_t* d_pos_arr, int host_pos_start, int T,
     __nv_bfloat16* q_out, __nv_bfloat16* gate_out,
-    uint8_t* k_cache_wht4, uint8_t* v_cache_wht4, uint16_t* k_scale, uint16_t* v_scale,
+    uint8_t* k_cache, uint8_t* v_cache, uint16_t* k_scale, uint16_t* v_scale,
     float rope_theta, float eps, cudaStream_t s,
-    const int32_t* block_table, const int3* positions, const int32_t* d_rope_delta) {
-    if (T <= 0) return;
-    dim3 grid(ModelConfig::ATTN_Q_HEADS + ModelConfig::ATTN_KV_HEADS, T);
-    qk_norm_rope_split_gate_kernel<2><<<grid, 32, 0, s>>>(
-        q_gate_in, k_in, v_in, q_norm_w, k_norm_w, d_pos_arr, host_pos_start, T,
-        q_out, gate_out, k_cache_wht4, v_cache_wht4, k_scale, v_scale, rope_theta, eps,
-        block_table, positions, d_rope_delta);
+    const int32_t* block_table, const int3* positions, const int32_t* d_rope_delta, KvCacheMode mode) {
+    auto launch = [&]<int M>() {
+        if (T <= 0) return;
+        dim3 grid(ModelConfig::ATTN_Q_HEADS + ModelConfig::ATTN_KV_HEADS, T);
+        qk_norm_rope_split_gate_kernel<M><<<grid, 32, 0, s>>>(
+            q_gate_in, k_in, v_in, q_norm_w, k_norm_w, d_pos_arr, host_pos_start, T,
+            q_out, gate_out, k_cache, v_cache, k_scale, v_scale, rope_theta, eps,
+            block_table, positions, d_rope_delta);
+    };
+    if (mode == KvCacheMode::K8V4) launch.template operator()<3>();
+    else if (mode == KvCacheMode::K8V5) launch.template operator()<4>();
+    else launch.template operator()<2>();
 }
 
 // ============================================================================
@@ -4006,7 +4115,7 @@ __global__ void qsa_sparse_gqa_kernel(
     }
 
     float lut_reg = 0.0f;
-    if constexpr (KV_MODE == 2) {
+    if constexpr (KV_MODE == 2 || KV_MODE == 3) {
         lut_reg = cuda_engines::wht4_load_lut_reg(lane);
     }
 
@@ -4039,6 +4148,9 @@ __global__ void qsa_sparse_gqa_kernel(
                 kv[i] = static_cast<float>(kc[lane * 8 + i]) * ks;
                 vv[i] = static_cast<float>(vc[lane * 8 + i]) * vs;
             }
+        } else if constexpr (KV_MODE >= 3) {
+            load_mixed_kv<KV_MODE>(k_cache_void, v_cache_void, head_slot, lane,
+                f16_to_f32(k_scale[head_slot]), f16_to_f32(v_scale[head_slot]), lut_reg, kv, vv);
         } else {
             float ks = f16_to_f32(k_scale[head_slot]);
             float vs = f16_to_f32(v_scale[head_slot]);
@@ -4090,7 +4202,7 @@ __global__ void qsa_sparse_gqa_kernel(
 #pragma unroll
     for (int i = 0; i < 8; ++i) acc[i] *= inv_l;
 
-    if constexpr (KV_MODE == 2) {
+    if constexpr (KV_MODE >= 2) {
         // Inverse WHT-256 (self-inverse!) before gating
         cuda_engines::wht256_rademacher_warp(acc, lane);
     }
@@ -4146,7 +4258,7 @@ __global__ void qsa_sparse_gqa_splitk_kernel(
     for (int i = 0; i < 8; ++i) acc[i] = 0.0f;
 
     float lut_reg = 0.0f;
-    if constexpr (KV_MODE == 2) {
+    if constexpr (KV_MODE == 2 || KV_MODE == 3) {
         lut_reg = cuda_engines::wht4_load_lut_reg(lane);
     }
 
@@ -4178,6 +4290,10 @@ __global__ void qsa_sparse_gqa_splitk_kernel(
             const int8_t* vc = reinterpret_cast<const int8_t*>(v_cache_void) + head_slot * 256;
             cur_k[tid] = static_cast<float>(kc[tid]) * ks;
             cur_v[tid] = static_cast<float>(vc[tid]) * vs;
+        } else if constexpr (KV_MODE >= 3) {
+            if (warp == 0) load_mixed_kv<KV_MODE>(k_cache_void, v_cache_void, head_slot, lane,
+                f16_to_f32(k_scale[head_slot]), f16_to_f32(v_scale[head_slot]), lut_reg,
+                cur_k + lane * 8, cur_v + lane * 8);
         } else {
             if (warp == 0) {
                 float ks = f16_to_f32(k_scale[head_slot]);
@@ -4273,7 +4389,7 @@ __global__ void qsa_sparse_gqa_splitk_merge_kernel(
 #pragma unroll
     for (int i = 0; i < 8; ++i) acc[i] *= inv_l;
 
-    if constexpr (KV_MODE == 2) {
+    if constexpr (KV_MODE >= 2) {
         cuda_engines::wht256_rademacher_warp(acc, lane);
     }
 
@@ -4333,25 +4449,30 @@ void launch_qsa_sparse_gqa_kv8(
 
 void launch_qsa_sparse_gqa_wht4(
     const __nv_bfloat16* q, const __nv_bfloat16* gate,
-    const uint8_t* k_cache_wht4, const uint8_t* v_cache_wht4,
+    const uint8_t* k_cache, const uint8_t* v_cache,
     const uint16_t* k_scale, const uint16_t* v_scale,
     const int32_t* selected_indices, const int32_t* num_selected,
     int T, int max_sel_stride, __nv_bfloat16* out, cudaStream_t s,
-    const int32_t* block_table, float* split_scratch) {
-    if (T <= 0) return;
-    if (split_scratch != nullptr && T <= 8) {
-        constexpr int NS = 40;
-        qsa_sparse_gqa_splitk_kernel<2, NS><<<dim3(ModelConfig::ATTN_KV_HEADS, NS, T), 256, 0, s>>>(
-            q, k_cache_wht4, v_cache_wht4, k_scale, v_scale, selected_indices, num_selected,
-            T, max_sel_stride, split_scratch, block_table);
-        qsa_sparse_gqa_splitk_merge_kernel<2, NS><<<dim3(ModelConfig::ATTN_Q_HEADS, T), 32, 0, s>>>(
-            split_scratch, gate, T, out);
-        return;
-    }
-    dim3 grid(ModelConfig::ATTN_Q_HEADS, T);
-    qsa_sparse_gqa_kernel<2><<<grid, 256, 0, s>>>(
-        q, gate, k_cache_wht4, v_cache_wht4, k_scale, v_scale, selected_indices, num_selected,
-        T, max_sel_stride, out, block_table);
+    const int32_t* block_table, float* split_scratch, KvCacheMode mode) {
+    auto launch = [&]<int M>() {
+        if (T <= 0) return;
+        if (split_scratch != nullptr && T <= 8) {
+            constexpr int NS = 40;
+            qsa_sparse_gqa_splitk_kernel<M, NS><<<dim3(ModelConfig::ATTN_KV_HEADS, NS, T), 256, 0, s>>>(
+                q, k_cache, v_cache, k_scale, v_scale, selected_indices, num_selected,
+                T, max_sel_stride, split_scratch, block_table);
+            qsa_sparse_gqa_splitk_merge_kernel<M, NS><<<dim3(ModelConfig::ATTN_Q_HEADS, T), 32, 0, s>>>(
+                split_scratch, gate, T, out);
+            return;
+        }
+        dim3 grid(ModelConfig::ATTN_Q_HEADS, T);
+        qsa_sparse_gqa_kernel<M><<<grid, 256, 0, s>>>(
+            q, gate, k_cache, v_cache, k_scale, v_scale, selected_indices, num_selected,
+            T, max_sel_stride, out, block_table);
+    };
+    if (mode == KvCacheMode::K8V4) launch.template operator()<3>();
+    else if (mode == KvCacheMode::K8V5) launch.template operator()<4>();
+    else launch.template operator()<2>();
 }
 
 // ============================================================================
@@ -5784,16 +5905,8 @@ void launch_moe_shared_down_gate_add_w4a16(
     }
 }
 
-__global__ void moe_shared_gate_add_kernel(
-    __nv_bfloat16* __restrict__ out,
-    const __nv_bfloat16* __restrict__ shared_out,
-    const __nv_bfloat16* __restrict__ x,
-    const uint16_t* __restrict__ shared_gate_w,
-    int T, int hidden) {
-    int t = blockIdx.x;
-    if (t >= T) return;
-
-    const __nv_bfloat16* xt = x + static_cast<int64_t>(t) * hidden;
+__device__ __forceinline__ float shared_gate_block(
+    const __nv_bfloat16* xt, const uint16_t* shared_gate_w, int hidden) {
     float dot = 0.0f;
     for (int d = threadIdx.x; d < hidden; d += blockDim.x) {
         dot += __bfloat162float(xt[d]) * bf16_to_f32(shared_gate_w[d]);
@@ -5809,7 +5922,20 @@ __global__ void moe_shared_gate_add_kernel(
         if (lane == 0) smem[0] = sigmoidf_fast(tot);
     }
     __syncthreads();
-    float g = smem[0];
+    return smem[0];
+}
+
+__global__ void moe_shared_gate_add_kernel(
+    __nv_bfloat16* __restrict__ out,
+    const __nv_bfloat16* __restrict__ shared_out,
+    const __nv_bfloat16* __restrict__ x,
+    const uint16_t* __restrict__ shared_gate_w,
+    int T, int hidden) {
+    int t = blockIdx.x;
+    if (t >= T) return;
+
+    const __nv_bfloat16* xt = x + static_cast<int64_t>(t) * hidden;
+    float g = shared_gate_block(xt, shared_gate_w, hidden);
 
     __nv_bfloat16* ot = out + static_cast<int64_t>(t) * hidden;
     const __nv_bfloat16* st = shared_out + static_cast<int64_t>(t) * hidden;
@@ -5953,6 +6079,7 @@ void launch_commit_compact_gdn(
 // Fused T==1 Routed + Shared MoE (W4A16, interm <= 512)
 // ============================================================================
 
+template<bool SharedW8 = false>
 __global__ void moe_gate_up_routed_shared_w4a16_m1_kernel(
     const __nv_bfloat16* __restrict__ x,
     const int32_t* __restrict__ topk_ids,
@@ -5972,7 +6099,8 @@ __global__ void moe_gate_up_routed_shared_w4a16_m1_kernel(
     interm_buf += blockIdx.y * top_k * interm;
     sh_act += blockIdx.y * interm;
     sh_gate_scalar += blockIdx.y;
-    int blocks_per_exp = (interm + 3) >> 2;
+    constexpr int warps = SharedW8 ? 8 : 4;
+    int blocks_per_exp = (interm + warps - 1) / warps;
     int total_routed_blocks = top_k * blocks_per_exp;
     int total_shared_blocks = total_routed_blocks + blocks_per_exp;
     int bx = blockIdx.x;
@@ -5981,7 +6109,22 @@ __global__ void moe_gate_up_routed_shared_w4a16_m1_kernel(
     int lane = threadIdx.x & 31;
     const uint4* x4 = reinterpret_cast<const uint4*>(x);
 
-    if (bx == 0 && warp == 0) {
+    if constexpr (SharedW8) {
+        // Reserve one 256-thread block for the original sigmoid reduction.
+        if (bx == 0) {
+            float gate = shared_gate_block(x, shared_gate_w, hidden);
+            if (!threadIdx.x) *sh_gate_scalar = gate;
+            return;
+        }
+        --bx;
+        if (bx >= total_routed_blocks) {
+            int row = (bx - total_routed_blocks) * warps + warp;
+            float g = __bfloat162float(w8_decode_row<2048>(x, shared_gate_packed, shared_gate_scale, row));
+            float u = __bfloat162float(w8_decode_row<2048>(x, shared_gate_packed, shared_gate_scale, row + interm));
+            if (!lane) sh_act[row] = __float2bfloat16(siluf_fast(g) * u);
+            return;
+        }
+    } else if (bx == 0 && warp == 0) {
         const uint4* w4 = reinterpret_cast<const uint4*>(shared_gate_w);
         float acc = 0.0f;
         for (int idx = lane; idx < (hidden >> 3); idx += 32) {
@@ -6016,7 +6159,7 @@ __global__ void moe_gate_up_routed_shared_w4a16_m1_kernel(
     if (bx < total_routed_blocks) {
         int k = bx / blocks_per_exp;
         int d_blk = bx - k * blocks_per_exp;
-        d = d_blk * 4 + warp;
+        d = d_blk * warps + warp;
         if (d >= interm) return;
         int e = topk_ids[k];
         int64_t ep = static_cast<int64_t>(e) * (2 * interm) * words_per_row;
@@ -6028,7 +6171,7 @@ __global__ void moe_gate_up_routed_shared_w4a16_m1_kernel(
         dst   = interm_buf + static_cast<int64_t>(k) * interm + d;
     } else {
         int d_blk = bx - total_routed_blocks;
-        d = d_blk * 4 + warp;
+        d = d_blk * warps + warp;
         if (d >= interm) return;
         wp_g4 = reinterpret_cast<const uint4*>(shared_gate_packed + static_cast<int64_t>(d) * words_per_row);
         ws_g  = shared_gate_scale + static_cast<int64_t>(d) * scales_per_row;
@@ -6057,7 +6200,8 @@ __global__ void moe_gate_up_routed_shared_w4a16_m1_kernel(
     }
 }
 
-__global__ void __launch_bounds__(288) moe_down_top8_kernel(
+template<bool SharedW8 = false>
+__global__ void __launch_bounds__(SharedW8 ? 320 : 288) moe_down_top8_kernel(
     const __nv_bfloat16* __restrict__ interm_buf,
     const int32_t* __restrict__ topk_ids,
     const float* __restrict__ topk_weights,
@@ -6084,17 +6228,25 @@ __global__ void __launch_bounds__(288) moe_down_top8_kernel(
     const int lane = threadIdx.x & 15;
     const int n = blockIdx.x * rows + row;
     __shared__ float partial[9][rows];
-    const int e = k == 8 ? 0 : topk_ids[k];
-    const int off = e * hidden + n;
-    const uint4* x = reinterpret_cast<const uint4*>(k == 8 ? sh_act : interm_buf + k * interm) + lane * 4;
-    const uint4* w = reinterpret_cast<const uint4*>(k == 8 ? shared_down_packed : down_packed);
-    const uint16_t* sc = k == 8 ? shared_down_scale : down_scale;
-    uint4 pw = w[off * 16 + lane];
-    float scale = f16_to_f32(sc[off * 4 + lane / 4]);
-    float acc = (dot8_bf16_u4_q4(x[0],pw.x) + dot8_bf16_u4_q4(x[1],pw.y)
-               + dot8_bf16_u4_q4(x[2],pw.z) + dot8_bf16_u4_q4(x[3],pw.w)) * scale;
-    acc = half_warp_reduce_sum(acc);
-    if (!lane) partial[k][row] = acc;
+    // W8 uses a full warp for each of the two shared rows.
+    if (SharedW8 && k >= 8) {
+        int r = k - 8;
+        float v = __bfloat162float(w8_decode_row<512>(sh_act, shared_down_packed, shared_down_scale,
+                                                      blockIdx.x * rows + r));
+        if (!(threadIdx.x & 31)) partial[8][r] = v;
+    } else {
+        const int e = k == 8 ? 0 : topk_ids[k];
+        const int off = e * hidden + n;
+        const uint4* x = reinterpret_cast<const uint4*>(k == 8 ? sh_act : interm_buf + k * interm) + lane * 4;
+        const uint4* w = reinterpret_cast<const uint4*>(k == 8 ? shared_down_packed : down_packed);
+        const uint16_t* sc = k == 8 ? shared_down_scale : down_scale;
+        uint4 pw = w[off * 16 + lane];
+        float scale = f16_to_f32(sc[off * 4 + lane / 4]);
+        float acc = (dot8_bf16_u4_q4(x[0],pw.x) + dot8_bf16_u4_q4(x[1],pw.y)
+                   + dot8_bf16_u4_q4(x[2],pw.z) + dot8_bf16_u4_q4(x[3],pw.w)) * scale;
+        acc = half_warp_reduce_sum(acc);
+        if (!lane) partial[k][row] = acc;
+    }
     __syncthreads();
     if (threadIdx.x < rows) {
         int r = threadIdx.x;
@@ -6200,7 +6352,19 @@ void launch_moe_routed_and_shared_w4a16_m1(
     __nv_bfloat16* d_sh_act,
     float* d_sh_gate_scalar,
     __nv_bfloat16* out,
-    int hidden, int interm, int top_k, cudaStream_t s, int rows) {
+    int hidden, int interm, int top_k, cudaStream_t s, int rows, bool shared_w8) {
+    if (shared_w8) {
+        assert(hidden == 2048 && interm == 512 && top_k == 8);
+        moe_gate_up_routed_shared_w4a16_m1_kernel<true><<<dim3(1 + (top_k + 1) * (interm / 8), rows), 256, 0, s>>>(
+            x, topk_ids, gate_up_packed, gate_up_scale, shared_gate_packed, shared_gate_scale,
+            nullptr, nullptr, shared_gate_w, d_interm_buf, d_sh_act, d_sh_gate_scalar,
+            hidden, interm, top_k);
+        moe_down_top8_kernel<true><<<dim3(hidden / 2, rows), 320, 0, s>>>(
+            d_interm_buf, topk_ids, topk_weights, down_packed, down_scale,
+            d_sh_act, shared_down_packed, shared_down_scale, d_sh_gate_scalar,
+            out, hidden, interm, top_k);
+        return;
+    }
     int blocks_per_exp = (interm + 3) >> 2;
     int grid_gu = (top_k + 1) * blocks_per_exp;
     moe_gate_up_routed_shared_w4a16_m1_kernel<<<dim3(grid_gu, rows), 128, 0, s>>>(

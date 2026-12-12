@@ -617,6 +617,31 @@ static void test_qsa_indexer_and_sparse_gqa() {
     if (err_i8 > 0.02f || err_w4 > 0.10f) {
         printf("FAIL\n"); exit(1);
     }
+    // The two mixed layouts have different layer strides for K and V.
+    float* split;
+    CUDA_CHECK(cudaMalloc(&split, 16 * 40 * 260 * sizeof(float)));
+    for (auto mode : {KvCacheMode::K8V4, KvCacheMode::K8V5}) {
+        auto* keys = reinterpret_cast<uint8_t*>(d_kc_i8);
+        auto* values = reinterpret_cast<uint8_t*>(d_vc_i8);
+        launch_qk_norm_rope_split_gate_wht4(d_qg, d_ki, d_vi, d_qn, d_kn, nullptr, 0, GSEQ,
+            d_q_w4, d_gate, keys, values, d_ks4, d_vs4, ModelConfig::ROPE_THETA, 1e-6f,
+            0, nullptr, nullptr, nullptr, mode);
+        for (bool split_k : {false, true}) {
+            launch_qsa_sparse_gqa_wht4(d_q_w4 + last * 4096, d_gate + last * 4096,
+                keys, values, d_ks4, d_vs4, d_gsel, d_gnsel, 1, NSEL_TEST, d_o_w4,
+                0, nullptr, split_k ? split : nullptr, mode);
+            CUDA_CHECK(cudaMemcpy(o_w4.data(), d_o_w4, 4096 * 2, cudaMemcpyDeviceToHost));
+            float err = 0;
+            for (int i = 0; i < 4096; ++i) {
+                float diff = fabsf(bf16_to_f32_host(o_w4[i]) - bf16_to_f32_host(o_bf[i]));
+                if (!std::isfinite(diff)) exit(1);
+                err = std::max(err, diff);
+            }
+            printf("k8v%d_%s=%.4f ", mode == KvCacheMode::K8V4 ? 4 : 5, split_k ? "split" : "serial", err);
+            if (err > 0.10f) exit(1);
+        }
+    }
+    cudaFree(split);
     printf("PASS\n");
 
     cudaFree(d_qk); cudaFree(d_qidx); cudaFree(d_ck); cudaFree(d_tailk); cudaFree(d_tailpos);
@@ -823,13 +848,96 @@ static void test_mtp_hc_fuse() {
     cudaFree(d_ne); cudaFree(d_nh); cudaFree(d_fe); cudaFree(d_fh);
 }
 
+// Exercise the W8 overlay without loading a checkpoint. Compare BF16 bits
+// at the convolution state, projection and MoE boundaries used by decode.
+static void test_swift_decode_fusion() {
+    using B = __nv_bfloat16;
+    constexpr int H = 2048, I = 512, E = 8, N = 128;
+    std::mt19937 rng(315);
+    std::vector<void*> allocations;
+    auto upload = [&]<typename T>(std::vector<T> data) {
+        T* p;
+        CUDA_CHECK(cudaMalloc(&p, data.size() * sizeof(T)));
+        allocations.push_back(p);
+        CUDA_CHECK(cudaMemcpy(p, data.data(), data.size() * sizeof(T), cudaMemcpyHostToDevice));
+        return p;
+    };
+    auto bf = [&](int n) {
+        std::vector<uint16_t> v(n);
+        fill_rand_bf16(v, rng, 0.1f);
+        return upload(v);
+    };
+    auto buf = [&](int n) { return reinterpret_cast<B*>(bf(n)); };
+    auto packed = [&](int n) {
+        std::vector<uint32_t> v(n);
+        for (auto& word : v) word = rng();
+        return upload(v);
+    };
+    auto scales = [&](int n) {
+        std::vector<uint16_t> v(n / 128);
+        for (auto& f : v) f = f32_to_f16(0.001f * (1 + rng() % 5));
+        return upload(v);
+    };
+    auto exact = [](B* a, B* b, int n, const char* what) {
+        std::vector<uint16_t> ref(n), fused(n);
+        CUDA_CHECK(cudaMemcpy(ref.data(), a, n * 2, cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaMemcpy(fused.data(), b, n * 2, cudaMemcpyDeviceToHost));
+        if (ref != fused) {
+            fprintf(stderr, "Swift W8 %s differs at %td\n", what,
+                    std::mismatch(ref.begin(), ref.end(), fused.begin()).first - ref.begin());
+            exit(1);
+        }
+    };
+    B *x = buf(H), *ref = buf(H), *out = buf(H);
+    auto *w = packed(2 * I * H / 4);
+    auto *sc = scales(2 * I * H);
+    auto projection = [&](int j) {
+        launch_w8a16_linear(x, w + j*N*H/4, sc + j*N*H/128, ref + j*N, 1, N, H, 0);
+    };
+    for (int j = 0; j < 4; ++j) projection(j);
+    launch_qsa_qkv_idx_fused(x, w, sc, out, N,
+        w+N*H/4, sc+N*H/128, out+N, N, w+2*N*H/4, sc+2*N*H/128, out+2*N, N,
+        w+3*N*H/4, sc+3*N*H/128, out+3*N, N, 1, H, 0, false, true);
+    exact(ref, out, 4*N, "QSA");
+
+    B *state = buf(3*N), *state2 = buf(3*N);
+    CUDA_CHECK(cudaMemcpy(state2, state, 6*N, cudaMemcpyDeviceToDevice));
+    auto *conv = bf(4*N), *a = bf(32*H), *b = bf(32*H);
+    launch_bf16_linear(x, a, ref+2*N, 1, 32, H, 0);
+    launch_bf16_linear(x, b, ref+2*N+32, 1, 32, H, 0);
+    launch_causal_conv1d_silu(ref, state, conv, 1, N, nullptr, 0, N);
+    CUDA_CHECK(cudaMemset(out, 0, H*2));
+    launch_gdn_in_proj_fused(x, w, sc, out, N, w+N*H/4, sc+N*H/128, out+N, N,
+        a, out+2*N, 32, b, out+2*N+32, 32, 1, H, 0, state2, conv, false, true);
+    exact(ref, out, 2*N+64, "GDN");
+    exact(state, state2, 3*N, "convolution state");
+
+    auto *ids = upload(std::vector<int32_t>{7,2,6,3,0,5,1,4});
+    auto *wt = upload(std::vector<float>{.27f,.21f,.16f,.13f,.09f,.08f,.04f,.02f});
+    auto *gu = packed(E*2*I*H/8), *down = packed(E*I*H/8), *sd = packed(I*H/4);
+    auto *gs = scales(E*2*I*H), *ds = scales(E*I*H), *ss = scales(I*H), *gate = bf(H);
+    B *inter = buf(E*I), *sh = buf(2*I), *act = buf(I), *shared = buf(H);
+    launch_moe_experts_w4a16(x, ids, wt, gu, gs, down, ds, inter, ref, 1, H, I, E, 0);
+    launch_w8a16_linear(x, w, sc, sh, 1, 2*I, H, 0);
+    launch_swiglu_split(sh, act, 1, I, 0);
+    launch_w8a16_linear(act, sd, ss, shared, 1, H, I, 0);
+    launch_moe_shared_gate_add(ref, shared, x, gate, 1, H, 0);
+    launch_moe_routed_and_shared_w4a16_m1(x, ids, wt, gu, gs, down, ds, w, sc,
+        nullptr, nullptr, sd, ss, gate, buf(E*I), buf(I), upload(std::vector<float>(1)),
+        out, H, I, E, 0, 1, true);
+    exact(ref, out, H, "MoE");
+    for (auto p : allocations) CUDA_CHECK(cudaFree(p));
+    printf("Swift W8 fused GDN, QSA and mixed MoE decode EXACT\n");
+}
+
 int main() {
+    test_swift_decode_fusion();
     test_hyper_connections();
     test_ple_ngram_and_conv();
     test_gdn_sigmoid_gate();
     test_qsa_indexer_and_sparse_gqa();
     test_moe_router_and_experts();
     test_mtp_hc_fuse();
-    printf("ALL 6 QWEN4 KERNEL TESTS PASSED!\n");
+    printf("ALL 7 QWEN4 KERNEL TESTS PASSED!\n");
     return 0;
 }

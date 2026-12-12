@@ -28,12 +28,6 @@ struct SamplingParams {
 int32_t sample_logits_cpu(std::vector<float>& logits, const SamplingParams& p,
                           const std::vector<int32_t>& history, uint64_t& rng_state);
 
-enum class KvCacheMode : uint8_t {
-    BF16 = 0,
-    INT8 = 1,
-    WHT4 = 2,
-};
-
 struct Qwen4State {
     int max_seq = 0;
     int max_blocks = 0;  // ceil(max_seq / 4) for QSA compressed keys

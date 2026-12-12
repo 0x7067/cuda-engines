@@ -126,9 +126,10 @@ void Qwen4State::allocate(int n_linear, int n_full, int max_seq_len, KvCacheMode
             kv_layer_bytes_v = kv_layer_bytes_k;
             kv_layer_scale_elems = head_slots;
         } else {
-            // WHT4: 128 bytes per 256-dim head
-            kv_layer_bytes_k = head_slots * (ModelConfig::ATTN_HEAD_DIM / 2);
-            kv_layer_bytes_v = kv_layer_bytes_k;
+            const int key_bits = kv_mode == KvCacheMode::WHT4 ? 4 : 8;
+            const int value_bits = kv_mode == KvCacheMode::K8V5 ? 5 : 4;
+            kv_layer_bytes_k = head_slots * ModelConfig::ATTN_HEAD_DIM * key_bits / 8;
+            kv_layer_bytes_v = head_slots * ModelConfig::ATTN_HEAD_DIM * value_bits / 8;
             kv_layer_scale_elems = head_slots;
         }
         cudaMalloc(&k_cache, static_cast<size_t>(total_full) * kv_layer_bytes_k);
@@ -624,32 +625,29 @@ void Qwen4Model::run_layer(const LayerWeights& lw, int layer_idx, int lin_idx, i
     }
 
     // 3. Linear Attention (GDN) OR Full Sparse Attention (QSA)
+    auto project8 = [&](const QuantLinear& w, const __nv_bfloat16* x, __nv_bfloat16* y) {
+        launch_w8a16_linear(x, w.packed, w.scale, y, T, w.N, w.K, stream_, capture_verify);
+    };
     if (!lw.is_full) {
         __nv_bfloat16* conv_st = state_.gdn_conv_state + static_cast<size_t>(lin_idx) * ModelConfig::LIN_QKV_DIM * 3;
         float* ssm_st = state_.gdn_ssm_state + static_cast<size_t>(lin_idx) * ModelConfig::LIN_V_HEADS * 128 * 128;
 
-        if (T == 1 && !capture_verify) {
-            launch_gdn_in_proj_fused(
-                d_x_in_,
-                lw.lin.in_proj_qkv.packed, lw.lin.in_proj_qkv.scale, d_gdn_qkv_, ModelConfig::LIN_QKV_DIM,
-                lw.lin.in_proj_z.packed, lw.lin.in_proj_z.scale, d_gdn_z_, ModelConfig::LIN_VAL_DIM,
-                lw.lin.in_proj_a, d_gdn_a_, ModelConfig::LIN_V_HEADS,
-                lw.lin.in_proj_b, d_gdn_b_, ModelConfig::LIN_V_HEADS,
-                1, ModelConfig::HIDDEN_SIZE, stream_, conv_st, lw.lin.conv1d_w);
+        const bool single = T == 1 && !capture_verify;
+        launch_gdn_in_proj_fused(
+            d_x_in_,
+            lw.lin.in_proj_qkv.packed, lw.lin.in_proj_qkv.scale, d_gdn_qkv_, ModelConfig::LIN_QKV_DIM,
+            lw.lin.in_proj_z.packed, lw.lin.in_proj_z.scale, d_gdn_z_, ModelConfig::LIN_VAL_DIM,
+            lw.lin.in_proj_a, d_gdn_a_, ModelConfig::LIN_V_HEADS,
+            lw.lin.in_proj_b, d_gdn_b_, ModelConfig::LIN_V_HEADS,
+            T, ModelConfig::HIDDEN_SIZE, stream_, single ? conv_st : nullptr,
+            single ? lw.lin.conv1d_w : nullptr, capture_verify, lw.attention_w8);
+        if (single) {
             launch_gated_deltanet_recurrent_m1_norm(
                 d_gdn_qkv_, d_gdn_z_, d_gdn_a_, d_gdn_b_, lw.lin.A_log, lw.lin.dt_bias, lw.lin.norm_w,
                 ssm_st, d_gdn_norm_, gdn_completion_,
                 ModelConfig::LIN_K_HEADS, ModelConfig::LIN_V_HEADS, ModelConfig::LIN_HEAD_DIM,
                 ModelConfig::RMS_EPS, stream_);
         } else {
-            launch_gdn_in_proj_fused(
-                d_x_in_,
-                lw.lin.in_proj_qkv.packed, lw.lin.in_proj_qkv.scale, d_gdn_qkv_, ModelConfig::LIN_QKV_DIM,
-                lw.lin.in_proj_z.packed, lw.lin.in_proj_z.scale, d_gdn_z_, ModelConfig::LIN_VAL_DIM,
-                lw.lin.in_proj_a, d_gdn_a_, ModelConfig::LIN_V_HEADS,
-                lw.lin.in_proj_b, d_gdn_b_, ModelConfig::LIN_V_HEADS,
-                T, ModelConfig::HIDDEN_SIZE, stream_, nullptr, nullptr, capture_verify);
-
             __nv_bfloat16* raw_in = capture_verify ? (d_gdn_conv_raw_ + static_cast<size_t>(lin_idx) * MAX_MTP_VERIFY * ModelConfig::LIN_QKV_DIM) : nullptr;
             float* c_decay = capture_verify ? (d_gdn_c_decay_ + static_cast<size_t>(lin_idx) * MAX_MTP_VERIFY * ModelConfig::LIN_V_HEADS) : nullptr;
             float* c_knorm = capture_verify ? (d_gdn_c_knorm_ + static_cast<size_t>(lin_idx) * MAX_MTP_VERIFY * ModelConfig::LIN_K_HEADS * 128) : nullptr;
@@ -664,7 +662,8 @@ void Qwen4Model::run_layer(const LayerWeights& lw, int layer_idx, int lin_idx, i
                 d_gdn_core_, d_gdn_z_, lw.lin.norm_w, d_gdn_norm_,
                 T, ModelConfig::LIN_V_HEADS, ModelConfig::LIN_HEAD_DIM, ModelConfig::RMS_EPS, stream_);
         }
-        launch_w4a16_linear(d_gdn_norm_, lw.lin.out_proj.packed, lw.lin.out_proj.scale,
+        if (lw.attention_w8) project8(lw.lin.out_proj, d_gdn_norm_, d_blk_out_);
+        else launch_w4a16_linear(d_gdn_norm_, lw.lin.out_proj.packed, lw.lin.out_proj.scale,
                             d_blk_out_, T, ModelConfig::HIDDEN_SIZE, ModelConfig::LIN_VAL_DIM, stream_, capture_verify);
     } else {
         launch_qsa_qkv_idx_fused(
@@ -673,7 +672,7 @@ void Qwen4Model::run_layer(const LayerWeights& lw, int layer_idx, int lin_idx, i
             lw.full.k_proj.packed, lw.full.k_proj.scale, d_k_in_, ModelConfig::ATTN_KV_DIM,
             lw.full.v_proj.packed, lw.full.v_proj.scale, d_v_in_, ModelConfig::ATTN_KV_DIM,
             lw.full.indexer.index_qk_proj.packed, lw.full.indexer.index_qk_proj.scale, d_idx_qk_, ModelConfig::IDX_QK_DIM,
-            T, ModelConfig::HIDDEN_SIZE, stream_, capture_verify);
+            T, ModelConfig::HIDDEN_SIZE, stream_, capture_verify, lw.attention_w8);
 
         uint8_t* kc_base = reinterpret_cast<uint8_t*>(state_.k_cache) + static_cast<size_t>(full_idx) * state_.kv_layer_bytes_k;
         uint8_t* vc_base = reinterpret_cast<uint8_t*>(state_.v_cache) + static_cast<size_t>(full_idx) * state_.kv_layer_bytes_v;
@@ -697,7 +696,7 @@ void Qwen4Model::run_layer(const LayerWeights& lw, int layer_idx, int lin_idx, i
             launch_qk_norm_rope_split_gate_wht4(
                 d_q_gate_, d_k_in_, d_v_in_, lw.full.q_norm_w, lw.full.k_norm_w,
                 d_pos_start, pos_start, T, d_q_, d_gate_,
-                kc_base, vc_base, ks_base, vs_base, ModelConfig::ROPE_THETA, ModelConfig::RMS_EPS, stream_, nullptr, d_pos_3d, delta_ptr);
+                kc_base, vc_base, ks_base, vs_base, ModelConfig::ROPE_THETA, ModelConfig::RMS_EPS, stream_, nullptr, d_pos_3d, delta_ptr, state_.kv_mode);
         }
 
         // QSA Indexer (index_qk_proj already fused into launch_qsa_qkv_idx_fused above)
@@ -728,10 +727,11 @@ void Qwen4Model::run_layer(const LayerWeights& lw, int layer_idx, int lin_idx, i
         } else {
             launch_qsa_sparse_gqa_wht4(
                 d_q_, d_gate_, kc_base, vc_base, ks_base, vs_base,
-                d_idx_sel_, d_idx_nsel_, T, ModelConfig::IDX_MAX_SELECTED, d_attn_out_, stream_, nullptr, d_qsa_split_);
+                d_idx_sel_, d_idx_nsel_, T, ModelConfig::IDX_MAX_SELECTED, d_attn_out_, stream_, nullptr, d_qsa_split_, state_.kv_mode);
         }
 
-        launch_w4a16_linear(d_attn_out_, lw.full.o_proj.packed, lw.full.o_proj.scale,
+        if (lw.attention_w8) project8(lw.full.o_proj, d_attn_out_, d_blk_out_);
+        else launch_w4a16_linear(d_attn_out_, lw.full.o_proj.packed, lw.full.o_proj.scale,
                                 d_blk_out_, T, ModelConfig::HIDDEN_SIZE, ModelConfig::ATTN_Q_DIM, stream_, capture_verify);
     }
 
@@ -762,7 +762,7 @@ void Qwen4Model::run_layer(const LayerWeights& lw, int layer_idx, int lin_idx, i
     if (T != 1) {
         launch_moe_router_topk8(d_x_in_, lw.moe.gate_w, d_moe_ids_, d_moe_wts_, T, ModelConfig::HIDDEN_SIZE, lw.moe.num_experts, ModelConfig::TOP_K, stream_, d_router_logits_, d_router_done_, capture_verify);
     }
-    if ((T == 1 || capture_verify) && ModelConfig::MOE_INTERM_SIZE == ModelConfig::SHARED_INTERM_SIZE && ModelConfig::MOE_INTERM_SIZE <= 512) {
+    if ((T == 1 || (capture_verify && !lw.shared_w8)) && ModelConfig::MOE_INTERM_SIZE == ModelConfig::SHARED_INTERM_SIZE && ModelConfig::MOE_INTERM_SIZE <= 512) {
         launch_moe_routed_and_shared_w4a16_m1(
             d_x_in_, d_moe_ids_, d_moe_wts_,
             lw.moe.experts_gate_up_packed, lw.moe.experts_gate_up_scale,
@@ -772,7 +772,7 @@ void Qwen4Model::run_layer(const LayerWeights& lw, int layer_idx, int lin_idx, i
             lw.moe.shared_down_proj.packed, lw.moe.shared_down_proj.scale,
             lw.moe.shared_expert_gate,
             d_moe_interm_, d_sh_act_, d_sh_gate_scalar_, d_blk_out_,
-            ModelConfig::HIDDEN_SIZE, ModelConfig::MOE_INTERM_SIZE, ModelConfig::TOP_K, stream_, T);
+            ModelConfig::HIDDEN_SIZE, ModelConfig::MOE_INTERM_SIZE, ModelConfig::TOP_K, stream_, T, lw.shared_w8);
     } else {
         launch_moe_experts_w4a16(
             d_x_in_, d_moe_ids_, d_moe_wts_,
@@ -781,7 +781,12 @@ void Qwen4Model::run_layer(const LayerWeights& lw, int layer_idx, int lin_idx, i
             d_moe_interm_, d_blk_out_, T, ModelConfig::HIDDEN_SIZE, ModelConfig::MOE_INTERM_SIZE, ModelConfig::TOP_K, stream_,
             lw.moe.num_experts, d_moe_exp_offsets_, d_moe_sorted_tk_, d_moe_accum_, tensor_prefill_);
 
-        if (T < 16) {
+        if (lw.shared_w8) {
+            project8(lw.moe.shared_gate_proj, d_x_in_, d_sh_gu_);
+            launch_swiglu_split(d_sh_gu_, d_sh_act_, T, ModelConfig::SHARED_INTERM_SIZE, stream_);
+            project8(lw.moe.shared_down_proj, d_sh_act_, d_sh_out_);
+            launch_moe_shared_gate_add(d_blk_out_, d_sh_out_, d_x_in_, lw.moe.shared_expert_gate, T, ModelConfig::HIDDEN_SIZE, stream_);
+        } else if (T < 16) {
             launch_moe_shared_gate_up_swiglu_w4a16(
                 d_x_in_, lw.moe.shared_gate_proj.packed, lw.moe.shared_gate_proj.scale,
                 lw.moe.shared_up_proj.packed, lw.moe.shared_up_proj.scale,
@@ -1787,7 +1792,7 @@ void Qwen4Model::profile_breakdown(int long_ctx_pos) {
                     else
                         launch_qk_norm_rope_split_gate_wht4(d_q_gate_, d_k_in_, d_v_in_, lw.full.q_norm_w, lw.full.k_norm_w,
                                                             nullptr, pos_start, T, d_q_, d_gate_,
-                                                            kc_base, vc_base, ks_base, vs_base, ModelConfig::ROPE_THETA, ModelConfig::RMS_EPS, stream_, nullptr, nullptr, d_rope_delta_);
+                                                            kc_base, vc_base, ks_base, vs_base, ModelConfig::ROPE_THETA, ModelConfig::RMS_EPS, stream_, nullptr, nullptr, d_rope_delta_, state_.kv_mode);
                 });
                 __nv_bfloat16* idx_ck = state_.idx_compressed_k + static_cast<size_t>(full_idx) * state_.max_blocks * ModelConfig::IDX_HEAD_DIM;
                 __nv_bfloat16* idx_tk = state_.idx_tail_k + static_cast<size_t>(full_idx) * ModelConfig::IDX_COMPRESS_RATIO * ModelConfig::IDX_HEAD_DIM;
@@ -1808,7 +1813,7 @@ void Qwen4Model::profile_breakdown(int long_ctx_pos) {
                                                   ks_base, vs_base, d_idx_sel_, d_idx_nsel_, T, ModelConfig::IDX_MAX_SELECTED, d_attn_out_, stream_, nullptr, d_qsa_split_);
                     else
                         launch_qsa_sparse_gqa_wht4(d_q_, d_gate_, kc_base, vc_base, ks_base, vs_base,
-                                                   d_idx_sel_, d_idx_nsel_, T, ModelConfig::IDX_MAX_SELECTED, d_attn_out_, stream_, nullptr, d_qsa_split_);
+                                                   d_idx_sel_, d_idx_nsel_, T, ModelConfig::IDX_MAX_SELECTED, d_attn_out_, stream_, nullptr, d_qsa_split_, state_.kv_mode);
                 });
                 t_qsa_o += timed([&] {
                     launch_w4a16_linear(d_attn_out_, lw.full.o_proj.packed, lw.full.o_proj.scale,

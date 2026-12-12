@@ -4,6 +4,14 @@
 
 namespace qwen4 {
 
+enum class KvCacheMode : uint8_t {
+    BF16 = 0,
+    INT8 = 1,
+    WHT4 = 2,
+    K8V4 = 3,
+    K8V5 = 4,
+};
+
 // Fixed architecture constants for Qwen/Qwen4-35B-A3B (Qwen4MoeForConditionalGeneration)
 struct ModelConfig {
     static constexpr int VOCAB_SIZE          = 248320;

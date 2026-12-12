@@ -42,7 +42,7 @@ $(BUILD_DIR)/dflash2.o: src/dflash2.cu src/dflash2.hpp src/config.hpp src/weight
 $(BUILD_DIR)/http_server.o: src/http_server.cpp src/stream_writer.hpp src/generation.hpp src/response.hpp src/http_server.hpp src/model.hpp src/dflash2.hpp src/tokenizer.hpp src/vision.hpp src/parsers.hpp ../common/qwen_parsers.hpp src/json.hpp ../common/json.hpp | $(BUILD_DIR)
 	$(CXX) $(CXXFLAGS) -I$(CUDA_ROOT)/targets/x86_64-linux/include -c "$<" -o "$@"
 
-$(BUILD_DIR)/main.o: src/main.cpp src/generation.hpp src/http_server.hpp src/model.hpp src/dflash2.hpp src/weights.hpp src/config.hpp src/tokenizer.hpp src/vision.hpp | $(BUILD_DIR)
+$(BUILD_DIR)/main.o: src/main.cpp src/swift_dense.hpp src/generation.hpp src/http_server.hpp src/model.hpp src/dflash2.hpp src/weights.hpp src/config.hpp src/tokenizer.hpp src/vision.hpp | $(BUILD_DIR)
 	$(CXX) $(CXXFLAGS) -I$(CUDA_ROOT)/targets/x86_64-linux/include -c "$<" -o "$@"
 
 $(BUILD_DIR)/qwen4-cuda: $(BUILD_DIR)/main.o $(BUILD_DIR)/http_server.o $(BUILD_DIR)/model.o $(BUILD_DIR)/dflash2.o $(BUILD_DIR)/weights.o $(BUILD_DIR)/kernels.o $(BUILD_DIR)/vision.o $(BUILD_DIR)/safetensors.o $(BUILD_DIR)/tokenizer.o | $(BUILD_DIR)
@@ -79,3 +79,23 @@ bench-qsa-select: $(BUILD_DIR)/bench_qsa_select
 
 $(BUILD_DIR)/bench_qsa_select: tests/bench_qsa_select.cu $(BUILD_DIR)/kernels.o | $(BUILD_DIR)
 	$(NVCC) $(NVCCFLAGS) --ptxas-options=-v -Isrc $^ -o "$@" $(LDFLAGS)
+
+$(BUILD_DIR)/score_swift: experiments/swift-gptq/score.cpp $(BUILD_DIR)/model.o $(BUILD_DIR)/dflash2.o $(BUILD_DIR)/weights.o $(BUILD_DIR)/kernels.o $(BUILD_DIR)/vision.o $(BUILD_DIR)/safetensors.o $(BUILD_DIR)/tokenizer.o
+	$(NVCC) $(NVCCFLAGS) -Isrc $^ -o "$@" $(LDFLAGS)
+
+$(BUILD_DIR)/routed.so: experiments/swift-gptq/routed.cpp | $(BUILD_DIR)
+	$(CXX) $(CXXFLAGS) -march=native -fopenmp -shared -fPIC "$<" -o "$@"
+
+# Re-score existing logit dumps without fetching shards or reserving the GPU.
+.PHONY: swift-quality
+SWIFT_EVAL_DIR ?= /data/development/model-cache/swift-eval
+PYTHON ?= python3
+swift-quality:
+	$(PYTHON) experiments/swift-gptq/compare.py "$(SWIFT_EVAL_DIR)" --routed
+
+$(BUILD_DIR)/sweep_swift: experiments/swift-gptq/sweep.cpp src/swift_dense.hpp $(BUILD_DIR)/model.o $(BUILD_DIR)/dflash2.o $(BUILD_DIR)/weights.o $(BUILD_DIR)/kernels.o $(BUILD_DIR)/vision.o $(BUILD_DIR)/safetensors.o $(BUILD_DIR)/tokenizer.o
+	$(NVCC) $(NVCCFLAGS) -Isrc $(filter %.cpp %.o,$^) -o "$@" $(LDFLAGS)
+
+.PHONY: swift-sweep-report
+swift-sweep-report:
+	$(PYTHON) experiments/swift-gptq/report.py "$(SWIFT_EVAL_DIR)"
