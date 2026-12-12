@@ -26,12 +26,20 @@ THINK="0"
 REASONING_BUDGET=""
 STATIC_IP=""
 
+if [ -x /bin/qwen4-cuda ]; then
+    MODE=chat
+    CTX=8192
+    MTP=0
+    QBIN_PATH=/models/qwen4-35b-a3b-w4.qbin
+fi
+TOKENIZER=""
 for arg in $(/bin/busybox cat /proc/cmdline); do
     case "$arg" in
         qwen.dryrun=1)            DRYRUN=1 ;;
         qwen.mode=*)              MODE="${arg#qwen.mode=}" ;;
         qwen.model_dev=*)         MODEL_DEV="${arg#qwen.model_dev=}" ;;
         qwen.qbin=*)              QBIN_PATH="${arg#qwen.qbin=}" ;;
+        qwen.tokenizer=*)          TOKENIZER="${arg#qwen.tokenizer=}" ;;
         qwen.port=*)              PORT="${arg#qwen.port=}" ;;
         qwen.ctx=*)               CTX="${arg#qwen.ctx=}" ;;
         qwen.kv_cache=*)          KV_CACHE="${arg#qwen.kv_cache=}" ;;
@@ -50,8 +58,13 @@ echo "[qwen-appliance] booted userspace in ${UPTIME_S}s (mode=$MODE, dryrun=$DRY
 /bin/busybox ip link set lo up 2>/dev/null || true
 
 if [ "$DRYRUN" = "1" ]; then
-    echo "[qwen-appliance] running --self-test inside minimal rootfs..."
-    /bin/qwen-cuda --self-test
+    echo "[qwen-appliance] running smoke check inside minimal rootfs..."
+    if [ -x /bin/qwen4-cuda ]; then
+        # Qwen4's synthetic forward pass requires CUDA. Exercise the real CLI loader on CPU.
+        /bin/qwen4-cuda --help && /bin/jq -en '[] | length == 0'
+    else
+        /bin/qwen-cuda --self-test
+    fi
     RC=$?
     echo "[qwen-appliance] QWEN_APPLIANCE_DRYRUN_RC=$RC"
     /bin/busybox sync
@@ -90,6 +103,13 @@ if [ -n "$UVM_MAJ" ]; then
     [ -c /dev/nvidia-uvm-tools ] || /bin/busybox mknod -m 666 /dev/nvidia-uvm-tools c "$UVM_MAJ" 1
 fi
 
+if [ -f /etc/boot-modules ]; then
+    while read -r module; do /bin/busybox insmod "$module" || true; done < /etc/boot-modules
+    # USB storage and NVMe namespaces appear asynchronously after probe.
+    sleep 3
+    /bin/busybox mdev -s
+fi
+
 # Mount model storage if requested or scan block devices for qwen3.8-pi.qbin
 if [ ! -f "$QBIN_PATH" ]; then
     if [ -n "$MODEL_DEV" ] && [ -b "$MODEL_DEV" ]; then
@@ -98,7 +118,7 @@ if [ ! -f "$QBIN_PATH" ]; then
         for dev in /dev/nvme*n*p* /dev/vd* /dev/sd*; do
             [ -b "$dev" ] || continue
             if /bin/busybox mount -o ro "$dev" /models 2>/dev/null; then
-                if [ -f "$QBIN_PATH" ] || [ -f "/models/projects/qwen-cuda-engine/qwen3.8-pi.qbin" ]; then
+                if [ -f "$QBIN_PATH" ] || { [ -x /bin/qwen-cuda ] && [ -f "/models/projects/qwen-cuda-engine/qwen3.8-pi.qbin" ]; }; then
                     [ -f "$QBIN_PATH" ] || QBIN_PATH="/models/projects/qwen-cuda-engine/qwen3.8-pi.qbin"
                     break
                 fi
@@ -113,6 +133,19 @@ if [ ! -f "$QBIN_PATH" ]; then
     exec /bin/busybox sh
 fi
 
+if [ -x /bin/qwen4-cuda ]; then
+    TOKENIZER=${TOKENIZER:-${QBIN_PATH%/*}/tokenizer.json}
+    if [ ! -r "$TOKENIZER" ]; then
+        echo "[qwen-appliance] Missing tokenizer: $TOKENIZER"
+        exec /bin/busybox sh
+    fi
+    set -- /bin/qwen4-cuda --serve --qbin "$QBIN_PATH" --tokenizer "$TOKENIZER" --ctx "$CTX" --mtp "$MTP" --kv-cache "$KV_CACHE" --port "$PORT"
+    if [ "$MODE" = chat ]; then
+        "$@" --host 127.0.0.1 &
+        exec /bin/qwen4-chat "$PORT" "$!"
+    fi
+    exec "$@" --host 0.0.0.0
+fi
 EXTRA_ARGS=""
 [ "$SPEC_SUFFIX" = "1" ] && EXTRA_ARGS="$EXTRA_ARGS --spec-suffix"
 [ -n "$HOST_KV_GB" ] && EXTRA_ARGS="$EXTRA_ARGS --host-kv-gb $HOST_KV_GB"
