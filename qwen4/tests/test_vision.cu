@@ -4,6 +4,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <cstring>
 #include <fstream>
 
 int main(int argc, char** argv) {
@@ -93,6 +94,13 @@ int main(int argc, char** argv) {
     double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
     if (!ok || cudaMemcpy(result.data(), out, result.size() * 2, cudaMemcpyDeviceToHost) != cudaSuccess)
         return 1;
+    std::vector<__nv_bfloat16> streamed(result.size());
+    if (!encoder.load_vbin(path, true) ||
+        cudaMemset(out, 0xff, result.size() * 2) != cudaSuccess ||
+        !encoder.encode_image(img, out, nullptr) ||
+        cudaMemcpy(streamed.data(), out, streamed.size() * 2, cudaMemcpyDeviceToHost) != cudaSuccess ||
+        std::memcmp(result.data(), streamed.data(), result.size() * 2)) return 1;
+    std::puts("PASS streamed BF16 vision matches resident encoder bit for bit");
     cudaFree(out);
     float lo = INFINITY, hi = -INFINITY;
     double sum = 0, squares = 0;

@@ -82,6 +82,7 @@ SHA256
               --kv-cache k8v5 --ctx 262144 --mtp 0 --effort xhigh --radix-qsa)
         if [[ $1 == serve ]]; then
             args+=(--serve --host 127.0.0.1 --served-model-name "$model"
+                   --vision-host /data/development/llama-serving/qwen4-cuda/qwen4-35b-a3b-vision.vbin
                    --parallel-text --reuse-prefix)
         elif [[ $1 == generate ]]; then
             args+=(--prompt "$2")

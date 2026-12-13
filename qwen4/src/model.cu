@@ -1171,7 +1171,7 @@ int32_t Qwen4Model::forward_multimodal(
         return next_tok;
     }
 
-    enqueue_prefill(tokens, T, pos_3d, images, image_starts, vision, decode_rope_delta);
+    if (!enqueue_prefill(tokens, T, pos_3d, images, image_starts, vision, decode_rope_delta)) return -1;
     // Final hyper_connection_mixer on last token -> lm_head -> argmax
     launch_grouped_gemma_rmsnorm(state_.last_hc_hidden, w_->hc_mixer.hc_norm, d_H_norm_, 1, ModelConfig::HC_COUNT, ModelConfig::HIDDEN_SIZE, ModelConfig::RMS_EPS, stream_);
     launch_hc_mix_and_inject_w8(
@@ -1198,7 +1198,7 @@ int32_t Qwen4Model::forward_multimodal(
     return next_tok;
 }
 
-void Qwen4Model::enqueue_prefill(
+bool Qwen4Model::enqueue_prefill(
     const int32_t* tokens, int T,
     const int3* pos_3d,
     const std::vector<PreprocessedImage>* images,
@@ -1211,8 +1211,12 @@ void Qwen4Model::enqueue_prefill(
         img_embs.resize(images->size(), nullptr);
         for (size_t i = 0; i < images->size(); ++i) {
             size_t elems = static_cast<size_t>((*images)[i].num_tokens()) * ModelConfig::HIDDEN_SIZE;
-            cudaMalloc(&img_embs[i], elems * sizeof(__nv_bfloat16));
-            vision->encode_image((*images)[i], img_embs[i], stream_);
+            if (cudaMalloc(&img_embs[i], elems * sizeof(__nv_bfloat16)) != cudaSuccess ||
+                !vision->encode_image((*images)[i], img_embs[i], stream_)) {
+                for (auto* p : img_embs) if (p) cudaFree(p);
+                cudaGetLastError();
+                return false;
+            }
         }
     }
 
@@ -1291,6 +1295,7 @@ void Qwen4Model::enqueue_prefill(
     for (auto* p : img_embs) {
         if (p) cudaFree(p);
     }
+    return true;
 }
 
 int32_t Qwen4Model::mtp_step(int32_t next_token_id, int mtp_pos, std::vector<float>* out_logits_host) {

@@ -175,6 +175,7 @@ static void print_usage(const char* prog) {
            "  --model <dir> --pack-vision <out.vbin>  Pack Qwen4 ViT weights to .vbin\n"
            "  --ple-quant <w4|w8>         PLE n-gram table quantization for --pack (default: w4 = 9.8 GiB)\n"
            "  --qbin <path>               Load packed .qbin v1 weights\n"
+           "  --vision-host <path.vbin>   Stream BF16 vision layers from pinned host memory\n"
            "  --vision <path.vbin>        Load packed .vbin vision encoder weights\n"
            "  --tokenizer <path>          Load tokenizer.json (from tokenizer-compat/tokenizer.json)\n"
            "  --serve                     Run OpenAI-compatible HTTP/SSE server (/v1/chat/completions)\n"
@@ -214,6 +215,7 @@ int main(int argc, char** argv) {
     bool do_profile = false;
     bool radix_qsa = false, tensor_prefill = false;
     bool do_bench_suite = false;
+    bool vision_host = false;
     std::string dense_path, model_dir, pack_out, pack_vision_out, qbin_path, vision_path, tokenizer_path, prompt_text, dflash2_dir;
     std::string effort = "high", served_name;
     std::string host = "0.0.0.0";
@@ -255,7 +257,8 @@ int main(int argc, char** argv) {
             served_name = argv[++i];
         } else if (arg == "--port" && i + 1 < argc) {
             port = std::atoi(argv[++i]);
-        } else if (arg == "--vision" && i + 1 < argc) {
+        } else if ((arg == "--vision" || arg == "--vision-host") && i + 1 < argc) {
+            vision_host = arg == "--vision-host";
             vision_path = argv[++i];
         } else if (arg == "--model" && i + 1 < argc) {
             model_dir = argv[++i];
@@ -376,7 +379,7 @@ int main(int argc, char** argv) {
         VisionEncoder vision;
         const VisionEncoder* vision_ptr = nullptr;
         if (!vision_path.empty()) {
-            if (!vision.load_vbin(vision_path)) {
+            if (!vision.load_vbin(vision_path, vision_host)) {
                 fprintf(stderr, "Failed to load vision weights from %s\n", vision_path.c_str());
                 return 1;
             }

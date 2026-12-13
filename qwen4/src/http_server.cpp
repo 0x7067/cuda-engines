@@ -285,7 +285,16 @@ void handle_chat_completions(int fd, Workers& pool, const std::string& body) {
                         } else if (const auto* u = part.get("url"); u && u->is_string()) {
                             url = u->str_val;
                         }
-                        if (!url.empty()) {
+                        if (url.empty()) {
+                            send_json_response(fd, 400, "Bad Request",
+                                               R"({"error":{"message":"Missing image URL"}})");
+                            return;
+                        } else {
+                            if (!pool.primary.vision || !pool.primary.vision->loaded()) {
+                                send_json_response(fd, 400, "Bad Request",
+                                                   "{\"error\":{\"message\":\"Vision is disabled\"}}");
+                                return;
+                            }
                             // Bound image decoding and its temporary memory to the vision worker.
                             if (!lease) lease.emplace(pool, true);
                             PreprocessedImage img;
@@ -428,16 +437,17 @@ void handle_chat_completions(int fd, Workers& pool, const std::string& body) {
                                 .count();
 
     StreamWriter writer(fd);
-    if (stream) {
+    auto start_stream = [&]() {
         std::string hdr =
             "HTTP/1.1 200 OK\r\n"
             "Content-Type: text/event-stream\r\n"
             "Cache-Control: no-cache\r\n"
             "Access-Control-Allow-Origin: *\r\n"
             "Connection: close\r\n\r\n";
-        if (!writer.push(hdr)) return;
-        if (!writer.push(make_sse_chunk(req_id, created, st.cfg.model_name, "{\"role\":\"assistant\"}"))) return;
-    }
+        if (!writer.push(hdr)) return false;
+        return writer.push(make_sse_chunk(req_id, created, st.cfg.model_name, "{\"role\":\"assistant\"}"));
+    };
+    if (stream && images.empty() && !start_stream()) return;
 
     const bool cacheable = st.cfg.reuse_prefix && images.empty();
     const size_t max_pool_bytes = st.cfg.prefix_cache_max_mb * 1024ULL * 1024ULL;
@@ -495,7 +505,7 @@ void handle_chat_completions(int fd, Workers& pool, const std::string& body) {
         st.model.reset_sampling_seen();
     }
 
-    if (!images.empty() && st.vision && st.vision->loaded()) {
+    if (!images.empty()) {
         ImageTokenLayout layout;
         std::unordered_map<uint64_t, int32_t> img_ids;
         layout.layout(prompt_ids.data(), static_cast<int>(prompt_ids.size()), 0, 0, &images, img_ids);
@@ -503,6 +513,13 @@ void handle_chat_completions(int fd, Workers& pool, const std::string& body) {
         cur_tok = st.model.forward_multimodal(
             prompt_ids.data(), static_cast<int>(prompt_ids.size()),
             layout.positions.data(), &images, &layout.starts, st.vision, decode_delta, nullptr);
+        if (cur_tok < 0) {
+            st.model.reset_state();
+            send_json_response(fd, 503, "Service Unavailable",
+                               "{\"error\":{\"message\":\"Image encoding failed\"}}");
+            return;
+        }
+        if (stream && !start_stream()) return;
     } else if (!replay) {
         // Only checkpoint whole prefill chunks. Reusing a partial chunk or
         // decode state changes GDN rounding relative to cold prefill and can

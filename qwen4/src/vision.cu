@@ -512,10 +512,10 @@ bool VisionEncoder::pack_from_hf(const std::string& dir, const std::string& path
 }
 
 VisionEncoder::~VisionEncoder() {
-    if (pool_) cudaFree(pool_);
+    if (pool_) host_ ? cudaFreeHost(pool_) : cudaFree(pool_);
 }
 
-bool VisionEncoder::load_vbin(const std::string& path) {
+bool VisionEncoder::load_vbin(const std::string& path, bool host) {
     auto specs = schema();
     size_t size = 0;
     for (const auto& spec : specs)
@@ -526,17 +526,26 @@ bool VisionEncoder::load_vbin(const std::string& path) {
     char header[8];
     if (!in.read(header, 8) || memcmp(header, magic, 8)) return false;
     BF* pool = nullptr;
-    std::vector<char> chunk(8 << 20);
-    if (cudaMalloc(&pool, size) != cudaSuccess) return false;
-    for (size_t off = 0; off < size; off += chunk.size()) {
-        size_t n = std::min(chunk.size(), size - off);
-        if (!in.read(chunk.data(), n) ||
-            cudaMemcpy(pool + off / 2, chunk.data(), n, cudaMemcpyHostToDevice) != cudaSuccess) {
-            cudaFree(pool);
+    if (host) {
+        if (cudaMallocHost(&pool, size) != cudaSuccess) return false;
+        if (!in.read(reinterpret_cast<char*>(pool), size)) {
+            cudaFreeHost(pool);
             return false;
         }
+    } else {
+        std::vector<char> chunk(8 << 20);
+        if (cudaMalloc(&pool, size) != cudaSuccess) return false;
+        for (size_t off = 0; off < size; off += chunk.size()) {
+            size_t n = std::min(chunk.size(), size - off);
+            if (!in.read(chunk.data(), n) ||
+                cudaMemcpy(pool + off / 2, chunk.data(), n, cudaMemcpyHostToDevice) != cudaSuccess) {
+                cudaFree(pool);
+                return false;
+            }
+        }
     }
-    if (pool_) cudaFree(pool_);
+    if (pool_) host_ ? cudaFreeHost(pool_) : cudaFree(pool_);
+    host_ = host;
     pool_ = pool;
     size_t off = 0;
     for (const auto& spec : specs) {
@@ -559,7 +568,19 @@ bool VisionEncoder::encode_image(const PreprocessedImage& img, BF* out, cudaStre
     int pitch = (s + 15) / 16 * 16;
     size_t head_size = size_t(pitch) * V::NUM_HEADS * HEAD_STRIDE;
     count += 3 * head_size + size_t(V::NUM_HEADS) * QUERY_CHUNK * pitch;
-    if (cudaMalloc(&ws, count * 2) != cudaSuccess) return false;
+    // schema() packs each bias directly after its weight. The merger has the
+    // largest pair. Stream ordering protects reuse until the previous kernel finishes.
+    constexpr size_t capacity = size_t(V::MERGER_IN) * (V::MERGER_IN + 1);
+    if (cudaMalloc(&ws, (count + (host_ ? capacity : 0)) * sizeof(BF)) != cudaSuccess) return false;
+    bool ok = true;
+    auto stage = [&](const std::string& name, size_t elements) -> const BF* {
+        const BF* src = weights_.at(name + ".weight");
+        if (!host_) return src;
+        if (elements > capacity ||
+            cudaMemcpyAsync(ws + count, src, elements * sizeof(BF), cudaMemcpyHostToDevice, stream) != cudaSuccess)
+            ok = false;
+        return ws + count;
+    };
     BF* x = ws + padded * V::PATCH_DIM;
     BF* norm = x + padded * d;
     BF* qkv = norm + padded * d;
@@ -568,12 +589,14 @@ bool VisionEncoder::encode_image(const PreprocessedImage& img, BF* out, cudaStre
     BF* heads = mlp + padded * V::INTER;
     BF* scores = heads + head_size * 3;
     auto linear = [&](const BF* input, BF* dest, const std::string& name, int m, int n, int k) {
+        const BF* w = stage(name, size_t(n) * (k + 1));
+        if (!ok) return;
         vision_linear<<<dim3(n / 16, (m + 15) / 16), 32, 0, stream>>>(
-            input, weights_.at(name + ".weight"), weights_.at(name + ".bias"), dest, m, n, k);
+            input, w, w + n * k, dest, m, n, k);
     };
     auto normalize = [&](const std::string& name) {
-        vision_layernorm_kernel<<<s, 256, 0, stream>>>(x, weights_.at(name + ".weight"),
-                                                       weights_.at(name + ".bias"), norm, s, d, 1e-6f);
+        const BF* w = stage(name, 2 * d);
+        if (ok) vision_layernorm_kernel<<<s, 256, 0, stream>>>(x, w, w + d, norm, s, d, 1e-6f);
     };
     if (cudaMemcpyAsync(ws, img.patches.data(), img.patches.size() * 2, cudaMemcpyHostToDevice, stream) !=
         cudaSuccess) {
@@ -581,7 +604,7 @@ bool VisionEncoder::encode_image(const PreprocessedImage& img, BF* out, cudaStre
         return false;
     }
     linear(ws, x, "patch_embed.proj", s, d, V::PATCH_DIM);
-    add_position<<<s, 256, 0, stream>>>(x, weights_.at("pos_embed.weight"), img.rows, img.cols);
+    add_position<<<s, 256, 0, stream>>>(x, stage("pos_embed", 2304 * d), img.rows, img.cols);
     for (int l = 0; l < V::NUM_LAYERS; ++l) {
         std::string p = "blocks." + std::to_string(l) + ".";
         normalize(p + "norm1");
@@ -610,6 +633,6 @@ bool VisionEncoder::encode_image(const PreprocessedImage& img, BF* out, cudaStre
     linear(mlp, out, "merger.linear_fc2", tokens, V::TEXT_HIDDEN, V::MERGER_IN);
     auto status = cudaStreamSynchronize(stream);
     cudaFree(ws);
-    return status == cudaSuccess && cudaGetLastError() == cudaSuccess;
+    return cudaGetLastError() == cudaSuccess && status == cudaSuccess && ok;
 }
 } // namespace qwen4

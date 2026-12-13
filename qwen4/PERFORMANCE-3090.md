@@ -4,7 +4,7 @@
 
 [Swift Qwen4-35B-A3B](https://huggingface.co/ukisai/Swift-Qwen4-35B-A3B/tree/b4be5d497ee6c2ac6312aa32f88fdfead364422e)
 is a reasoning fine-tune. Its published task-time results include changes in
-generated token count. The launcher has a single text profile for the 24 GiB RTX 3090.
+generated token count. The launcher has a single multimodal profile for the 24 GiB RTX 3090.
 Both workers have 262,144 positions, independent recurrent state and
 an independent KV cache with INT8 keys and rotated 5-bit values (K8V5).
 They share W4A16 routed experts, W8 GDN/QSA projections, W8 shared expert
@@ -13,6 +13,14 @@ enabled. Both workers share one DFlash 2 drafter with two proposals and
 independent state. MTP, suffix lookup and `--tensor-prefill` are off. The server defaults
 to `xhigh`, temperature 1, top-p 0.95, top-k 20 and no penalties.
 Clients can override `reasoning_effort` per request.
+
+For image requests the primary worker streams the shared Qwen4 BF16 encoder
+from pinned RAM with `--vision-host`. The local launcher expects
+`/data/development/llama-serving/qwen4-cuda/qwen4-35b-a3b-vision.vbin`.
+The largest layer needs 40.51 MiB of temporary GPU storage in addition to
+image activations. Text requests skip these transfers. Use inline base64
+`image_url` data URLs. Run `qwen4/build/test_vision PATH_TO_VBIN` to
+compare streamed and resident embeddings byte for byte.
 
 The [eight versus sixteen expert study](experiments/swift-routing/README.md)
 compared the trained router, sixteen normally weighted experts and
@@ -30,7 +38,7 @@ a benchmark or server and restore the serving deployment afterward.
 The local launcher also checks available host RAM and inherited cgroup
 v2 memory limits before loading. It budgets 24 GiB for the 19.85 GiB PLE
 table, CUDA staging, drafter and working memory, plus 2 GiB for the
-server's host cache. Run `python3 qwen4/swift_memory.py` before direct
+server's host cache and 1 GiB for the vision pack. Run `python3 qwen4/swift_memory.py` before direct
 benchmark invocations. The check is a snapshot. Concurrent jobs can
 consume the remaining memory during a run.
 
@@ -40,6 +48,7 @@ qwen4/swift.sh prepare
 qwen4/swift.sh bench
 qwen4/swift.sh serve --port 18749
 # From another shell
+python3 qwen4/tests/check_swift_vision.py
 python3 qwen4/tests/bench_swift_parallel.py 18749
 python3 qwen4/tests/bench_swift.py 18749 128 4096 16384 65536
 ```
@@ -151,10 +160,13 @@ older server to measure missed extensions. From inside llama-swap use port
 8080 and `--llama-swap` to exercise its authenticated Swift route.
 
 ```sh
+python3 qwen4/tests/check_swift_vision.py
 python3 qwen4/tests/bench_swift_parallel.py 18749 --padding 8192
 # Two complete sampled replies at the daily defaults, seed 42
+python3 qwen4/tests/check_swift_vision.py
 python3 qwen4/tests/bench_swift_parallel.py 18749 --sampled
 # Long stress run on an idle server with the default 2 GiB host cache
+python3 qwen4/tests/check_swift_vision.py
 python3 qwen4/tests/bench_swift_parallel.py 18749 --padding 261632
 ```
 

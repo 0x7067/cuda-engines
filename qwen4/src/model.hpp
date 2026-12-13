@@ -389,7 +389,7 @@ private:
 
     void* alloc_scratch(size_t bytes);
     void enqueue_decode_m1_body();
-    void enqueue_prefill(const int32_t* tokens, int count, const int3* pos_3d,
+    bool enqueue_prefill(const int32_t* tokens, int count, const int3* pos_3d,
                          const std::vector<PreprocessedImage>* images,
                          const std::vector<int>* image_starts, const VisionEncoder* vision,
                          int decode_rope_delta);

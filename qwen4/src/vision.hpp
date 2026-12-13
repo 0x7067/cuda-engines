@@ -48,11 +48,12 @@ public:
     VisionEncoder(const VisionEncoder&) = delete;
     VisionEncoder& operator=(const VisionEncoder&) = delete;
     static bool pack_from_hf(const std::string& hf_dir, const std::string& out_vbin);
-    bool load_vbin(const std::string& path);
+    bool load_vbin(const std::string& path, bool host = false);
     bool loaded() const { return pool_ != nullptr; }
     bool encode_image(const PreprocessedImage& img, __nv_bfloat16* out, cudaStream_t stream) const;
 
 private:
+    bool host_ = false;
     __nv_bfloat16* pool_ = nullptr;
     std::unordered_map<std::string, const __nv_bfloat16*> weights_;
 };
