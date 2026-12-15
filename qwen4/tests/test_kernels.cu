@@ -463,6 +463,71 @@ static void test_gdn_sigmoid_gate() {
     if (max_diff_stream > 1e-4f || max_err_sig > 0.01f) {
         printf("FAIL\n"); exit(1);
     }
+
+    // Verify chunkwise WY Tensor Core GDN vs sequential FP32 recurrence (non-multiple of 64 + sub-batching)
+    {
+        constexpr int TC = 130;
+        std::vector<uint16_t> hq(TC * QKV), ha(TC * NV), hb(TC * NV);
+        std::vector<float> h_s0(NV * D * D);
+        fill_rand_bf16(hq, rng, 0.4f);
+        fill_rand_bf16(ha, rng, 0.3f);
+        fill_rand_bf16(hb, rng, 0.5f);
+        std::uniform_real_distribution<float> dist_s(-0.1f, 0.1f);
+        for (auto& x : h_s0) x = dist_s(rng);
+
+        __nv_bfloat16 *dq, *da, *db, *dc_rec, *dc_chk;
+        float *ds_rec, *ds_chk;
+        void* d_ws;
+        constexpr size_t ws_bytes = 12ULL * 1024 * 1024;
+        CUDA_CHECK(cudaMalloc(&dq, TC * QKV * 2));
+        CUDA_CHECK(cudaMalloc(&da, TC * NV * 2));
+        CUDA_CHECK(cudaMalloc(&db, TC * NV * 2));
+        CUDA_CHECK(cudaMalloc(&dc_rec, TC * VDIM * 2));
+        CUDA_CHECK(cudaMalloc(&dc_chk, TC * VDIM * 2));
+        CUDA_CHECK(cudaMalloc(&ds_rec, NV * D * D * 4));
+        CUDA_CHECK(cudaMalloc(&ds_chk, NV * D * D * 4));
+        CUDA_CHECK(cudaMalloc(&d_ws, ws_bytes));
+        CUDA_CHECK(cudaMemcpy(dq, hq.data(), TC * QKV * 2, cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(da, ha.data(), TC * NV * 2, cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(db, hb.data(), TC * NV * 2, cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(ds_rec, h_s0.data(), NV * D * D * 4, cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(ds_chk, h_s0.data(), NV * D * D * 4, cudaMemcpyHostToDevice));
+
+        launch_gated_deltanet_recurrent(dq, da, db, d_Alog, d_dt, ds_rec, dc_rec, TC, NK, NV, D, nullptr, nullptr, nullptr, 0);
+        launch_gated_deltanet_chunkwise(dq, da, db, d_Alog, d_dt, ds_chk, dc_chk, TC, QKV, d_ws, ws_bytes, 0);
+        CUDA_CHECK(cudaDeviceSynchronize());
+
+        std::vector<uint16_t> out_rec(TC * VDIM), out_chk(TC * VDIM);
+        std::vector<float> st_rec(NV * D * D), st_chk(NV * D * D);
+        CUDA_CHECK(cudaMemcpy(out_rec.data(), dc_rec, TC * VDIM * 2, cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaMemcpy(out_chk.data(), dc_chk, TC * VDIM * 2, cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaMemcpy(st_rec.data(), ds_rec, NV * D * D * 4, cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaMemcpy(st_chk.data(), ds_chk, NV * D * D * 4, cudaMemcpyDeviceToHost));
+
+        float max_out_err = 0.0f, max_st_err = 0.0f;
+        double dot_o = 0, no_r = 0, no_c = 0, dot_s = 0, ns_r = 0, ns_c = 0;
+        for (int i = 0; i < TC * VDIM; ++i) {
+            float r = bf16_to_f32_host(out_rec[i]), c = bf16_to_f32_host(out_chk[i]);
+            max_out_err = std::max(max_out_err, std::fabs(r - c));
+            dot_o += r * c; no_r += r * r; no_c += c * c;
+        }
+        int worst_i = 0;
+        for (int i = 0; i < NV * D * D; ++i) {
+            float r = st_rec[i], c = st_chk[i];
+            float e = std::fabs(r - c);
+            if (e > max_st_err) { max_st_err = e; worst_i = i; }
+            dot_s += r * c; ns_r += r * r; ns_c += c * c;
+        }
+        double cos_o = dot_o / (std::sqrt(no_r * no_c) + 1e-12);
+        double cos_s = dot_s / (std::sqrt(ns_r * ns_c) + 1e-12);
+        printf("chunk(out_cos=%.6f max=%.5f, st_cos=%.6f max=%.5f @%d rec=%.4f chk=%.4f) ",
+               cos_o, max_out_err, cos_s, max_st_err, worst_i, st_rec[worst_i], st_chk[worst_i]);
+        if (cos_o < 0.9995 || cos_s < 0.9995) {
+            printf("FAIL\n"); exit(1);
+        }
+        cudaFree(dq); cudaFree(da); cudaFree(db); cudaFree(dc_rec); cudaFree(dc_chk);
+        cudaFree(ds_rec); cudaFree(ds_chk); cudaFree(d_ws);
+    }
     printf("PASS\n");
 
     cudaFree(d_qkv1); cudaFree(d_qkv2); cudaFree(d_z); cudaFree(d_a); cudaFree(d_b);
@@ -541,6 +606,30 @@ static void test_qsa_indexer_and_sparse_gqa() {
             printf("FAIL selected block %d score %.6f < kth %.6f\n", b, scores[b], kth_score);
             exit(1);
         }
+    }
+
+    // Verify Tensor Core QSA indexer scoring (T=48 >= 16) matches T=1 scalar scores!
+    {
+        constexpr int TM = 48;
+        int pos0 = SEQ - TM;
+        float* d_sc_mma;
+        int32_t *d_sel_mma, *d_nsel_mma;
+        CUDA_CHECK(cudaMalloc(&d_sc_mma, size_t(TM) * MAX_BLKS * sizeof(float)));
+        CUDA_CHECK(cudaMalloc(&d_sel_mma, size_t(TM) * ModelConfig::IDX_MAX_SELECTED * sizeof(int32_t)));
+        CUDA_CHECK(cudaMalloc(&d_nsel_mma, TM * sizeof(int32_t)));
+        CUDA_CHECK(cudaMemset(d_sc_mma, 0, size_t(TM) * MAX_BLKS * sizeof(float)));
+        launch_qsa_indexer_score_topk(d_qidx + size_t(pos0) * 512, d_ck, nullptr, pos0, TM, BUDGET_BLKS,
+                                      d_sc_mma, d_sel_mma, d_nsel_mma, MAX_BLKS, 0, true);
+        CUDA_CHECK(cudaDeviceSynchronize());
+        std::vector<float> mma_last(MAX_BLKS);
+        CUDA_CHECK(cudaMemcpy(mma_last.data(), d_sc_mma + size_t(TM - 1) * MAX_BLKS, MAX_BLKS * sizeof(float), cudaMemcpyDeviceToHost));
+        float max_sc_err = 0.0f;
+        for (int b = 0; b < 625; ++b) {
+            max_sc_err = std::max(max_sc_err, std::fabs(mma_last[b] - scores[b]));
+        }
+        printf("idx_mma_err=%.6f ", max_sc_err);
+        if (max_sc_err > 1e-3f) { printf("FAIL\n"); exit(1); }
+        cudaFree(d_sc_mma); cudaFree(d_sel_mma); cudaFree(d_nsel_mma);
     }
 
     // Now test Sparse GQA BF16, INT8, and WHT-KV4 on 64 tokens (with 32 selected indices!)
@@ -764,6 +853,45 @@ static void test_moe_router_and_experts() {
 
     printf("max_err=%.5f ", max_err);
     if (max_err > 0.02f) { printf("FAIL\n"); exit(1); }
+
+    // Verify grouped register-dequant MMA MoE (T=48 >= 32) vs scalar T=1 per-token reference!
+    {
+        constexpr int TM = 48;
+        std::vector<uint16_t> hx(TM * H);
+        fill_rand_bf16(hx, rng, 0.3f);
+        __nv_bfloat16 *dx, *d_im, *d_o_mma, *d_o_ref;
+        int32_t *d_id, *d_off, *d_stk;
+        float *d_wt, *d_part;
+        CUDA_CHECK(cudaMalloc(&dx, TM * H * 2));
+        CUDA_CHECK(cudaMalloc(&d_im, TM * TOPK * INTERM * 2));
+        CUDA_CHECK(cudaMalloc(&d_o_mma, TM * H * 2));
+        CUDA_CHECK(cudaMalloc(&d_o_ref, TM * H * 2));
+        CUDA_CHECK(cudaMalloc(&d_id, TM * TOPK * 4));
+        CUDA_CHECK(cudaMalloc(&d_wt, TM * TOPK * 4));
+        CUDA_CHECK(cudaMalloc(&d_off, (NE + 1) * 4));
+        CUDA_CHECK(cudaMalloc(&d_stk, TM * TOPK * 4));
+        CUDA_CHECK(cudaMalloc(&d_part, size_t(TM) * TOPK * H * 4));
+        CUDA_CHECK(cudaMemcpy(dx, hx.data(), TM * H * 2, cudaMemcpyHostToDevice));
+
+        launch_moe_router_topk8(dx, d_Wg, d_id, d_wt, TM, H, NE, TOPK, 0);
+        // Scalar ungrouped reference (pass d_exp_offsets=nullptr)
+        launch_moe_experts_w4a16(dx, d_id, d_wt, d_gu_p, d_gu_s, d_dn_p, d_dn_s, d_im, d_o_ref, TM, H, INTERM, TOPK, 0);
+        // Grouped register-dequant MMA path (T=48 >= 32)
+        launch_moe_experts_w4a16(dx, d_id, d_wt, d_gu_p, d_gu_s, d_dn_p, d_dn_s, d_im, d_o_mma, TM, H, INTERM, TOPK, 0,
+                                 NE, d_off, d_stk, d_part, true);
+        CUDA_CHECK(cudaDeviceSynchronize());
+
+        std::vector<uint16_t> o_ref(TM * H), o_mma(TM * H);
+        CUDA_CHECK(cudaMemcpy(o_ref.data(), d_o_ref, TM * H * 2, cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaMemcpy(o_mma.data(), d_o_mma, TM * H * 2, cudaMemcpyDeviceToHost));
+        float moe_mma_err = 0.0f;
+        for (int i = 0; i < TM * H; ++i)
+            moe_mma_err = std::max(moe_mma_err, std::fabs(bf16_to_f32_host(o_ref[i]) - bf16_to_f32_host(o_mma[i])));
+        printf("moe_mma_err=%.5f ", moe_mma_err);
+        if (moe_mma_err > 0.02f) { printf("FAIL\n"); exit(1); }
+        cudaFree(dx); cudaFree(d_im); cudaFree(d_o_mma); cudaFree(d_o_ref);
+        cudaFree(d_id); cudaFree(d_wt); cudaFree(d_off); cudaFree(d_stk); cudaFree(d_part);
+    }
     printf("PASS\n");
 
     cudaFree(d_x); cudaFree(d_Wg); cudaFree(d_ids); cudaFree(d_wts);

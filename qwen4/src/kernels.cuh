@@ -254,6 +254,20 @@ void launch_gated_deltanet_recurrent(
     float* compact_delta,                // nullable
     cudaStream_t s, int qkv_stride = 8192);
 
+// Chunkwise parallel WY Tensor Core Gated DeltaNet prefill (chunk size 64, 16K/32V, head_dim=128).
+// Uses sub-batches that fit within `workspace_bytes` (~2.25 MiB per 64-token chunk).
+void launch_gated_deltanet_chunkwise(
+    const __nv_bfloat16* qkv_conv,       // [T, qkv_stride]
+    const __nv_bfloat16* a,              // [T, 32]
+    const __nv_bfloat16* b,              // [T, 32]
+    const float* A_log,                  // [32]
+    const float* dt_bias,                // [32]
+    float* ssm_state,                    // [32, 128_K, 128_V] FP32
+    __nv_bfloat16* core_out,             // [T, 32, 128]
+    int T, int qkv_stride,
+    void* workspace, size_t workspace_bytes,
+    cudaStream_t s);
+
 // Fused T==1 zero-spill GDN recurrence + gated sigmoid RMSNorm (eliminates s_reg[128] spill & norm launch)
 void launch_gated_deltanet_recurrent_m1_norm(
     const __nv_bfloat16* qkv_conv,       // [1, qkv_stride]

@@ -154,7 +154,7 @@ int main() {
     ServerState primary{a, tokenizer, nullptr, cfg, {1}, {}};
     ServerState secondary{b, tokenizer, nullptr, cfg, {1}, {}};
     secondary.cfg.prefix_cache_slots = 0;
-    Workers pool{primary, &secondary, {}, {}, {}};
+    Workers pool{primary, &secondary, {}, {}, {}, 1, {}, {}, 0, {}, {}};
     check_sampled_verification(a);
     check_chunk_replay(pool);
     a.reset_state();

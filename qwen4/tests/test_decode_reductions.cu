@@ -310,7 +310,7 @@ static void test_paired_experts(std::mt19937& rng) {
     x.put(hx); scales.put(hs);
     moe_gate_up_routes_kernel<2><<<dim3(I/4,E),128>>>(x.p, offsets.p, ids.p, w.p, scales.p, ref.p);
     CHECK(cudaMemset(got.p, 0xff, T*K*I*2));
-    moe_grouped_gate_up_wmma_kernel<<<dim3(I/64,E,8),128>>>(
+    moe_grouped_gate_up_mma_kernel<<<dim3(I/64,E),128>>>(
         x.p, offsets.p, ids.p, w.p, scales.p, got.p, H, I, K);
     a = ref.get(T*K*I); b = got.get(T*K*I);
     if (std::memcmp(a.data(), b.data(), a.size()*sizeof(a[0]))) std::exit(1);
@@ -322,7 +322,7 @@ static void test_paired_experts(std::mt19937& rng) {
     CHECK(cudaMemset(tiled.p, 0xff, T*K*H*sizeof(float)));
     moe_grouped_down_w4a16_shortk_kernel<<<dim3(H/8,E),128>>>(
         got.p, offsets.p, ids.p, wt.p, w.p, scales.p, baseline.p, H, I);
-    moe_grouped_down_wmma_kernel<<<dim3(H/64,E,2),128>>>(
+    moe_grouped_down_mma_kernel<<<dim3(H/64,E),128>>>(
         got.p, offsets.p, ids.p, wt.p, w.p, scales.p, tiled.p, H, I);
     if (baseline.get(T*K*H) != tiled.get(T*K*H)) std::exit(1);
     puts("Tensor Core expert tiles vs scalar on exactly representable inputs: EXACT");

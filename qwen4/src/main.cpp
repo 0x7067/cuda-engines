@@ -200,6 +200,10 @@ static void print_usage(const char* prog) {
            "  --bench <N>                 Run N decode steps benchmark on loaded model\n"
            "  --profile                   Run CUDA-event per-component profiling breakdown\n"
            "  --tensor-prefill            Use BF16 Tensor Core expert prefill (changes rounding)\n"
+           "  --prefill-chunk <N>         Prefill chunk size (64..2048, multiple of 64, default 512)\n"
+           "  --parallel-workers <N>      Number of concurrent text workers (1..8, requires --serve --mtp 0)\n"
+           "  --paged-kv-tokens <M>       Share one paged KV pool of M tokens across all workers (0 = static)\n"
+           "  --fast-verify               Use Tensor Core MMA + shared-once MoE during DFlash 2/MTP verify\n"
            "  --radix-qsa                 Use deterministic radix selection for sparse attention\n"
            "  --bench-suite               Run single-load full benchmark suite (prefill, decode, MTP 0..4)\n",
            prog);
@@ -209,7 +213,10 @@ int main(int argc, char** argv) {
     bool self_test = false;
     bool ple_w4 = true;
     bool serve = false;
-    bool parallel_text = false;
+    int parallel_workers = 1;
+    int prefill_chunk = 512;
+    int paged_kv_tokens = 0;
+    bool fast_verify = false;
     bool reuse_prefix = false;
     bool spec_suffix = false;
     bool do_profile = false;
@@ -240,7 +247,15 @@ int main(int argc, char** argv) {
         } else if (arg == "--swift-dense-w8" && i + 1 < argc) {
             dense_path = argv[++i];
         } else if (arg == "--parallel-text") {
-            parallel_text = true;
+            parallel_workers = std::max(parallel_workers, 2);
+        } else if (arg == "--parallel-workers" && i + 1 < argc) {
+            parallel_workers = std::atoi(argv[++i]);
+        } else if (arg == "--prefill-chunk" && i + 1 < argc) {
+            prefill_chunk = std::atoi(argv[++i]);
+        } else if (arg == "--paged-kv-tokens" && i + 1 < argc) {
+            paged_kv_tokens = std::atoi(argv[++i]);
+        } else if (arg == "--fast-verify") {
+            fast_verify = true;
         } else if (arg == "--reuse-prefix") {
             reuse_prefix = true;
         } else if (arg == "--spec-suffix") {
@@ -332,8 +347,16 @@ int main(int argc, char** argv) {
         fprintf(stderr, "Swift W8 requires matching --qbin, --mtp 0 and no profile or suffix. Run --bench-suite separately.\n");
         return 1;
     }
-    if (parallel_text && (!serve || mtp_steps != 0)) {
-        fprintf(stderr, "--parallel-text requires --serve --mtp 0\n");
+    if (parallel_workers < 1 || parallel_workers > Qwen4Model::MAX_BATCH_DECODE) {
+        fprintf(stderr, "--parallel-workers must be between 1 and %d\n", Qwen4Model::MAX_BATCH_DECODE);
+        return 1;
+    }
+    if (prefill_chunk < 64 || prefill_chunk > 2048 || (prefill_chunk % 64) != 0) {
+        fprintf(stderr, "--prefill-chunk must be between 64 and 2048 and a multiple of 64\n");
+        return 1;
+    }
+    if (parallel_workers > 1 && (!serve || mtp_steps != 0)) {
+        fprintf(stderr, "--parallel-text / --parallel-workers > 1 requires --serve --mtp 0\n");
         return 1;
     }
     if (reuse_prefix && (!serve || mtp_steps != 0)) {
@@ -361,12 +384,23 @@ int main(int argc, char** argv) {
         // Both CLI generation and HTTP serving use the process-wide draft depth.
         const bool load_mtp = do_profile || do_bench_suite || (mtp_steps > 0 && (serve || !prompt_text.empty()));
         if (!w.load_from_qbin(qbin_path, load_mtp, dense_path)) return 1;
+        PagedKvPool kv_pool;
+        PagedKvPool* kv_pool_ptr = nullptr;
+        if (paged_kv_tokens > 0) {
+            int n_full = 0;
+            for (int l = 0; l < w.num_layers; ++l) if (w.layers[l].is_full) ++n_full;
+            if (!kv_pool.init(paged_kv_tokens, n_full + (w.mtp.loaded ? 1 : 0), kv_mode)) {
+                fprintf(stderr, "Failed to allocate shared PagedKvPool for %d tokens\n", paged_kv_tokens);
+                return 1;
+            }
+            kv_pool_ptr = &kv_pool;
+        }
         DFlash2Drafter dflash2;
         Qwen4Model model;
-        if (!model.init(w, ctx, /*max_chunk=*/512, kv_mode, radix_qsa, tensor_prefill)) return 1;
+        if (!model.init(w, ctx, prefill_chunk, kv_mode, radix_qsa, tensor_prefill, kv_pool_ptr, fast_verify)) return 1;
 
         if (!dflash2_dir.empty()) {
-            if (!dflash2.load(dflash2_dir, /*max_commit_chunk=*/512, dflash2_shortlist)) {
+            if (!dflash2.load(dflash2_dir, /*max_commit_chunk=*/prefill_chunk, dflash2_shortlist)) {
                 fprintf(stderr, "Failed to load DFlash 2 drafter from %s\n", dflash2_dir.c_str());
                 return 1;
             }
@@ -408,19 +442,28 @@ int main(int argc, char** argv) {
             scfg.prefix_cache_slots = prefix_cache_slots;
             scfg.prefix_cache_max_mb = prefix_cache_max_mb;
             scfg.default_reasoning_budget = reasoning_budget;
-            DFlash2Drafter second_draft;
-            Qwen4Model second;
-            if (parallel_text && (!second.init(w, ctx, 512, kv_mode, radix_qsa, tensor_prefill) ||
-                                  cudaGetLastError() != cudaSuccess)) {
-                fprintf(stderr, "Failed to allocate second text worker at context %d\n", ctx);
-                return 1;
+            std::vector<std::unique_ptr<Qwen4Model>> extra_models;
+            std::vector<std::unique_ptr<DFlash2Drafter>> extra_drafts;
+            std::vector<Qwen4Model*> extra_ptrs;
+            for (int wi = 1; wi < parallel_workers; ++wi) {
+                auto wm = std::make_unique<Qwen4Model>();
+                if (!wm->init(w, ctx, prefill_chunk, kv_mode, radix_qsa, tensor_prefill, kv_pool_ptr, fast_verify) ||
+                    cudaGetLastError() != cudaSuccess) {
+                    fprintf(stderr, "Failed to allocate text worker %d/%d at context %d\n", wi + 1, parallel_workers, ctx);
+                    return 1;
+                }
+                if (dflash2.loaded()) {
+                    auto wd = std::make_unique<DFlash2Drafter>();
+                    if (!wd->init_worker(dflash2) || !wm->attach_dflash2(wd.get())) {
+                        fprintf(stderr, "Failed to initialize DFlash 2 worker %d/%d\n", wi + 1, parallel_workers);
+                        return 1;
+                    }
+                    extra_drafts.push_back(std::move(wd));
+                }
+                extra_ptrs.push_back(wm.get());
+                extra_models.push_back(std::move(wm));
             }
-            if (parallel_text && dflash2.loaded() &&
-                (!second_draft.init_worker(dflash2) || !second.attach_dflash2(&second_draft))) {
-                fprintf(stderr, "Failed to initialize the second DFlash 2 worker\n");
-                return 1;
-            }
-            return run_http_server(model, tok, vision_ptr, scfg, parallel_text ? &second : nullptr) ? 0 : 1;
+            return run_http_server(model, tok, vision_ptr, scfg, extra_ptrs) ? 0 : 1;
         }
 
         if (!prompt_text.empty()) {

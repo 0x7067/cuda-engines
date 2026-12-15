@@ -165,13 +165,123 @@ struct ServerState {
     int32_t think_close_id = -1;
 };
 
+struct BatchSlot {
+    Qwen4Model* model = nullptr;
+    int32_t token = 0;
+    const SamplingParams* sp = nullptr;
+    const std::vector<int32_t>* gen_history = nullptr;
+    uint64_t* rng = nullptr;
+    int32_t result = -1;
+    bool done = false;
+};
+
 struct Workers {
     ServerState& primary;
     ServerState* secondary;
     std::mutex mutex;
     std::condition_variable available;
-    bool busy[2] = {};
+    bool busy[Qwen4Model::MAX_BATCH_DECODE] = {};
     int last_used = 1;
+
+    // Lockstep decode batching across concurrent workers
+    std::mutex batch_mu;
+    std::condition_variable batch_cv;
+    int active_decoders = 0;
+    std::vector<BatchSlot*> pending;
+    std::vector<ServerState*> extra;  // optional workers 1..N-1 (when >1 extra worker)
+
+    int num_workers() const {
+        if (!extra.empty()) return std::min(1 + static_cast<int>(extra.size()), Qwen4Model::MAX_BATCH_DECODE);
+        return secondary ? 2 : 1;
+    }
+    ServerState& worker_at(int idx) {
+        if (idx == 0) return primary;
+        if (!extra.empty()) return *extra[idx - 1];
+        return *secondary;
+    }
+
+    int32_t decode_step(Qwen4Model& model, int32_t cur_tok,
+                        const SamplingParams* sp,
+                        const std::vector<int32_t>* gen_history,
+                        uint64_t* rng) {
+        if (num_workers() <= 1) {
+            return (sp && gen_history && rng)
+                ? model.forward_token_and_sample(cur_tok, *sp, *gen_history, *rng)
+                : model.forward_tokens(&cur_tok, 1);
+        }
+        BatchSlot my_slot{&model, cur_tok, sp, gen_history, rng, -1, false};
+        std::unique_lock<std::mutex> lk(batch_mu);
+        if (active_decoders <= 1 && pending.empty()) {
+            lk.unlock();
+            return (sp && gen_history && rng)
+                ? model.forward_token_and_sample(cur_tok, *sp, *gen_history, *rng)
+                : model.forward_tokens(&cur_tok, 1);
+        }
+        bool is_leader = pending.empty();
+        pending.push_back(&my_slot);
+        if (is_leader) {
+            int target = std::min(active_decoders, Qwen4Model::MAX_BATCH_DECODE);
+            if (static_cast<int>(pending.size()) < target) {
+                batch_cv.wait_for(lk, std::chrono::microseconds(250), [&] {
+                    return static_cast<int>(pending.size()) >= std::min(active_decoders, Qwen4Model::MAX_BATCH_DECODE);
+                });
+            }
+            std::vector<BatchSlot*> batch;
+            batch.swap(pending);
+            lk.unlock();
+
+            // Canonicalize worker order so the same set of workers hits the same captured CUDA Graph.
+            std::sort(batch.begin(), batch.end(),
+                      [](const BatchSlot* a, const BatchSlot* b) { return a->model < b->model; });
+
+            int B = static_cast<int>(batch.size());
+            Qwen4Model* models[Qwen4Model::MAX_BATCH_DECODE];
+            int32_t toks[Qwen4Model::MAX_BATCH_DECODE];
+            int32_t out_toks[Qwen4Model::MAX_BATCH_DECODE];
+            const SamplingParams* sps[Qwen4Model::MAX_BATCH_DECODE];
+            const std::vector<int32_t>* hists[Qwen4Model::MAX_BATCH_DECODE];
+            uint64_t* rngs[Qwen4Model::MAX_BATCH_DECODE];
+            for (int i = 0; i < B; ++i) {
+                models[i] = batch[i]->model;
+                toks[i] = batch[i]->token;
+                sps[i] = batch[i]->sp;
+                hists[i] = batch[i]->gen_history;
+                rngs[i] = batch[i]->rng;
+            }
+            Qwen4Model::forward_batch_decode(models, toks, B, out_toks, sps, hists, rngs);
+
+            lk.lock();
+            for (int i = 0; i < B; ++i) {
+                batch[i]->result = out_toks[i];
+                batch[i]->done = true;
+            }
+            lk.unlock();
+            batch_cv.notify_all();
+            return my_slot.result;
+        } else {
+            batch_cv.notify_all();
+            batch_cv.wait(lk, [&] { return my_slot.done; });
+            return my_slot.result;
+        }
+    }
+};
+
+struct DecodeParticipant {
+    Workers& pool;
+    bool active;
+    DecodeParticipant(Workers& p, bool enable) : pool(p), active(enable) {
+        if (active) {
+            std::lock_guard<std::mutex> lk(pool.batch_mu);
+            ++pool.active_decoders;
+        }
+    }
+    ~DecodeParticipant() {
+        if (active) {
+            std::lock_guard<std::mutex> lk(pool.batch_mu);
+            --pool.active_decoders;
+            pool.batch_cv.notify_all();
+        }
+    }
 };
 
 // Called only while idle under the pool lock, or by the worker's lease holder.
@@ -191,27 +301,59 @@ class WorkerLease {
 public:
     WorkerLease(Workers& pool, bool primary_only, const std::vector<int32_t>* ids = nullptr) : pool_(pool) {
         std::unique_lock lock(pool_.mutex);
-        pool_.available.wait(lock, [&] {
-            return !pool_.busy[0] || (pool_.secondary && !primary_only && !pool_.busy[1]);
-        });
-        index_ = pool_.busy[0] ? 1 : 0;
+        const int nw = pool_.num_workers();
+        auto find_free = [&]() -> int {
+            if (primary_only) return pool_.busy[0] ? -1 : 0;
+            for (int i = 0; i < nw; ++i) {
+                if (!pool_.busy[i]) return i;
+            }
+            return -1;
+        };
+        pool_.available.wait(lock, [&] { return find_free() >= 0; });
+        index_ = find_free();
         // Never inspect a busy worker. Prefer exact retries, then the longest
-        // usable checkpoint. A resident match wins a tie with the host LRU.
+        // usable checkpoint across all currently idle workers.
         const auto& cfg = pool_.primary.cfg;
-        if (ids && !primary_only && pool_.secondary && !pool_.busy[0] && !pool_.busy[1] &&
+        if (ids && !primary_only && nw > 1 &&
             cfg.reuse_prefix && cfg.prefix_cache_slots > 0 && cfg.prefix_cache_max_mb &&
-            cfg.default_mtp_steps == 0 && !pool_.primary.model.has_prompt(*ids)) {
-            auto& a = pool_.primary.model;
-            auto& b = pool_.secondary->model;
-            if (b.has_prompt(*ids)) {
-                index_ = 1;
-            } else if (ids->size() < size_t(a.prefill_chunk_size())) {
-                index_ = 1 - pool_.last_used;
+            cfg.default_mtp_steps == 0) {
+            int exact = -1;
+            for (int i = 0; i < nw; ++i) {
+                if (!pool_.busy[i] && pool_.worker_at(i).model.has_prompt(*ids)) {
+                    exact = i;
+                    break;
+                }
+            }
+            if (exact >= 0) {
+                index_ = exact;
+            } else if (ids->size() < size_t(pool_.primary.model.prefill_chunk_size())) {
+                // Round-robin across idle workers for short prompts.
+                for (int step = 1; step <= nw; ++step) {
+                    int cand = (pool_.last_used + step) % nw;
+                    if (!pool_.busy[cand]) { index_ = cand; break; }
+                }
             } else {
-                size_t first = a.matching_chunk(*ids), second = b.matching_chunk(*ids);
-                if (second > first && !best_host_prefix(pool_.primary, *ids, second)) index_ = 1;
-                else if (!first && !second && a.has_chunk() && !b.has_chunk() &&
-                         !best_host_prefix(pool_.primary, *ids, 0)) index_ = 1;
+                size_t best_match = 0;
+                int best_idx = index_;
+                for (int i = 0; i < nw; ++i) {
+                    if (pool_.busy[i]) continue;
+                    size_t m = pool_.worker_at(i).model.matching_chunk(*ids);
+                    if (m > best_match) { best_match = m; best_idx = i; }
+                }
+                if (best_match > 0) {
+                    if (best_idx != 0 && !pool_.busy[0] && best_host_prefix(pool_.primary, *ids, best_match))
+                        index_ = 0;
+                    else
+                        index_ = best_idx;
+                } else if (!pool_.busy[0] && pool_.primary.model.has_chunk() &&
+                           !best_host_prefix(pool_.primary, *ids, 0)) {
+                    for (int i = 1; i < nw; ++i) {
+                        if (!pool_.busy[i] && !pool_.worker_at(i).model.has_chunk()) {
+                            index_ = i;
+                            break;
+                        }
+                    }
+                }
             }
         }
         pool_.busy[index_] = true;
@@ -224,7 +366,7 @@ public:
         pool_.busy[index_] = false;
         pool_.available.notify_all();
     }
-    ServerState& state() { return index_ ? *pool_.secondary : pool_.primary; }
+    ServerState& state() { return pool_.worker_at(index_); }
 private:
     Workers& pool_;
     int index_;
@@ -659,6 +801,7 @@ void handle_chat_completions(int fd, Workers& pool, const std::string& body) {
         }
     };
 
+    DecodeParticipant decode_guard(pool, !use_dflash2 && !use_mtp);
     while (completion_tokens < max_tokens && !stopped) {
         emit_token(cur_tok);
         if (stopped || completion_tokens >= max_tokens) break;
@@ -702,9 +845,11 @@ void handle_chat_completions(int fd, Workers& pool, const std::string& body) {
             } else if (depth && use_mtp) {
                 emitted = st.model.decode_step_mtp_greedy(cur_tok, std::min(depth, st.cfg.default_mtp_steps));
             } else {
-                cur_tok = needs_sampling
-                    ? st.model.forward_token_and_sample(cur_tok, sp, gen_history, rng)
-                    : st.model.forward_tokens(&cur_tok, 1);
+                cur_tok = pool.decode_step(
+                    st.model, cur_tok,
+                    needs_sampling ? &sp : nullptr,
+                    needs_sampling ? &gen_history : nullptr,
+                    needs_sampling ? &rng : nullptr);
                 continue;
             }
         }
@@ -801,7 +946,8 @@ void handle_client(int fd, Workers* pool) {
 }  // namespace
 
 bool run_http_server(Qwen4Model& model, const Tokenizer& tokenizer,
-                     const VisionEncoder* vision, const ServerConfig& cfg, Qwen4Model* second) {
+                     const VisionEncoder* vision, const ServerConfig& cfg,
+                     const std::vector<Qwen4Model*>& extra_workers) {
     int srv = ::socket(AF_INET, SOCK_STREAM, 0);
     if (srv < 0) {
         perror("socket");
@@ -846,11 +992,18 @@ bool run_http_server(Qwen4Model& model, const Tokenizer& tokenizer,
         if (tids.size() == 1) think_close_id = tids[0];
     }
     ServerState st{model, tokenizer, vision, cfg, {1}, {}, 0, 0, im_end_id, think_close_id};
-    ServerState secondary{second ? *second : model, tokenizer, nullptr, cfg, {1}, {}, 0, 0, im_end_id, think_close_id};
-    // Keep the configured host snapshot budget on the primary worker.
-    // Both workers can still retain one GPU prompt when reuse is enabled.
-    secondary.cfg.prefix_cache_slots = 0;
-    Workers pool{st, second ? &secondary : nullptr, {}, {}, {}};
+    std::vector<std::unique_ptr<ServerState>> extra_states;
+    std::vector<ServerState*> extra_ptrs;
+    for (Qwen4Model* wptr : extra_workers) {
+        if (!wptr) continue;
+        std::unique_ptr<ServerState> sptr(new ServerState{*wptr, tokenizer, nullptr, cfg, {1}, {}, 0, 0, im_end_id, think_close_id});
+        // Keep the configured host snapshot budget on the primary worker.
+        sptr->cfg.prefix_cache_slots = 0;
+        extra_ptrs.push_back(sptr.get());
+        extra_states.push_back(std::move(sptr));
+    }
+    ServerState* sec = extra_ptrs.empty() ? nullptr : extra_ptrs[0];
+    Workers pool{st, sec, {}, {}, {}, 1, {}, {}, 0, {}, extra_ptrs};
     while (true) {
         int cli = ::accept(srv, nullptr, nullptr);
         if (cli < 0) continue;

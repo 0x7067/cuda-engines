@@ -8,6 +8,7 @@
 #include <cstdint>
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
+#include <mutex>
 #include <vector>
 
 namespace qwen4 {
@@ -28,6 +29,33 @@ struct SamplingParams {
 int32_t sample_logits_cpu(std::vector<float>& logits, const SamplingParams& p,
                           const std::vector<int32_t>& history, uint64_t& rng_state);
 
+// Shared physical KV cache block pool for multi-worker paged attention.
+// Allows N concurrent workers to dynamically share one VRAM KV allocation
+// instead of statically dedicating N * max_seq_len KV buffers.
+struct PagedKvPool {
+    int total_tokens = 0;
+    int total_blocks = 0;
+    int total_full = 0;
+    KvCacheMode kv_mode = KvCacheMode::INT8;
+
+    void* k_cache = nullptr;
+    void* v_cache = nullptr;
+    uint16_t* k_scale = nullptr;
+    uint16_t* v_scale = nullptr;
+    size_t kv_layer_bytes_k = 0;
+    size_t kv_layer_bytes_v = 0;
+    size_t kv_layer_scale_elems = 0;
+
+    std::mutex mu;
+    std::vector<int32_t> free_blocks;
+
+    bool init(int total_tokens_req, int total_full_layers, KvCacheMode mode);
+    void free_all();
+    bool allocate_blocks(int count, std::vector<int32_t>& out);
+    void release_blocks(std::vector<int32_t>& blocks);
+    ~PagedKvPool() { free_all(); }
+};
+
 struct Qwen4State {
     int max_seq = 0;
     int max_blocks = 0;  // ceil(max_seq / 4) for QSA compressed keys
@@ -35,6 +63,7 @@ struct Qwen4State {
     int num_linear = 0;
     int num_full = 0;
     bool has_mtp = false;
+    bool owns_kv = true;
     KvCacheMode kv_mode = KvCacheMode::INT8;
 
     // GDN states (per linear layer)
@@ -59,7 +88,8 @@ struct Qwen4State {
     // Last 4-stream HC hidden state [HC_HIDDEN_SIZE] (for MTP input!)
     __nv_bfloat16* last_hc_hidden = nullptr;
 
-    bool allocate(int n_linear, int n_full, int max_seq_len, KvCacheMode mode, bool with_mtp);
+    bool allocate(int n_linear, int n_full, int max_seq_len, KvCacheMode mode,
+                  bool with_mtp, PagedKvPool* kv_pool = nullptr);
     size_t snapshot_bytes(int pos) const;
     void reset(cudaStream_t s = 0);
     void free_all();
@@ -107,7 +137,8 @@ public:
 
     bool init(const ModelWeights& weights, int max_seq_len, int max_chunk = 64,
               KvCacheMode kv_mode = KvCacheMode::INT8, bool radix_qsa = false,
-              bool tensor_prefill = false);
+              bool tensor_prefill = false, PagedKvPool* kv_pool = nullptr,
+              bool fast_verify = false);
     void free_all();
 
     void reset_state();
@@ -143,6 +174,20 @@ public:
     int32_t forward_token_and_sample(int32_t token, const SamplingParams& sp,
                                      const std::vector<int32_t>& gen_history,
                                      uint64_t& rng_state);
+
+    static constexpr int MAX_BATCH_DECODE = 8;
+
+    // Lockstep batched multi-request decode (1 <= B <= MAX_BATCH_DECODE).
+    // Reads shared model weights ONCE for all B concurrent sequences while updating
+    // each sequence's independent Qwen4State (GDN, PLE, QSA KV/indexer) and sampling.
+    static bool forward_batch_decode(
+        Qwen4Model* const* slots,
+        const int32_t* tokens,
+        int B,
+        int32_t* out_next_tokens,
+        const SamplingParams* const* sp = nullptr,
+        const std::vector<int32_t>* const* gen_history = nullptr,
+        uint64_t* const* rng_states = nullptr);
 
     // Multimodal prefill: encodes `images` with `vision`, splices image embeddings at TOK_IMAGE_PAD
     // positions, and uses 3D M-RoPE coordinates `pos_3d` (if non-null) for QSA + Indexer.
@@ -277,6 +322,11 @@ private:
     DFlash2Drafter* dflash2_ = nullptr;
     bool radix_qsa_ = false;
     bool tensor_prefill_ = false;
+    bool fast_verify_ = false;
+    PagedKvPool* kv_pool_ = nullptr;
+    int32_t* d_block_table_ = nullptr;
+    std::vector<int32_t> h_block_table_;
+    bool ensure_paged_blocks(int required_tokens);
     Qwen4State state_;
     int max_chunk_ = 64;
     int rope_delta_ = 0;  // 3D M-RoPE decode offset after multimodal prefill
@@ -294,6 +344,13 @@ private:
     cudaGraphExec_t decode_sample_graph_exec_ = nullptr;
     cudaGraph_t verify_graph_[MAX_MTP_VERIFY + 1] = {};
     cudaGraphExec_t verify_graph_exec_[MAX_MTP_VERIFY + 1] = {};
+    struct BatchGraphEntry {
+        int B = 0;
+        Qwen4Model* slots[MAX_BATCH_DECODE] = {};
+        cudaGraph_t graph = nullptr;
+        cudaGraphExec_t exec = nullptr;
+    };
+    std::vector<BatchGraphEntry> batch_graphs_;
     int32_t* d_argmax_batch_ = nullptr;
     int32_t* d_argmax_ = nullptr;
     __nv_bfloat16* d_embed_ = nullptr;         // [max_chunk, 2048]

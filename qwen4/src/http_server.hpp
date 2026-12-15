@@ -5,6 +5,7 @@
 #include "vision.hpp"
 
 #include <string>
+#include <vector>
 
 namespace qwen4 {
 
@@ -27,6 +28,14 @@ struct ServerConfig {
 //   GET  /v1/models
 //   POST /v1/chat/completions (streaming SSE + non-streaming, tools, reasoning_effort, vision)
 bool run_http_server(Qwen4Model& model, const Tokenizer& tokenizer,
-                     const VisionEncoder* vision, const ServerConfig& cfg, Qwen4Model* second);
+                     const VisionEncoder* vision, const ServerConfig& cfg,
+                     const std::vector<Qwen4Model*>& extra_workers);
+
+inline bool run_http_server(Qwen4Model& model, const Tokenizer& tokenizer,
+                            const VisionEncoder* vision, const ServerConfig& cfg, Qwen4Model* second) {
+    std::vector<Qwen4Model*> extras;
+    if (second) extras.push_back(second);
+    return run_http_server(model, tokenizer, vision, cfg, extras);
+}
 
 }  // namespace qwen4
