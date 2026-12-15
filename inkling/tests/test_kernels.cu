@@ -2,6 +2,7 @@
 #include "weights.hpp"
 
 #include <cmath>
+#include <cstring>
 #include <cstdio>
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
@@ -290,6 +291,44 @@ bool test_moe_mma_grouped() {
     return true;
 }
 
+bool test_hidden_sconv_prefill() {
+    // Include a partial channel block and an in-place MLP residual.
+    constexpr int H = 259, T = 17;
+    using BF = __nv_bfloat16;
+    std::vector<BF> initial((4 + T + 3 + T) * H);
+    std::mt19937 rng(14);
+    std::uniform_real_distribution<float> dist(-1.f, 1.f);
+    for (auto& v : initial) v = to_bf16(dist(rng));
+    BF* w;
+    if (cudaMalloc(&w, initial.size() * sizeof(BF)) != cudaSuccess) return false;
+    BF* x = w + 4 * H;
+    BF* state = x + T * H;
+    BF* out = state + 3 * H;
+    std::vector<BF> serial((3 + T) * H), batch(serial.size());
+    auto run = [&](int start, int chunk, std::vector<BF>& result) {
+        if (cudaMemcpy(w, initial.data(), initial.size() * sizeof(BF), cudaMemcpyHostToDevice)
+            != cudaSuccess) return false;
+        for (int t = 0; t < T; t += chunk) {
+            BF* residual = out + t * H;
+            inkling::launch_hidden_sconv(x + t * H, w, state, nullptr, nullptr, residual,
+                                         residual, chunk, H, start + t, 0);
+        }
+        return cudaMemcpy(result.data(), state, result.size() * sizeof(BF), cudaMemcpyDeviceToHost)
+               == cudaSuccess;
+    };
+    for (int start : {0, 1, 2, 19}) {
+        if (!run(start, 1, serial) || !run(start, T, batch) ||
+            std::memcmp(serial.data(), batch.data(), serial.size() * sizeof(BF))) {
+            std::fprintf(stderr, "hidden convolution output or state mismatch at %d\n", start);
+            cudaFree(w);
+            return false;
+        }
+    }
+    cudaFree(w);
+    std::puts("test_hidden_sconv_prefill PASS (output and state EXACT)");
+    return true;
+}
+
 bool test_int8_linear_mma() {
     constexpr int M = 7, N = 130, K = 256;
     std::mt19937 rng(73);
@@ -324,6 +363,22 @@ bool test_int8_linear_mma() {
     std::vector<float> hYf(M * N);
     cudaMemcpy(hYf.data(), dYf, M * N * 4, cudaMemcpyDeviceToHost);
 
+    // DSpark target verification must reproduce single-token softcapped logits.
+    for (int m = 0; m < M; ++m)
+        inkling::launch_int8_linear(dX + m * K, dW, dScale, dBias, nullptr, dYf + m * N,
+                                    1, N, K, 30.0f, 0);
+    std::vector<float> single(M * N);
+    if (cudaMemcpy(single.data(), dYf, M * N * sizeof(float), cudaMemcpyDeviceToHost) != cudaSuccess ||
+        single != hYf) {
+        std::fprintf(stderr, "INT8 verify logits differ from single-token decode\n");
+        return false;
+    }
+
+    // Uncapped draft projections use Tensor Cores even for partial tiles.
+    inkling::launch_int8_linear(dX, dW, dScale, dBias, dYbf, dYf, M, N, K, 0.0f, 0);
+    if (cudaMemcpy(hYf.data(), dYf, M * N * sizeof(float), cudaMemcpyDeviceToHost) != cudaSuccess)
+        return false;
+
     float max_err = 0.0f;
     for (int m = 0; m < M; ++m) {
         for (int n = 0; n < N; ++n) {
@@ -332,7 +387,7 @@ bool test_int8_linear_mma() {
                 acc += to_f32(hX[m * K + k]) * static_cast<float>(hW[n * K + k]);
             }
             float ref = acc * hScale[n] + hBias[n];
-            ref = 30.0f * std::tanh(ref / 30.0f);
+            if (!std::isfinite(hYf[m * N + n])) return false;
             max_err = std::max(max_err, std::fabs(ref - hYf[m * N + n]));
         }
     }
@@ -695,6 +750,7 @@ int main() {
     if (!test_bf16_gemm()) return 1;
     if (!test_nvfp4_moe()) return 1;
     if (!test_moe_mma_grouped()) return 1;
+    if (!test_hidden_sconv_prefill()) return 1;
     if (!test_int8_linear_mma()) return 1;
     if (!test_spec_verify_sample()) return 1;
     if (!test_rel_attention_mma()) return 1;

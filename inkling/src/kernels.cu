@@ -850,6 +850,7 @@ __global__ void blend_rms_norm_kernel(const float* __restrict__ dest, int dest_s
 // 4. Short Convolutions (W=4) & Attention Prologue
 // ============================================================================
 
+// The MLP residual may alias out. Each thread reads its element before writing it.
 // Hidden-stream static short conv W=4:
 //   y[t, c] = (sum_{k=0..3} w[c, k] * x[t - (3 - k), c] + x[t, c]) * (5^-0.5)
 //   Then round to BF16, then optional + addend + residual
@@ -859,8 +860,8 @@ __global__ void hidden_sconv_kernel(const __nv_bfloat16* __restrict__ x,
                                     __nv_bfloat16* __restrict__ conv_state,
                                     __nv_bfloat16* __restrict__ verify_hist,
                                     const __nv_bfloat16* __restrict__ addend,
-                                    const __nv_bfloat16* __restrict__ residual,
-                                    __nv_bfloat16* __restrict__ out,
+                                    const __nv_bfloat16* residual,
+                                    __nv_bfloat16* out,
                                     int T, int H, int start_pos_imm,
                                     const int32_t* __restrict__ d_start_pos) {
     int c = blockIdx.x * blockDim.x + threadIdx.x;
@@ -902,6 +903,53 @@ __global__ void hidden_sconv_kernel(const __nv_bfloat16* __restrict__ x,
     conv_state[0 * H + c] = __float2bfloat16_rn(h0);
     conv_state[1 * H + c] = __float2bfloat16_rn(h1);
     conv_state[2 * H + c] = __float2bfloat16_rn(h2);
+}
+
+// Parallel-over-T width-4 FIR hidden conv for prefill (T >= 16, verify_hist == nullptr).
+// Grid: ((H+255)/256, T), Block: 256 -> saturates all 82 SMs with zero serial loop.
+__global__ void hidden_sconv_parallel_kernel(const __nv_bfloat16* __restrict__ x,
+                                             const __nv_bfloat16* __restrict__ weight,
+                                             const __nv_bfloat16* __restrict__ conv_state,
+                                             const __nv_bfloat16* __restrict__ addend,
+                                             const __nv_bfloat16* residual,
+                                             __nv_bfloat16* out,
+                                             int T, int H, int start_pos_imm,
+                                             const int32_t* __restrict__ d_start_pos) {
+    int c = blockIdx.x * blockDim.x + threadIdx.x;
+    int t = blockIdx.y;
+    if (c >= H || t >= T) return;
+    int start_pos = d_start_pos ? *d_start_pos : start_pos_imm;
+
+    auto tap = [&](int dt) -> float {
+        int ti = t - dt;
+        if (ti >= 0) return __bfloat162float(x[static_cast<size_t>(ti) * H + c]);
+        int st_idx = 3 + ti;  // -3->0, -2->1, -1->2
+        return (start_pos + ti >= 0) ? __bfloat162float(conv_state[static_cast<size_t>(st_idx) * H + c]) : 0.0f;
+    };
+
+    const float scale = rsqrt_approx(5.0f);
+    float w0 = __bfloat162float(weight[c * 4 + 0]);
+    float w1 = __bfloat162float(weight[c * 4 + 1]);
+    float w2 = __bfloat162float(weight[c * 4 + 2]);
+    float w3 = __bfloat162float(weight[c * 4 + 3]);
+    float cur = tap(0);
+    float acc = w0 * tap(3) + w1 * tap(2) + w2 * tap(1) + w3 * cur + cur;
+    float y = round_bf16_f32(acc * scale);
+    size_t idx = static_cast<size_t>(t) * H + c;
+    if (addend)   y += __bfloat162float(addend[idx]);
+    if (residual) y += __bfloat162float(residual[idx]);
+    out[idx] = __float2bfloat16_rn(y);
+}
+
+__global__ void hidden_sconv_state_tail_kernel(const __nv_bfloat16* __restrict__ x,
+                                               __nv_bfloat16* __restrict__ conv_state,
+                                               int T, int H) {
+    int c = blockIdx.x * blockDim.x + threadIdx.x;
+    if (c >= H) return;
+    // T >= 16 >= 3, so last 3 tokens are always in x[T-3..T-1]
+    conv_state[0 * H + c] = x[static_cast<size_t>(T - 3) * H + c];
+    conv_state[1 * H + c] = x[static_cast<size_t>(T - 2) * H + c];
+    conv_state[2 * H + c] = x[static_cast<size_t>(T - 1) * H + c];
 }
 
 // ============================================================================
@@ -1042,6 +1090,74 @@ __global__ void kv_sconv_store_local_bf16_kernel(
     st[2 * 1024 + c] = __float2bfloat16_rn(h2);
 }
 
+// Parallel-over-T local SWA-1024 K/V short conv + norm/clip + BF16 store (T >= 16, no verify_hist)
+// Grid: (NUM_KV_HEADS=8, 2 [K/V], T), Block: 128
+__global__ void kv_sconv_store_local_bf16_parallel_kernel(
+    const __nv_bfloat16* __restrict__ k_in, int ld_k,
+    const __nv_bfloat16* __restrict__ v_in, int ld_v,
+    const __nv_bfloat16* __restrict__ k_sconv_w,
+    const __nv_bfloat16* __restrict__ v_sconv_w,
+    const __nv_bfloat16* __restrict__ kv_conv_state,
+    __nv_bfloat16* __restrict__ k_cache_bf16,
+    __nv_bfloat16* __restrict__ v_cache_bf16,
+    int swa_cap, int T, int start_pos_imm,
+    const int32_t* __restrict__ d_start_pos) {
+    __shared__ float smem[32];
+    int h = blockIdx.x;
+    int is_v = blockIdx.y;
+    int t = blockIdx.z;
+    int d = threadIdx.x;
+    int c = h * 128 + d;
+    if (t >= T) return;
+    int start_pos = d_start_pos ? *d_start_pos : start_pos_imm;
+
+    const __nv_bfloat16* src_base = is_v ? v_in : k_in;
+    int ld = is_v ? ld_v : ld_k;
+    const __nv_bfloat16* w_ptr = is_v ? v_sconv_w : k_sconv_w;
+    const __nv_bfloat16* st = kv_conv_state + static_cast<size_t>(is_v) * 3 * 1024;
+    __nv_bfloat16* dst_cache = is_v ? v_cache_bf16 : k_cache_bf16;
+
+    auto tap = [&](int dt) -> float {
+        int ti = t - dt;
+        if (ti >= 0) return __bfloat162float(src_base[static_cast<size_t>(ti) * ld + c]);
+        int st_idx = 3 + ti;
+        return (start_pos + ti >= 0) ? __bfloat162float(st[static_cast<size_t>(st_idx) * 1024 + c]) : 0.0f;
+    };
+
+    float sw0 = __bfloat162float(w_ptr[c * 4 + 0]);
+    float sw1 = __bfloat162float(w_ptr[c * 4 + 1]);
+    float sw2 = __bfloat162float(w_ptr[c * 4 + 2]);
+    float sw3 = __bfloat162float(w_ptr[c * 4 + 3]);
+    float cur = tap(0);
+    float acc = sw0 * tap(3) + sw1 * tap(2) + sw2 * tap(1) + sw3 * cur + cur;
+    float y = round_bf16_f32(acc * rsqrt_approx(5.0f));
+    float sum_sq = block_reduce_sum(y * y, smem);
+    if (is_v) {
+        y *= rsqrt_approx(sum_sq / 128.0f + InklingConfig::RMS_NORM_EPS);
+    } else {
+        float norm = (sum_sq > 0.0f) ? (sum_sq * rsqrt_approx(sum_sq)) : 0.0f;
+        y *= fminf(InklingConfig::QK_CLIP / (norm + InklingConfig::CLIP_EPS), 1.0f);
+    }
+    int slot = (start_pos + t) % swa_cap;
+    dst_cache[(static_cast<size_t>(slot) * 8 + h) * 128 + d] = __float2bfloat16_rn(y);
+}
+
+__global__ void kv_sconv_state_tail_kernel(
+    const __nv_bfloat16* __restrict__ k_in, int ld_k,
+    const __nv_bfloat16* __restrict__ v_in, int ld_v,
+    __nv_bfloat16* __restrict__ kv_conv_state, int T) {
+    int h = blockIdx.x;
+    int is_v = blockIdx.y;
+    int d = threadIdx.x;
+    int c = h * 128 + d;
+    const __nv_bfloat16* src = is_v ? v_in : k_in;
+    int ld = is_v ? ld_v : ld_k;
+    __nv_bfloat16* st = kv_conv_state + static_cast<size_t>(is_v) * 3 * 1024;
+    st[0 * 1024 + c] = src[static_cast<size_t>(T - 3) * ld + c];
+    st[1 * 1024 + c] = src[static_cast<size_t>(T - 2) * ld + c];
+    st[2 * 1024 + c] = src[static_cast<size_t>(T - 1) * ld + c];
+}
+
 // Global NoPE K/V dynamic short conv + K L2-clip / V RMSNorm + Rademacher-WHT128 + WHT-KV4 store
 // Grid: (NUM_KV_HEADS=8, 2 [0=K, 1=V]), Block: 32 (1 warp, 4 dims per lane)
 __global__ void kv_sconv_store_global_wht4_kernel(
@@ -1164,6 +1280,96 @@ __global__ void kv_sconv_store_global_wht4_kernel(
         st[1 * 1024 + c] = __float2bfloat16_rn(h1[i]);
         st[2 * 1024 + c] = __float2bfloat16_rn(h2[i]);
     }
+}
+
+// Parallel-over-T global NoPE K/V dynamic short conv + WHT-KV4 store (T >= 16, no verify_hist)
+// Grid: (NUM_KV_HEADS=8, 2 [K/V], T), Block: 32
+__global__ void kv_sconv_store_global_wht4_parallel_kernel(
+    const __nv_bfloat16* __restrict__ k_in, int ld_k,
+    const __nv_bfloat16* __restrict__ v_in, int ld_v,
+    const __nv_bfloat16* __restrict__ k_sconv_w,
+    const __nv_bfloat16* __restrict__ v_sconv_w,
+    const __nv_bfloat16* __restrict__ k_dyn,
+    const __nv_bfloat16* __restrict__ v_dyn,
+    const __nv_bfloat16* __restrict__ kv_conv_state,
+    uint8_t* __restrict__ k_cache_data,
+    __half* __restrict__ k_cache_scale,
+    uint8_t* __restrict__ v_cache_data,
+    __half* __restrict__ v_cache_scale,
+    const int32_t* __restrict__ page_table,
+    int page_size, int T, int start_pos_imm,
+    const int32_t* __restrict__ d_start_pos) {
+    int h = blockIdx.x;
+    int is_v = blockIdx.y;
+    int t = blockIdx.z;
+    int lane = threadIdx.x;
+    if (t >= T) return;
+    int c0 = h * 128 + lane * 4;
+    int start_pos = d_start_pos ? *d_start_pos : start_pos_imm;
+
+    const __nv_bfloat16* src_base = is_v ? v_in : k_in;
+    int ld = is_v ? ld_v : ld_k;
+    const __nv_bfloat16* w_ptr = is_v ? v_sconv_w : k_sconv_w;
+    const __nv_bfloat16* dyn_ptr = is_v ? v_dyn : k_dyn;
+    const __nv_bfloat16* st = kv_conv_state + static_cast<size_t>(is_v) * 3 * 1024;
+    uint8_t* dst_data = is_v ? v_cache_data : k_cache_data;
+    __half* dst_scale = is_v ? v_cache_scale : k_cache_scale;
+
+    const __nv_bfloat16* dp = dyn_ptr + static_cast<size_t>(t) * 32 + h * 4;
+    float d0 = __bfloat162float(dp[0]);
+    float d1 = __bfloat162float(dp[1]);
+    float d2 = __bfloat162float(dp[2]);
+    float d3 = __bfloat162float(dp[3]);
+    const float conv_scale = rsqrt_approx(9.0f);
+
+    float y[4];
+    float sq = 0.0f;
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        int c = c0 + i;
+        auto tap = [&](int dt) -> float {
+            int ti = t - dt;
+            if (ti >= 0) return __bfloat162float(src_base[static_cast<size_t>(ti) * ld + c]);
+            int st_idx = 3 + ti;
+            return (start_pos + ti >= 0) ? __bfloat162float(st[static_cast<size_t>(st_idx) * 1024 + c]) : 0.0f;
+        };
+        float cur = tap(0);
+        float acc = (__bfloat162float(w_ptr[0 * 1024 + c]) + d0) * cur +
+                    (__bfloat162float(w_ptr[1 * 1024 + c]) + d1) * tap(1) +
+                    (__bfloat162float(w_ptr[2 * 1024 + c]) + d2) * tap(2) +
+                    (__bfloat162float(w_ptr[3 * 1024 + c]) + d3) * tap(3) + cur;
+        y[i] = round_bf16_f32(acc * conv_scale);
+        sq += y[i] * y[i];
+    }
+
+    float sum_sq = warp_reduce_sum(sq);
+    float mult;
+    if (is_v) {
+        mult = rsqrt_approx(sum_sq / 128.0f + InklingConfig::RMS_NORM_EPS);
+    } else {
+        float norm = (sum_sq > 0.0f) ? (sum_sq * rsqrt_approx(sum_sq)) : 0.0f;
+        mult = fminf(InklingConfig::QK_CLIP / (norm + InklingConfig::CLIP_EPS), 1.0f);
+    }
+    float post_sq = 0.0f;
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        y[i] *= mult;
+        post_sq += y[i] * y[i];
+    }
+    float rms = sqrtf(warp_reduce_sum(post_sq) * (1.0f / 128.0f));
+    __half scale_h = __float2half_rn(rms);
+    float scale_q = __half2float(scale_h);
+    float inv_scale = (scale_q > 0.0f) ? (1.0f / scale_q) : 0.0f;
+
+    wht128_rademacher_warp(y[0], y[1], y[2], y[3], lane);
+    uint16_t packed = pack_wht4_4(y[0], y[1], y[2], y[3], inv_scale);
+
+    int pos = start_pos + t;
+    int pg = page_table[pos / page_size];
+    int pg_off = pos % page_size;
+    size_t vec_idx = (static_cast<size_t>(pg) * page_size + pg_off) * 8 + h;
+    *reinterpret_cast<uint16_t*>(dst_data + vec_idx * 64 + lane * 2) = packed;
+    if (lane == 0) dst_scale[vec_idx] = scale_h;
 }
 
 // ============================================================================
@@ -3505,12 +3711,13 @@ void launch_int8_linear(const __nv_bfloat16* X,
     } else if (M <= 4) {
         int8_linear_small_m_kernel<4><<<gx, 128, 0, stream>>>(
             X, W_i8, W_scale, bias_f32, Y_bf16, Y_f32, M, N, K, softcap);
-    } else if (M <= 8) {
-        int8_linear_small_m_kernel<8><<<gx, 128, 0, stream>>>(
-            X, W_i8, W_scale, bias_f32, Y_bf16, Y_f32, M, N, K, softcap);
-    } else if ((K & 31) == 0) {
+    } else if ((K & 31) == 0 && (M > 8 || softcap == 0.0f)) {
+        // Keep the single-token reduction order for softcapped DSpark verification.
         dim3 grid((N + 63) / 64, (M + 15) / 16);
         int8_linear_mma_m16_kernel<<<grid, 128, 0, stream>>>(
+            X, W_i8, W_scale, bias_f32, Y_bf16, Y_f32, M, N, K, softcap);
+    } else if (M <= 8) {
+        int8_linear_small_m_kernel<8><<<gx, 128, 0, stream>>>(
             X, W_i8, W_scale, bias_f32, Y_bf16, Y_f32, M, N, K, softcap);
     } else {
         dim3 grid(gx, (M + 7) / 8);
@@ -3597,6 +3804,12 @@ void launch_hidden_sconv(const __nv_bfloat16* x,
                          const int32_t* d_start_pos) {
     if (T <= 0) return;
     int blocks = (H + 255) / 256;
+    if (T >= 16 && verify_hist == nullptr) {
+        hidden_sconv_parallel_kernel<<<dim3(blocks, T), 256, 0, stream>>>(
+            x, weight, conv_state, addend, residual, out, T, H, start_pos, d_start_pos);
+        hidden_sconv_state_tail_kernel<<<blocks, 256, 0, stream>>>(x, conv_state, T, H);
+        return;
+    }
     hidden_sconv_kernel<<<blocks, 256, 0, stream>>>(
         x, weight, conv_state, verify_hist, addend, residual, out, T, H, start_pos, d_start_pos);
 }
@@ -3630,6 +3843,26 @@ void launch_attn_prologue(const __nv_bfloat16* qkvr,
     qr_clip_kernel<<<qr_grid, 32, 0, stream>>>(
         qkvr, ld_qkvr, q_scale, r_scale, q_out, r_out, !is_local, start_pos, d_start_pos);
 
+    if (T >= 16 && kv_verify_hist == nullptr && (!is_local || T <= swa_cap)) {
+        dim3 kv_pgrid(InklingConfig::NUM_KV_HEADS, 2, T);
+        if (is_local) {
+            kv_sconv_store_local_bf16_parallel_kernel<<<kv_pgrid, 128, 0, stream>>>(
+                k_in, ld_k, v_in, ld_v, k_sconv_w, v_sconv_w,
+                kv_conv_state,
+                static_cast<__nv_bfloat16*>(k_cache), static_cast<__nv_bfloat16*>(v_cache),
+                swa_cap, T, start_pos, d_start_pos);
+        } else {
+            kv_sconv_store_global_wht4_parallel_kernel<<<kv_pgrid, 32, 0, stream>>>(
+                k_in, ld_k, v_in, ld_v, k_sconv_w, v_sconv_w, k_dyn, v_dyn,
+                kv_conv_state,
+                static_cast<uint8_t*>(k_cache), k_scale,
+                static_cast<uint8_t*>(v_cache), v_scale,
+                page_table, page_size, T, start_pos, d_start_pos);
+        }
+        kv_sconv_state_tail_kernel<<<dim3(InklingConfig::NUM_KV_HEADS, 2), 128, 0, stream>>>(
+            k_in, ld_k, v_in, ld_v, kv_conv_state, T);
+        return;
+    }
     dim3 kv_grid(InklingConfig::NUM_KV_HEADS, 2);
     if (is_local) {
         kv_sconv_store_local_bf16_kernel<<<kv_grid, 128, 0, stream>>>(

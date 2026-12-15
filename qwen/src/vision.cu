@@ -1,3 +1,4 @@
+#include "../../common/qwen_vision_linear.cuh"
 #include "vision.hpp"
 #include "safetensors.hpp"
 
@@ -127,30 +128,6 @@ __global__ void vision_layernorm_kernel(const __nv_bfloat16* __restrict__ x,
 
 using BF = __nv_bfloat16;
 using V = VisionConfig;
-
-// One warp computes a 16x16 output tile. All vision K/N dimensions are
-// multiples of 16 (including 4304). Pad the final M tile in the workspace.
-__global__ void vision_linear(const BF* x, const BF* weight, const BF* bias, BF* out, int rows, int cols,
-                              int inner) {
-    namespace wm = nvcuda::wmma;
-    int row = blockIdx.y * 16, col = blockIdx.x * 16;
-    wm::fragment<wm::accumulator, 16, 16, 16, float> acc;
-    wm::fill_fragment(acc, 0.f);
-    for (int k = 0; k < inner; k += 16) {
-        wm::fragment<wm::matrix_a, 16, 16, 16, BF, wm::row_major> a;
-        wm::fragment<wm::matrix_b, 16, 16, 16, BF, wm::col_major> b;
-        wm::load_matrix_sync(a, x + row * inner + k, inner);
-        wm::load_matrix_sync(b, weight + col * inner + k, inner);
-        wm::mma_sync(acc, a, b, acc);
-    }
-    __shared__ __align__(32) float tile[256];
-    wm::store_matrix_sync(tile, acc, 16, wm::mem_row_major);
-    __syncwarp();
-    for (int i = threadIdx.x; i < 256; i += 32) {
-        int r = row + i / 16, c = col + i % 16;
-        if (r < rows) out[r * cols + c] = __float2bfloat16(tile[i] + float(bias[c]));
-    }
-}
 
 __device__ void patch_coords(int patch, int cols, int& r, int& c) {
     r = patch / (4 * cols) * 2 + patch % 4 / 2;
@@ -568,7 +545,7 @@ bool VisionEncoder::encode_image(const PreprocessedImage& img, BF* out, cudaStre
     BF* heads = mlp + padded * V::INTER;
     BF* scores = heads + head_size * 3;
     auto linear = [&](const BF* input, BF* dest, const std::string& name, int m, int n, int k) {
-        vision_linear<<<dim3(n / 16, (m + 15) / 16), 32, 0, stream>>>(
+        qwen_vision::vision_linear<<<dim3((n + 63) / 64, (m + 63) / 64), 128, 0, stream>>>(
             input, weights_.at(name + ".weight"), weights_.at(name + ".bias"), dest, m, n, k);
     };
     auto normalize = [&](const std::string& name) {

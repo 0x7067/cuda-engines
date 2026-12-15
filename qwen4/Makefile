@@ -27,7 +27,7 @@ $(BUILD_DIR)/tokenizer.o: src/tokenizer.cpp src/tokenizer.hpp src/json.hpp ../co
 $(BUILD_DIR)/kernels.o: src/kernels.cu src/kernels.cuh src/config.hpp ../common/wht4.cuh | $(BUILD_DIR)
 	$(NVCC) $(NVCCFLAGS) -c "$<" -o "$@"
 
-$(BUILD_DIR)/vision.o: src/vision.cu src/vision.hpp src/safetensors.hpp | $(BUILD_DIR)
+$(BUILD_DIR)/vision.o: src/vision.cu ../common/qwen_vision_linear.cuh src/vision.hpp src/safetensors.hpp | $(BUILD_DIR)
 	$(NVCC) $(NVCCFLAGS) -c "$<" -o "$@"
 
 $(BUILD_DIR)/weights.o: src/weights.cu src/weights.hpp src/config.hpp src/safetensors.hpp | $(BUILD_DIR)

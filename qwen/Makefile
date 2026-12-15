@@ -42,7 +42,7 @@ $(BUILD_DIR)/model.o: src/model.cu src/model.hpp src/dflash2.hpp src/vision.hpp 
 $(BUILD_DIR)/main.o: src/main.cpp src/model.hpp src/dflash2.hpp src/vision.hpp src/http_server.hpp src/tokenizer.hpp src/json.hpp ../common/json.hpp | $(BUILD_DIR)
 	$(CXX) $(CXXFLAGS) -I$(CUDA_ROOT)/targets/x86_64-linux/include -c $< -o $@
 
-$(BUILD_DIR)/vision.o: src/vision.cu src/vision.hpp src/safetensors.hpp third_party/stb_image.h | $(BUILD_DIR)
+$(BUILD_DIR)/vision.o: src/vision.cu ../common/qwen_vision_linear.cuh src/vision.hpp src/safetensors.hpp third_party/stb_image.h | $(BUILD_DIR)
 	$(NVCC) $(NVCCFLAGS) -c $< -o $@
 
 $(BUILD_DIR)/test_vision: tests/test_vision.cu $(BUILD_DIR)/vision.o $(BUILD_DIR)/safetensors.o | $(BUILD_DIR)

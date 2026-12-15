@@ -1,5 +1,9 @@
 # Qwen4 on RTX 3090: measured tuning and DFlash 2 research
 
+## BF16 vision projections
+
+The shared 64×64 Tensor Core kernel tiles the inner dimension in groups of 32 and handles the 4304-wide MLP tail. Attention retains its BF16 rounding steps. On the RTX 3090, `tests/test_vision.cu` with `qwen4-35b-a3b-vision.vbin` produced identical embeddings to revision `ce87479` for the 256×256 gradient (RMSE 0). Streamed and resident weights also matched bit for bit.
+
 ## Swift Qwen4 on SM86
 
 [Swift Qwen4-35B-A3B](https://huggingface.co/ukisai/Swift-Qwen4-35B-A3B/tree/b4be5d497ee6c2ac6312aa32f88fdfead364422e)

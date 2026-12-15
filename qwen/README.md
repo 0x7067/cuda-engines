@@ -6,6 +6,7 @@ Zero Python, zero PyTorch, zero external runtime dependencies beyond the standar
 
 ## Features & Architecture
 
+- Vision projections use the shared 64×64 BF16 Tensor Core kernel with fused bias. On the RTX 3090, the 256×256 gradient in `tests/test_vision.cu` produced identical embeddings to revision `ce87479` with `qwen3.8-vision.vbin` (RMSE 0).
 - **Models**: 64-layer hybrid Qwen3.5 (`48` Gated DeltaNet linear attention layers + `16` gated GQA full attention layers) + 1-layer MTP speculative drafter (`40,960` draft vocabulary, `--mtp 0..7`). Supports both pre-quantized MTP checkpoints (`qwen3.8-pi`) and checkpoints with `F16` `embed_tokens` scales + BF16 `mtp.*` tensors (`qwen3.8-27b-cyber` v2) via `--draft-vocab`.
 - **Quantization, Paged KV & Host-RAM KV Spill (`172,032` tokens on 24 GiB)**:
   - AutoRound symmetric INT4 `g128` layer weights (`in_proj_qkvz`, `qkv_proj`, `gate_up_proj` fused & Marlin `16x64`-tiled in `.qbin` v2) and INT8 `g128` for `embed_tokens` (host UVA pinned), `lm_head`, and MTP (`--draft-vocab` slices `lm_head` -> `mtp.draft_lm_head` and quantizes BF16 `mtp.*` tensors + fuses `mtp.qkv`/`mtp.gate_up` during `--pack`).

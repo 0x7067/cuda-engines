@@ -214,54 +214,197 @@ __global__ void vision_add_bias_rope_kernel(
     k[base + d1] = __float2bfloat16_rn(k1 * c1 + k0 * s1);
 }
 
-// Bidirectional multi-head self-attention for ViT: 1 warp (32 threads) per (q_pos, head).
-// HEAD_DIM = 64 -> each lane holds 2 elements (lane, lane + 32). Online softmax, O(S) memory.
-__global__ void vision_bidir_attn_kernel(
+__device__ __forceinline__ void vision_mma_m16n8k16_bf16_f32(
+    float& d0, float& d1, float& d2, float& d3,
+    uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
+    uint32_t b0, uint32_t b1) {
+    asm volatile(
+        "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+        "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};\n"
+        : "+f"(d0), "+f"(d1), "+f"(d2), "+f"(d3)
+        : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+}
+
+// Fused SM86 BF16 Tensor Core FlashAttention for Inkling ViT (HEAD_DIM=64, bidirectional):
+// BM=64 queries x BN=32 keys, 4 warps (128 threads, 16 queries/warp), online softmax in registers.
+__global__ void __launch_bounds__(128, 4) vision_bidir_attn_kernel(
     const __nv_bfloat16* __restrict__ Q,  // [S, 16, 64]
     const __nv_bfloat16* __restrict__ K,  // [S, 16, 64]
     const __nv_bfloat16* __restrict__ V,  // [S, 16, 64]
     __nv_bfloat16* __restrict__ O,        // [S, 16, 64]
     int S) {
-    int q_pos = blockIdx.x;
-    int head = blockIdx.y;
-    int lane = threadIdx.x;  // 0..31
-    if (q_pos >= S || head >= VisionConfig::NUM_HEADS) return;
-
     constexpr int D = VisionConfig::HIDDEN;
-    constexpr int HD = VisionConfig::HEAD_DIM;
-    constexpr float SCALE = 0.125f;  // 1 / sqrt(64)
+    constexpr int HD = VisionConfig::HEAD_DIM;  // 64
+    constexpr float SCALE = 0.125f;             // 1 / sqrt(64)
 
-    size_t q_off = static_cast<size_t>(q_pos) * D + head * HD;
-    float q0 = __bfloat162float(Q[q_off + lane]);
-    float q1 = __bfloat162float(Q[q_off + lane + 32]);
+    const int q0 = blockIdx.x * 64;
+    const int head = blockIdx.y;
+    if (q0 >= S || head >= VisionConfig::NUM_HEADS) return;
 
-    float m = -1e30f;
-    float l = 0.0f;
-    float acc0 = 0.0f;
-    float acc1 = 0.0f;
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int gid = lane >> 2;
+    const int tp = lane & 3;
+    const int m0 = warp * 16;
 
-    for (int kv = 0; kv < S; ++kv) {
-        size_t kv_off = static_cast<size_t>(kv) * D + head * HD;
-        float k0 = __bfloat162float(K[kv_off + lane]);
-        float k1 = __bfloat162float(K[kv_off + lane + 32]);
-        float dot = q0 * k0 + q1 * k1;
-        #pragma unroll
-        for (int off = 16; off > 0; off >>= 1) {
-            dot += __shfl_xor_sync(0xFFFFFFFFu, dot, off);
+    alignas(16) __shared__ __nv_bfloat16 s_Q[64][72];
+    alignas(16) __shared__ __nv_bfloat16 s_K[32][72];
+    alignas(16) __shared__ __nv_bfloat16 s_VT[64][40];
+
+    // Load Q tile [64, 64] once (512 uint4s -> 4 per thread)
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        int idx = tid + i * 128;
+        int r = idx >> 3;         // 0..63
+        int d8 = (idx & 7) * 8;   // 0..56 step 8
+        int qr = q0 + r;
+        uint4 v = (qr < S)
+            ? *reinterpret_cast<const uint4*>(Q + static_cast<size_t>(qr) * D + head * HD + d8)
+            : make_uint4(0u, 0u, 0u, 0u);
+        *reinterpret_cast<uint4*>(&s_Q[r][d8]) = v;
+    }
+    __syncthreads();
+
+    float o_acc[8][4] = {};
+    float m_row0 = -INFINITY, m_row1 = -INFINITY;
+    float l_row0 = 0.0f, l_row1 = 0.0f;
+
+    for (int k0 = 0; k0 < S; k0 += 32) {
+        // Load K [32, 64] and transposed V [64, 32] (256 uint4s -> 2 per thread)
+#pragma unroll
+        for (int i = 0; i < 2; ++i) {
+            int idx = tid + i * 128;
+            int r = idx >> 3;        // 0..31
+            int d8 = (idx & 7) * 8;  // 0..56 step 8
+            int kr = k0 + r;
+            uint4 kv = (kr < S)
+                ? *reinterpret_cast<const uint4*>(K + static_cast<size_t>(kr) * D + head * HD + d8)
+                : make_uint4(0u, 0u, 0u, 0u);
+            uint4 vv = (kr < S)
+                ? *reinterpret_cast<const uint4*>(V + static_cast<size_t>(kr) * D + head * HD + d8)
+                : make_uint4(0u, 0u, 0u, 0u);
+            *reinterpret_cast<uint4*>(&s_K[r][d8]) = kv;
+            const __nv_bfloat16* vb = reinterpret_cast<const __nv_bfloat16*>(&vv);
+#pragma unroll
+            for (int j = 0; j < 8; ++j) s_VT[d8 + j][r] = vb[j];
         }
-        float score = dot * SCALE;
-        float new_m = fmaxf(m, score);
-        float alpha = expf(m - new_m);
-        float p = expf(score - new_m);
-        l = l * alpha + p;
-        acc0 = acc0 * alpha + p * __bfloat162float(V[kv_off + lane]);
-        acc1 = acc1 * alpha + p * __bfloat162float(V[kv_off + lane + 32]);
-        m = new_m;
+        __syncthreads();
+
+        // 1. S = Q @ K^T [16, 32] per warp (D=64 -> 4 K-steps of 16)
+        float sc[4][4] = {};
+#pragma unroll
+        for (int kt = 0; kt < 4; ++kt) {
+            int d0 = kt * 16;
+            uint32_t qa[4];
+            qa[0] = *reinterpret_cast<const uint32_t*>(&s_Q[m0 + gid][d0 + tp * 2]);
+            qa[1] = *reinterpret_cast<const uint32_t*>(&s_Q[m0 + gid + 8][d0 + tp * 2]);
+            qa[2] = *reinterpret_cast<const uint32_t*>(&s_Q[m0 + gid][d0 + 8 + tp * 2]);
+            qa[3] = *reinterpret_cast<const uint32_t*>(&s_Q[m0 + gid + 8][d0 + 8 + tp * 2]);
+#pragma unroll
+            for (int nt = 0; nt < 4; ++nt) {
+                uint32_t kb[2];
+                kb[0] = *reinterpret_cast<const uint32_t*>(&s_K[nt * 8 + gid][d0 + tp * 2]);
+                kb[1] = *reinterpret_cast<const uint32_t*>(&s_K[nt * 8 + gid][d0 + 8 + tp * 2]);
+                vision_mma_m16n8k16_bf16_f32(sc[nt][0], sc[nt][1], sc[nt][2], sc[nt][3],
+                                             qa[0], qa[1], qa[2], qa[3], kb[0], kb[1]);
+            }
+        }
+
+        // 2. Online softmax in registers across 4-lane group (tp = 0..3)
+        float rm0 = -INFINITY, rm1 = -INFINITY;
+#pragma unroll
+        for (int nt = 0; nt < 4; ++nt) {
+            int c0 = k0 + nt * 8 + tp * 2;
+            int c1 = c0 + 1;
+            sc[nt][0] = (c0 < S) ? (sc[nt][0] * SCALE) : -INFINITY;
+            sc[nt][1] = (c1 < S) ? (sc[nt][1] * SCALE) : -INFINITY;
+            sc[nt][2] = (c0 < S) ? (sc[nt][2] * SCALE) : -INFINITY;
+            sc[nt][3] = (c1 < S) ? (sc[nt][3] * SCALE) : -INFINITY;
+            rm0 = fmaxf(rm0, fmaxf(sc[nt][0], sc[nt][1]));
+            rm1 = fmaxf(rm1, fmaxf(sc[nt][2], sc[nt][3]));
+        }
+        rm0 = fmaxf(rm0, __shfl_xor_sync(0xFFFFFFFFu, rm0, 1));
+        rm0 = fmaxf(rm0, __shfl_xor_sync(0xFFFFFFFFu, rm0, 2));
+        rm1 = fmaxf(rm1, __shfl_xor_sync(0xFFFFFFFFu, rm1, 1));
+        rm1 = fmaxf(rm1, __shfl_xor_sync(0xFFFFFFFFu, rm1, 2));
+
+        float m_new0 = fmaxf(m_row0, rm0);
+        float m_new1 = fmaxf(m_row1, rm1);
+        float alpha0 = (m_row0 == -INFINITY) ? 0.0f : expf(m_row0 - m_new0);
+        float alpha1 = (m_row1 == -INFINITY) ? 0.0f : expf(m_row1 - m_new1);
+#pragma unroll
+        for (int nt = 0; nt < 8; ++nt) {
+            o_acc[nt][0] *= alpha0;
+            o_acc[nt][1] *= alpha0;
+            o_acc[nt][2] *= alpha1;
+            o_acc[nt][3] *= alpha1;
+        }
+
+        float rs0 = 0.0f, rs1 = 0.0f;
+        uint32_t p_lo[4], p_hi[4];
+#pragma unroll
+        for (int nt = 0; nt < 4; ++nt) {
+            int c0 = k0 + nt * 8 + tp * 2;
+            int c1 = c0 + 1;
+            float p00 = (c0 < S) ? expf(sc[nt][0] - m_new0) : 0.0f;
+            float p01 = (c1 < S) ? expf(sc[nt][1] - m_new0) : 0.0f;
+            float p10 = (c0 < S) ? expf(sc[nt][2] - m_new1) : 0.0f;
+            float p11 = (c1 < S) ? expf(sc[nt][3] - m_new1) : 0.0f;
+            rs0 += p00 + p01;
+            rs1 += p10 + p11;
+            __nv_bfloat162 b0 = __floats2bfloat162_rn(p00, p01);
+            __nv_bfloat162 b1 = __floats2bfloat162_rn(p10, p11);
+            uint32_t u0 = *reinterpret_cast<const uint32_t*>(&b0);
+            uint32_t u1 = *reinterpret_cast<const uint32_t*>(&b1);
+            if (nt == 0) { p_lo[0] = u0; p_lo[1] = u1; }
+            else if (nt == 1) { p_lo[2] = u0; p_lo[3] = u1; }
+            else if (nt == 2) { p_hi[0] = u0; p_hi[1] = u1; }
+            else { p_hi[2] = u0; p_hi[3] = u1; }
+        }
+        rs0 += __shfl_xor_sync(0xFFFFFFFFu, rs0, 1);
+        rs0 += __shfl_xor_sync(0xFFFFFFFFu, rs0, 2);
+        rs1 += __shfl_xor_sync(0xFFFFFFFFu, rs1, 1);
+        rs1 += __shfl_xor_sync(0xFFFFFFFFu, rs1, 2);
+        l_row0 = l_row0 * alpha0 + rs0;
+        l_row1 = l_row1 * alpha1 + rs1;
+        m_row0 = m_new0;
+        m_row1 = m_new1;
+
+        // 3. O += P @ V (D=64 -> 8 N-tiles, BN=32 -> 2 K-steps of 16)
+#pragma unroll
+        for (int nt = 0; nt < 8; ++nt) {
+            int dr = nt * 8 + gid;
+            uint32_t vb0 = *reinterpret_cast<const uint32_t*>(&s_VT[dr][tp * 2]);
+            uint32_t vb1 = *reinterpret_cast<const uint32_t*>(&s_VT[dr][8 + tp * 2]);
+            vision_mma_m16n8k16_bf16_f32(o_acc[nt][0], o_acc[nt][1], o_acc[nt][2], o_acc[nt][3],
+                                         p_lo[0], p_lo[1], p_lo[2], p_lo[3], vb0, vb1);
+            uint32_t vb2 = *reinterpret_cast<const uint32_t*>(&s_VT[dr][16 + tp * 2]);
+            uint32_t vb3 = *reinterpret_cast<const uint32_t*>(&s_VT[dr][24 + tp * 2]);
+            vision_mma_m16n8k16_bf16_f32(o_acc[nt][0], o_acc[nt][1], o_acc[nt][2], o_acc[nt][3],
+                                         p_hi[0], p_hi[1], p_hi[2], p_hi[3], vb2, vb3);
+        }
+        __syncthreads();
     }
 
-    float inv_l = (l > 0.0f) ? (1.0f / l) : 0.0f;
-    O[q_off + lane]      = __float2bfloat16_rn(acc0 * inv_l);
-    O[q_off + lane + 32] = __float2bfloat16_rn(acc1 * inv_l);
+    const float inv_l0 = (l_row0 > 0.0f) ? (1.0f / l_row0) : 0.0f;
+    const float inv_l1 = (l_row1 > 0.0f) ? (1.0f / l_row1) : 0.0f;
+    const int r0 = q0 + m0 + gid;
+    const int r1 = r0 + 8;
+#pragma unroll
+    for (int nt = 0; nt < 8; ++nt) {
+        int d0 = nt * 8 + tp * 2;
+        if (r0 < S) {
+            __nv_bfloat162 p0 = __floats2bfloat162_rn(o_acc[nt][0] * inv_l0, o_acc[nt][1] * inv_l0);
+            *reinterpret_cast<uint32_t*>(O + static_cast<size_t>(r0) * D + head * HD + d0) =
+                *reinterpret_cast<const uint32_t*>(&p0);
+        }
+        if (r1 < S) {
+            __nv_bfloat162 p1 = __floats2bfloat162_rn(o_acc[nt][2] * inv_l1, o_acc[nt][3] * inv_l1);
+            *reinterpret_cast<uint32_t*>(O + static_cast<size_t>(r1) * D + head * HD + d0) =
+                *reinterpret_cast<const uint32_t*>(&p1);
+        }
+    }
 }
 
 __global__ void vision_bias_layerscale_res_kernel(
@@ -819,8 +962,8 @@ bool VisionEncoder::encode_image(const PreprocessedImage& img,
             d_q, d_k, lw.q_b, lw.k_b, d_cos, d_sin, S);
         vision_add_bias_bf16_kernel<<<blocks_sd, 256, 0, stream>>>(d_v, lw.v_b, S, D);
 
-        dim3 attn_grid(S, VisionConfig::NUM_HEADS);
-        vision_bidir_attn_kernel<<<attn_grid, 32, 0, stream>>>(d_q, d_k, d_v, d_attn, S);
+        dim3 attn_grid((S + 63) / 64, VisionConfig::NUM_HEADS);
+        vision_bidir_attn_kernel<<<attn_grid, 128, 0, stream>>>(d_q, d_k, d_v, d_attn, S);
 
         launch_bf16_gemm(d_attn, lw.o_w, d_norm, nullptr, S, D, D, D, D, stream);
         vision_bias_layerscale_res_kernel<<<blocks_sd, 256, 0, stream>>>(
