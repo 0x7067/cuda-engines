@@ -1,5 +1,9 @@
 # Qwen4 on RTX 3090: measured tuning and DFlash 2 research
 
+## Two-worker context check
+
+Run `python3 -u qwen4/tests/check_dual_context.py PORT` against a freshly loaded native Qwen4 server with `--ctx 262144 --parallel-text --prefill-chunk 512 --mtp 0 --reuse-prefix`. Reserve both workers for this test. It replaces cached prompts and can take several minutes. Two greedy requests retrieve distinct codes placed a quarter and three quarters of the way into repeated padding. Edits leave eight and then one generation slot on each worker. The check requires aligned prefix hits, identical exact retries and HTTP 400 when no slot remains. This synthetic test measures capacity and simple retrieval only.
+
 ## BF16 vision projections
 
 The shared 64×64 Tensor Core kernel tiles the inner dimension in groups of 32 and handles the 4304-wide MLP tail. Attention retains its BF16 rounding steps. On the RTX 3090, `tests/test_vision.cu` with `qwen4-35b-a3b-vision.vbin` produced identical embeddings to revision `ce87479` for the 256×256 gradient (RMSE 0). Streamed and resident weights also matched bit for bit.

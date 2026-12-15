@@ -4,6 +4,8 @@ Custom **SM86 (NVIDIA RTX 3090, 24 GiB)** C++20 / CUDA inference engines for loc
 
 Qwen3.8 and Qwen4 share a [tiled BF16 vision projection](common/qwen_vision_linear.cuh). Both produced identical image embeddings to the previous encoders on the 256×256 gradient test. [Inkling](inkling/README.md) uses fused vision attention and parallel short convolutions during prefill.
 
+All three HTTP servers answer `GET /` and `GET /health` with HTTP 200 and `{"status":"ok"}` for llama-swap startup. Run `python3 common/check_preload.py PORT` on the native server's loopback interface to check both routes and the 404 fallback.
+
 ## Summary of Verified RTX 3090 Results
 
 All measurements below are from an NVIDIA RTX 3090 (24 GiB, 300 W power limit, CUDA 13.2).

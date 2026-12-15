@@ -928,7 +928,7 @@ void handle_client(int fd, Workers* pool) {
     if (read_http_request(fd, method, path, body)) {
         if (method == "OPTIONS") {
             send_json_response(fd, 204, "No Content", "");
-        } else if (method == "GET" && (path == "/health" || path == "/v1/health")) {
+        } else if (method == "GET" && (path == "/" || path == "/health" || path == "/v1/health")) {
             send_json_response(fd, 200, "OK", "{\"status\":\"ok\"}");
         } else if (method == "GET" && path == "/v1/models") {
             std::string resp = "{\"object\":\"list\",\"data\":[{\"id\":" +

@@ -541,7 +541,7 @@ void handle_client(int fd, InklingModel* model, const ServerConfig* cfg) {
     if (read_http_request(fd, req)) {
         if (req.method == "OPTIONS") {
             send_http_response(fd, 204, "No Content", "text/plain", "");
-        } else if (req.path == "/health" || req.path == "/healthz") {
+        } else if ((req.method == "GET" && req.path == "/") || req.path == "/health" || req.path == "/healthz") {
             send_http_response(fd, 200, "OK", "application/json", "{\"status\":\"ok\"}");
         } else if (req.path == "/metrics") {
             send_http_response(fd, 200, "OK", "text/plain; version=0.0.4",

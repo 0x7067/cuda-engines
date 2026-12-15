@@ -409,7 +409,7 @@ int run_http_server(QwenEngine& engine, const ServerConfig& cfg) {
             return;
         }
 
-        if (req.method == "GET" && (req.path == "/health" || req.path == "/healthz")) {
+        if (req.method == "GET" && (req.path == "/" || req.path == "/health" || req.path == "/healthz")) {
             send_json_response(cfd, 200, "{\"status\":\"ok\"}");
             guard_dec();
             return;
