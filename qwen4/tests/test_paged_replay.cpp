@@ -135,7 +135,7 @@ struct VerifierTest {
 
     static cudaGraphExec_t graph(Model* const* slots, int width) {
         for (const auto& bg : slots[0]->batch_graphs_) {
-            if (bg.B == width && std::equal(slots, slots + width, bg.slots)) {
+            if (bg.matches(slots, width)) {
                 require(bg.graph && bg.exec, "Invalid batch graph");
                 return bg.exec;
             }
@@ -325,6 +325,42 @@ struct VerifierTest {
         std::puts("K8V5 fragmented snapshots, capacity failure, remap and four serial continuations EXACT");
     }
 
+    static void recycle(const ModelWeights& weights, Bank& bank, PagedKvPool& pool,
+                        const Panel& panel, const Trace& expected) {
+        Model* slots[] = {&bank[0], &bank[1], &bank[2]};
+        int32_t input[3] = {100, 101, 102}, output[3] = {-1, -1, -1};
+        for (auto& m : bank) m.reset_state();
+        // A failure at the last follower must not advance any participant.
+        Tokens held;
+        require(pool.allocate_blocks(pool.total_blocks - 2, held), "Could not reserve guard pages");
+        require(!Model::forward_batch_decode(slots, input, 3, output), "Accepted oversized batch");
+        for (int i = 0; i < 3; ++i) {
+            require(bank[i].state_.cur_pos == 0 && output[i] == -1, "Partial batch result");
+            bank[i].reset_state();
+        }
+        pool.release_blocks(held);
+        pages(bank, pool);
+        // A graph captured on the leader must not survive replacement of
+        // the follower's allocations, even at the same C++ object address.
+        const auto old = graph(slots, 2);
+        require(old, "Missing graph before follower replacement");
+        init(bank[1], weights, &pool);
+        require(!graph(slots, 2), "Stale follower graph");
+        for (int i = 0; i < 2; ++i) {
+            const int prefix = int(panel[i].size()) - steps - 1;
+            require(bank[i].forward_tokens(panel[i].data(), prefix) == expected[i][0].id, "Retry prefill");
+            input[i] = panel[i][prefix];
+        }
+        require(Model::forward_batch_decode(slots, input, 2, output), "Retry failed");
+        require(graph(slots, 2) && graph(slots, 2) != old, "Stale graph replayed");
+        for (int i = 0; i < 2; ++i) {
+            const auto row = read(bank[i], output[i], int(panel[i].size()) - steps, "after replacement");
+            require(row.id == expected[i][1].id && row.logits == expected[i][1].logits, "Stale state");
+        }
+        pages(bank, pool);
+        std::puts("K8V5 partial reservation, follower replacement and two retry rows EXACT");
+    }
+
     static bool exercise(const ModelWeights& weights, const Panel& panel, bool test_snapshots) {
         const auto expected = reference(weights, panel);
         PagedKvPool pool;
@@ -338,7 +374,10 @@ struct VerifierTest {
             ok &= run(fixed, nullptr, panel, expected, width, flat);
             ok &= run(paged, &pool, panel, expected, width, flat);
         }
-        if (test_snapshots) snapshots(fixed, paged, pool, panel, expected);
+        if (test_snapshots) {
+            snapshots(fixed, paged, pool, panel, expected);
+            recycle(weights, paged, pool, panel, expected);
+        }
         for (auto& m : paged) m.reset_state();
         pages(paged, pool);
         check(cudaDeviceSynchronize());

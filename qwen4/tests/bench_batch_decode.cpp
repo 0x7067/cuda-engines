@@ -141,7 +141,7 @@ struct VerifierTest {
             return;
         }
         for (const auto& g : bank[0].batch_graphs_) {
-            if (g.B == width && std::equal(slots.begin(), slots.begin() + width, g.slots)) {
+            if (g.matches(slots.data(), width)) {
                 verify(batch_graph[width], g.exec);
                 return;
             }

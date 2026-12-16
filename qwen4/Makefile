@@ -44,7 +44,7 @@ $(BUILD_DIR)/model_sparse_probe.o: src/model.cu src/model.hpp src/dflash2.hpp sr
 $(BUILD_DIR)/test_sparse_replay: tests/test_sparse_replay.cpp ../common/test_verifier.hpp $(BUILD_DIR)/model_sparse_probe.o $(BUILD_DIR)/dflash2.o $(BUILD_DIR)/weights.o $(BUILD_DIR)/kernels.o $(BUILD_DIR)/vision.o $(BUILD_DIR)/safetensors.o $(BUILD_DIR)/tokenizer.o
 	$(NVCC) $(NVCCFLAGS) -Isrc $(filter %.cpp %.o,$^) -o "$@" $(LDFLAGS)
 
-REPLAY_PROBES := bench_batch_decode bench_qsa_decode test_sparse_verifier test_fast_verify test_paged_replay test_mtp_state
+REPLAY_PROBES := bench_batch_decode bench_qsa_decode test_sparse_verifier test_fast_verify test_paged_replay test_mtp_state test_worker_dflash
 $(addprefix $(BUILD_DIR)/,$(REPLAY_PROBES)): $(BUILD_DIR)/%: tests/%.cpp ../common/test_verifier.hpp src/generation.hpp src/tokenizer.hpp $(BUILD_DIR)/model.o $(BUILD_DIR)/dflash2.o $(BUILD_DIR)/weights.o $(BUILD_DIR)/kernels.o $(BUILD_DIR)/vision.o $(BUILD_DIR)/safetensors.o $(BUILD_DIR)/tokenizer.o
 	$(NVCC) $(NVCCFLAGS) -Isrc $(filter %.cpp %.o,$^) -o "$@" $(LDFLAGS)
 

@@ -58,6 +58,7 @@ struct PagedKvPool {
 
 struct Qwen4State {
     int max_seq = 0;
+    int kv_capacity = 0;  // Physical token slots per KV layer, shared or private.
     int max_blocks = 0;  // ceil(max_seq / 4) for QSA compressed keys
     int cur_pos = 0;
     int num_linear = 0;
@@ -100,7 +101,7 @@ struct Qwen4State {
     size_t kv_layer_scale_elems = 0;
 };
 
-// Complete host-RAM snapshot of Qwen4State up to 'cur_pos' tokens (GDN + PLE + QSA KV/indexer).
+// Committed target prefix (GDN, PLE, QSA KV/indexer and optional DFlash rings).
 // Used for multi-slot LRU prefix caching (~88 MB for 4K WHT4 tokens, ~7 ms save/restore).
 struct Qwen4StateSnapshot {
     int cur_pos = 0;
@@ -149,6 +150,7 @@ public:
     size_t matching_chunk(const std::vector<int32_t>& ids) const;
     bool replay_chunk(const std::vector<int32_t>& ids);
     bool has_chunk() const { return !chunk_.ids.empty(); }
+    bool uses_paged_kv() const { return kv_pool_ != nullptr; }
     size_t snapshot_bytes(int pos) const {
         return state_.snapshot_bytes(pos) + (dflash2_ ? dflash2_->ring_bytes() : 0);
     }
@@ -161,8 +163,8 @@ public:
 
     // Intermediate text chunks need no vocabulary projection, argmax, or
     // host synchronization. Keep the input alive until the final forward.
-    void prefill_prefix(const int32_t* tokens, int count) {
-        enqueue_prefill(tokens, count, nullptr, nullptr, nullptr, nullptr, rope_delta_);
+    bool prefill_prefix(const int32_t* tokens, int count) {
+        return enqueue_prefill(tokens, count, nullptr, nullptr, nullptr, nullptr, rope_delta_);
     }
 
     // Fast GPU Top-K sampling helpers (exact match to sample_logits_cpu without 500 KB D2H copy).
@@ -178,8 +180,9 @@ public:
     static constexpr int MAX_BATCH_DECODE = 8;
 
     // Lockstep batched multi-request decode (1 <= B <= MAX_BATCH_DECODE).
-    // Reads shared model weights ONCE for all B concurrent sequences while updating
-    // each sequence's independent Qwen4State (GDN, PLE, QSA KV/indexer) and sampling.
+    // Use the serial reduction order while sharing launches and weights.
+    // Each slot owns its state, stream, sampling history and RNG.
+    // On failure discard every participating state before another request.
     static bool forward_batch_decode(
         Qwen4Model* const* slots,
         const int32_t* tokens,
@@ -199,14 +202,15 @@ public:
                                int decode_rope_delta,
                                std::vector<float>* out_logits_host = nullptr);
 
-    // Run 1-step MTP draft given next_token_id + previous 4-stream HC hidden state (in state.last_hc_hidden),
-    // at causal position `mtp_pos`. Updates MTP KV/indexer cache and state.last_hc_hidden (chained for multi-step).
+    // Start at the committed target position and advance consecutively.
+    // Each chain owns its MTP KV and hidden state. RoPE positions stay absolute.
     int32_t mtp_step(int32_t next_token_id, int mtp_pos, std::vector<float>* out_logits_host = nullptr);
 
     // Run 1 speculative greedy decode step with up to `num_draft` (1..7) MTP draft tokens.
     // Input: `cur_token` (the already-sampled token to feed at `state_.cur_pos`).
     // Returns all accepted tokens produced in this step (length 1 .. num_draft+1), where the last
-    // element is the new `cur_token` for the next step. Bit-exact with `forward_tokens(..., 1)`!
+    // element is the new `cur_token` for the next step. Default verification
+    // matches serial decode. --fast-verify can change logits and tokens.
     std::vector<int32_t> decode_step_mtp_greedy(int32_t cur_token, int num_draft);
 
     // Attach an initialized DFlash 2 drafter (non-owning pointer)
@@ -214,7 +218,7 @@ public:
     DFlash2Drafter* dflash2() const { return dflash2_; }
 
     // Run 1 speculative greedy decode step using DFlash 2 (num_draft in 1..7).
-    // Bit-exact with forward_tokens(..., 1)!
+    // Use default verification for serial decode parity.
     std::vector<int32_t> decode_step_dflash2_greedy(int32_t cur_token, int num_draft = 4);
     std::vector<int32_t> decode_step_dflash2_sampled(int32_t cur_token, int num_draft,
                                                       const SamplingParams& sp,
@@ -222,7 +226,7 @@ public:
                                                       uint64_t& rng);
 
     // Verify an external draft sequence (e.g. lossless suffix/n-gram speculation, 1..7 drafts).
-    // Bit-exact with sequential forward_tokens / forward_token_and_sample.
+    // Use default verification for sequential greedy and sampled parity.
     std::vector<int32_t> verify_draft_tokens_greedy(int32_t cur_token, const std::vector<int32_t>& drafts);
     std::vector<int32_t> verify_draft_tokens_sampled(int32_t cur_token, const std::vector<int32_t>& drafts,
                                                      const SamplingParams& sp,
@@ -347,11 +351,20 @@ private:
     cudaGraphExec_t decode_sample_graph_exec_ = nullptr;
     cudaGraph_t verify_graph_[MAX_MTP_VERIFY + 1] = {};
     cudaGraphExec_t verify_graph_exec_[MAX_MTP_VERIFY + 1] = {};
+    // Batch graphs can outlive another worker's allocations. A new init
+    // or DFlash attachment changes the pointers encoded by a capture.
+    uint64_t capture_id_ = 0;
     struct BatchGraphEntry {
         int B = 0;
-        Qwen4Model* slots[MAX_BATCH_DECODE] = {};
+        uint64_t ids[MAX_BATCH_DECODE] = {};
         cudaGraph_t graph = nullptr;
         cudaGraphExec_t exec = nullptr;
+        bool matches(Qwen4Model* const* slots, int width) const {
+            if (width != B) return false;
+            for (int i = 0; i < B; ++i)
+                if (ids[i] != slots[i]->capture_id_) return false;
+            return true;
+        }
     };
     std::vector<BatchGraphEntry> batch_graphs_;
     int32_t* d_argmax_batch_ = nullptr;
@@ -412,6 +425,9 @@ private:
 
     // Logits & MTP scratch
     __nv_bfloat16* d_logits_ = nullptr;        // [MAX_MTP_VERIFY, vocab_size]
+    int mtp_base_ = -1;
+    int mtp_next_ = -1;
+    __nv_bfloat16* d_mtp_hidden_ = nullptr;  // [HC_HIDDEN_SIZE] proposal chain only
     __nv_bfloat16* d_df_taps_ = nullptr;       // [max_chunk, num_taps, HIDDEN_SIZE]
 
     // GPU sampling scratch
@@ -462,6 +478,7 @@ private:
                                                   const std::vector<int32_t>* gen_history,
                                                   uint64_t& rng, int dflash_depth = 0);
 
+    void decode_experts(const LayerWeights& lw, int rows);
     void run_layer(const LayerWeights& lw, int layer_idx, int lin_idx, int full_idx,
                    int T, int pos_start, bool capture_verify = false, const int3* d_pos_3d = nullptr,
                    const int32_t* d_pos_start = nullptr, bool collect_taps = true);

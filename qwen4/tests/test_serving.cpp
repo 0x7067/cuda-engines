@@ -34,6 +34,115 @@ static std::string drain(int fd) {
     return result;
 }
 
+static void check_paged_requests(const ModelWeights& weights, const Tokenizer& tokenizer) {
+    // This tokenizer has no merges. End the prompt on both a checkpoint
+    // and a page boundary, with spare logical context but no spare pages.
+    constexpr int chunk = 32;
+    ChatFormatOptions fmt;
+    fmt.reasoning_effort = "off";
+    std::string text(64, 'q');
+    auto encode = [&](const std::string& body) { return tokenizer.encode_chat_tokens({{"user", body}}, fmt); };
+    text.append((chunk - encode(text).size() % chunk) % chunk, 'q');
+    const auto prompt = encode(text);
+    const int capacity = static_cast<int>(prompt.size());
+    assert(capacity % chunk == 0 && encode(text + "q").size() == prompt.size() + 1);
+    PagedKvPool pages;
+    Qwen4Model model;
+    assert(pages.init(capacity, 1, KvCacheMode::WHT4));
+    assert(model.init(weights, capacity + 64, chunk, KvCacheMode::WHT4, false, false, &pages));
+    ServerConfig cfg;
+    cfg.default_mtp_steps = 0;
+    cfg.reuse_prefix = false;
+    ServerState st{model, tokenizer, nullptr, cfg, {1}, {}};
+    Workers pool{st, nullptr, {}, {}, {}, 1, {}, {}, 0, {}, {}};
+    auto dispatch = [&](Workers& workers, int extra, int limit, int top_k, bool stream) {
+        const auto body = R"({"messages":[{"role":"user","content":)" +
+            engines::json_escape(text + std::string(extra, 'q')) +
+            R"(}],"reasoning_effort":"off","presence_penalty":0,"seed":42,"temperature":)" +
+            (top_k ? "0.9" : "0") + R"(,"top_k":)" + std::to_string(top_k) +
+            R"(,"stream":)" + (stream ? "true" : "false") + R"(,"max_tokens":)" + std::to_string(limit) + "}";
+        int fd[2];
+        assert(socketpair(AF_UNIX, SOCK_STREAM, 0, fd) == 0);
+        const bool primary_reserved = workers.busy[0];
+        handle_chat_completions(fd[0], workers, body);
+        close(fd[0]);
+        auto reply = drain(fd[1]);
+        assert(workers.last_used == int(primary_reserved) && workers.busy[0] == primary_reserved);
+        assert(!workers.busy[1] && workers.active_decoders == 0 && workers.pending.empty());
+        for (int i = 0; i < workers.num_workers(); ++i) {
+            auto& m = workers.worker_at(i).model;
+            assert(m.state().cur_pos == 0 && !m.has_chunk() && !m.has_prompt(prompt));
+        }
+        auto free = pages.free_blocks;
+        std::sort(free.begin(), free.end());
+        assert(static_cast<int>(free.size()) == pages.total_blocks);
+        for (int i = 0; i < pages.total_blocks; ++i) assert(free[i] == i);
+        assert(cudaGetLastError() == cudaSuccess);
+        return reply;
+    };
+    auto request = [&](int extra, int limit, int top_k, bool stream) {
+        return dispatch(pool, extra, limit, top_k, stream);
+    };
+    auto unavailable = [](const std::string& reply) {
+        assert(reply.starts_with("HTTP/1.1 503 Service Unavailable\r\n"));
+        auto body = reply.substr(reply.find("\r\n\r\n") + 4);
+        auto error = parse_json(body);
+        assert(error.at("error").at("message").is_string() && !error.get("choices") && !error.get("usage"));
+        assert(body == engines::json_serialize(error));  // parse_json accepts trailing bytes
+    };
+    unavailable(request(1, 1, 0, true));   // fail before opening the event stream
+    unavailable(request(0, 2, 0, false));  // no partial JSON completion
+    for (int k : {20, 300}) {
+        // GPU top-k and CPU fallback can sample the pending token. Only
+        // advancing the model for a second token requires another page.
+        auto reply = request(0, 2, k, true);
+        assert(reply.starts_with("HTTP/1.1 200 OK\r\n") && reply.find("HTTP/1.1 ", 1) == std::string::npos);
+        auto error = reply.find("data: {\"error\"");
+        assert(error != std::string::npos && reply.find("\n\n", error) == reply.size() - 2);
+        assert(parse_json(reply.substr(error + 6)).at("error").at("message").is_string());
+        assert(reply.find("[DONE]") == std::string::npos && reply.find("\"usage\"") == std::string::npos);
+        auto retry = request(0, 1, k, false);
+        assert(retry.starts_with("HTTP/1.1 200 OK\r\n"));
+        auto usage = parse_json(retry.substr(retry.find("\r\n\r\n") + 4)).at("usage");
+        assert(usage.at("prompt_tokens").as_int() == capacity && usage.at("completion_tokens").as_int() == 1);
+    }
+    // A successful resident prefix followed by a failed tail must be
+    // invalidated. Also exercise failure of the checkpoint prefill itself.
+    st.cfg.reuse_prefix = true;
+    unavailable(request(1, 1, 0, false));
+    unavailable(request(chunk + 1, 1, 0, false));
+    puts("PASS [paged HTTP exhaustion, terminal SSE error, sampled retry and page release]");
+
+    // One request fills the entire shared pool. Reserve the primary while
+    // the secondary uses those pages, then retry from the primary's host copy.
+    Qwen4Model other;
+    assert(other.init(weights, capacity + 64, chunk, KvCacheMode::WHT4, false, false, &pages));
+    ServerState primary{model, tokenizer, nullptr, st.cfg, {1}, {}};
+    ServerState secondary{other, tokenizer, nullptr, st.cfg, {1}, {}};
+    secondary.cfg.prefix_cache_slots = 0;
+    Workers shared{primary, &secondary, {}, {}, {}, 1, {}, {}, 0, {}, {&secondary}};
+    auto success = [&](int cached) {
+        auto reply = dispatch(shared, 0, 1, 0, false);
+        assert(reply.starts_with("HTTP/1.1 200 OK\r\n"));
+        auto response = parse_json(reply.substr(reply.find("\r\n\r\n") + 4));
+        const auto& usage = response.at("usage");
+        assert(usage.at("prompt_tokens").as_int() == capacity && usage.at("completion_tokens").as_int() == 1);
+        assert(usage.at("prompt_tokens_details").at("cached_tokens").as_int() == cached);
+        return engines::json_serialize(response.at("choices"));
+    };
+    const auto cold = success(0);
+    const int aligned = capacity - chunk;  // Keep the final chunk for logits.
+    auto* saved = best_host_prefix(primary, prompt, 0);
+    assert(saved && saved->snap.cur_pos == aligned && int(saved->tokens.size()) == aligned);
+    {
+        WorkerLease reserve(shared, true);
+        assert(success(0) == cold);
+    }
+    unavailable(dispatch(shared, 0, 2, 0, false));  // Failed append after restore also releases all pages.
+    assert(success(aligned) == cold);
+    puts("PASS [oversubscribed paged workers, idle page release and aligned host prefix retry]");
+}
+
 static void check_chunk_replay(Workers& pool) {
     auto& a = pool.primary.model;
     auto& b = pool.secondary->model;
@@ -264,6 +373,7 @@ int main() {
     }
     Tokenizer tokenizer;
     assert(tokenizer.load_from_json_bytes(vocab + "}}}"));
+    check_paged_requests(weights, tokenizer);
     ServerConfig cfg;
     cfg.default_mtp_steps = 0;
     cfg.reuse_prefix = true;

@@ -200,6 +200,20 @@ struct Workers {
         return *secondary;
     }
 
+    // An idle worker must never strand the pages another request needs.
+    // The server creates one common pool. Read only immutable capacities,
+    // since another worker may be advancing its cursor at the same time.
+    bool can_keep_pages(const Qwen4Model& model) {
+        if (!model.uses_paged_kv() || num_workers() == 1) return true;
+        constexpr size_t page = ModelConfig::KV_BLOCK_SIZE;
+        size_t total = 0;
+        for (int i = 0; i < num_workers(); ++i) {
+            const auto& worker = worker_at(i).model;
+            if (worker.uses_paged_kv()) total += (worker.state().max_seq + page - 1) / page;
+        }
+        return total <= model.state().kv_capacity / page;
+    }
+
     int32_t decode_step(Qwen4Model& model, int32_t cur_tok,
                         const SamplingParams* sp,
                         const std::vector<int32_t>* gen_history,
@@ -248,11 +262,13 @@ struct Workers {
                 hists[i] = batch[i]->gen_history;
                 rngs[i] = batch[i]->rng;
             }
-            Qwen4Model::forward_batch_decode(models, toks, B, out_toks, sps, hists, rngs);
+            const bool ok = Qwen4Model::forward_batch_decode(models, toks, B, out_toks, sps, hists, rngs);
 
             lk.lock();
             for (int i = 0; i < B; ++i) {
-                batch[i]->result = out_toks[i];
+                // A failed batch may have produced no outputs. Wake every
+                // participant so each request can discard its own state.
+                batch[i]->result = ok ? out_toks[i] : -1;
                 batch[i]->done = true;
             }
             lk.unlock();
@@ -361,15 +377,19 @@ public:
     WorkerLease(const WorkerLease&) = delete;
     WorkerLease& operator=(const WorkerLease&) = delete;
     ~WorkerLease() {
+        // The worker remains busy while its stream drains and pages return.
+        if (discard_) state().model.reset_state();
         std::lock_guard lock(pool_.mutex);
         pool_.last_used = index_;
         pool_.busy[index_] = false;
         pool_.available.notify_all();
     }
     ServerState& state() { return pool_.worker_at(index_); }
+    void discard_on_release() { discard_ = true; }
 private:
     Workers& pool_;
     int index_;
+    bool discard_ = false;
 };
 
 void handle_chat_completions(int fd, Workers& pool, const std::string& body) {
@@ -579,6 +599,7 @@ void handle_chat_completions(int fd, Workers& pool, const std::string& body) {
                                 .count();
 
     StreamWriter writer(fd);
+    bool stream_started = false;
     auto start_stream = [&]() {
         std::string hdr =
             "HTTP/1.1 200 OK\r\n"
@@ -587,9 +608,26 @@ void handle_chat_completions(int fd, Workers& pool, const std::string& body) {
             "Access-Control-Allow-Origin: *\r\n"
             "Connection: close\r\n\r\n";
         if (!writer.push(hdr)) return false;
+        stream_started = true;
         return writer.push(make_sse_chunk(req_id, created, st.cfg.model_name, "{\"role\":\"assistant\"}"));
     };
-    if (stream && images.empty() && !start_stream()) return;
+    const bool paged = st.model.uses_paged_kv();
+    // Defer the 200 on paged requests until prefill has secured its pages.
+    if (stream && !paged && images.empty() && !start_stream()) return;
+    std::optional<DecodeParticipant> decode_guard;
+    auto model_failed = [&](const char* reason = nullptr) {
+        // A failed append can invalidate both resident checkpoints.
+        lease->discard_on_release();
+        decode_guard.reset();
+        lease.reset();
+        if (!reason) reason = paged ? "Inference failed. The shared KV cache may be full." : "Inference failed.";
+        const std::string error = "{\"error\":{\"message\":" + json_escape(reason) + "}}";
+        if (stream_started) {
+            if (writer.push("data: " + error + "\n\n")) writer.finish();
+        } else {
+            send_json_response(fd, 503, "Service Unavailable", error);
+        }
+    };
 
     const bool cacheable = st.cfg.reuse_prefix && images.empty();
     const size_t max_pool_bytes = st.cfg.prefix_cache_max_mb * 1024ULL * 1024ULL;
@@ -622,8 +660,10 @@ void handle_chat_completions(int fd, Workers& pool, const std::string& body) {
         st.prefix_pool.push_back(PrefixCacheSlot{toks, std::move(snap), ++st.prefix_lru_clock});
     };
 
+    // An oversubscribed pool still reuses aligned host snapshots.
     const bool resident = cacheable && pool.primary.cfg.prefix_cache_slots > 0 && max_pool_bytes &&
-                          st.cfg.default_mtp_steps == 0;
+                          st.cfg.default_mtp_steps == 0 && pool.can_keep_pages(st.model);
+    if (paged && !resident) lease->discard_on_release();
     int32_t cur_tok = 0;
     const bool replay = resident && st.model.replay_prompt(prompt_ids, cur_tok);
     size_t cached = 0;
@@ -631,6 +671,7 @@ void handle_chat_completions(int fd, Workers& pool, const std::string& body) {
     const size_t local = resident && !replay ? st.model.matching_chunk(prompt_ids) : 0;
     auto* best_slot = cacheable && !replay ? best_host_prefix(st, prompt_ids, local) : nullptr;
     if (replay) {
+        if (cur_tok < 0) return model_failed();
         cached = prompt_ids.size();
     } else if (best_slot && st.model.restore_state_snapshot(best_slot->snap)) {
         best_slot->lru_tick = ++st.prefix_lru_clock;
@@ -655,13 +696,7 @@ void handle_chat_completions(int fd, Workers& pool, const std::string& body) {
         cur_tok = st.model.forward_multimodal(
             prompt_ids.data(), static_cast<int>(prompt_ids.size()),
             layout.positions.data(), &images, &layout.starts, st.vision, decode_delta, nullptr);
-        if (cur_tok < 0) {
-            st.model.reset_state();
-            send_json_response(fd, 503, "Service Unavailable",
-                               "{\"error\":{\"message\":\"Image encoding failed\"}}");
-            return;
-        }
-        if (stream && !start_stream()) return;
+        if (cur_tok < 0) return model_failed(paged ? nullptr : "Image encoding failed");
     } else if (!replay) {
         // Only checkpoint whole prefill chunks. Reusing a partial chunk or
         // decode state changes GDN rounding relative to cold prefill and can
@@ -677,9 +712,11 @@ void handle_chat_completions(int fd, Workers& pool, const std::string& body) {
             boundary -= chunk;
         if (save_prefix && boundary > cached) {
             auto checkpoint = [&](size_t end) {
-                st.model.prefill_prefix(prompt_ids.data() + offset, static_cast<int>(end - offset));
+                if (!st.model.prefill_prefix(prompt_ids.data() + offset, static_cast<int>(end - offset)))
+                    return false;
                 offset = end;
                 save_current_to_pool({prompt_ids.begin(), prompt_ids.begin() + end});
+                return true;
             };
             // Also retain the shared system prefix, rounded down to the
             // same grid so cache hits never change subsequent chunk shapes.
@@ -691,24 +728,26 @@ void handle_chat_completions(int fd, Workers& pool, const std::string& body) {
             for (size_t i = 0; i < boundary; ++i) {
                 if (prompt_ids[i] == st.im_end_id && --turns == 0) {
                     size_t system = (i + 1) / chunk * chunk;
-                    if (system > offset && system < boundary) checkpoint(system);
+                    if (system > offset && system < boundary && !checkpoint(system)) return model_failed();
                     break;
                 }
             }
-            checkpoint(boundary);
+            if (!checkpoint(boundary)) return model_failed();
         }
         // KV and completed index blocks are append-only until a different
         // prompt replaces them. Keep just the mutable chunk state on each GPU
         // worker, including the one without a host pool.
         if (resident && aligned && (aligned > cached || !restored_chunk)) {
             if (offset < aligned) {
-                st.model.prefill_prefix(prompt_ids.data() + offset, static_cast<int>(aligned - offset));
+                if (!st.model.prefill_prefix(prompt_ids.data() + offset, static_cast<int>(aligned - offset)))
+                    return model_failed();
                 offset = aligned;
             }
             st.model.remember_chunk(prompt_ids);
         }
         cur_tok = st.model.forward_tokens(prompt_ids.data() + offset,
                                           static_cast<int>(prompt_ids.size() - offset));
+        if (cur_tok < 0) return model_failed();
         if (resident) st.model.remember_prompt(prompt_ids, cur_tok);
     }
 
@@ -719,7 +758,9 @@ void handle_chat_completions(int fd, Workers& pool, const std::string& body) {
     std::vector<int32_t> gen_history;
     if (needs_sampling) {
         cur_tok = st.model.sample_last_logits_gpu(sp, gen_history, rng);
+        if (cur_tok < 0) return model_failed();
     }
+    if (stream && !stream_started && !start_stream()) return;
 
     StreamUtf8Decoder utf8;
     ChatResponse response(std::move(stops), start_in_thinking, std::move(tool_schemas),
@@ -801,7 +842,7 @@ void handle_chat_completions(int fd, Workers& pool, const std::string& body) {
         }
     };
 
-    DecodeParticipant decode_guard(pool, !use_dflash2 && !use_mtp);
+    decode_guard.emplace(pool, !use_dflash2 && !use_mtp);
     while (completion_tokens < max_tokens && !stopped) {
         emit_token(cur_tok);
         if (stopped || completion_tokens >= max_tokens) break;
@@ -819,8 +860,10 @@ void handle_chat_completions(int fd, Workers& pool, const std::string& body) {
             emit_token(st.think_close_id);
             if (stopped || completion_tokens >= max_tokens) break;
             cur_tok = st.model.forward_tokens(close_seq, 2, nullptr);
+            if (cur_tok < 0) return model_failed();
             if (needs_sampling) {
                 cur_tok = st.model.sample_last_logits_gpu(sp, gen_history, rng);
+                if (cur_tok < 0) return model_failed();
             }
             continue;
         }
@@ -850,14 +893,18 @@ void handle_chat_completions(int fd, Workers& pool, const std::string& body) {
                     needs_sampling ? &sp : nullptr,
                     needs_sampling ? &gen_history : nullptr,
                     needs_sampling ? &rng : nullptr);
+                if (cur_tok < 0) return model_failed();
                 continue;
             }
         }
+        if (emitted.empty() || std::any_of(emitted.begin(), emitted.end(), [](int32_t id) { return id < 0; }))
+            return model_failed();
         for (size_t i = 0; i + 1 < emitted.size() && !stopped; ++i) emit_token(emitted[i]);
         cur_tok = emitted.back();
     }
 
     // No generated state is published. Only immutable config is used below.
+    decode_guard.reset();
     lease.reset();
     if (client_disconnected) {
         fprintf(stderr, "[qwen4] stream cancelled or disconnected at %d tokens (%s)\n", completion_tokens, req_id.c_str());

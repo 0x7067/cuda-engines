@@ -5,6 +5,7 @@
 #include "vision.hpp"
 #include "weights.hpp"
 
+#include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -15,6 +16,16 @@
 
 using namespace qwen4;
 
+// Verification may fail before launch (empty) or in the one-token fallback (-1).
+static bool valid_step(const std::vector<int32_t>& tokens) {
+    return !tokens.empty() && std::all_of(tokens.begin(), tokens.end(), [](int32_t t) { return t >= 0; });
+}
+
+static int inference_error(const char* operation) {
+    fprintf(stderr, "%s failed. Check --ctx and --paged-kv-tokens.\n", operation);
+    return 1;
+}
+
 // Cross the first sparse row (2,052 tokens) inside a verification graph.
 // Feed known greedy drafts, then force a rejection to check rollback as well.
 static bool check_sparse_replay(Qwen4Model& model) {
@@ -22,12 +33,14 @@ static bool check_sparse_replay(Qwen4Model& model) {
     for (int i = 0; i < 2050; ++i) prompt[i] = 100 + i;
     model.reset_state();
     int32_t first = model.forward_tokens(prompt.data(), prompt.size());
+    if (first < 0) return false;
     Qwen4StateSnapshot snap;
     if (!model.capture_state_snapshot(snap)) return false;
     std::vector<int32_t> expected;
     int32_t token = first;
     for (int i = 0; i < 16; ++i) {
         token = model.forward_tokens(&token, 1);
+        if (token < 0) return false;
         expected.push_back(token);
         if (token == ModelConfig::EOS_TOKEN_ID) break;
     }
@@ -37,9 +50,11 @@ static bool check_sparse_replay(Qwen4Model& model) {
         std::vector<int32_t> drafts(expected.begin(), expected.begin() + 7);
         if (reject < 7) drafts[reject] ^= 1;
         auto actual = model.verify_draft_tokens_greedy(first, drafts);
-        if (actual.size() != static_cast<size_t>(reject + 1)) return false;
+        if (!valid_step(actual) || actual.size() != static_cast<size_t>(reject + 1)) return false;
         while (actual.size() < expected.size()) {
-            actual.push_back(model.forward_tokens(&actual.back(), 1));
+            const int32_t next = model.forward_tokens(&actual.back(), 1);
+            if (next < 0) return false;
+            actual.push_back(next);
         }
         if (actual != expected) return false;
     }
@@ -72,6 +87,7 @@ static int run_self_test() {
         // 1. Single-shot prefill of all 9 tokens
         std::vector<float> logits_prefill;
         int32_t tok_prefill = model.forward_tokens(prompt.data(), static_cast<int>(prompt.size()), &logits_prefill);
+        if (tok_prefill < 0) return inference_error("Self-test prefill");
 
         // 2. Token-by-token streaming decode of the same 9 tokens
         model.reset_state();
@@ -79,6 +95,7 @@ static int run_self_test() {
         int32_t tok_stream = -1;
         for (size_t i = 0; i < prompt.size(); ++i) {
             tok_stream = model.forward_tokens(&prompt[i], 1, (i + 1 == prompt.size()) ? &logits_stream : nullptr);
+            if (tok_stream < 0) return inference_error("Self-test decode");
         }
 
         if (logits_prefill.empty() || logits_stream.size() != logits_prefill.size()) {
@@ -97,17 +114,21 @@ static int run_self_test() {
         // 3. Bit-exact MTP=0 vs MTP=3 speculative decode (12 tokens, exercising rollback of GDN/PLE/QSA!)
         model.reset_state();
         int32_t t0 = model.forward_tokens(prompt.data(), static_cast<int>(prompt.size()));
+        if (t0 < 0) return inference_error("Self-test prefill");
         std::vector<int32_t> seq_base = {t0};
         for (int s = 1; s < 12; ++s) {
             t0 = model.forward_tokens(&t0, 1);
+            if (t0 < 0) return inference_error("Self-test decode");
             seq_base.push_back(t0);
         }
 
         model.reset_state();
         int32_t tm = model.forward_tokens(prompt.data(), static_cast<int>(prompt.size()));
+        if (tm < 0) return inference_error("Self-test MTP prefill");
         std::vector<int32_t> seq_mtp = {tm};
         while (seq_mtp.size() < 12) {
             auto emitted = model.decode_step_mtp_greedy(tm, /*num_draft=*/3);
+            if (!valid_step(emitted)) return inference_error("Self-test MTP decode");
             for (int32_t tok : emitted) {
                 if (seq_mtp.size() < 12) seq_mtp.push_back(tok);
             }
@@ -117,17 +138,19 @@ static int run_self_test() {
 
         // 4. Bit-exact prefix state snapshot save/restore round-trip
         model.reset_state();
-        model.forward_tokens(prompt.data(), 5);
+        if (model.forward_tokens(prompt.data(), 5) < 0) return inference_error("Self-test prefix");
         Qwen4StateSnapshot snap;
         bool snap_ok = model.capture_state_snapshot(snap) &&
                        snap.total_bytes() == model.state().snapshot_bytes(snap.cur_pos);
         // Compare identical chunk shapes to isolate restore from prefill rounding.
         std::vector<float> logits_split;
         int32_t tok_split = model.forward_tokens(prompt.data() + 5, static_cast<int>(prompt.size() - 5), &logits_split);
+        if (tok_split < 0) return inference_error("Self-test split prefill");
         model.reset_state();
         snap_ok = snap_ok && model.restore_state_snapshot(snap);
         std::vector<float> logits_snap;
         int32_t tok_snap = model.forward_tokens(prompt.data() + 5, static_cast<int>(prompt.size() - 5), &logits_snap);
+        if (tok_snap < 0) return inference_error("Self-test restored prefill");
         float snap_diff = 0.0f;
         if (snap_ok && logits_snap.size() == logits_prefill.size()) {
             for (size_t i = 0; i < logits_snap.size(); ++i) {
@@ -203,7 +226,7 @@ static void print_usage(const char* prog) {
            "  --prefill-chunk <N>         Prefill chunk size (64..2048, multiple of 64, default 512)\n"
            "  --parallel-workers <N>      Number of concurrent text workers (1..8, requires --serve --mtp 0)\n"
            "  --paged-kv-tokens <M>       Share one paged KV pool of M tokens across all workers (0 = static)\n"
-           "  --fast-verify               Use Tensor Core MMA + shared-once MoE during DFlash 2/MTP verify\n"
+           "  --fast-verify               Use Tensor Core verification. Rounding and generated tokens may change.\n"
            "  --radix-qsa                 Use deterministic radix selection for sparse attention\n"
            "  --bench-suite               Run single-load full benchmark suite (prefill, decode, MTP 0..4)\n",
            prog);
@@ -490,6 +513,7 @@ int main(int argc, char** argv) {
             auto t_prefill0 = std::chrono::steady_clock::now();
             int32_t cur = model.forward_tokens(prompt_ids.data(), static_cast<int>(prompt_ids.size()));
             auto t_prefill1 = std::chrono::steady_clock::now();
+            if (cur < 0) return inference_error("Prompt prefill");
 
             StreamUtf8Decoder utf8;
             int generated = 0;
@@ -522,9 +546,11 @@ int main(int argc, char** argv) {
                         emitted = model.decode_step_mtp_greedy(cur, std::min(depth, mtp_steps));
                     } else {
                         cur = model.forward_tokens(&cur, 1);
+                        if (cur < 0) return inference_error("Prompt decode");
                         continue;
                     }
                 }
+                if (!valid_step(emitted)) return inference_error("Prompt verification");
                 cur = emitted.back();
                 for (size_t i = 0; i + 1 < emitted.size(); ++i) {
                     if (tok.is_eos(emitted[i])) { cur = emitted[i]; break; }
@@ -548,7 +574,14 @@ int main(int argc, char** argv) {
         }
 
         if (do_profile) {
-            model.profile_breakdown(std::min(3000, ctx - 16));
+            // The profiler uses fixed spans at position 64 and directly indexes physical KV rows.
+            const int pos = std::min(3000, ctx - 16);
+            const int rows = std::max({64 + 8, pos + 1, prefill_chunk >= 256 ? 256 : 64});
+            if (ctx < rows || model.state().kv_capacity < rows) {
+                fprintf(stderr, "--profile needs at least %d context and physical KV rows\n", rows);
+                return 1;
+            }
+            model.profile_breakdown(pos);
         }
 
         if (do_bench_suite) {
@@ -562,12 +595,13 @@ int main(int argc, char** argv) {
                 model.reset_state();
                 // Warmup 16 tokens if pp==128
                 if (pp == 128) {
-                    model.forward_tokens(ptoks.data(), 16);
+                    if (model.forward_tokens(ptoks.data(), 16) < 0) return inference_error("Benchmark warmup");
                     model.reset_state();
                 }
                 auto t0 = std::chrono::steady_clock::now();
                 int32_t last = model.forward_tokens(ptoks.data(), pp);
                 auto t1 = std::chrono::steady_clock::now();
+                if (last < 0) return inference_error("Benchmark prefill");
                 double ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
                 printf("  PREFILL pp=%-4d : %8.2f ms (%8.1f tok/s) [tok=%d]\n",
                        pp, ms, 1000.0 * pp / std::max(ms, 1e-3), last);
@@ -576,8 +610,12 @@ int main(int argc, char** argv) {
                     int tg = 128;
                     int32_t cur = last;
                     cur = model.forward_tokens(&cur, 1);  // warmup decode graph
+                    if (cur < 0) return inference_error("Benchmark decode warmup");
                     auto d0 = std::chrono::steady_clock::now();
-                    for (int s = 0; s < tg; ++s) cur = model.forward_tokens(&cur, 1);
+                    for (int s = 0; s < tg; ++s) {
+                        cur = model.forward_tokens(&cur, 1);
+                        if (cur < 0) return inference_error("Benchmark decode");
+                    }
                     auto d1 = std::chrono::steady_clock::now();
                     double dms = std::chrono::duration<double, std::milli>(d1 - d0).count();
                     printf("  DECODE  ctx=%-4d tg=%d (mtp=0) : %7.2f ms (%6.2f ms/tok, %6.1f tok/s) [tok=%d]\n",
@@ -616,6 +654,7 @@ int main(int argc, char** argv) {
                             if (depth > 0 && !w.mtp.loaded) break;
                             model.reset_state();
                             int32_t cur = model.forward_tokens(pids.data(), static_cast<int>(pids.size()));
+                            if (cur < 0) return inference_error("MTP benchmark prefill");
                             std::vector<int32_t> seq;
                             int steps = 0;
                             auto g0 = std::chrono::steady_clock::now();
@@ -624,6 +663,7 @@ int main(int argc, char** argv) {
                                 if (static_cast<int>(seq.size()) >= 128) break;
                                 if (depth > 0) {
                                     auto em = model.decode_step_mtp_greedy(cur, std::min(depth, draft_limit(128 - static_cast<int>(seq.size()))));
+                                    if (!valid_step(em)) return inference_error("MTP benchmark verification");
                                     ++steps;
                                     cur = em.back();
                                     for (size_t k = 0; k + 1 < em.size() && static_cast<int>(seq.size()) < 128; ++k) {
@@ -632,6 +672,7 @@ int main(int argc, char** argv) {
                                     }
                                 } else {
                                     cur = model.forward_tokens(&cur, 1);
+                                    if (cur < 0) return inference_error("Serial benchmark decode");
                                     ++steps;
                                 }
                             }
@@ -652,6 +693,7 @@ int main(int argc, char** argv) {
                             for (int df_d : {1, 2, 3, 4, 7}) {
                                 model.reset_state();
                                 int32_t cur = model.forward_tokens(pids.data(), static_cast<int>(pids.size()));
+                                if (cur < 0) return inference_error("DFlash 2 benchmark prefill");
                                 std::vector<int32_t> seq;
                                 int steps = 0;
                                 auto g0 = std::chrono::steady_clock::now();
@@ -659,6 +701,7 @@ int main(int argc, char** argv) {
                                     seq.push_back(cur);
                                     if (static_cast<int>(seq.size()) >= 128) break;
                                     auto em = model.decode_step_dflash2_greedy(cur, std::min(df_d, draft_limit(128 - static_cast<int>(seq.size()))));
+                                    if (!valid_step(em)) return inference_error("DFlash 2 benchmark verification");
                                     ++steps;
                                     cur = em.back();
                                     for (size_t k = 0; k + 1 < em.size() && static_cast<int>(seq.size()) < 128; ++k) {
@@ -692,17 +735,20 @@ int main(int argc, char** argv) {
             model.reset_state();
             int32_t tok = ModelConfig::BOS_TOKEN_ID;
             tok = model.forward_tokens(&tok, 1);
+            if (tok < 0) return inference_error("Benchmark BOS prefill");
             DraftSchedule schedule(dflash2.loaded() ? dflash2_drafts : 0);
             int steps = 0;
             auto t0 = std::chrono::steady_clock::now();
             for (int generated = 0; generated < bench_steps; ++steps) {
                 if (int drafts = schedule.next(draft_limit(bench_steps - generated))) {
                     auto batch = model.decode_step_dflash2_greedy(tok, drafts);
+                    if (!valid_step(batch)) return inference_error("DFlash 2 benchmark verification");
                     generated += static_cast<int>(batch.size());
                     schedule.observe(static_cast<int>(batch.size()));
                     tok = batch.back();
                 } else {
                     tok = model.forward_tokens(&tok, 1);
+                    if (tok < 0) return inference_error("Benchmark decode");
                     ++generated;
                 }
             }

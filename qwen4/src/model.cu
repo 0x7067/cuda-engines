@@ -3,6 +3,9 @@
 #include "kernels.cuh"
 
 #include <algorithm>
+#include <array>
+#include <atomic>
+#include <type_traits>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -190,6 +193,7 @@ bool Qwen4State::allocate(int n_linear, int n_full, int max_seq_len, KvCacheMode
     num_linear = n_linear;
     num_full = n_full;
     max_seq = max_seq_len;
+    kv_capacity = kv_pool ? kv_pool->total_tokens : max_seq;
     max_blocks = (max_seq + ModelConfig::IDX_COMPRESS_RATIO - 1) / ModelConfig::IDX_COMPRESS_RATIO;
     kv_mode = mode;
     has_mtp = with_mtp;
@@ -306,6 +310,7 @@ void Qwen4State::free_all() {
         v_scale = nullptr;
     }
     owns_kv = true;
+    kv_layer_bytes_k = kv_layer_bytes_v = kv_layer_scale_elems = 0;
     cf(idx_compressed_k);
     cf(idx_tail_k);
     cf(idx_tail_pos);
@@ -314,6 +319,11 @@ void Qwen4State::free_all() {
 }
 
 Qwen4Model::~Qwen4Model() { free_all(); }
+
+static uint64_t new_capture_id() {
+    static std::atomic<uint64_t> next{1};
+    return next.fetch_add(1, std::memory_order_relaxed);
+}
 
 void* Qwen4Model::alloc_scratch(size_t bytes) {
     void* p = nullptr;
@@ -339,7 +349,9 @@ void Qwen4Model::free_all() {
         if (bg.graph) cudaGraphDestroy(bg.graph);
     }
     batch_graphs_.clear();
+    capture_id_ = 0;
     if (kv_pool_) {
+        if (stream_) cudaStreamSynchronize(stream_);
         kv_pool_->release_blocks(h_block_table_);
         kv_pool_ = nullptr;
     }
@@ -349,6 +361,8 @@ void Qwen4Model::free_all() {
     scratch_allocs_.clear();
     dflash2_ = nullptr;
     d_df_taps_ = nullptr;
+    d_mtp_hidden_ = nullptr;
+    mtp_base_ = -1;
     prompt_ = {};
     chunk_ = {};
     if (h_sample_buf_) { cudaFreeHost(h_sample_buf_); h_sample_buf_ = nullptr; }
@@ -357,6 +371,7 @@ void Qwen4Model::free_all() {
 }
 
 bool Qwen4Model::ensure_paged_blocks(int required_tokens) {
+    if (required_tokens < 0 || required_tokens > state_.max_seq) return false;
     if (!kv_pool_) return true;
     int need_blocks = (required_tokens + ModelConfig::KV_BLOCK_SIZE - 1) / ModelConfig::KV_BLOCK_SIZE;
     int have_blocks = static_cast<int>(h_block_table_.size());
@@ -365,9 +380,16 @@ bool Qwen4Model::ensure_paged_blocks(int required_tokens) {
         fprintf(stderr, "PagedKvPool exhausted (need %d blocks, have %d)\n", need_blocks, have_blocks);
         return false;
     }
-    cudaMemcpyAsync(d_block_table_ + have_blocks, h_block_table_.data() + have_blocks,
-                    static_cast<size_t>(need_blocks - have_blocks) * sizeof(int32_t),
-                    cudaMemcpyHostToDevice, stream_);
+    if (cudaMemcpyAsync(d_block_table_ + have_blocks, h_block_table_.data() + have_blocks,
+                        static_cast<size_t>(need_blocks - have_blocks) * sizeof(int32_t),
+                        cudaMemcpyHostToDevice, stream_) != cudaSuccess) {
+        // Never expose a newly extended host table without its device mapping.
+        cudaStreamSynchronize(stream_);
+        std::vector<int32_t> extra(h_block_table_.begin() + have_blocks, h_block_table_.end());
+        h_block_table_.resize(have_blocks);
+        kv_pool_->release_blocks(extra);
+        return false;
+    }
     return true;
 }
 
@@ -483,6 +505,12 @@ bool Qwen4Model::init(const ModelWeights& weights, int max_seq_len, int max_chun
     if (cudaHostAlloc(&h_sample_buf_, MAX_MTP_VERIFY * sizeof(GpuSampleCandBuf), cudaHostAllocDefault) != cudaSuccess) return false;
     cudaMemsetAsync(d_seen_mask_, 0, static_cast<size_t>(w_->vocab_size), stream_);
 
+    if (w_->mtp.loaded) {
+        d_mtp_hidden_ = static_cast<__nv_bfloat16*>(
+            alloc_scratch(ModelConfig::HC_HIDDEN_SIZE * sizeof(__nv_bfloat16)));
+        if (!d_mtp_hidden_) return false;
+    }
+
     // Speculative verification rollback buffers
     if (n_lin > 0) {
         d_gdn_conv_raw_ = reinterpret_cast<__nv_bfloat16*>(alloc_scratch(static_cast<size_t>(n_lin) * MAX_MTP_VERIFY * ModelConfig::LIN_QKV_DIM * 2));
@@ -504,7 +532,9 @@ bool Qwen4Model::init(const ModelWeights& weights, int max_seq_len, int max_chun
     ple_ctx_host_[1] = ModelConfig::EOS_TOKEN_ID;
     int32_t zero_delta = 0;
     cudaMemcpyAsync(d_rope_delta_, &zero_delta, sizeof(int32_t), cudaMemcpyHostToDevice, stream_);
-    return cudaGetLastError() == cudaSuccess;
+    if (cudaGetLastError() != cudaSuccess) return false;
+    capture_id_ = new_capture_id();
+    return true;
 }
 
 bool Qwen4Model::attach_dflash2(DFlash2Drafter* df) {
@@ -518,6 +548,7 @@ bool Qwen4Model::attach_dflash2(DFlash2Drafter* df) {
     d_df_taps_ = static_cast<__nv_bfloat16*>(alloc_scratch(elements * sizeof(__nv_bfloat16)));
     if (!d_df_taps_) return false;
     dflash2_ = df;
+    capture_id_ = new_capture_id();
     return true;
 }
 
@@ -528,10 +559,12 @@ void Qwen4Model::select_qsa(const __nv_bfloat16* keys, const int32_t* device_pos
 }
 
 void Qwen4Model::reset_state() {
+    mtp_base_ = -1;
     prompt_.ids.clear();
     chunk_.ids.clear();
-    if (kv_pool_) kv_pool_->release_blocks(h_block_table_);
+    // reset synchronizes any queued prefix work before pages can be reused.
     state_.reset(stream_);
+    if (kv_pool_) kv_pool_->release_blocks(h_block_table_);
     if (dflash2_ && dflash2_->loaded()) dflash2_->reset(stream_);
     rope_delta_ = 0;
     int32_t zero_delta = 0;
@@ -584,6 +617,7 @@ bool Qwen4Model::copy_prompt_state(ResidentState& slot, bool restore) {
         else dflash2_->snapshot_rings(saved, cudaMemcpyDeviceToDevice, stream_);
     }
     if (restore) {
+        mtp_base_ = -1;
         state_.cur_pos = static_cast<int>(slot.ids.size());
         std::copy_n(slot.ple_ctx, 2, ple_ctx_host_);
     } else {
@@ -628,183 +662,162 @@ bool Qwen4Model::replay_chunk(const std::vector<int32_t>& ids) {
     return copy_prompt_state(chunk_, true);
 }
 
-// Size of the host cache payload, excluding the fixed-size snapshot header.
-size_t Qwen4State::snapshot_bytes(int pos) const {
+namespace {
+// Host snapshots store tokens in logical order, independently of the device
+// pool and its current owners. Describe the same payload for sizing, validation
+// and both directions of transfer. PLE context IDs live in the fixed header.
+using Snapshot = Qwen4StateSnapshot;
+struct SnapshotRegion {
+    using Field = std::vector<uint8_t> Snapshot::*;
+    Field field;
+    void* device;
+    size_t bytes;                // Useful bytes per host row
+    size_t rows = 1;
+    size_t device_pitch = 0;     // Zero for a flat buffer
+    bool kv = false;
+};
+
+std::array<SnapshotRegion, 11> regions(const Qwen4State& s, size_t pos) {
     using C = ModelConfig;
-    const size_t hc = C::HC_HIDDEN_SIZE * sizeof(__nv_bfloat16);
-    const size_t recurrent = size_t(num_linear) * (C::LIN_QKV_DIM * 3 * sizeof(__nv_bfloat16)
-        + C::LIN_V_HEADS * 128 * 128 * sizeof(float)) + hc * (C::PLE_CONV_STATE_LEN + 1);
-    const size_t blocks = (pos + C::IDX_COMPRESS_RATIO - 1) / C::IDX_COMPRESS_RATIO;
-    const size_t index = (blocks + C::IDX_COMPRESS_RATIO) * C::IDX_HEAD_DIM * sizeof(__nv_bfloat16)
-                       + C::IDX_COMPRESS_RATIO * sizeof(int3);
-    const size_t kv = (kv_layer_bytes_k + kv_layer_bytes_v + 2 * kv_layer_scale_elems * sizeof(uint16_t))
-                    / max_seq * pos;
-    return recurrent + (num_full + int(has_mtp)) * (index + kv);
+    constexpr size_t bf = sizeof(__nv_bfloat16), hc = C::HC_HIDDEN_SIZE * bf;
+    // The extra MTP layer is scratch. No proposal survives a target commit.
+    const size_t linear = s.num_linear, full = s.num_full;
+    const size_t scale = s.kv_layer_scale_elems * sizeof(uint16_t);
+    auto kv = [&](auto field, void* ptr, size_t pitch) {
+        return SnapshotRegion{field, ptr, pitch / s.kv_capacity * pos, full, pitch, true};
+    };
+    // A partial group exists only in the tail until all four keys arrive.
+    const size_t index = C::IDX_HEAD_DIM * bf;
+    const size_t tail = full * C::IDX_COMPRESS_RATIO;
+    return {{
+        {&Snapshot::gdn_conv, s.gdn_conv_state, linear * C::LIN_QKV_DIM * 3 * bf},
+        {&Snapshot::gdn_ssm, s.gdn_ssm_state, linear * C::LIN_V_HEADS * 128 * 128 * sizeof(float)},
+        {&Snapshot::ple_conv, s.ple_conv_state, hc * C::PLE_CONV_STATE_LEN},
+        kv(&Snapshot::k_cache, s.k_cache, s.kv_layer_bytes_k),
+        kv(&Snapshot::v_cache, s.v_cache, s.kv_layer_bytes_v),
+        kv(&Snapshot::k_scale, s.k_scale, scale),
+        kv(&Snapshot::v_scale, s.v_scale, scale),
+        {&Snapshot::idx_compressed_k, s.idx_compressed_k, pos / C::IDX_COMPRESS_RATIO * index,
+         full, s.max_blocks * index},
+        {&Snapshot::idx_tail_k, s.idx_tail_k, tail * index},
+        {&Snapshot::idx_tail_pos, s.idx_tail_pos, tail * sizeof(int3)},
+        {&Snapshot::last_hc_hidden, s.last_hc_hidden, hc}
+    }};
+}
+
+// Gather or scatter at most one strided copy per contiguous run of pages.
+// cudaMemcpy2D advances one layer per row. A final partial page must not
+// read uncommitted tokens or overwrite a different worker's cache.
+template <typename Host>
+bool transfer_snapshot(const Qwen4State& state, const std::vector<int32_t>& table,
+                       Host& snap, cudaStream_t stream) {
+    constexpr bool restore = std::is_const_v<Host>;
+    constexpr size_t page = ModelConfig::KV_BLOCK_SIZE;
+    const size_t pos = snap.cur_pos;
+    if (!state.owns_kv && (pos + page - 1) / page > table.size()) return false;
+    auto copy = [&](auto host, void* device, size_t bytes) {
+        if constexpr (restore)
+            return cudaMemcpyAsync(device, host, bytes, cudaMemcpyHostToDevice, stream);
+        else
+            return cudaMemcpyAsync(host, device, bytes, cudaMemcpyDeviceToHost, stream);
+    };
+    if (copy(snap.ple_ctx_host, state.ple_ctx_ids, sizeof(snap.ple_ctx_host)) != cudaSuccess)
+        return false;
+    for (const auto& part : regions(state, pos)) {
+        if (!part.rows || !part.bytes) continue;
+        auto* host = (snap.*part.field).data();
+        if (!part.device_pitch) {
+            if (copy(host, part.device, part.bytes) != cudaSuccess) return false;
+            continue;
+        }
+        auto slice = [&](size_t logical, size_t physical, size_t bytes) {
+            auto* device = static_cast<uint8_t*>(part.device) + physical;
+            if constexpr (restore)
+                return cudaMemcpy2DAsync(device, part.device_pitch, host + logical, part.bytes,
+                                         bytes, part.rows, cudaMemcpyHostToDevice, stream);
+            else
+                return cudaMemcpy2DAsync(host + logical, part.bytes, device, part.device_pitch,
+                                         bytes, part.rows, cudaMemcpyDeviceToHost, stream);
+        };
+        if (!part.kv || state.owns_kv) {
+            if (slice(0, 0, part.bytes) != cudaSuccess) return false;
+            continue;
+        }
+        const size_t stride = part.bytes / pos;
+        for (size_t first = 0; first * page < pos;) {
+            size_t end = first + 1;
+            while (end * page < pos && table[end] == table[end - 1] + 1) ++end;
+            const size_t count = std::min(end * page, pos) - first * page;
+            if (slice(first * page * stride, size_t(table[first]) * page * stride,
+                      count * stride) != cudaSuccess) return false;
+            first = end;
+        }
+    }
+    return true;
+}
+} // namespace
+
+size_t Qwen4State::snapshot_bytes(int pos) const {
+    if (pos <= 0 || pos > max_seq) return 0;
+    size_t bytes = 0;
+    for (const auto& part : regions(*this, pos)) bytes += part.bytes * part.rows;
+    return bytes;
 }
 
 bool Qwen4Model::capture_state_snapshot(Qwen4StateSnapshot& out) const {
     if (!w_ || state_.cur_pos <= 0 || state_.cur_pos > state_.max_seq) return false;
-    const int pos = state_.cur_pos;
-    const int n_lin = state_.num_linear;
-    const int total_full = state_.num_full + (state_.has_mtp ? 1 : 0);
-    const int n_blocks = (pos + ModelConfig::IDX_COMPRESS_RATIO - 1) / ModelConfig::IDX_COMPRESS_RATIO;
-
-    out.cur_pos = pos;
+    out.cur_pos = state_.cur_pos;
     out.rope_delta = rope_delta_;
-    out.num_linear = n_lin;
-    out.total_full = total_full;
+    out.num_linear = state_.num_linear;
+    out.total_full = state_.num_full;
     out.kv_mode = state_.kv_mode;
+    for (const auto& part : regions(state_, out.cur_pos))
+        (out.*part.field).resize(part.bytes * part.rows);
     out.draft_rings.resize(dflash2_ ? dflash2_->ring_bytes() : 0);
     if (dflash2_) dflash2_->snapshot_rings(out.draft_rings.data(), cudaMemcpyDeviceToHost, stream_);
-
-    if (n_lin > 0) {
-        size_t conv_b = static_cast<size_t>(n_lin) * ModelConfig::LIN_QKV_DIM * 3 * sizeof(__nv_bfloat16);
-        size_t ssm_b = static_cast<size_t>(n_lin) * ModelConfig::LIN_V_HEADS * 128 * 128 * sizeof(float);
-        out.gdn_conv.resize(conv_b);
-        out.gdn_ssm.resize(ssm_b);
-        cudaMemcpyAsync(out.gdn_conv.data(), state_.gdn_conv_state, conv_b, cudaMemcpyDeviceToHost, stream_);
-        cudaMemcpyAsync(out.gdn_ssm.data(), state_.gdn_ssm_state, ssm_b, cudaMemcpyDeviceToHost, stream_);
-    } else {
-        out.gdn_conv.clear();
-        out.gdn_ssm.clear();
-    }
-
-    cudaMemcpyAsync(out.ple_ctx_host, state_.ple_ctx_ids, 2 * sizeof(int32_t), cudaMemcpyDeviceToHost, stream_);
-    size_t ple_b = static_cast<size_t>(ModelConfig::HC_HIDDEN_SIZE) * ModelConfig::PLE_CONV_STATE_LEN * sizeof(__nv_bfloat16);
-    out.ple_conv.resize(ple_b);
-    cudaMemcpyAsync(out.ple_conv.data(), state_.ple_conv_state, ple_b, cudaMemcpyDeviceToHost, stream_);
-
-    if (total_full > 0) {
-        const size_t tok_k_b = state_.kv_layer_bytes_k / static_cast<size_t>(state_.max_seq);
-        const size_t tok_v_b = state_.kv_layer_bytes_v / static_cast<size_t>(state_.max_seq);
-        const size_t row_k_b = static_cast<size_t>(pos) * tok_k_b;
-        const size_t row_v_b = static_cast<size_t>(pos) * tok_v_b;
-        out.k_cache.resize(static_cast<size_t>(total_full) * row_k_b);
-        out.v_cache.resize(static_cast<size_t>(total_full) * row_v_b);
-        cudaMemcpy2DAsync(out.k_cache.data(), row_k_b,
-                          state_.k_cache, state_.kv_layer_bytes_k,
-                          row_k_b, static_cast<size_t>(total_full),
-                          cudaMemcpyDeviceToHost, stream_);
-        cudaMemcpy2DAsync(out.v_cache.data(), row_v_b,
-                          state_.v_cache, state_.kv_layer_bytes_v,
-                          row_v_b, static_cast<size_t>(total_full),
-                          cudaMemcpyDeviceToHost, stream_);
-        if (state_.kv_layer_scale_elems > 0) {
-            const size_t sc_pitch = state_.kv_layer_scale_elems * sizeof(uint16_t);
-            const size_t sc_row = static_cast<size_t>(pos) * ModelConfig::ATTN_KV_HEADS * sizeof(uint16_t);
-            out.k_scale.resize(static_cast<size_t>(total_full) * sc_row);
-            out.v_scale.resize(static_cast<size_t>(total_full) * sc_row);
-            cudaMemcpy2DAsync(out.k_scale.data(), sc_row,
-                              state_.k_scale, sc_pitch,
-                              sc_row, static_cast<size_t>(total_full),
-                              cudaMemcpyDeviceToHost, stream_);
-            cudaMemcpy2DAsync(out.v_scale.data(), sc_row,
-                              state_.v_scale, sc_pitch,
-                              sc_row, static_cast<size_t>(total_full),
-                              cudaMemcpyDeviceToHost, stream_);
-        } else {
-            out.k_scale.clear();
-            out.v_scale.clear();
-        }
-
-        const size_t idx_pitch = static_cast<size_t>(state_.max_blocks) * ModelConfig::IDX_HEAD_DIM * sizeof(__nv_bfloat16);
-        const size_t idx_row = static_cast<size_t>(n_blocks) * ModelConfig::IDX_HEAD_DIM * sizeof(__nv_bfloat16);
-        out.idx_compressed_k.resize(static_cast<size_t>(total_full) * idx_row);
-        if (idx_row > 0) {
-            cudaMemcpy2DAsync(out.idx_compressed_k.data(), idx_row,
-                              state_.idx_compressed_k, idx_pitch,
-                              idx_row, static_cast<size_t>(total_full),
-                              cudaMemcpyDeviceToHost, stream_);
-        }
-        size_t tk_b = static_cast<size_t>(total_full) * ModelConfig::IDX_COMPRESS_RATIO * ModelConfig::IDX_HEAD_DIM * sizeof(__nv_bfloat16);
-        size_t tp_b = static_cast<size_t>(total_full) * ModelConfig::IDX_COMPRESS_RATIO * sizeof(int3);
-        out.idx_tail_k.resize(tk_b);
-        out.idx_tail_pos.resize(tp_b);
-        cudaMemcpyAsync(out.idx_tail_k.data(), state_.idx_tail_k, tk_b, cudaMemcpyDeviceToHost, stream_);
-        cudaMemcpyAsync(out.idx_tail_pos.data(), state_.idx_tail_pos, tp_b, cudaMemcpyDeviceToHost, stream_);
-    } else {
-        out.k_cache.clear();
-        out.v_cache.clear();
-        out.k_scale.clear();
-        out.v_scale.clear();
-        out.idx_compressed_k.clear();
-        out.idx_tail_k.clear();
-        out.idx_tail_pos.clear();
-    }
-
-    size_t hc_b = static_cast<size_t>(ModelConfig::HC_HIDDEN_SIZE) * sizeof(__nv_bfloat16);
-    out.last_hc_hidden.resize(hc_b);
-    cudaMemcpyAsync(out.last_hc_hidden.data(), state_.last_hc_hidden, hc_b, cudaMemcpyDeviceToHost, stream_);
-    return cudaStreamSynchronize(stream_) == cudaSuccess;
+    const bool ok = transfer_snapshot(state_, h_block_table_, out, stream_);
+    return cudaStreamSynchronize(stream_) == cudaSuccess && ok;
 }
 
 bool Qwen4Model::restore_state_snapshot(const Qwen4StateSnapshot& snap) {
+    if (!w_ || snap.cur_pos <= 0 || snap.cur_pos > state_.max_seq ||
+        snap.num_linear != state_.num_linear || snap.total_full != state_.num_full ||
+        snap.kv_mode != state_.kv_mode ||
+        snap.draft_rings.size() != (dflash2_ ? dflash2_->ring_bytes() : 0)) return false;
+    for (const auto& part : regions(state_, snap.cur_pos))
+        if ((snap.*part.field).size() != part.bytes * part.rows) return false;
+    // Acquire the entire logical prefix before mutating any live state.
+    if (!ensure_paged_blocks(snap.cur_pos)) return false;
     prompt_.ids.clear();
     chunk_.ids.clear();
-    const int total_full = state_.num_full + (state_.has_mtp ? 1 : 0);
-    if (!w_ || snap.cur_pos <= 0 || snap.cur_pos > state_.max_seq ||
-        snap.num_linear != state_.num_linear || snap.total_full != total_full ||
-        snap.kv_mode != state_.kv_mode ||
-        snap.draft_rings.size() != (dflash2_ ? dflash2_->ring_bytes() : 0)) {
+    if (!transfer_snapshot(state_, h_block_table_, snap, stream_) ||
+        cudaMemcpyAsync(d_rope_delta_, &snap.rope_delta, sizeof(int32_t),
+                        cudaMemcpyHostToDevice, stream_) != cudaSuccess) {
+        cudaStreamSynchronize(stream_);
         return false;
     }
-    const int pos = snap.cur_pos;
-    const int n_blocks = (pos + ModelConfig::IDX_COMPRESS_RATIO - 1) / ModelConfig::IDX_COMPRESS_RATIO;
-
-    if (state_.num_linear > 0) {
-        cudaMemcpyAsync(state_.gdn_conv_state, snap.gdn_conv.data(), snap.gdn_conv.size(), cudaMemcpyHostToDevice, stream_);
-        cudaMemcpyAsync(state_.gdn_ssm_state, snap.gdn_ssm.data(), snap.gdn_ssm.size(), cudaMemcpyHostToDevice, stream_);
-    }
-    cudaMemcpyAsync(state_.ple_ctx_ids, snap.ple_ctx_host, 2 * sizeof(int32_t), cudaMemcpyHostToDevice, stream_);
-    cudaMemcpyAsync(state_.ple_conv_state, snap.ple_conv.data(), snap.ple_conv.size(), cudaMemcpyHostToDevice, stream_);
-
-    if (total_full > 0) {
-        const size_t tok_k_b = state_.kv_layer_bytes_k / static_cast<size_t>(state_.max_seq);
-        const size_t tok_v_b = state_.kv_layer_bytes_v / static_cast<size_t>(state_.max_seq);
-        const size_t row_k_b = static_cast<size_t>(pos) * tok_k_b;
-        const size_t row_v_b = static_cast<size_t>(pos) * tok_v_b;
-        cudaMemcpy2DAsync(state_.k_cache, state_.kv_layer_bytes_k,
-                          snap.k_cache.data(), row_k_b,
-                          row_k_b, static_cast<size_t>(total_full),
-                          cudaMemcpyHostToDevice, stream_);
-        cudaMemcpy2DAsync(state_.v_cache, state_.kv_layer_bytes_v,
-                          snap.v_cache.data(), row_v_b,
-                          row_v_b, static_cast<size_t>(total_full),
-                          cudaMemcpyHostToDevice, stream_);
-        if (state_.kv_layer_scale_elems > 0) {
-            const size_t sc_pitch = state_.kv_layer_scale_elems * sizeof(uint16_t);
-            const size_t sc_row = static_cast<size_t>(pos) * ModelConfig::ATTN_KV_HEADS * sizeof(uint16_t);
-            cudaMemcpy2DAsync(state_.k_scale, sc_pitch,
-                              snap.k_scale.data(), sc_row,
-                              sc_row, static_cast<size_t>(total_full),
-                              cudaMemcpyHostToDevice, stream_);
-            cudaMemcpy2DAsync(state_.v_scale, sc_pitch,
-                              snap.v_scale.data(), sc_row,
-                              sc_row, static_cast<size_t>(total_full),
-                              cudaMemcpyHostToDevice, stream_);
-        }
-        const size_t idx_pitch = static_cast<size_t>(state_.max_blocks) * ModelConfig::IDX_HEAD_DIM * sizeof(__nv_bfloat16);
-        const size_t idx_row = static_cast<size_t>(n_blocks) * ModelConfig::IDX_HEAD_DIM * sizeof(__nv_bfloat16);
-        if (idx_row > 0) {
-            cudaMemcpy2DAsync(state_.idx_compressed_k, idx_pitch,
-                              snap.idx_compressed_k.data(), idx_row,
-                              idx_row, static_cast<size_t>(total_full),
-                              cudaMemcpyHostToDevice, stream_);
-        }
-        cudaMemcpyAsync(state_.idx_tail_k, snap.idx_tail_k.data(), snap.idx_tail_k.size(), cudaMemcpyHostToDevice, stream_);
-        cudaMemcpyAsync(state_.idx_tail_pos, snap.idx_tail_pos.data(), snap.idx_tail_pos.size(), cudaMemcpyHostToDevice, stream_);
-    }
-
-    cudaMemcpyAsync(state_.last_hc_hidden, snap.last_hc_hidden.data(), snap.last_hc_hidden.size(), cudaMemcpyHostToDevice, stream_);
-    rope_delta_ = snap.rope_delta;
-    int32_t dval = rope_delta_;
-    cudaMemcpyAsync(d_rope_delta_, &dval, sizeof(int32_t), cudaMemcpyHostToDevice, stream_);
-    ple_ctx_host_[0] = snap.ple_ctx_host[0];
-    ple_ctx_host_[1] = snap.ple_ctx_host[1];
-    state_.cur_pos = pos;
     if (dflash2_) dflash2_->restore_rings(snap.draft_rings.data(), cudaMemcpyHostToDevice, stream_);
-    return cudaStreamSynchronize(stream_) == cudaSuccess;
+    if (cudaStreamSynchronize(stream_) != cudaSuccess) return false;
+    rope_delta_ = snap.rope_delta;
+    std::copy_n(snap.ple_ctx_host, 2, ple_ctx_host_);
+    mtp_base_ = -1;
+    state_.cur_pos = snap.cur_pos;
+    return true;
 }
+
+void Qwen4Model::decode_experts(const LayerWeights& lw, int rows) {
+    launch_moe_routed_and_shared_w4a16_m1(
+        d_x_in_, d_moe_ids_, d_moe_wts_,
+        lw.moe.experts_gate_up_packed, lw.moe.experts_gate_up_scale,
+        lw.moe.experts_down_packed, lw.moe.experts_down_scale,
+        lw.moe.shared_gate_proj.packed, lw.moe.shared_gate_proj.scale,
+        lw.moe.shared_up_proj.packed, lw.moe.shared_up_proj.scale,
+        lw.moe.shared_down_proj.packed, lw.moe.shared_down_proj.scale,
+        lw.moe.shared_expert_gate,
+        d_moe_interm_, d_sh_act_, d_sh_gate_scalar_, d_blk_out_,
+        ModelConfig::HIDDEN_SIZE, ModelConfig::MOE_INTERM_SIZE, ModelConfig::TOP_K, stream_, rows, lw.shared_w8);
+}
+
 void Qwen4Model::run_layer(const LayerWeights& lw, int layer_idx, int lin_idx, int full_idx,
                            int T, int pos_start, bool capture_verify, const int3* d_pos_3d,
                            const int32_t* d_pos_start, bool collect_taps) {
@@ -1022,16 +1035,7 @@ void Qwen4Model::run_layer(const LayerWeights& lw, int layer_idx, int lin_idx, i
     // Use identical BF16 rounding and expert accumulation for every verified
     // row unless fast_verify_ is enabled (which shares shared-expert weights across T).
     if ((T == 1 || match_dec) && ModelConfig::MOE_INTERM_SIZE == ModelConfig::SHARED_INTERM_SIZE && ModelConfig::MOE_INTERM_SIZE <= 512) {
-        launch_moe_routed_and_shared_w4a16_m1(
-            d_x_in_, d_moe_ids_, d_moe_wts_,
-            lw.moe.experts_gate_up_packed, lw.moe.experts_gate_up_scale,
-            lw.moe.experts_down_packed, lw.moe.experts_down_scale,
-            lw.moe.shared_gate_proj.packed, lw.moe.shared_gate_proj.scale,
-            lw.moe.shared_up_proj.packed, lw.moe.shared_up_proj.scale,
-            lw.moe.shared_down_proj.packed, lw.moe.shared_down_proj.scale,
-            lw.moe.shared_expert_gate,
-            d_moe_interm_, d_sh_act_, d_sh_gate_scalar_, d_blk_out_,
-            ModelConfig::HIDDEN_SIZE, ModelConfig::MOE_INTERM_SIZE, ModelConfig::TOP_K, stream_, T, lw.shared_w8);
+        decode_experts(lw, T);
     } else {
         launch_moe_experts_w4a16(
             d_x_in_, d_moe_ids_, d_moe_wts_,
@@ -1138,7 +1142,6 @@ int32_t Qwen4Model::finish_sample_from_host_buf(
 int32_t Qwen4Model::sample_last_logits_gpu(
     const SamplingParams& p, const std::vector<int32_t>& gen_history, uint64_t& rng_state) {
     const int V = w_->vocab_size;
-    if (!ensure_paged_blocks(state_.cur_pos + 1)) return -1;
     const bool use_pen = !gen_history.empty() &&
         ((p.repetition_penalty != 1.0f && p.repetition_penalty > 0.0f) || p.presence_penalty != 0.0f);
     const int k = (p.temperature <= 1e-5f)
@@ -1170,7 +1173,7 @@ int32_t Qwen4Model::forward_token_and_sample(
         ? 1
         : ((sp.top_k > 0 && sp.top_k < V) ? sp.top_k : std::min(V, 256));
     if (k > 256) {
-        forward_tokens(&token, 1, nullptr);
+        if (forward_tokens(&token, 1, nullptr) < 0) return -1;
         return sample_last_logits_gpu(sp, gen_history, rng_state);
     }
 
@@ -1305,6 +1308,11 @@ bool Qwen4Model::forward_batch_decode(
     const std::vector<int32_t>* const* gen_history,
     uint64_t* const* rng_states) {
     if (!slots || !tokens || !out_next_tokens || B <= 0 || B > MAX_MTP_VERIFY) return false;
+    for (int b = 0; b < B; ++b) {
+        if (!slots[b] || !slots[b]->capture_id_ || slots[b]->w_ != slots[0]->w_ ||
+            tokens[b] < 0 || tokens[b] >= slots[0]->w_->vocab_size ||
+            std::find(slots, slots + b, slots[b]) != slots + b) return false;
+    }
     if (B == 1) {
         if (sp && sp[0] && gen_history && gen_history[0] && rng_states && rng_states[0]) {
             out_next_tokens[0] = slots[0]->forward_token_and_sample(tokens[0], *sp[0], *gen_history[0], *rng_states[0]);
@@ -1318,28 +1326,26 @@ bool Qwen4Model::forward_batch_decode(
     const ModelWeights& w = *h.w_;
     cudaStream_t s = h.stream_;
     using M = ModelConfig;
+    static_assert(M::MOE_INTERM_SIZE == M::SHARED_INTERM_SIZE && M::MOE_INTERM_SIZE <= 512);
+    if (B > h.max_chunk_) return false;
 
-    // Ensure paged blocks & stream sync + upload dynamic tokens and per-slot positions BEFORE graph launch.
-    for (int b = 0; b < B; ++b) {
+    // Complete reservations first. On failure an owner only has to drain
+    // its own stream before recycling the worker's cursor or pages.
+    for (int b = 0; b < B; ++b)
         if (!slots[b]->ensure_paged_blocks(slots[b]->state_.cur_pos + 1)) return false;
-        if (b > 0 && slots[b]->stream_ != s) {
-            cudaStreamSynchronize(slots[b]->stream_);
-        }
-        int32_t pos_val = slots[b]->state_.cur_pos;
-        cudaMemcpyAsync(slots[b]->d_cur_pos_, &pos_val, sizeof(int32_t), cudaMemcpyHostToDevice, s);
+    for (int b = 0; b < B; ++b) {
+        auto& m = *slots[b];
+        if (cudaMemcpyAsync(m.d_cur_pos_, &m.state_.cur_pos, sizeof(int32_t),
+                            cudaMemcpyHostToDevice, m.stream_) != cudaSuccess) return false;
+        if (m.stream_ != s && cudaStreamSynchronize(m.stream_) != cudaSuccess) return false;
     }
-    cudaMemcpyAsync(h.d_tok_ids_, tokens, static_cast<size_t>(B) * sizeof(int32_t), cudaMemcpyHostToDevice, s);
+    if (cudaMemcpyAsync(h.d_tok_ids_, tokens, static_cast<size_t>(B) * sizeof(int32_t),
+                        cudaMemcpyHostToDevice, s) != cudaSuccess) return false;
 
     // Look up or capture a CUDA Graph for this exact worker tuple (eliminates ~900 kernel launches/step).
     BatchGraphEntry* entry = nullptr;
     for (auto& bg : h.batch_graphs_) {
-        if (bg.B == B) {
-            bool same = true;
-            for (int b = 0; b < B; ++b) {
-                if (bg.slots[b] != slots[b]) { same = false; break; }
-            }
-            if (same) { entry = &bg; break; }
-        }
+        if (bg.matches(slots, B)) { entry = &bg; break; }
     }
 
     if (!entry) {
@@ -1350,9 +1356,12 @@ bool Qwen4Model::forward_batch_decode(
         }
         BatchGraphEntry bg{};
         bg.B = B;
-        for (int b = 0; b < B; ++b) bg.slots[b] = slots[b];
+        for (int b = 0; b < B; ++b) bg.ids[b] = slots[b]->capture_id_;
 
-        cudaStreamBeginCapture(s, cudaStreamCaptureModeRelaxed);
+        if (cudaStreamBeginCapture(s, cudaStreamCaptureModeRelaxed) != cudaSuccess) return false;
+        // Batching unrelated requests must not change a worker's arithmetic.
+        // Reuse the default verifier paths, regardless of the speculative flag.
+        constexpr bool match_decode = true;
 
         // 0. Embed all B tokens and expand to 4-stream HC state in one batched pass.
         launch_embed_lookup_w8(h.d_tok_ids_, B, w.embed_tokens.packed, w.embed_tokens.scale,
@@ -1360,7 +1369,7 @@ bool Qwen4Model::forward_batch_decode(
         launch_hc_expand(h.d_embed_, h.d_H_, B, M::HC_COUNT, M::HIDDEN_SIZE, s);
 
         auto project8 = [&](const QuantLinear& q, const __nv_bfloat16* x, __nv_bfloat16* y) {
-            launch_w8a16_linear(x, q.packed, q.scale, y, B, q.N, q.K, s, false);
+            launch_w8a16_linear(x, q.packed, q.scale, y, B, q.N, q.K, s, match_decode);
         };
 
         int lin_idx = 0;
@@ -1384,9 +1393,9 @@ bool Qwen4Model::forward_batch_decode(
                                          h.d_ple_emb_, B, M::NGRAM_HEADS, M::NGRAM_HEAD_DIM, s);
                 }
                 launch_w8a16_linear(h.d_ple_emb_, lw.ple.key_proj.packed, lw.ple.key_proj.scale,
-                                    h.d_ple_k_, B, M::HC_HIDDEN_SIZE, M::PLE_EMBED_DIM, s, false);
+                                    h.d_ple_k_, B, M::HC_HIDDEN_SIZE, M::PLE_EMBED_DIM, s, match_decode);
                 launch_w8a16_linear(h.d_ple_emb_, lw.ple.value_proj.packed, lw.ple.value_proj.scale,
-                                    h.d_ple_v_, B, M::HIDDEN_SIZE, M::PLE_EMBED_DIM, s, false);
+                                    h.d_ple_v_, B, M::HIDDEN_SIZE, M::PLE_EMBED_DIM, s, match_decode);
                 launch_ple_gate_and_norm(h.d_H_, h.d_ple_k_, h.d_ple_v_, lw.ple.norm_key, lw.ple.norm_query, lw.ple.norm_conv,
                                          h.d_ple_g_, h.d_ple_gn_, B, M::HC_COUNT, M::HIDDEN_SIZE, M::RMS_EPS, s);
                 for (int b = 0; b < B; ++b) {
@@ -1408,6 +1417,16 @@ bool Qwen4Model::forward_batch_decode(
                 lw.attn_hc.block_inject, h.d_hc_mid_, h.d_hc_up_, h.d_x_in_, h.d_inject_w_,
                 B, M::HC_COUNT, M::HIDDEN_SIZE, M::HC_LOWRANK, s);
 
+            // Serial decode saves each drafter's input before attention.
+            for (int b = 0; b < B; ++b) {
+                auto* m = slots[b];
+                if (!m->dflash2_) continue;
+                const int tap = m->dflash2_->tap_slot_for_layer(layer_idx);
+                if (tap >= 0)
+                    cudaMemcpyAsync(m->d_df_taps_ + tap * M::HIDDEN_SIZE, h.d_x_in_ + b * M::HIDDEN_SIZE,
+                                    M::HIDDEN_SIZE * sizeof(__nv_bfloat16), cudaMemcpyDeviceToDevice, s);
+            }
+
             // 3. Linear Attention (GDN) or Full Sparse Attention (QSA)
             if (!lw.is_full) {
                 launch_gdn_in_proj_fused(
@@ -1416,7 +1435,7 @@ bool Qwen4Model::forward_batch_decode(
                     lw.lin.in_proj_z.packed, lw.lin.in_proj_z.scale, h.d_gdn_z_, M::LIN_VAL_DIM,
                     lw.lin.in_proj_a, h.d_gdn_a_, M::LIN_V_HEADS,
                     lw.lin.in_proj_b, h.d_gdn_b_, M::LIN_V_HEADS,
-                    B, M::HIDDEN_SIZE, s, nullptr, nullptr, false, lw.attention_w8);
+                    B, M::HIDDEN_SIZE, s, nullptr, nullptr, match_decode, lw.attention_w8);
 
                 for (int b = 0; b < B; ++b) {
                     Qwen4State& st = slots[b]->state_;
@@ -1437,7 +1456,7 @@ bool Qwen4Model::forward_batch_decode(
 
                 if (lw.attention_w8) project8(lw.lin.out_proj, h.d_gdn_norm_, h.d_blk_out_);
                 else launch_w4a16_linear(h.d_gdn_norm_, lw.lin.out_proj.packed, lw.lin.out_proj.scale,
-                                         h.d_blk_out_, B, M::HIDDEN_SIZE, M::LIN_VAL_DIM, s, false);
+                                         h.d_blk_out_, B, M::HIDDEN_SIZE, M::LIN_VAL_DIM, s, match_decode);
                 ++lin_idx;
             } else {
                 launch_qsa_qkv_idx_fused(
@@ -1446,7 +1465,7 @@ bool Qwen4Model::forward_batch_decode(
                     lw.full.k_proj.packed, lw.full.k_proj.scale, h.d_k_in_, M::ATTN_KV_DIM,
                     lw.full.v_proj.packed, lw.full.v_proj.scale, h.d_v_in_, M::ATTN_KV_DIM,
                     lw.full.indexer.index_qk_proj.packed, lw.full.indexer.index_qk_proj.scale, h.d_idx_qk_, M::IDX_QK_DIM,
-                    B, M::HIDDEN_SIZE, s, false, lw.attention_w8);
+                    B, M::HIDDEN_SIZE, s, match_decode, lw.attention_w8);
 
                 for (int b = 0; b < B; ++b) {
                     Qwen4State& st = slots[b]->state_;
@@ -1498,9 +1517,9 @@ bool Qwen4Model::forward_batch_decode(
                     __nv_bfloat16* idx_ck = st.idx_compressed_k + static_cast<size_t>(full_idx) * st.max_blocks * M::IDX_HEAD_DIM;
                     launch_qsa_indexer_score_topk(
                         h.d_idx_q_ + static_cast<size_t>(b) * M::IDX_Q_HEADS * M::IDX_HEAD_DIM,
-                        idx_ck, slots[b]->d_cur_pos_, 0, 1, M::IDX_BUDGET_BLOCKS, h.d_moe_accum_,
+                        idx_ck, slots[b]->d_cur_pos_, 0, 1, M::IDX_BUDGET_BLOCKS, slots[b]->d_moe_accum_,
                         h.d_idx_sel_ + static_cast<size_t>(b) * M::IDX_MAX_SELECTED,
-                        h.d_idx_nsel_ + b, st.max_blocks, s, h.radix_qsa_, h.workspace_floats_);
+                        h.d_idx_nsel_ + b, st.max_blocks, s, slots[b]->radix_qsa_, slots[b]->workspace_floats_);
                 }
                 for (int b = 0; b < B; ++b) {
                     Qwen4State& st = slots[b]->state_;
@@ -1531,7 +1550,7 @@ bool Qwen4Model::forward_batch_decode(
 
                 if (lw.attention_w8) project8(lw.full.o_proj, h.d_attn_out_, h.d_blk_out_);
                 else launch_w4a16_linear(h.d_attn_out_, lw.full.o_proj.packed, lw.full.o_proj.scale,
-                                         h.d_blk_out_, B, M::HIDDEN_SIZE, M::ATTN_Q_DIM, s, false);
+                                         h.d_blk_out_, B, M::HIDDEN_SIZE, M::ATTN_Q_DIM, s, match_decode);
                 ++full_idx;
             }
 
@@ -1544,31 +1563,11 @@ bool Qwen4Model::forward_batch_decode(
                 lw.mlp_hc.block_inject, h.d_hc_mid_, h.d_hc_up_, h.d_x_in_, h.d_inject_w_,
                 B, M::HC_COUNT, M::HIDDEN_SIZE, M::HC_LOWRANK, s);
 
-            // 6. Sparse MoE (batched B: shared expert weights read ONCE for all B sequences!)
+            // 6. Sparse MoE with the same routed and shared reductions as a single row.
             launch_moe_router_topk8(h.d_x_in_, lw.moe.gate_w, h.d_moe_ids_, h.d_moe_wts_,
                                     B, M::HIDDEN_SIZE, lw.moe.num_experts, M::TOP_K, s,
-                                    h.d_router_logits_, h.d_router_done_, false);
-            launch_moe_experts_w4a16(
-                h.d_x_in_, h.d_moe_ids_, h.d_moe_wts_,
-                lw.moe.experts_gate_up_packed, lw.moe.experts_gate_up_scale,
-                lw.moe.experts_down_packed, lw.moe.experts_down_scale,
-                h.d_moe_interm_, h.d_blk_out_, B, M::HIDDEN_SIZE, M::MOE_INTERM_SIZE, M::TOP_K, s,
-                lw.moe.num_experts, h.d_moe_exp_offsets_, h.d_moe_sorted_tk_, h.d_moe_accum_, h.tensor_prefill_);
-            if (lw.shared_w8) {
-                project8(lw.moe.shared_gate_proj, h.d_x_in_, h.d_sh_gu_);
-                launch_swiglu_split(h.d_sh_gu_, h.d_sh_act_, B, M::SHARED_INTERM_SIZE, s);
-                project8(lw.moe.shared_down_proj, h.d_sh_act_, h.d_sh_out_);
-                launch_moe_shared_gate_add(h.d_blk_out_, h.d_sh_out_, h.d_x_in_, lw.moe.shared_expert_gate, B, M::HIDDEN_SIZE, s);
-            } else {
-                launch_moe_shared_gate_up_swiglu_w4a16(
-                    h.d_x_in_, lw.moe.shared_gate_proj.packed, lw.moe.shared_gate_proj.scale,
-                    lw.moe.shared_up_proj.packed, lw.moe.shared_up_proj.scale,
-                    h.d_sh_gu_, h.d_sh_act_, B, M::HIDDEN_SIZE, M::SHARED_INTERM_SIZE, s,
-                    lw.moe.shared_expert_gate, h.d_sh_gate_scalar_);
-                launch_moe_shared_down_gate_add_w4a16(
-                    h.d_blk_out_, h.d_sh_act_, lw.moe.shared_down_proj.packed, lw.moe.shared_down_proj.scale,
-                    h.d_sh_gate_scalar_, B, M::HIDDEN_SIZE, M::SHARED_INTERM_SIZE, s);
-            }
+                                    h.d_router_logits_, h.d_router_done_, match_decode);
+            h.decode_experts(lw, B);
 
             // 7. MoE inject into 4-stream H (fused with next layer's attn HC norm when possible)
             if (layer_idx + 1 < static_cast<int>(w.layers.size()) && !w.layers[layer_idx + 1].ple.present) {
@@ -1580,13 +1579,13 @@ bool Qwen4Model::forward_batch_decode(
             }
         }
 
-        // 8. Final HC mixer + LM head (reads 508 MB LM head ONCE for all B sequences!)
+        // 8. Final HC mixer and LM head.
         launch_grouped_gemma_rmsnorm(h.d_H_, w.hc_mixer.hc_norm, h.d_H_norm_, B, M::HC_COUNT, M::HIDDEN_SIZE, M::RMS_EPS, s);
         launch_hc_mix_and_inject_w8(
             h.d_H_norm_, w.hc_mixer.down.packed, w.hc_mixer.down.scale, w.hc_mixer.up.packed, w.hc_mixer.up.scale,
             nullptr, h.d_hc_mid_, h.d_hc_up_, h.d_x_in_, nullptr,
             B, M::HC_COUNT, M::HIDDEN_SIZE, M::HC_LOWRANK, s);
-        launch_w8a16_linear(h.d_x_in_, w.lm_head.packed, w.lm_head.scale, h.d_logits_, B, w.vocab_size, M::HIDDEN_SIZE, s, false);
+        launch_w8a16_linear(h.d_x_in_, w.lm_head.packed, w.lm_head.scale, h.d_logits_, B, w.vocab_size, M::HIDDEN_SIZE, s, match_decode);
 
         // Save per-slot last_hc_hidden, copy logits for follower slots (for sampling), and compute greedy argmax.
         for (int b = 0; b < B; ++b) {
@@ -1600,28 +1599,40 @@ bool Qwen4Model::forward_batch_decode(
             launch_argmax_bf16(h.d_logits_ + static_cast<size_t>(b) * w.vocab_size, w.vocab_size, h.d_argmax_batch_ + b, s);
         }
 
-        cudaStreamEndCapture(s, &bg.graph);
-        cudaGraphInstantiate(&bg.exec, bg.graph, nullptr, nullptr, 0);
+        if (cudaStreamEndCapture(s, &bg.graph) != cudaSuccess) return false;
+        if (cudaGraphInstantiate(&bg.exec, bg.graph, nullptr, nullptr, 0) != cudaSuccess) {
+            cudaGraphDestroy(bg.graph);
+            return false;
+        }
         h.batch_graphs_.push_back(bg);
         entry = &h.batch_graphs_.back();
     }
 
-    cudaGraphLaunch(entry->exec, s);
+    if (cudaGraphLaunch(entry->exec, s) != cudaSuccess) {
+        cudaStreamSynchronize(s);
+        return false;
+    }
+    for (int b = 0; b < B; ++b) {
+        auto* m = slots[b];
+        if (m->dflash2_) m->dflash2_->commit_taps(m->d_df_taps_, 1, m->state_.cur_pos, s);
+    }
 
     int32_t greedy_host[MAX_MTP_VERIFY] = {};
-    cudaMemcpyAsync(greedy_host, h.d_argmax_batch_, static_cast<size_t>(B) * sizeof(int32_t), cudaMemcpyDeviceToHost, s);
-    if (cudaStreamSynchronize(s) != cudaSuccess) return false;
+    const auto read = cudaMemcpyAsync(greedy_host, h.d_argmax_batch_, static_cast<size_t>(B) * sizeof(int32_t),
+                                      cudaMemcpyDeviceToHost, s);
+    if (cudaStreamSynchronize(s) != cudaSuccess || read != cudaSuccess) return false;
 
     for (int b = 0; b < B; ++b) {
         Qwen4Model* m = slots[b];
         m->state_.cur_pos += 1;
-        m->ple_ctx_host_[0] = m->ple_ctx_host_[1];
+        m->ple_ctx_host_[0] = tokens[b] == M::EOS_TOKEN_ID ? M::EOS_TOKEN_ID : m->ple_ctx_host_[1];
         m->ple_ctx_host_[1] = tokens[b];
         if (sp && sp[b] && gen_history && gen_history[b] && rng_states && rng_states[b]) {
             out_next_tokens[b] = m->sample_last_logits_gpu(*sp[b], *gen_history[b], *rng_states[b]);
         } else {
             out_next_tokens[b] = greedy_host[b];
         }
+        if (out_next_tokens[b] < 0) return false;
     }
     return true;
 }
@@ -1728,24 +1739,34 @@ bool Qwen4Model::enqueue_prefill(
 }
 
 int32_t Qwen4Model::mtp_step(int32_t next_token_id, int mtp_pos, std::vector<float>* out_logits_host) {
-    if (!w_->mtp.loaded) return -1;
+    if (!w_->mtp.loaded || state_.cur_pos <= 0 || mtp_pos < state_.cur_pos ||
+        mtp_pos >= state_.max_seq || next_token_id < 0 || next_token_id >= w_->vocab_size) return -1;
+    const int offset = mtp_pos - state_.cur_pos;
+    if (offset && (mtp_base_ != state_.cur_pos || mtp_next_ != mtp_pos)) return -1;
+    if (!ensure_paged_blocks(mtp_pos + 1)) return -1;
+    mtp_base_ = state_.cur_pos;
+    mtp_next_ = mtp_pos + 1;
     cudaMemcpyAsync(d_tok_ids_, &next_token_id, sizeof(int32_t), cudaMemcpyHostToDevice, stream_);
     launch_embed_lookup_w8(d_tok_ids_, 1, w_->embed_tokens.packed, w_->embed_tokens.scale,
                            d_embed_, ModelConfig::HIDDEN_SIZE, stream_);
 
     // Fuse embed + 4-stream HC hidden state into d_H_
     launch_mtp_hc_fuse_bf16(
-        d_embed_, state_.last_hc_hidden,
+        d_embed_, offset ? d_mtp_hidden_ : state_.last_hc_hidden,
         w_->mtp.pre_fc_norm_emb, w_->mtp.pre_fc_norm_hid,
         w_->mtp.fc_emb, w_->mtp.fc_hid,
         d_x_in_, d_H_norm_, d_H_,
         1, ModelConfig::HC_COUNT, ModelConfig::HIDDEN_SIZE, ModelConfig::RMS_EPS, stream_);
 
-    // Run 1-layer MTP decoder (full attention slot = state_.num_full)
-    run_layer(w_->mtp.layer, -1, 0, state_.num_full, 1, mtp_pos);
+    // Only the target layers saw the prompt. In the separate MTP layer,
+    // logical row zero is the first proposal in this chain. Reading rows
+    // [0, offset] excludes both previous requests and unaccepted suffixes.
+    const int p = mtp_pos + rope_delta_;
+    const int3 absolute = make_int3(p, p, p);
+    cudaMemcpyAsync(d_pos_3d_, &absolute, sizeof(absolute), cudaMemcpyHostToDevice, stream_);
+    run_layer(w_->mtp.layer, -1, 0, state_.num_full, 1, offset, false, d_pos_3d_, nullptr, false);
 
-    // Save chained 4-stream HC state for multi-step MTP
-    cudaMemcpyAsync(state_.last_hc_hidden, d_H_, ModelConfig::HC_HIDDEN_SIZE * sizeof(__nv_bfloat16), cudaMemcpyDeviceToDevice, stream_);
+    cudaMemcpyAsync(d_mtp_hidden_, d_H_, ModelConfig::HC_HIDDEN_SIZE * sizeof(__nv_bfloat16), cudaMemcpyDeviceToDevice, stream_);
 
     // Final MTP hc_mixer -> shared lm_head -> argmax
     launch_grouped_gemma_rmsnorm(d_H_, w_->mtp.hc_mixer.hc_norm, d_H_norm_, 1, ModelConfig::HC_COUNT, ModelConfig::HIDDEN_SIZE, ModelConfig::RMS_EPS, stream_);
@@ -1780,13 +1801,15 @@ std::vector<int32_t> Qwen4Model::decode_step_mtp_greedy(int32_t cur_token, int n
     }
     if (num_draft > MAX_MTP_VERIFY - 1) num_draft = MAX_MTP_VERIFY - 1;
 
-    // MTP only proposes IDs. The same verifier handles all draft sources
-    // and replaces the chained HC state with the last accepted target row.
+    // Reserve the complete target verification span before drafting.
+    if (num_draft + 1 > max_chunk_ || !ensure_paged_blocks(state_.cur_pos + num_draft + 1)) return {};
+    // Only the verifier advances the committed target state.
     std::vector<int32_t> drafts;
     drafts.reserve(num_draft);
     int32_t next = cur_token;
     for (int k = 0; k < num_draft; ++k) {
         next = mtp_step(next, state_.cur_pos + k);
+        if (next < 0) return {};
         drafts.push_back(next);
     }
     return verify_draft_tokens_greedy(cur_token, drafts);
@@ -1832,7 +1855,7 @@ std::vector<int32_t> Qwen4Model::verify_draft_tokens_impl(
         return {forward_token_and_sample(cur_token, *sp, *gen_history, rng)};
     }
     const int pos_start = state_.cur_pos;
-    if (!ensure_paged_blocks(pos_start + T)) return {};
+    if (T > max_chunk_ || !ensure_paged_blocks(pos_start + T)) return {};
     cudaMemcpyAsync(d_cur_pos_, &pos_start, sizeof(int32_t), cudaMemcpyHostToDevice, stream_);
     cudaMemcpyAsync(d_tok_ids_, &cur_token, sizeof(int32_t), cudaMemcpyHostToDevice, stream_);
     const int32_t* proposed = drafts.data();
@@ -2355,7 +2378,11 @@ void Qwen4Model::profile_breakdown(int long_ctx_pos) {
     }
 
     if (w_->mtp.loaded) {
-        double t_mtp = timed([&] { mtp_step(100, 64); });
+        // Seed the committed hidden state outside the draft timer.
+        reset_state();
+        const std::vector<int32_t> prefix(64, 100);
+        int32_t pending = forward_tokens(prefix.data(), int(prefix.size()));
+        double t_mtp = timed([&] { mtp_step(pending, int(prefix.size())); });
         printf("\n=== PROFILE [mtp_step (1 draft)] ===\n  mtp_step_total     : %7.2f ms\n", t_mtp);
     }
     reset_state();
