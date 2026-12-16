@@ -32,7 +32,7 @@ static void check_stop(const Tokens& ids) {
                 "Early chat stop in sparse workload");
 }
 
-static Tokens chat_input(Tokenizer& tok, int test) {
+static Tokens chat_input(Tokenizer& tok, int test, int length = prefix) {
     const char* requests[] = {
         "",
         "Write a Python program to parse these readings, validate the fields and compute the median "
@@ -50,17 +50,26 @@ static Tokens chat_input(Tokenizer& tok, int test) {
     };
     // Keep complete CSV lines. Pad the column separator below the header
     // with one-token dashes until the rendered length is the test boundary.
+    // Each new record introduces several tokens. Search complete lines
+    // to avoid repeatedly tokenizing the whole 16K prompt.
     std::string data;
-    for (int i = 0; i < prefix; ++i) {
-        auto row = std::to_string(i) + "," + char('A' + (i*7 + test)%19) + "," +
-                   std::to_string((i*97 + 23*test)%997) + "\n";
-        if (render(body + data + row).size() >= prefix) break;
-        data += row;
+    std::vector<size_t> ends{0};
+    for (int i = 0; i < length; ++i) {
+        data += std::to_string(i) + "," + char('A' + (i*7 + test)%19) + "," +
+                std::to_string((i*97 + 23*test)%997) + "\n";
+        ends.push_back(data.size());
     }
+    int lo = 0, hi = length;
+    while (hi - lo > 1) {
+        int mid = (lo + hi) / 2;
+        if (render(body + data.substr(0, ends[mid])).size() >= size_t(length)) hi = mid;
+        else lo = mid;
+    }
+    data.resize(ends[lo]);
     std::string divider;
     for (int n = 0; n < 32; ++n) {
         auto ids = render(body + divider + "\n" + data);
-        if (ids.size() == prefix) return ids;
+        if (ids.size() == size_t(length)) return ids;
         divider += " -";
     }
     throw std::runtime_error("Could not reach the QSA boundary with this tokenizer");
@@ -442,11 +451,25 @@ static bool run(ModelWeights& w, const Tokens& prompt, const char* output) {
 int main(int argc, char** argv) try {
     using namespace qwen4;
     std::setvbuf(stdout, nullptr, _IOLBF, 0);
+    if (argc == 4 && std::string(argv[1]) == "--long-prompts") {
+        Tokenizer tok;
+        require(tok.load_from_json_file(argv[2]), "Tokenizer failed");
+        require(std::filesystem::create_directory(argv[3]), "Need a fresh prompt directory");
+        for (int n : {4096, 16384}) {
+            auto ids = chat_input(tok, 1, n);
+            auto dest = std::filesystem::path(argv[3]) / (std::to_string(n) + ".i32");
+            std::ofstream f(dest, std::ios::binary);
+            f.write(reinterpret_cast<const char*>(ids.data()), n * sizeof(int32_t));
+            f.close();
+            require(bool(f), "Failed to record long prompt");
+        }
+        return 0;
+    }
     const bool export_ids = argc == 3 && std::string(argv[1]) == "--prompts";
     const bool suite = argc == 5;
     require(argc == 3 || argc == 4 || suite,
             "Usage: test_sparse_replay PACK.qbin TRACE_DIR [NEW_EVIDENCE_DIR [TOKENIZER]] "
-            "or test_sparse_replay --prompts TOKENIZER");
+            "or test_sparse_replay --prompts TOKENIZER or --long-prompts TOKENIZER NEW_DIR");
     std::vector<Tokens> prompts(1);
     if (suite || export_ids) {
         Tokenizer tok;

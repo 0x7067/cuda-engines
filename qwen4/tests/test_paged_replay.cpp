@@ -1,0 +1,370 @@
+// One shared pack. Compare every forced decision with a standalone decode
+// graph, then consume the last answer ID serially to expose stale state.
+#include "model.hpp"
+#include "../../common/test_verifier.hpp"
+
+#include <array>
+#include <bit>
+
+namespace qwen4 {
+using namespace verifier_test;
+using Model = Qwen4Model;
+using Panel = std::vector<Tokens>;
+constexpr int workers = 4, steps = 32, ctx = 128, chunk = 64;
+constexpr int page = ModelConfig::KV_BLOCK_SIZE, vocab = ModelConfig::VOCAB_SIZE;
+static_assert(steps == 2 * page && workers <= Model::MAX_BATCH_DECODE);
+
+static void check(cudaError_t error) {
+    if (error != cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));
+}
+
+struct Observation {
+    int32_t id;
+    Row logits;
+};
+// Prefix, 32 answer decisions and one subsequent serial row per worker.
+using Trace = std::array<std::array<Observation, steps + 2>, workers>;
+
+struct Comparison {
+    std::string label;
+    int rows = 0, changed = 0, cells = 0, ids = 0;
+
+    void compare(const Observation& ref, const Observation& got, const std::string& where) {
+        ++rows;
+        if (ref.id != got.id && ++ids == 1)
+            std::fprintf(stderr, "%s first ID drift %s reference=%d actual=%d\n",
+                         label.c_str(), where.c_str(), ref.id, got.id);
+        require(ref.logits.size() == vocab, "Missing reference row");
+        int first = -1, count = 0;
+        for (int v = 0; v < vocab; ++v) {
+            if (ref.logits[v] != got.logits[v]) {
+                if (first < 0) first = v;
+                ++count;
+            }
+        }
+        cells += count;
+        if (count && ++changed == 1)
+            std::fprintf(stderr, "%s first BF16 drift %s token=%d reference=%04x actual=%04x "
+                         "changed=%d/%d\n", label.c_str(), where.c_str(), first,
+                         unsigned(ref.logits[first]), unsigned(got.logits[first]), count, vocab);
+    }
+
+    bool report() const {
+        require(rows == workers * (steps + 2), "Incomplete replay");
+        std::printf("%s rows=%d ID_drift=%d BF16_drift_rows=%d cells=%d/%d %s\n",
+                    label.c_str(), rows, ids, changed, cells, rows * vocab,
+                    ids || changed ? "DIFFERENT" : "EXACT");
+        return !ids && !changed;
+    }
+};
+
+struct VerifierTest {
+    using Bank = std::array<Model, workers>;
+    static void init(Model& m, const ModelWeights& weights, PagedKvPool* pool) {
+        require(m.init(weights, ctx, chunk, KvCacheMode::K8V5, true, false, pool),
+                "Worker initialization failed");
+        require(m.state_.num_full == ModelConfig::NUM_FULL && m.state_.owns_kv == !pool &&
+                !m.state_.has_mtp && !m.dflash2_ && !m.fast_verify_, "Wrong worker configuration");
+    }
+
+    static Observation read(Model& m, int32_t id, int pos, const std::string& where) {
+        check(cudaGetLastError());
+        require(m.state_.cur_pos == pos, "Wrong committed position " + where);
+        Observation obs{id, Row(vocab)};
+        check(cudaMemcpy(obs.logits.data(), m.d_logits_, vocab * sizeof(uint16_t), cudaMemcpyDeviceToHost));
+        float best = -INFINITY;
+        int winner = -1;
+        for (int v = 0; v < vocab; ++v) {
+            const float x = std::bit_cast<float>(uint32_t(obs.logits[v]) << 16);
+            if (!std::isfinite(x)) throw std::runtime_error("Nonfinite logit " + where);
+            if (x > best) {
+                winner = v;
+                best = x;
+            }
+        }
+        require(id == winner, "Greedy ID disagrees with own logits " + where);
+        return obs;
+    }
+
+    static Trace reference(const ModelWeights& weights, const Panel& panel) {
+        Model m;
+        init(m, weights, nullptr);
+        Trace expected;
+        for (int w = 0; w < workers; ++w) {
+            m.reset_state();
+            const auto& row = panel[w];
+            const int prefix = int(row.size()) - steps - 1;
+            int start = 0;
+            for (int i = 0; i <= steps + 1; ++i) {
+                const int end = prefix + i;
+                int32_t id = m.forward_tokens(row.data() + start, end - start);
+                expected[w][i] = read(m, id, end, "reference worker=" + std::to_string(w)
+                                      + " pos=" + std::to_string(end));
+                start = end;
+            }
+            require(m.decode_graph_exec_ != nullptr, "Reference decode graph missing");
+        }
+        return expected;
+    }
+
+    // The physical pages and free list must partition the shared pool.
+    static bool pages(const Bank& bank, const PagedKvPool& pool) {
+        std::vector<bool> seen(pool.total_blocks);
+        auto mark = [&](int block) {
+            require(block >= 0 && block < pool.total_blocks && !seen[block], "Invalid or shared page");
+            seen[block] = true;
+        };
+        for (int b : pool.free_blocks) mark(b);
+        bool scattered = false;
+        for (const auto& m : bank) {
+            const auto& table = m.h_block_table_;
+            require(int(table.size()) == (m.state_.cur_pos + page - 1) / page, "Wrong page count");
+            if (table.empty()) continue;
+            Tokens device(table.size());
+            check(cudaMemcpy(device.data(), m.d_block_table_, device.size() * sizeof(int32_t),
+                             cudaMemcpyDeviceToHost));
+            require(device == table, "Stale device page table");
+            for (size_t i = 0; i < table.size(); ++i) {
+                mark(table[i]);
+                if (i && table[i] != table[i-1] + 1) scattered = true;
+            }
+        }
+        require(std::count(seen.begin(), seen.end(), true) == pool.total_blocks, "Page leak");
+        return scattered;
+    }
+
+    static cudaGraphExec_t graph(Model* const* slots, int width) {
+        for (const auto& bg : slots[0]->batch_graphs_) {
+            if (bg.B == width && std::equal(slots, slots + width, bg.slots)) {
+                require(bg.graph && bg.exec, "Invalid batch graph");
+                return bg.exec;
+            }
+        }
+        return nullptr;
+    }
+
+    static bool run(Bank& bank, PagedKvPool* pool, const Panel& panel,
+                    const Trace& expected, int width, Trace& flat) {
+        // Reuse each tuple immediately and again after changing order.
+        // The first two tuples keep the leader but change its followers.
+        constexpr int orders[4][workers] = {{0,1,2,3}, {0,2,3,1}, {1,0,3,2}, {2,0,1,3}};
+        const auto label = std::string(pool ? "paged" : "static") + " B=" + std::to_string(width);
+        Comparison serial{label + " vs static serial"}, paging{label + " vs static batch"};
+        int captures = 0, replays = 0, crossings = 0;
+        for (auto& m : bank) m.reset_state();
+        if (pool) pages(bank, *pool);
+        for (int step = -1; step <= steps; ++step) {
+            const bool batch = width > 1 && step >= 0 && step < steps;
+            const int n = batch ? width : 1;
+            const auto& order = orders[batch ? (step / 2) % 4 : 0];
+            for (int base = 0; base < workers; base += n) {
+                Model* slots[workers];
+                int32_t input[workers], output[workers];
+                for (int lane = 0; lane < n; ++lane) {
+                    int w = order[base + lane];
+                    slots[lane] = &bank[w];
+                    const int pos = bank[w].state_.cur_pos;
+                    require(pos >= 0 && pos < int(panel[w].size()), "Invalid replay position");
+                    input[lane] = panel[w][pos];
+                    if (pool && step >= 0 && step < steps && pos % page == 0) ++crossings;
+                }
+                if (batch) {
+                    const auto prior = graph(slots, n);
+                    require(Model::forward_batch_decode(slots, input, n, output), "Batch launch failed");
+                    check(cudaGetLastError());
+                    const auto exec = graph(slots, n);
+                    require(exec && (!prior || exec == prior), "Batch graph missing or recaptured");
+                    if (prior) ++replays;
+                    else ++captures;
+                } else {
+                    const auto& row = panel[order[base]];
+                    output[0] = step == -1 ? slots[0]->forward_tokens(row.data(), int(row.size()) - steps - 1)
+                                           : slots[0]->forward_tokens(input, 1);
+                }
+                for (int lane = 0; lane < n; ++lane) {
+                    const int w = order[base + lane];
+                    const int end = int(panel[w].size()) - steps + step;
+                    const auto where = "worker=" + std::to_string(w) + " leader=" + std::to_string(order[base])
+                        + " lane=" + std::to_string(lane) + " step=" + std::to_string(step)
+                        + " pos=" + std::to_string(end - 1) + " input=" + std::to_string(panel[w][end - 1]);
+                    auto got = read(bank[w], output[lane], end, where);
+                    if (lane) {
+                        Row leader(vocab);
+                        check(cudaMemcpy(leader.data(), slots[0]->d_logits_ + lane * vocab,
+                                         vocab * sizeof(uint16_t), cudaMemcpyDeviceToHost));
+                        require(leader == got.logits, "Wrong follower logits " + where);
+                    }
+                    serial.compare(expected[w][step+1], got, where);
+                    if (!pool) flat[w][step+1] = std::move(got);
+                    else if (width > 1) paging.compare(flat[w][step+1], got, where);
+                }
+            }
+            if (pool) {
+                const bool scattered = pages(bank, *pool);
+                if (step == steps - 1) require(scattered, "No fragmented page table exercised");
+            }
+        }
+        if (pool) require(crossings == 2 * workers, "Missing page crossings");
+        if (width > 1)
+            require(captures == 4 * workers / width && replays == (steps - 4) * workers / width,
+                    "Missing captures or replays");
+        std::printf("%s batch_captures=%d batch_replays=%d page_crossings=%d\n",
+                    label.c_str(), captures, replays, crossings);
+        bool ok = serial.report();
+        if (pool && width > 1) ok &= paging.report();
+        return ok;
+    }
+
+    using Snapshot = Qwen4StateSnapshot;
+    static void capture(Model& m, Snapshot& s, int pos) {
+        require(m.capture_state_snapshot(s) && s.cur_pos == pos, "Snapshot capture failed");
+        check(cudaGetLastError());
+        const size_t heads = size_t(pos) * ModelConfig::NUM_FULL * ModelConfig::ATTN_KV_HEADS;
+        const size_t keys = heads * ModelConfig::ATTN_HEAD_DIM;
+        require(s.kv_mode == KvCacheMode::K8V5 && s.k_cache.size() == keys &&
+                s.v_cache.size() == keys * 5 / 8 && s.k_scale.size() == heads * sizeof(uint16_t) &&
+                s.v_scale.size() == heads * sizeof(uint16_t) && s.total_bytes() == m.snapshot_bytes(pos),
+                "Snapshot size does not match logical K8V5 prefix at " + std::to_string(pos));
+    }
+
+    static void same(const Snapshot& a, const Snapshot& b, const std::string& where) {
+        require(a.k_cache == b.k_cache && a.v_cache == b.v_cache &&
+                a.k_scale == b.k_scale && a.v_scale == b.v_scale, "KV or scale drift " + where);
+        require(a.cur_pos == b.cur_pos && a.rope_delta == b.rope_delta &&
+                a.num_linear == b.num_linear && a.total_full == b.total_full && a.kv_mode == b.kv_mode &&
+                a.ple_ctx_host[0] == b.ple_ctx_host[0] && a.ple_ctx_host[1] == b.ple_ctx_host[1] &&
+                a.gdn_conv == b.gdn_conv && a.gdn_ssm == b.gdn_ssm && a.ple_conv == b.ple_conv &&
+                a.idx_compressed_k == b.idx_compressed_k && a.idx_tail_k == b.idx_tail_k &&
+                a.idx_tail_pos == b.idx_tail_pos && a.last_hc_hidden == b.last_hc_hidden &&
+                a.draft_rings == b.draft_rings, "Snapshot state drift " + where);
+    }
+
+    static void snapshots(Bank& fixed, Bank& paged, PagedKvPool& pool,
+                          const Panel& panel, const Trace& expected) {
+        // Prefill every worker first, then cross page boundaries independently
+        // using T=1 only. Keep the private workers at the saved positions.
+        constexpr int extra = 5;
+        std::array<int, workers> pos;
+        std::array<Tokens, workers> original;
+        auto reset = [](Model& m) {
+            m.reset_state();
+            // Equalize the unwritten partial group's padding. On restore
+            // also erase the old completed keys so reuse cannot mask a missed copy.
+            const auto& st = m.state_;
+            check(cudaMemsetAsync(st.idx_compressed_k, 0, size_t(st.num_full) * st.max_blocks *
+                                  ModelConfig::IDX_HEAD_DIM * sizeof(__nv_bfloat16), m.stream_));
+        };
+        for (auto* bank : {&fixed, &paged}) {
+            for (auto& m : *bank) reset(m);
+            for (int w = 0; w < workers; ++w) {
+                const int prefix = int(panel[w].size()) - steps - 1;
+                pos[w] = prefix + extra;
+                require((*bank)[w].forward_tokens(panel[w].data(), prefix) == expected[w][0].id,
+                        "Snapshot prefill drift");
+            }
+            for (int i = 1; i <= extra; ++i) for (int w = 0; w < workers; ++w) {
+                auto& m = (*bank)[w];
+                const int at = pos[w] - extra + i - 1;
+                require(m.state_.cur_pos == at && m.forward_tokens(&panel[w][at], 1) == expected[w][i].id,
+                        "Snapshot input drift");
+            }
+        }
+        require(pages(paged, pool), "Missing fragmented snapshot");
+        int target = -1;
+        Snapshot ref, got, saved;
+        for (int w = 0; w < workers; ++w) {
+            capture(fixed[w], ref, pos[w]);
+            capture(paged[w], got, pos[w]);
+            same(ref, got, "before restore worker=" + std::to_string(w));
+            const auto& table = paged[w].h_block_table_;
+            original[w] = table;
+            if (target < 0 && table.front() != 0 && pos[w] % page &&
+                std::adjacent_find(table.begin(), table.end(), [](int a, int b) { return b != a + 1; })
+                    != table.end()) {
+                target = w;
+                saved = std::move(got);
+            }
+        }
+        require(target >= 0, "Missing off-zero fragmented worker");
+        auto& m = paged[target];
+        require(m.forward_tokens(&panel[target][pos[target]], 1) == expected[target][extra+1].id,
+                "Failed to advance beyond saved prefix");
+        reset(m);
+
+        // The pool is LIFO. Keep the just-released pages occupied so a
+        // successful restore cannot read the original bytes by accident.
+        const int need = int(original[target].size());
+        Tokens held;
+        require(pool.allocate_blocks(int(pool.free_blocks.size()) - need + 1, held) &&
+                int(held.size()) >= need, "Cannot set up page pressure");
+        require(!m.restore_state_snapshot(saved) && m.state_.cur_pos == 0 && m.h_block_table_.empty() &&
+                int(pool.free_blocks.size()) == need - 1, "Partial restore at insufficient capacity");
+        Tokens spare(held.begin() + need, held.end());
+        held.resize(need);
+        pool.release_blocks(spare);
+        require(m.restore_state_snapshot(saved), "Paged restore failed");
+        for (int b : m.h_block_table_)
+            require(std::find(original[target].begin(), original[target].end(), b) == original[target].end(),
+                    "Restored onto an original page");
+        pool.release_blocks(held);
+        pages(paged, pool);
+        for (int w = 0; w < workers; ++w) {
+            const auto where = "after restore worker=" + std::to_string(w);
+            require(w == target || paged[w].h_block_table_ == original[w], "Peer pages changed " + where);
+            capture(fixed[w], ref, pos[w]);
+            capture(paged[w], got, pos[w]);
+            same(ref, got, where);
+        }
+        for (int w = 0; w < workers; ++w) {
+            const auto where = "after restore worker=" + std::to_string(w);
+            const int32_t id = paged[w].forward_tokens(&panel[w][pos[w]], 1);
+            const auto next = read(paged[w], id, pos[w] + 1, where);
+            const auto& want = expected[w][extra+1];
+            require(next.id == want.id && next.logits == want.logits, "Continuation drift " + where);
+        }
+        std::puts("K8V5 fragmented snapshots, capacity failure, remap and four serial continuations EXACT");
+    }
+
+    static bool exercise(const ModelWeights& weights, const Panel& panel, bool test_snapshots) {
+        const auto expected = reference(weights, panel);
+        PagedKvPool pool;
+        require(pool.init(workers * ctx, ModelConfig::NUM_FULL, KvCacheMode::K8V5), "Pool init failed");
+        Bank paged, fixed;
+        for (auto& m : paged) init(m, weights, &pool);
+        for (auto& m : fixed) init(m, weights, nullptr);
+        Trace flat;
+        bool ok = run(paged, &pool, panel, expected, 1, flat);
+        for (int width : {2, 4}) {
+            ok &= run(fixed, nullptr, panel, expected, width, flat);
+            ok &= run(paged, &pool, panel, expected, width, flat);
+        }
+        if (test_snapshots) snapshots(fixed, paged, pool, panel, expected);
+        for (auto& m : paged) m.reset_state();
+        pages(paged, pool);
+        check(cudaDeviceSynchronize());
+        return ok;
+    }
+};
+} // namespace qwen4
+
+int main(int argc, char** argv) try {
+    using namespace qwen4;
+    const bool snapshots = argc >= 4 && std::string(argv[argc-1]) == "--snapshots";
+    const int positional = argc - int(snapshots);
+    const bool dense = positional == 4;
+    require(positional == 3 || (dense && *argv[3] && std::string(argv[3]) != "--snapshots"),
+            "Usage: test_paged_replay PACK.qbin PANEL_IDS [dense.w8] [--snapshots]");
+    const auto panel = load_panel(argv[2], vocab);
+    ModelWeights weights;
+    require(weights.load_from_qbin(argv[1], false, dense ? argv[3] : ""), "Weight load failed");
+    require(!weights.mtp.loaded && weights.vocab_size == vocab && weights.num_layers == ModelConfig::NUM_LAYERS &&
+            std::all_of(weights.layers.begin(), weights.layers.end(), [&](const auto& layer) {
+                return layer.attention_w8 == dense && layer.shared_w8 == dense;
+            }), "Unexpected pack or overlay");
+    std::printf("Qwen4 K8V5 radix ctx=%d chunk=%d dense8=%d no draft, four forced histories\n",
+                ctx, chunk, dense);
+    return VerifierTest::exercise(weights, panel, snapshots) ? 0 : 1;
+} catch (const std::exception& e) {
+    std::fprintf(stderr, "FAIL %s\n", e.what());
+    return 1;
+}
