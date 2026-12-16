@@ -1,11 +1,20 @@
 #!/usr/bin/env bash
-# Build an unchanged engine revision with an external test driver.
+# Build an engine revision with an external test driver. The only supported
+# modification is a separate, explicitly labelled race diagnosis.
 # Requires Git history and the local CUDA 13.2 toolchain, no GPU access.
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 commit=$(git rev-parse --verify --end-of-options "${1:?expected a revision}^{commit}")
 out=$(realpath -m "${2:?expected a fresh build directory}")
 engine=${3:-qwen4}
+option=${4:-}
+if [[ -n $option ]]; then
+    if [[ $option != --isolate-result || $engine != qwen ]] ||
+            ! head -n 4 proofs/baselines/revisions.list | grep -Fxq "qwen $commit"; then
+        echo "The isolated reduction control only applies to the first four Qwen snapshots" >&2
+        exit 2
+    fi
+fi
 case "$engine" in
     qwen4|qwen|inkling) ;;
     *) echo "Expected qwen4, qwen or inkling" >&2; exit 2 ;;
@@ -25,6 +34,10 @@ else
     git archive "$commit" "${paths[@]}" | tar -x -C "$out/$engine"
 fi
 printf '%s\n' "$commit" > "$out/commit"
+if [[ $option == --isolate-result ]]; then
+    patch -d "$out/qwen" -p1 -F0 < proofs/baselines/isolated.patch
+    sha256sum "$out/qwen/src/kernels.cu" > "$out/modified.sha256"
+fi
 driver=revision.cpp
 options=
 if [[ $engine != qwen4 ]]; then
@@ -41,6 +54,9 @@ if [[ $engine != qwen4 ]]; then
 fi
 cat > "$out/driver.mk" <<'MAKE'
 OBJECTS = model weights kernels
+ifneq ($(wildcard src/marlin_layout.cpp),)
+OBJECTS += marlin_layout
+endif
 ifneq ($(wildcard src/vision.cu),)
 OBJECTS += vision
 endif

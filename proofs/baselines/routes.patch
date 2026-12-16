@@ -1,0 +1,7 @@
+--- a/src/kernels.cu
++++ b/src/kernels.cu
+@@ -6605,3 +6605,3 @@
+         // and adapts M-tiles per expert, so it beats scalar SIMT for all prefill chunks T >= 32.
+-        if (native && T >= 32) {
++        if (false) {  // Diagnostic: keep the scalar expert routes on short panels.
+             (void)tensor_prefill;

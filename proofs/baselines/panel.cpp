@@ -90,8 +90,19 @@ int64_t elapsed(Clock::time_point start) {
     return std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now()-start).count();
 }
 
-void observe(Target& target, const std::vector<Tokens>& panel, const fs::path& file) {
+void observe(Target& target, const std::vector<Tokens>& panel, const fs::path& file,
+             bool archive, bool prefixes) {
     Tokens reference;
+    // By default, fail on the first mismatch. A historical build may be
+    // nonrepeatable. Keep every different sequence in the archival record.
+    auto report = [&](const Tokens& observed) {
+        if (observed != reference) {
+            require(archive, "Changed prediction on repeat");
+            std::cout << " CHANGED";
+            for (int id : observed) std::cout << ' ' << id;
+        }
+        std::cout << std::endl;
+    };
     for (int run = 0; run <= 5; ++run) {
         Tokens choices;
         choices.reserve(132);
@@ -119,41 +130,60 @@ void observe(Target& target, const std::vector<Tokens>& panel, const fs::path& f
             for (int id : reference) std::cout << ' ' << id;
             std::cout << std::endl;
         } else {
-            require(choices == reference, "Changed prediction on repeat");
             std::cout << "repeat " << run << " prefill_ns " << pp
-                      << " decode_ns " << td << " EXACT" << std::endl;
+                      << " decode_ns " << td;
+            if (choices == reference) std::cout << " EXACT";
+            report(choices);
         }
     }
     std::ofstream out(file, std::ios::binary);
     std::vector<float> row(target.vocab);
-    size_t count = 0;
+    std::ofstream pre;
+    if (prefixes) {
+        auto prefix_file = fs::path(file).replace_extension(".prefix");
+        require(!fs::exists(prefix_file), "Refusing to overwrite prefix scores");
+        pre.open(prefix_file, std::ios::binary);
+    }
+    auto save = [&](std::ofstream& stream) {
+        target.scores(row);
+        require(std::all_of(row.begin(), row.end(), [](float x){ return std::isfinite(x); }),
+                "Nonfinite scores");
+        stream.write(reinterpret_cast<const char*>(row.data()), row.size()*sizeof(float));
+    };
+    Tokens observed;
     for (const auto& ids : panel) {
         const int n = int(ids.size()) - 33;
         target.reset(int(ids.size()));
         target.step(ids.data(), n, 0);
-        require(target.pick() == reference.at(count++), "Prefill changed on replay");
+        observed.push_back(target.pick());
+        if (prefixes) save(pre);
         for (int i = n; i < n+32; ++i) {
             target.step(&ids[i], 1, i);
-            require(target.pick() == reference.at(count++), "Decode changed on replay");
-            target.scores(row);
-            require(std::all_of(row.begin(), row.end(), [](float x){ return std::isfinite(x); }),
-                    "Nonfinite scores");
-            out.write(reinterpret_cast<const char*>(row.data()), row.size()*sizeof(float));
+            observed.push_back(target.pick());
+            save(out);
         }
     }
     out.close();
-    require(bool(out) && count == reference.size(), "Incomplete panel");
-    std::cout << "captured 128 rows " << target.vocab << std::endl;
+    if (prefixes) {
+        pre.close();
+        require(bool(pre), "Prefix score write failed");
+    }
+    require(bool(out) && observed.size() == reference.size(), "Incomplete panel");
+    std::cout << "captured 128 rows " << target.vocab;
+    report(observed);
 }
 }  // namespace
 
 int main(int argc, char** argv) try {
-    require(argc == 5, "Usage: revision PACK TOKENIZER_OR_DASH PANEL_IDS OUTPUT.panel");
+    const bool archive = argc == 6 && std::string(argv[5]) == "--archive";
+    const bool prefixes = argc == 6 && std::string(argv[5]) == "--prefix";
+    require(argc == 5 || archive || prefixes,
+            "Usage: revision PACK TOKENIZER_OR_DASH PANEL_IDS OUTPUT.panel [--archive|--prefix]");
     require(!fs::exists(argv[4]), "Refusing to overwrite panel");
     Target target;
     const auto panel = load_panel(argv[3], target.vocab);
     target.load(argv[1], argv[2]);
-    observe(target, panel, argv[4]);
+    observe(target, panel, argv[4], archive, prefixes);
     return 0;
 } catch (const std::exception& e) {
     std::cerr << "Panel failed – " << e.what() << '\n';

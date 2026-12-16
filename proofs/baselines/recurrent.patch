@@ -1,0 +1,7 @@
+--- a/src/model.cu
++++ b/src/model.cu
+@@ -888,3 +888,3 @@
+             launch_causal_conv1d_silu(d_gdn_qkv_, conv_st, lw.lin.conv1d_w, T, ModelConfig::LIN_QKV_DIM, raw_in, stream_);
+-            if (!capture_verify && T >= 32) {
++            if (false) {  // Diagnostic: keep the original recurrent GDN for all T.
+                 size_t ws_total_bytes = workspace_floats_ * sizeof(float);

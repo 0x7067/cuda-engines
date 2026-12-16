@@ -71,12 +71,28 @@ void sample(Qwen4Model& model, const Tokens& input, const std::string& mode) {
         }
     }
 }
+
+void prefix_scores(Qwen4Model& model, const Tokens& input, const std::filesystem::path& file) {
+    require(!std::filesystem::exists(file), "Refusing to overwrite prefix scores");
+    std::vector<float> scores;
+    model.reset_state();
+    model.forward_tokens(input.data(), int(input.size()), &scores);
+    sync_gpu();
+    require(scores.size() == Reader::vocab &&
+            std::all_of(scores.begin(), scores.end(), [](float x){ return std::isfinite(x); }),
+            "Bad prefix scores");
+    std::ofstream out(file, std::ios::binary);
+    out.write(reinterpret_cast<const char*>(scores.data()), scores.size()*sizeof(float));
+    out.close();
+    require(bool(out), "Prefix score write failed");
+}
 }  // namespace
 
 int main(int argc, char** argv) try {
     using namespace qwen4;
     using namespace verifier_test;
-    require(argc == 4, "Usage: revision PACK.qbin PANEL_IDS TRACE_DIR");
+    const bool prefixes = argc == 5 && std::string(argv[4]) == "--prefix";
+    require(argc == 4 || prefixes, "Usage: revision PACK.qbin PANEL_IDS TRACE_DIR [--prefix]");
     const auto panel = load_panel(argv[2], Reader::vocab);
     const auto ids = trace_inputs(argv[3], Reader::vocab);
     ModelWeights weights;
@@ -88,6 +104,7 @@ int main(int argc, char** argv) try {
         sample(model, ids, name);
         Reader driver{model};
         capture(driver, ids, panel, argv[3], name);
+        if (prefixes) prefix_scores(model, ids, std::filesystem::path(argv[3]) / (std::string(name)+".prefix"));
     }
     sync_gpu();
     return 0;

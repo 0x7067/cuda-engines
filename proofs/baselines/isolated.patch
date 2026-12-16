@@ -1,0 +1,24 @@
+--- a/src/kernels.cu
++++ b/src/kernels.cu
+@@ -46,17 +46,18 @@
+ __device__ __forceinline__ float block_reduce_sum_128(float v) {
+-    __shared__ float smem[4];
++    __shared__ float smem[4];
++    __shared__ float result;
+     int tid = threadIdx.x;
+     int warp = tid >> 5;
+     int lane = tid & 31;
+     v = warp_reduce_sum(v);
+     if (lane == 0) smem[warp] = v;
+     __syncthreads();
+     float total = 0.0f;
+     if (warp == 0) {
+         total = (lane < 4) ? smem[lane] : 0.0f;
+         total = warp_reduce_sum(total);
+-        if (lane == 0) smem[0] = total;
++        if (lane == 0) result = total;
+     }
+     __syncthreads();
+-    return smem[0];
++    return result;
+ }
