@@ -1,4 +1,5 @@
 #include "kernels.cuh"
+#include "../../common/paired_sum.cuh"
 #include "../../common/wht4.cuh"
 
 #include <cmath>
@@ -1373,10 +1374,9 @@ __global__ void gated_deltanet_recurrent_kernel(
         float q_val = bf16_to_f32(qkv_t[i_h * 128 + ki]);
         float k_val = bf16_to_f32(qkv_t[2048 + i_h * 128 + ki]);
 
-        float q2 = block_reduce_sum_128(q_val * q_val);
-        float k2 = block_reduce_sum_128(k_val * k_val);
-        q_val = q_val * rsqrtf(q2 + 1e-6f) * scale;
-        k_val = k_val * rsqrtf(k2 + 1e-6f);
+        auto norms = cuda_engines::block_sum_pair<128>(q_val * q_val, k_val * k_val);
+        q_val = q_val * rsqrtf(norms.x + 1e-6f) * scale;
+        k_val = k_val * rsqrtf(norms.y + 1e-6f);
 
         float x_dt = bf16_to_f32(a[static_cast<int64_t>(t) * 48 + i_hv]) + dtb;
         float sp = (x_dt <= 20.0f) ? log1pf(expf(x_dt)) : x_dt;
@@ -1445,11 +1445,10 @@ __global__ void gdn_prepare_decode_kernel(
     const __nv_bfloat16* row = qkv + static_cast<int64_t>(step) * stride;
     float query = bf16_to_f32(row[key_head * 128 + index]);
     float key = bf16_to_f32(row[2048 + key_head * 128 + index]);
-    float query_total = block_reduce_sum_128(query * query);
-    float key_total = block_reduce_sum_128(key * key);
+    auto norms = cuda_engines::block_sum_pair<128>(query * query, key * key);
     if (head % 3 == 0) {
-        workspace[step * 4192 + key_head * 128 + index] = query * rsqrtf(query_total + 1e-6f) * 0.08838834764831845f;
-        workspace[step * 4192 + 2048 + key_head * 128 + index] = key * rsqrtf(key_total + 1e-6f);
+        workspace[step * 4192 + key_head * 128 + index] = query * rsqrtf(norms.x + 1e-6f) * 0.08838834764831845f;
+        workspace[step * 4192 + 2048 + key_head * 128 + index] = key * rsqrtf(norms.y + 1e-6f);
     }
     if (index == 0) {
         float time_delta = bf16_to_f32(gate_a[step * 48 + head]) + bias[head];
@@ -3646,8 +3645,9 @@ __global__ void concat_normed_mtp_kernel(
         ss_e += ve * ve;
         ss_h += vh * vh;
     }
-    float inv_e = rsqrtf(block_reduce_sum_256(ss_e) / static_cast<float>(hidden) + eps);
-    float inv_h = rsqrtf(block_reduce_sum_256(ss_h) / static_cast<float>(hidden) + eps);
+    auto norms = cuda_engines::block_sum_pair<256>(ss_e, ss_h);
+    float inv_e = rsqrtf(norms.x / static_cast<float>(hidden) + eps);
+    float inv_h = rsqrtf(norms.y / static_cast<float>(hidden) + eps);
 
     for (int i = threadIdx.x; i < hidden; i += blockDim.x) {
         float ve = bf16_to_f32(e_src[i]);

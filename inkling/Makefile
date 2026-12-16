@@ -29,7 +29,7 @@ $(BUILD_DIR)/safetensors.o: src/safetensors.cpp src/safetensors.hpp src/json.hpp
 $(BUILD_DIR)/http_server.o: src/http_server.cpp src/http_server.hpp src/json.hpp ../common/json.hpp src/parsers.hpp src/model.hpp src/tokenizer.hpp src/vision.hpp | $(BUILD_DIR)
 	$(CXX) $(CXXFLAGS) -I$(CUDA_ROOT)/targets/x86_64-linux/include -c $< -o $@
 
-$(BUILD_DIR)/kernels.o: src/kernels.cu src/kernels.cuh ../common/wht4.cuh | $(BUILD_DIR)
+$(BUILD_DIR)/kernels.o: src/kernels.cu src/kernels.cuh ../common/wht4.cuh ../common/paired_sum.cuh | $(BUILD_DIR)
 	$(NVCC) $(NVCCFLAGS) -c $< -o $@
 
 $(BUILD_DIR)/vision.o: src/vision.cu src/vision.hpp src/kernels.cuh src/safetensors.hpp | $(BUILD_DIR)
@@ -56,7 +56,7 @@ $(BUILD_DIR)/test_parsers: tests/test_parsers.cpp $(BUILD_DIR)/tokenizer.o src/p
 $(BUILD_DIR)/test_loader: tests/test_loader.cpp $(BUILD_DIR)/safetensors.o | $(BUILD_DIR)
 	$(CXX) $(CXXFLAGS) -Isrc $^ -o $@
 
-$(BUILD_DIR)/test_reduction_reuse: ../common/test_reduction_reuse.cu src/kernels.cu src/kernels.cuh src/weights.hpp ../common/wht4.cuh | $(BUILD_DIR)
+$(BUILD_DIR)/test_reduction_reuse: ../common/test_reduction_reuse.cu src/kernels.cu src/kernels.cuh src/weights.hpp ../common/wht4.cuh ../common/paired_sum.cuh | $(BUILD_DIR)
 	$(NVCC) $(NVCCFLAGS) -lineinfo $< -o $@ $(LDFLAGS)
 
 $(BUILD_DIR)/test_kernels: tests/test_kernels.cu $(BUILD_DIR)/kernels.o $(BUILD_DIR)/weights.o $(BUILD_DIR)/safetensors.o | $(BUILD_DIR)

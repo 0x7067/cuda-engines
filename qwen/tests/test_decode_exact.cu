@@ -46,6 +46,70 @@ template <typename Value> struct Buffer {
     }
 };
 
+template<int Threads, bool Paired>
+__global__ void sum_test(const float* x, const float* y, float* out, int iterations) {
+    int i = blockIdx.x * Threads + threadIdx.x;
+    int pitch = gridDim.x * Threads;
+    for (int t = 0; t < iterations; ++t, i += pitch) {
+        float a = x[i], b = y[i];
+        float2 result;
+        if constexpr (Paired) {
+            result = cuda_engines::block_sum_pair<Threads>(a, b);
+        } else if constexpr (Threads == 128) {
+            result.x = qwen::block_reduce_sum_128(a);
+            result.y = qwen::block_reduce_sum_128(b);
+        } else {
+            result.x = qwen::block_reduce_sum_256(a);
+            result.y = qwen::block_reduce_sum_256(b);
+        }
+        out[2*i] = result.x;
+        out[2*i + 1] = result.y;
+    }
+}
+
+template<int Threads>
+static void check_pair(bool bench) {
+    // Every lane consumes both values, including during scratch reuse.
+    constexpr int blocks = 257, iterations = 8, count = Threads*blocks*iterations;
+    Buffer<float> a(count), b(count), scalar(2*count), paired(2*count);
+    a.fill(1e-3f, 113);
+    b.fill(1e5f, 831);
+    sum_test<Threads,false><<<blocks,Threads>>>(a.data, b.data, scalar.data, iterations);
+    sum_test<Threads,true><<<blocks,Threads>>>(a.data, b.data, paired.data, iterations);
+    check(cudaDeviceSynchronize());
+    scalar.equal(paired, 2*count, "Paired block sum");
+    std::printf("Paired sums vs separate, %d threads, %d component results EXACT\n", Threads, 2*count);
+    if (!bench) return;
+
+    cudaEvent_t start, end;
+    check(cudaEventCreate(&start));
+    check(cudaEventCreate(&end));
+    constexpr int launches = 256;
+    auto measure = [&](bool fused) {
+        auto launch = [&] {
+            if (fused) sum_test<Threads,true><<<blocks,Threads>>>(a.data, b.data, paired.data, iterations);
+            else sum_test<Threads,false><<<blocks,Threads>>>(a.data, b.data, scalar.data, iterations);
+        };
+        for (int i = 0; i < 16; ++i) launch();
+        check(cudaEventRecord(start));
+        for (int i = 0; i < launches; ++i) launch();
+        check(cudaEventRecord(end));
+        check(cudaEventSynchronize(end));
+        float ms;
+        check(cudaEventElapsedTime(&ms, start, end));
+        return ms * 1000.0 / launches;
+    };
+    for (int i = 0; i < 10; ++i) {
+        bool fused = (i/2 + i%2)%2;
+        double us = measure(fused);
+        scalar.equal(paired, 2*count, "Paired reduction timing");
+        std::printf("threads=%d pair=%d order=%d fused=%d launches=%d us=%.6f EXACT\n",
+                    Threads, i/2 + 1, i%2, int(fused), launches, us);
+    }
+    check(cudaEventDestroy(end));
+    check(cudaEventDestroy(start));
+}
+
 static void check_sampling() {
     for (int vocabulary : {129, 4097, 248320}) {
         constexpr int rows = 4;
@@ -100,7 +164,12 @@ static void check_sampling() {
     std::puts("Sampling dense, tied, sparse, zero and partial tiles: PASS");
 }
 
-int main() {
+int main(int argc, char** argv) {
+    const bool bench = argc == 2 && !std::strcmp(argv[1], "--bench-pairs");
+    if (argc > 1 && !bench) return 2;
+    check_pair<128>(bench);
+    check_pair<256>(bench);
+    if (bench) return 0;
     check_sampling();
     Buffer<__nv_bfloat16> input(8 * 5120), weight(5120), residual(8 * 5120), reference_residual(8 * 5120);
     Buffer<__nv_bfloat16> output(8 * 5120), reference_output(8 * 5120), projection_weight(48 * 5120);

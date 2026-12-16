@@ -27,7 +27,7 @@ $(BUILD_DIR)/safetensors.o: src/safetensors.cpp src/safetensors.hpp src/json.hpp
 $(BUILD_DIR)/http_server.o: src/http_server.cpp src/http_server.hpp src/json.hpp ../common/json.hpp src/parsers.hpp ../common/qwen_parsers.hpp src/model.hpp src/vision.hpp src/tokenizer.hpp | $(BUILD_DIR)
 	$(CXX) $(CXXFLAGS) -I$(CUDA_ROOT)/targets/x86_64-linux/include -c $< -o $@
 
-$(BUILD_DIR)/kernels.o: src/kernels.cu src/kernels.cuh ../common/wht4.cuh | $(BUILD_DIR)
+$(BUILD_DIR)/kernels.o: src/kernels.cu src/kernels.cuh ../common/wht4.cuh ../common/paired_sum.cuh | $(BUILD_DIR)
 	$(NVCC) $(NVCCFLAGS) -c $< -o $@
 
 $(BUILD_DIR)/weights.o: src/weights.cu src/weights.hpp src/safetensors.hpp | $(BUILD_DIR)
@@ -69,10 +69,10 @@ $(BUILD_DIR)/test_gemm: tests/test_gemm.cu $(BUILD_DIR)/kernels.o $(BUILD_DIR)/w
 $(BUILD_DIR)/test_kernels: tests/test_kernels.cu $(BUILD_DIR)/kernels.o $(BUILD_DIR)/weights.o $(BUILD_DIR)/safetensors.o | $(BUILD_DIR)
 	$(NVCC) $(NVCCFLAGS) -Isrc $^ -o $@ $(LDFLAGS)
 
-$(BUILD_DIR)/test_reduction_reuse: ../common/test_reduction_reuse.cu src/kernels.cu src/kernels.cuh ../common/wht4.cuh | $(BUILD_DIR)
+$(BUILD_DIR)/test_reduction_reuse: ../common/test_reduction_reuse.cu src/kernels.cu src/kernels.cuh ../common/wht4.cuh ../common/paired_sum.cuh | $(BUILD_DIR)
 	$(NVCC) $(NVCCFLAGS) -lineinfo -DTEST_QWEN $< -o $@ $(LDFLAGS)
 
-$(BUILD_DIR)/test_decode_exact: tests/test_decode_exact.cu src/kernels.cu src/kernels.cuh ../common/wht4.cuh | $(BUILD_DIR)
+$(BUILD_DIR)/test_decode_exact: tests/test_decode_exact.cu src/kernels.cu src/kernels.cuh ../common/wht4.cuh ../common/paired_sum.cuh | $(BUILD_DIR)
 	$(NVCC) $(NVCCFLAGS) -Isrc $< -o $@ $(LDFLAGS)
 
 $(BUILD_DIR)/test_parsers: tests/test_parsers.cpp $(BUILD_DIR)/tokenizer.o src/parsers.hpp ../common/qwen_parsers.hpp src/json.hpp ../common/json.hpp | $(BUILD_DIR)

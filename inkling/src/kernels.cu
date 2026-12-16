@@ -1,4 +1,5 @@
 #include "kernels.cuh"
+#include "../../common/paired_sum.cuh"
 #include "weights.hpp"
 #include "../../common/wht4.cuh"
 
@@ -720,11 +721,10 @@ __global__ void attn_res_kernel(
             sq = fmaf(x, x, sq);
             dot = fmaf(q_ptr[d], x, dot);
         }
-        float total_sq = block_reduce_sum(sq, smem);
-        float total_dot = block_reduce_sum(dot, smem);
-        float rstd = rsqrt_approx(total_sq / static_cast<float>(H) + eps);
+        auto totals = cuda_engines::block_sum_pair<256>(sq, dot);
+        float rstd = rsqrt_approx(totals.x / static_cast<float>(H) + eps);
         inv_rms[n] = rstd;
-        logits[n] = total_dot * rstd;
+        logits[n] = totals.y * rstd;
     }
 
     if (tid == 0) {
@@ -791,7 +791,6 @@ __global__ void pair_rms_norm_kernel(const float* __restrict__ dest, int dest_st
                                      const float* __restrict__ msg,
                                      __nv_bfloat16* __restrict__ out,
                                      int T, int H, float eps) {
-    __shared__ float smem[32];
     int s = blockIdx.x;
     int t = blockIdx.y;
     int tid = threadIdx.x;
@@ -807,8 +806,9 @@ __global__ void pair_rms_norm_kernel(const float* __restrict__ dest, int dest_st
         sq_d = fmaf(dv, dv, sq_d);
         sq_m = fmaf(mv, mv, sq_m);
     }
-    float rstd_d = rsqrt_approx(block_reduce_sum(sq_d, smem) / static_cast<float>(H) + eps);
-    float rstd_m = rsqrt_approx(block_reduce_sum(sq_m, smem) / static_cast<float>(H) + eps);
+    auto totals = cuda_engines::block_sum_pair<256>(sq_d, sq_m);
+    float rstd_d = rsqrt_approx(totals.x / static_cast<float>(H) + eps);
+    float rstd_m = rsqrt_approx(totals.y / static_cast<float>(H) + eps);
     for (int d = tid; d < H; d += blockDim.x) {
         o_ptr[d] = __float2bfloat16_rn(d_ptr[d] * rstd_d);
         o_ptr[H + d] = __float2bfloat16_rn(m_ptr[d] * rstd_m);
