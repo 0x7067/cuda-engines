@@ -427,7 +427,8 @@ void launch_moe_router_topk8(
     float* topk_weights,                 // [T, top_k]
     int T, int hidden, int num_experts, int top_k, cudaStream_t s,
     float* logits_scratch = nullptr,     // optional [T, num_experts], enables multi-SM decode
-    int32_t* done_counter = nullptr, bool match_decode = false);    // optional 1-int device counter (initialized to 0) for fused T==1 topk
+    int32_t* done_counter = nullptr,    // optional zero-initialized counter for the one-warp T=1 router
+    bool match_decode = false);        // use the cooperative decode order even when the counter exists
 
 // Routed experts (W4A16 g128):
 //   gate_up_packed: [num_experts, 2*interm, hidden/8] uint32

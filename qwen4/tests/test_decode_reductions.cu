@@ -37,6 +37,68 @@ static void compare(const char* label, Buffer<__nv_bfloat16>& a, Buffer<__nv_bfl
     printf("%s max_abs_diff=%.8f PASS\n", label, err);
 }
 
+// Integer inputs and sqrt(256)=16 give an exact WHT involution here.
+// Generate the desired coefficients in the rotated basis independently
+// of the K8V5 encoder. Across slots every signed code visits every field.
+__global__ void exercise_mixed(int8_t* keys, uint8_t* values, uint16_t* sk, uint16_t* sv,
+                               float* lookup, int* failures) {
+    const int lane = threadIdx.x, slot = blockIdx.x + 1;
+    float k[8], v[8], expected[8];
+    for (int i = 0; i < 8; ++i) {
+        const int d = lane*8+i;
+        k[i] = (slot+d)%255 - 127;
+        expected[i] = v[i] = (slot+d)%31 - 15;
+    }
+    cuda_engines::wht256_rademacher_warp(v, lane);
+    qwen4::store_mixed_kv<4>(k, v, lane, slot, keys, values, sk, sv);
+    __syncwarp();
+    float a[8], b[8], c[8], d[8];
+    qwen4::load_mixed_kv<4, false>(keys, values, slot, lane, 1.f, 1.f, 0.f, a, b);
+    qwen4::load_mixed_kv<4, true>(keys, values, slot, lane, 1.f, 1.f, 0.f, c, d);
+    for (int i = 0; i < 8; ++i)
+        if (a[i] != k[i] || c[i] != k[i] || b[i] != expected[i] || d[i] != expected[i])
+            atomicAdd(failures, 1);
+    if (sk[slot] != 0x3c00 || sv[slot] != 0x3c00) atomicAdd(failures, 1);
+    float lut = cuda_engines::wht4_load_lut_reg(lane);
+    lookup[blockIdx.x*32+lane] = cuda_engines::wht4_dequant_nibble(lut, 0xabcd0000u+slot+lane);
+    unsigned low = cuda_engines::pack_wht4_4(expected[0], expected[1], expected[2], expected[3], .2f);
+    unsigned high = cuda_engines::pack_wht4_4(expected[4], expected[5], expected[6], expected[7], .2f);
+    if (cuda_engines::pack_wht4_8(expected, .2f) != (low | (high << 16))) atomicAdd(failures, 1);
+}
+
+static void test_mixed_layout() {
+    constexpr int slots = 255;
+    Buffer<int8_t> keys((slots+1)*256);
+    Buffer<uint8_t> values((slots+1)*160);
+    Buffer<uint16_t> sk(slots+1), sv(slots+1);
+    Buffer<float> lookup(slots*32);
+    Buffer<int> failures(1);
+    failures.put({0});
+    exercise_mixed<<<slots, 32>>>(keys.p, values.p, sk.p, sv.p, lookup.p, failures.p);
+    CHECK(cudaGetLastError());
+    if (failures.get(1)[0]) { fprintf(stderr, "Mixed KV round trip failed\n"); std::exit(1); }
+    const auto data = values.get((slots+1)*160);
+    const auto result = lookup.get(slots*32);
+    float table[16];
+    CHECK(cudaMemcpyFromSymbol(table, cuda_engines::wht4_detail::WHT4_CODEBOOK, sizeof(table)));
+    for (int s = 1; s <= slots; ++s) {
+        for (int lane = 0; lane < 32; ++lane) {
+            if (result[(s-1)*32+lane] != table[(s+lane)%16]) {
+                fprintf(stderr, "WHT4 shuffle mismatch\n"); std::exit(1);
+            }
+            for (int i = 0; i < 8; ++i) {
+                int byte = data[s*160 + lane*4 + i/2];
+                int low = i%2 ? byte/16 : byte%16;
+                int high = (data[s*160 + 128 + lane] >> i) & 1;
+                if (low + 16*high != 1 + (s+8*lane+i)%31) {
+                    fprintf(stderr, "K8V5 field mismatch\n"); std::exit(1);
+                }
+            }
+        }
+    }
+    puts("WHT4 lookup/packing, K8V5 fields and scalar/vector loads EXACT");
+}
+
 static void test_argmax() {
     using namespace qwen4;
     for (int n : {1, 255, 8191, 8192, 8193, 248320}) {
@@ -153,6 +215,137 @@ static void test_w8_prompt_tiles() {
         }
     }
     puts("W8 prompt tiles, all offset-binary codes and ragged edges: EXACT");
+}
+
+// Call the cooperative kernel directly. Compare each stage with separate
+// launches and report the one-warp vs eight-warp router difference too.
+static void test_hyper_connections() {
+    using namespace qwen4;
+    constexpr int H = 2048, C = 4, D = H*C, R = 256, E = 256, K = 8;
+    using BF = __nv_bfloat16;
+    std::mt19937 rng(251);
+    auto fill = [&](auto& buf, size_t size, auto generate) {
+        using V = decltype(generate());
+        std::vector<V> v(size);
+        std::generate(v.begin(), v.end(), generate);
+        buf.put(v);
+    };
+    auto val = [&] { return __float2bfloat16((int(rng()%2049)-1024)/1024.f); };
+    auto bits = [&] { return __bfloat16_as_ushort(__float2bfloat16(__bfloat162float(val())/64)); };
+    auto word = [&] { return uint32_t(rng()); };
+    auto scale = [&] { return __half_as_ushort(__float2half((rng()%15+1)*.00001f)); };
+    Buffer<BF> y(H), up(D);
+    Buffer<float> old_scores(E), old_prob(K);
+    Buffer<int32_t> old_ids(K), done(1);
+    done.put({0});
+    Buffer<uint16_t> norm(D), inject(C*D), router(E*H), sd(R*D/128), su(D*R/128);
+    Buffer<uint32_t> down(R*D/4), wup(D*R/4);
+    fill(y,H,val); fill(norm,D,bits); fill(inject,C*D,bits); fill(router,E*H,bits);
+    fill(sd,R*D/128,scale); fill(su,D*R/128,scale);
+    fill(down,R*D/4,word); fill(wup,D*R/4,word);
+    struct Stage {
+        Buffer<BF> hidden{D}, normal{D}, mid{R}, mixed{H};
+        Buffer<float> gates{C}, scores{E}, prob{K};
+        Buffer<int32_t> ids{K};
+    } a, b;
+    auto match = [](const char* name, auto& left, auto& right, size_t n) {
+        auto l = left.get(n), r = right.get(n);
+        if (std::memcmp(l.data(), r.data(), n*sizeof(l[0]))) {
+            std::fprintf(stderr, "Cooperative HC mismatch in %s\n", name);
+            std::exit(1);
+        }
+    };
+    int count = C, hidden = H, rank = R, experts = E, top = K;
+    float eps = 1e-6f;
+    int device = 0, blocks = 0, sm = 0;
+    CHECK(cudaGetDevice(&device));
+    CHECK(cudaDeviceGetAttribute(&sm, cudaDevAttrMultiProcessorCount, device));
+    CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&blocks, hc_full_m1_coop_kernel, 256, 0));
+    int grid = std::min(blocks * sm, R + C);
+    if (grid < C) std::exit(1);
+    for (bool add : {false,true}) for (bool route : {false,true}) {
+        fill(a.hidden,D,val);
+        b.hidden.put(a.hidden.get(D));
+        a.gates.put({0.75f, -0.5f, 0.333f, 0.25f});
+        b.gates.put(a.gates.get(C));
+        // When add is true the input gates and next gates share storage.
+        auto residual = add ? y.p : nullptr;
+        auto gates = add ? b.gates.p : nullptr;
+        auto wr = route ? router.p : nullptr;
+        if (add)
+            launch_hc_inject_and_gemma_rmsnorm(a.hidden.p,y.p,a.gates.p,norm.p,
+                                               a.normal.p,1,C,H,eps,0);
+        else
+            launch_grouped_gemma_rmsnorm(a.hidden.p,norm.p,a.normal.p,1,C,H,eps,0);
+        launch_hc_mix_and_inject_w8(a.normal.p,down.p,sd.p,wup.p,su.p,inject.p,
+                                    a.mid.p,up.p,a.mixed.p,a.gates.p,1,C,H,R,0);
+        if (route) {
+            launch_moe_router_topk8(a.mixed.p,wr,old_ids.p,old_prob.p,1,H,E,K,0,old_scores.p,done.p);
+            launch_moe_router_topk8(a.mixed.p,wr,a.ids.p,a.prob.p,1,H,E,K,0,a.scores.p,nullptr,true);
+        }
+        void* args[] = {&b.hidden.p,&residual,&gates,&norm.p,&b.normal.p,&down.p,&sd.p,
+            &wup.p,&su.p,&inject.p,&b.mid.p,&b.mixed.p,&b.gates.p,&count,&hidden,&rank,&eps,
+            &wr,&b.scores.p,&b.ids.p,&b.prob.p,&experts,&top};
+        CHECK(cudaLaunchCooperativeKernel(reinterpret_cast<void*>(hc_full_m1_coop_kernel),
+                                           dim3(grid),dim3(256),args));
+        CHECK(cudaDeviceSynchronize());
+        match("residual",a.hidden,b.hidden,D);
+        match("norm",a.normal,b.normal,D);
+        match("down",a.mid,b.mid,R);
+        match("mix",a.mixed,b.mixed,H);
+        match("injection",a.gates,b.gates,C);
+        if (route) {
+            match("router logits",a.scores,b.scores,E);
+            match("expert IDs",a.ids,b.ids,K);
+            match("weights",a.prob,b.prob,K);
+            auto ref = old_scores.get(E), current = b.scores.get(E);
+            float worst = 0;
+            int changed = 0;
+            for (int i = 0; i < E; ++i) {
+                if (!std::isfinite(ref[i]) || !std::isfinite(current[i])) std::exit(1);
+                changed += ref[i] != current[i];
+                worst = std::max(worst, std::fabs(ref[i]-current[i]));
+            }
+            std::printf("HC router one vs eight warps add=%d changed=%d/%d max_abs=%.9g "
+                        "same_ids=%d same_weights=%d\n", int(add),changed,E,worst,
+                        int(old_ids.get(K)==b.ids.get(K)),int(old_prob.get(K)==b.prob.get(K)));
+        }
+    }
+    puts("Cooperative HC vs separate phases, residual, aliased gates and eight-warp router EXACT");
+}
+
+// A half-ulp tie at expert 8. The one-warp path adds 1 + 2^-24 first.
+// The decode tree first cancels 1 and -1, preserving the small term.
+static void test_router_order() {
+    using namespace qwen4;
+    constexpr int H = 2048, E = 256, K = 8;
+    Buffer<__nv_bfloat16> x(H);
+    Buffer<uint16_t> w(H*E);
+    Buffer<int32_t> ids(K), done(1);
+    Buffer<float> weights(K), scores(E);
+    x.put(std::vector<__nv_bfloat16>(H, __float2bfloat16(1.f)));
+    std::vector<uint16_t> gate(H*E, 0);
+    gate[8*H] = __bfloat16_as_ushort(__float2bfloat16(1.f));
+    gate[8*H + 256] = __bfloat16_as_ushort(__float2bfloat16(0x1p-24f));
+    gate[8*H + 512] = __bfloat16_as_ushort(__float2bfloat16(-1.f));
+    w.put(gate);
+    done.put({0});
+    auto run = [&](int* counter, bool match_decode, float expected, int winner) {
+        launch_moe_router_topk8(x.p,w.p,ids.p,weights.p,1,H,E,K,0,scores.p,counter,match_decode);
+        CHECK(cudaDeviceSynchronize());
+        auto score = scores.get(E)[8];
+        auto result = ids.get(K);
+        if (score != expected || result[0] != winner) {
+            std::fprintf(stderr, "Router match=%d counter=%d got %a expert %d expected %a expert %d\n",
+                         int(match_decode),counter!=nullptr,score,result[0],expected,winner);
+            std::exit(1);
+        }
+        return result;
+    };
+    run(done.p, false, 0.f, 0);
+    auto wanted = run(nullptr, true, 0x1p-24f, 8);
+    if (run(done.p, true, 0x1p-24f, 8) != wanted) std::exit(1);
+    puts("Router cancellation, decode ordering with and without a counter EXACT");
 }
 
 static void test_router(std::mt19937& rng) {
@@ -521,12 +714,13 @@ static void test_compact_commit(std::mt19937& rng) {
         for (int keep = 1; keep <= steps; ++keep) {
             auto want = conv;
             for (int l = 0; l < layers; ++l)
-                for (int c = 0; c < channels; ++c)
-                    for (int i = 0; i < len; ++i) {
-                        int base = (l*channels+c)*len;
-                        int idx = i+keep;
-                        want[base+i] = idx < len ? conv[base+idx] : raw[(l*steps+idx-len)*channels+c];
+                for (int c = 0; c < channels; ++c) {
+                    auto* hist = want.data() + (l*channels+c)*len;
+                    for (int t = 0; t < keep; ++t) {
+                        std::memmove(hist, hist+1, (len-1)*sizeof(*hist));
+                        hist[len-1] = raw[(l*steps+t)*channels+c];
                     }
+                }
             for (auto* out : {&backup, &committed}) {
                 backup.put(conv);
                 qwen4::launch_commit_compact_conv(backup.p, frames.p, out->p, channels, len,
@@ -544,7 +738,8 @@ static void test_compact_commit(std::mt19937& rng) {
 
 int main() {
     std::mt19937 rng(721);
-    test_argmax(); test_long_row(rng); test_router(rng);
+    test_mixed_layout(); test_argmax(); test_long_row(rng); test_router(rng); test_hyper_connections();
+    test_router_order();
     test_attention<0>(rng); test_attention<1>(rng); test_attention<2>(rng);
     test_expert_offsets(); test_paired_experts(rng); test_indexer_grid(rng, false); test_indexer_grid(rng, true);
     test_compact_commit(rng); test_w8_prompt_tiles(); test_w8_verify(rng);

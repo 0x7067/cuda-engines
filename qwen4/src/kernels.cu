@@ -2048,8 +2048,11 @@ void launch_hc_full_m1_coop(
                                 W_inject_bf16, d_mid, d_up_fallback, mixed_out, inject_out,
                                 1, hc_count, hidden, lowrank, s);
     if (W_router_bf16 != nullptr) {
+        // If the cooperative launch was unavailable, keep its eight-warp
+        // reduction. The one-warp router can select different experts.
         launch_moe_router_topk8(mixed_out, W_router_bf16, router_topk_ids, router_topk_weights,
-                                1, hidden, router_num_experts, router_top_k, s, router_logits, router_done_counter);
+                                1, hidden, router_num_experts, router_top_k, s, router_logits, router_done_counter,
+                                fuse_router);
     }
 }
 
@@ -5818,7 +5821,7 @@ void launch_moe_router_topk8(
     int T, int hidden, int num_experts, int top_k, cudaStream_t s,
     float* logits_scratch, int32_t* done_counter, bool match_decode) {
     if (T <= 0) return;
-    if (logits_scratch && done_counter && T == 1 && num_experts == 256) {
+    if (!match_decode && logits_scratch && done_counter && T == 1 && num_experts == 256) {
         moe_router_fused_m1_256_kernel<<<128, 64, 0, s>>>(
             x, W_gate_bf16, logits_scratch, topk_ids, topk_weights, done_counter, hidden, top_k);
         return;
