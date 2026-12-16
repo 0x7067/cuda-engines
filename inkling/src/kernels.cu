@@ -3916,7 +3916,10 @@ void launch_rel_attention(const __nv_bfloat16* q,
     if (use_splitk) {
         int num_splits;
         if (d_start_pos != nullptr) {
-            num_splits = is_local ? ((T == 1) ? 16 : 8) : 16;
+            // Keep DSpark's eight causal rows on the same reduction tree
+            // as serial decode. Eight local splits can change BF16 rounding
+            // and eventually the greedy token, even on a short prefix.
+            num_splits = 16;
         } else {
             int eff_len = is_local ? std::min(max_pos + 1, InklingConfig::SLIDING_WINDOW) : (max_pos + 1);
             num_splits = std::min(32, std::max(2, (eff_len + 63) / 64));

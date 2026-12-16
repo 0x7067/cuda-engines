@@ -61,3 +61,7 @@ $(BUILD_DIR)/test_kernels: tests/test_kernels.cu $(BUILD_DIR)/kernels.o $(BUILD_
 
 clean:
 	rm -rf $(BUILD_DIR)
+
+# Full-model parity, opt-in only. Requires the serving model to be unloaded.
+$(BUILD_DIR)/test_greedy: tests/test_greedy.cpp $(BUILD_DIR)/model.o $(BUILD_DIR)/weights.o $(BUILD_DIR)/kernels.o $(BUILD_DIR)/vision.o $(BUILD_DIR)/safetensors.o $(BUILD_DIR)/tokenizer.o
+	$(NVCC) $(NVCCFLAGS) -Isrc $^ -o $@ $(LDFLAGS)

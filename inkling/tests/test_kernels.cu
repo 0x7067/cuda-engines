@@ -291,6 +291,38 @@ bool test_moe_mma_grouped() {
     return true;
 }
 
+bool test_commit_conv_hist() {
+    // Replay every accepted prefix one frame at a time. Arbitrary raw
+    // BF16 encodings also catch any unintended floating-point conversions.
+    constexpr int visits = 48, streams = 2*visits, h = 2304, kv = 1024;
+    constexpr size_t history = streams*11*(h+kv), state = streams*3*(h+kv);
+    std::mt19937 rng(1937);
+    std::vector<uint16_t> input(history), expected(state), got(state);
+    for (auto& bits : input) bits = uint16_t(rng());
+    __nv_bfloat16* data;
+    if (cudaMalloc(&data, (history+state)*sizeof(uint16_t)) != cudaSuccess) return false;
+    bool ok = cudaMemcpy(data, input.data(), history*sizeof(uint16_t), cudaMemcpyHostToDevice) == cudaSuccess;
+    for (int keep = 1; ok && keep <= 8; ++keep) {
+        for (int dim : {h, kv}) {
+            const auto* src = input.data() + (dim == h ? 0 : streams*11*h);
+            auto* dst = expected.data() + (dim == h ? 0 : streams*3*h);
+            for (int s = 0; s < streams; ++s, src += 11*dim, dst += 3*dim) {
+                if (keep == 1) std::memcpy(dst, src, 3*dim*sizeof(uint16_t));
+                std::memmove(dst, dst+dim, 2*dim*sizeof(uint16_t));
+                std::memcpy(dst+2*dim, src+(keep+2)*dim, dim*sizeof(uint16_t));
+            }
+        }
+        inkling::launch_commit_conv_hist(data, data+history, data+streams*11*h,
+                                         data+history+streams*3*h, visits, keep, nullptr);
+        ok = cudaMemcpy(got.data(), data+history, state*sizeof(uint16_t), cudaMemcpyDeviceToHost)
+             == cudaSuccess && got == expected;
+        if (!ok) std::fprintf(stderr, "DSpark history commit mismatch keep=%d\n", keep);
+    }
+    cudaFree(data);
+    if (ok) std::puts("DSpark hidden/KV history commit, 48 visits, 1..8 inputs EXACT");
+    return ok;
+}
+
 bool test_hidden_sconv_prefill() {
     // Include a partial channel block and an in-place MLP residual.
     constexpr int H = 259, T = 17;
@@ -593,6 +625,43 @@ bool test_rel_attention_mma() {
         std::vector<__nv_bfloat16> hOutWarp(H * D);
         cudaMemcpy(hOutWarp.data(), dOut, hOutWarp.size() * 2, cudaMemcpyDeviceToHost);
 
+        // Exercise the actual device-position dispatch used by the decode
+        // graphs. An FP32 tolerance can hide a change in a BF16 bit here.
+        int32_t* dPosition = nullptr;
+        if (cudaMalloc(&dPosition, sizeof(int32_t)) != cudaSuccess) return false;
+        auto decode = [&](int first, int offset, int rows, __nv_bfloat16* output) {
+            int32_t position = first + offset;
+            if (cudaMemcpy(dPosition, &position, sizeof(position), cudaMemcpyHostToDevice) != cudaSuccess)
+                return false;
+            inkling::launch_rel_attention(dQ + offset * H * D,
+                is_local ? static_cast<void*>(dK_bf16) : static_cast<void*>(dK_wht4),
+                is_local ? nullptr : dK_scale,
+                is_local ? static_cast<void*>(dV_bf16) : static_cast<void*>(dV_wht4),
+                is_local ? nullptr : dV_scale, dRB + offset * H * 1024,
+                dGate + offset * H * D, H * D, dSink + offset * H, H, dPT,
+                PAGE_SIZE, SWA_CAP, is_local != 0, rows, 0, dOut, dSplitOut, dSplitLse, 0, dPosition);
+            return cudaGetLastError() == cudaSuccess &&
+                cudaMemcpy(output, dOut, rows * H * D * 2, cudaMemcpyDeviceToHost) == cudaSuccess;
+        };
+        std::vector<__nv_bfloat16> serial(8 * H * D), verify(serial.size());
+        for (int first : {0, 18, 49, 127, 251, 511, 1000, 1020, TOTAL_KV - 8}) {
+            if (!decode(first, 0, 8, verify.data())) return false;
+            for (int i = 0; i < 8; ++i)
+                if (!decode(first, i, 1, serial.data() + i * H * D)) return false;
+            if (std::memcmp(serial.data(), verify.data(), serial.size() * 2)) {
+                for (size_t i = 0; i < serial.size(); ++i) {
+                    if (!std::memcmp(&serial[i], &verify[i], 2)) continue;
+                    std::fprintf(stderr, "Attention parity failed: local=%d pos=%zu element=%zu "
+                                 "serial=%.9g verify=%.9g\n", is_local, first + i / (H * D),
+                                 i % (H * D), to_f32(serial[i]), to_f32(verify[i]));
+                    break;
+                }
+                cudaFree(dPosition);
+                return false;
+            }
+        }
+        cudaFree(dPosition);
+
         // Spot-check several (t, h) pairs against exact FP32 reference
         const float qk_scale = 1.0f / std::sqrt(128.0f);
         for (int t : {0, 15, 31, 63, 64, 73}) {
@@ -750,6 +819,7 @@ int main() {
     if (!test_bf16_gemm()) return 1;
     if (!test_nvfp4_moe()) return 1;
     if (!test_moe_mma_grouped()) return 1;
+    if (!test_commit_conv_hist()) return 1;
     if (!test_hidden_sconv_prefill()) return 1;
     if (!test_int8_linear_mma()) return 1;
     if (!test_spec_verify_sample()) return 1;

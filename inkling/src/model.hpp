@@ -86,6 +86,7 @@ public:
     bool dspark_enabled() const { return dspark_enabled_; }
 
 private:
+    friend struct TargetTrace;  // Full-vocabulary regression test, no serving API.
     static constexpr int PAGE_SIZE = 16;
     static constexpr int SWA_CAP = 1536;  // >= 1024 + MAX_PREFILL_CHUNK (512)
     static constexpr int MAX_PREFILL_CHUNK = 512;
@@ -151,7 +152,8 @@ private:
     void forward_target(const int32_t* h_tokens, int T, int start_pos,
                         bool compute_all_logits, bool record_verify_hist = false,
                         const __nv_bfloat16* d_img_embeds = nullptr,
-                        const std::vector<ImgSpan>* img_spans = nullptr);
+                        const std::vector<ImgSpan>* img_spans = nullptr,
+                        bool use_graph = true);
     void forward_target_body(int T, int start_pos, const int32_t* d_start_pos,
                              bool compute_all_logits, bool record_verify_hist,
                              const __nv_bfloat16* d_img_embeds = nullptr,

@@ -8,6 +8,22 @@ The 23-layer vision encoder runs bidirectional attention in tiles of 64 queries 
 
 For prefill chunks of at least 16 tokens without verification history, hidden and KV convolutions read the prior three taps in parallel and save the final three inputs in a separate kernel. DSpark uses Tensor Cores for aligned, uncapped INT8 draft projections with 5–8 rows. Softcapped target verification keeps single-token reduction order.
 
+## DSpark parity on the v3 pack
+
+An eight-row verification used eight local attention splits while serial decode used 16. On the prompt `What is 2 + 2? Answer with just the number.` the 23rd greedy token changed from 149923 to 150400. On a separate four-prompt forced panel, all 128 top picks agreed but **zero** full logit rows were identical. Both paths now use 16 splits, including the fallback when CUDA graph capture is unavailable.
+
+[The Lean proof](../proofs/Attention.lean) covers the causal key partition, row mapping and scratch bounds. The GPU test checks the resulting BF16 values and all eight rollback lengths. With the real pack, the graph and eager paths at widths 1 and 8 now match byte for byte on 128 rows of 200,058 scores. All five greedy cases pass, including the stop and token budget tests.
+
+On an RTX 3090 at 300 W, CUDA 13.2, context 4,096, global WHT-KV4, local BF16 and prefix reuse off, five alternating pairs gave median combined decode rates of 88.58 tok/s serial and 76.56 tok/s with DSpark. Arithmetic improved from 88.81 to 102.97 tok/s. Python and Portuguese slowed down. These rates exclude prefill and count generated tokens after the first. They apply to the tested prompts only.
+
+Run from the repository root. Use a new output path and an exclusive GPU for the full-model command.
+
+```bash
+make all && make check
+make -C inkling build/test_greedy
+inkling/build/test_greedy "$PACK" "$TOKENIZER" proofs/baselines/inkling.i32.txt "$OUT/native.panel" --bench
+```
+
 ## Architecture & Memory Budget (RTX 3090 24 GiB)
 
 - **Single static binary** (`~2.6 MiB`, `-arch=sm_86 -cudart static`, zero external library dependencies beyond libc/libcuda).

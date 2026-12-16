@@ -717,47 +717,36 @@ bool InklingModel::restore_best_session_from_host(const std::vector<int32_t>& pr
 void InklingModel::forward_target(const int32_t* h_tokens, int T, int start_pos,
                                   bool compute_all_logits, bool record_verify_hist,
                                   const __nv_bfloat16* d_img_embeds,
-                                  const std::vector<ImgSpan>* img_spans) {
+                                  const std::vector<ImgSpan>* img_spans, bool use_graph) {
     std::memcpy(h_tokens_pinned_, h_tokens, static_cast<size_t>(T) * sizeof(int32_t));
     cudaMemcpyAsync(d_token_ids_, h_tokens_pinned_, static_cast<size_t>(T) * sizeof(int32_t),
                     cudaMemcpyHostToDevice, stream_);
 
-    if (T == 1 && !compute_all_logits && !record_verify_hist && !d_img_embeds) {
+    const bool serial = T == 1 && !compute_all_logits && !record_verify_hist;
+    const bool verify = T == 8 && compute_all_logits && record_verify_hist;
+    if ((serial || verify) && !d_img_embeds) {
         *h_step_pos_pinned_ = start_pos;
         cudaMemcpyAsync(d_step_pos_, h_step_pos_pinned_, sizeof(int32_t), cudaMemcpyHostToDevice, stream_);
-        if (!graph_t1_exec_) {
+        auto& graph = serial ? graph_t1_exec_ : graph_t8_exec_;
+        if (use_graph && !graph) {
             cudaStreamSynchronize(stream_);
             cudaGraph_t g = nullptr;
             if (cudaStreamBeginCapture(stream_, cudaStreamCaptureModeThreadLocal) == cudaSuccess) {
-                forward_target_body(1, 0, d_step_pos_, false, false);
+                forward_target_body(T, 0, d_step_pos_, verify, verify);
                 if (cudaStreamEndCapture(stream_, &g) == cudaSuccess && g) {
-                    cudaGraphInstantiate(&graph_t1_exec_, g, nullptr, nullptr, 0);
+                    cudaGraphInstantiate(&graph, g, nullptr, nullptr, 0);
                     cudaGraphDestroy(g);
                 }
             }
         }
-        if (graph_t1_exec_) {
-            cudaGraphLaunch(graph_t1_exec_, stream_);
-            return;
+        if (use_graph && graph) {
+            cudaGraphLaunch(graph, stream_);
+        } else {
+            // Capture is optional. Preserve the device-position split-K
+            // schedule even when capture or graph instantiation fails.
+            forward_target_body(T, 0, d_step_pos_, verify, verify);
         }
-    } else if (T == 8 && compute_all_logits && record_verify_hist && !d_img_embeds) {
-        *h_step_pos_pinned_ = start_pos;
-        cudaMemcpyAsync(d_step_pos_, h_step_pos_pinned_, sizeof(int32_t), cudaMemcpyHostToDevice, stream_);
-        if (!graph_t8_exec_) {
-            cudaStreamSynchronize(stream_);
-            cudaGraph_t g = nullptr;
-            if (cudaStreamBeginCapture(stream_, cudaStreamCaptureModeThreadLocal) == cudaSuccess) {
-                forward_target_body(8, 0, d_step_pos_, true, true);
-                if (cudaStreamEndCapture(stream_, &g) == cudaSuccess && g) {
-                    cudaGraphInstantiate(&graph_t8_exec_, g, nullptr, nullptr, 0);
-                    cudaGraphDestroy(g);
-                }
-            }
-        }
-        if (graph_t8_exec_) {
-            cudaGraphLaunch(graph_t8_exec_, stream_);
-            return;
-        }
+        return;
     }
 
     forward_target_body(T, start_pos, nullptr, compute_all_logits, record_verify_hist,
