@@ -611,36 +611,34 @@ static void test_indexer_grid(std::mt19937& rng, bool radix) {
             scalar_indexer_scores<<<blocks/4,128>>>(qk.p, keys.p, nullptr, n-1, 1, reference.p, blocks, 512);
             if (scores.get(n/4) != reference.get(n/4)) std::exit(1);
         }
-        if (radix) {
-            // The repeated keys create large threshold ties. Require the
-            // exact order consumed by GQA, including the uncompressed tail.
-            std::vector<int> ids(n / 4);
-            std::iota(ids.begin(), ids.end(), 0);
-            if (ids.size() > 512) {
-                auto values = scores.get(n / 4);
-                std::stable_sort(ids.begin(), ids.end(), [&](int a, int b) {
-                    return values[a] > values[b];
-                });
-                ids.resize(512);
-                const float cutoff = values[ids.back()];
-                auto ties = std::find_if(ids.begin(), ids.end(), [&](int i) {
-                    return values[i] == cutoff;
-                });
-                std::sort(ids.begin(), ties);
-            }
-            std::vector<int> want;
-            for (int id : ids)
-                for (int j = 0; j < 4; ++j) want.push_back(4 * id + j);
-            for (int j = n / 4 * 4; j < n; ++j) want.push_back(j);
-            if (sel.get(want.size()) != want) {
-                fprintf(stderr, "Radix selection mismatch at %d tokens\n", n);
-                std::exit(1);
-            }
+        // The repeated keys create large threshold ties. Require the
+        // exact order consumed by GQA, including the uncompressed tail.
+        std::vector<int> ids(n / 4);
+        std::iota(ids.begin(), ids.end(), 0);
+        if (ids.size() > 512) {
+            auto values = scores.get(n / 4);
+            std::stable_sort(ids.begin(), ids.end(), [&](int a, int b) {
+                return values[a] > values[b];
+            });
+            ids.resize(512);
+            const float cutoff = values[ids.back()];
+            auto ties = std::find_if(ids.begin(), ids.end(), [&](int i) {
+                return values[i] == cutoff;
+            });
+            std::sort(ids.begin(), ties);
+        }
+        std::vector<int> want;
+        for (int id : ids)
+            for (int j = 0; j < 4; ++j) want.push_back(4 * id + j);
+        for (int j = n / 4 * 4; j < n; ++j) want.push_back(j);
+        if (sel.get(want.size()) != want) {
+            fprintf(stderr, "QSA selection mismatch at %d tokens (radix=%d)\n", n, radix);
+            std::exit(1);
         }
     }
     CHECK(cudaGraphExecDestroy(exec)); CHECK(cudaGraphDestroy(graph)); CHECK(cudaStreamDestroy(stream));
     puts("Parallel key compression and dynamic score grid through 262144 tokens: EXACT");
-    if (radix) {
+    {
         // Force an uneven last tile, including groups straddling the first
         // sparse position and both sides of the 65,536-token CTA switch.
         constexpr int rows = 17, slots = rows * ModelConfig::IDX_MAX_SELECTED;
@@ -658,16 +656,16 @@ static void test_indexer_grid(std::mt19937& rng, bool radix) {
             CHECK(cudaMemset(full.p, 0xff, slots * sizeof(int)));
             CHECK(cudaMemset(tiled.p, 0xff, slots * sizeof(int)));
             launch_qsa_indexer_score_topk(qk.p, keys.p, nullptr, end - rows, rows, 512,
-                                          big.p, full.p, a.p, blocks, 0, true);
+                                          big.p, full.p, a.p, blocks, 0, radix);
             launch_qsa_indexer_score_topk(qk.p, keys.p, nullptr, end - rows, rows, 512,
-                                          small.p, tiled.p, b.p, blocks, 0, true, 3 * (end / 4));
+                                          small.p, tiled.p, b.p, blocks, 0, radix, 3 * (end / 4));
             if (big.get(rows * blocks) != old.get(rows * blocks) ||
                 a.get(rows) != b.get(rows) || full.get(slots) != tiled.get(slots)) {
                 fprintf(stderr, "Tiled selection mismatch ending at %d tokens\n", end);
                 std::exit(1);
             }
         }
-        puts("Tiled vs full radix selection through 262144 tokens: EXACT");
+        puts("Tiled vs full QSA selection through 262144 tokens: EXACT");
     }
 }
 

@@ -4632,6 +4632,60 @@ __global__ void qsa_indexer_score_mma_kernel(
     }
 }
 
+// ReLU score order, with +/- zero tied. Positive infinity comes first,
+// NaNs and invalid negative values follow all valid scores, including zero.
+__device__ __forceinline__ unsigned qsa_score_key(float value) {
+    unsigned bits = __float_as_uint(value);
+    return bits <= 0x7f800000u ? bits + 1 : unsigned(bits == 0x80000000u);
+}
+
+template<int threads, bool radix>
+__device__ __forceinline__ void qsa_emit_ordered(
+    const float* scores, unsigned threshold, int above, int n, int K, int len,
+    unsigned* high_counts, unsigned* tie_counts, int* dst, int* counts, int t) {
+    constexpr int unroll_factor = threads == 1024 ? 4 : 1;
+    const int tid = threadIdx.x, warp = tid / 32, lane = tid % 32;
+    // Two ordered lists. Contiguous warp ranges give lower indices priority
+    // on ties and fix the accumulation order within each list.
+    const int span = (n + threads - 1) / threads * 32;
+    int start = warp * span, end = min(n, start + span);
+    int gt = 0, eq = 0;
+#pragma unroll unroll_factor
+    for (int i = start + lane; i < end; i += 32) {
+        unsigned key = qsa_score_key(scores[i]);
+        gt += key > threshold;
+        eq += key == threshold;
+    }
+    gt = __reduce_add_sync(~0u, gt);
+    eq = __reduce_add_sync(~0u, eq);
+    if (!lane) { high_counts[warp] = gt; tie_counts[warp] = eq; }
+    __syncthreads();
+    gt = 0;
+    // Radix already knows how many ties to keep. Binary search only
+    // determines the cutoff, so add up the eight per-warp counts.
+    eq = above;
+    if constexpr (!radix)
+        for (int w = 0; w < threads / 32; ++w) eq += high_counts[w];
+    for (int w = 0; w < warp; ++w) { gt += high_counts[w]; eq += tie_counts[w]; }
+#pragma unroll unroll_factor
+    for (int i = start; i < end; i += 32) {
+        int b = i + lane;
+        unsigned key = b < end ? qsa_score_key(scores[b]) : 0;
+        unsigned high = __ballot_sync(~0u, b < end && key > threshold);
+        unsigned ties = __ballot_sync(~0u, b < end && key == threshold);
+        unsigned lower = (1u << lane) - 1;
+        int slot = key > threshold ? gt + __popc(high & lower) : eq + __popc(ties & lower);
+        if (b < end && key >= threshold && slot < K)
+            for (int j = 0; j < 4; ++j) dst[4*slot+j] = 4*b+j;
+        gt += __popc(high);
+        eq += __popc(ties);
+    }
+    if (!tid) {
+        counts[t] = 4*K + len%4;
+        for (int j = 0; j < len%4; ++j) dst[4*K+j] = 4*n+j;
+    }
+}
+
 __global__ void qsa_indexer_topk_select_kernel(
     const float* __restrict__ score_scratch,
     const int32_t* __restrict__ d_pos_arr, int host_pos_start, int T,
@@ -4643,8 +4697,6 @@ __global__ void qsa_indexer_topk_select_kernel(
 
     int pos_t = ((d_pos_arr != nullptr) ? d_pos_arr[0] : host_pos_start) + t;
     int num_complete = (pos_t + 1) >> 2;
-    int tail_start = num_complete * 4;
-    int tail_cnt = (pos_t + 1) - tail_start;  // 0..3
     int32_t* dst = out_indices + static_cast<int64_t>(t) * ModelConfig::IDX_MAX_SELECTED;
 
     if (num_complete <= budget_blocks) {
@@ -4657,13 +4709,12 @@ __global__ void qsa_indexer_topk_select_kernel(
         return;
     }
 
-    // Parallel exact top-K via binary search on float32 threshold (32 iterations of IEEE-754 float-as-ordered-uint32!)
-    // Since all scores >= 0 (sum of ReLUs), IEEE-754 bit pattern is strictly monotonic with value!
+    // The one-based score keys including +Inf fit in 31 bits.
     const float* scores = score_scratch + static_cast<int64_t>(t) * max_blocks_stride;
-    __shared__ uint32_t s_lo, s_hi, s_write_idx;
+    __shared__ uint32_t s_lo, s_hi;
     if (threadIdx.x == 0) {
         s_lo = 0u;
-        s_hi = 0x7f7fffffu;  // FLT_MAX
+        s_hi = 0x7f800001u;
     }
     __syncthreads();
 
@@ -4671,7 +4722,7 @@ __global__ void qsa_indexer_topk_select_kernel(
         uint32_t mid = s_lo + ((s_hi - s_lo + 1u) >> 1);
         int local_gt = 0;
         for (int b = threadIdx.x; b < num_complete; b += blockDim.x) {
-            uint32_t bits = __float_as_uint(scores[b]);
+            uint32_t bits = qsa_score_key(scores[b]);
             if (bits >= mid) ++local_gt;
         }
         // Block reduce local_gt
@@ -4689,47 +4740,9 @@ __global__ void qsa_indexer_topk_select_kernel(
         __syncthreads();
     }
 
-    uint32_t thresh = s_lo;
-    if (threadIdx.x == 0) s_write_idx = 0u;
-    __syncthreads();
-
-    // Pass 1: emit all blocks strictly > thresh
-    for (int b = threadIdx.x; b < num_complete; b += blockDim.x) {
-        if (__float_as_uint(scores[b]) > thresh) {
-            uint32_t slot = atomicAdd(&s_write_idx, 1u);
-            if (slot < static_cast<uint32_t>(budget_blocks)) {
-                int base = b * 4;
-                dst[slot * 4 + 0] = base + 0;
-                dst[slot * 4 + 1] = base + 1;
-                dst[slot * 4 + 2] = base + 2;
-                dst[slot * 4 + 3] = base + 3;
-            }
-        }
-    }
-    __syncthreads();
-
-    // Pass 2: fill ties == thresh up to budget_blocks
-    for (int b = threadIdx.x; b < num_complete; b += blockDim.x) {
-        if (__float_as_uint(scores[b]) == thresh) {
-            uint32_t slot = atomicAdd(&s_write_idx, 1u);
-            if (slot < static_cast<uint32_t>(budget_blocks)) {
-                int base = b * 4;
-                dst[slot * 4 + 0] = base + 0;
-                dst[slot * 4 + 1] = base + 1;
-                dst[slot * 4 + 2] = base + 2;
-                dst[slot * 4 + 3] = base + 3;
-            }
-        }
-    }
-    __syncthreads();
-
-    if (threadIdx.x == 0) {
-        int base_out = budget_blocks * 4;
-        for (int j = 0; j < tail_cnt; ++j) {
-            dst[base_out + j] = tail_start + j;
-        }
-        out_num_selected[t] = base_out + tail_cnt;
-    }
+    __shared__ unsigned high_counts[8], tie_counts[8];
+    qsa_emit_ordered<256, false>(scores, s_lo, 0, num_complete, budget_blocks, pos_t + 1,
+                                  high_counts, tie_counts, dst, out_num_selected, t);
 }
 
 // One CTA per row. Nonnegative ReLU sums sort by their IEEE
@@ -4757,7 +4770,7 @@ __global__ void qsa_indexer_radix_kernel(const float* scores, const int32_t* d_p
         unsigned mask = ~(0xffffffffu >> (24 - shift));
 #pragma unroll unroll_factor
         for (int i = tid; i < n; i += threads) {
-            unsigned key = __float_as_uint(scores[i]);
+            unsigned key = qsa_score_key(scores[i]);
             if ((key & mask) != prefix) continue;
             unsigned digit = (key >> shift) & 255;
             atomicAdd(&hist[warp % 8][digit], 1u);
@@ -4787,42 +4800,8 @@ __global__ void qsa_indexer_radix_kernel(const float* scores, const int32_t* d_p
         }
         __syncthreads();
     }
-    // Two ordered lists. Contiguous warp ranges give lower indices priority
-    // on ties and fix the accumulation order within each list.
-    const int span = (n + threads - 1) / threads * 32;
-    int start = warp * span, end = min(n, start + span);
-    unsigned threshold = prefix;
-    int gt = 0, eq = 0;
-#pragma unroll unroll_factor
-    for (int i = start + lane; i < end; i += 32) {
-        unsigned key = __float_as_uint(scores[i]);
-        gt += key > threshold;
-        eq += key == threshold;
-    }
-    gt = __reduce_add_sync(~0u, gt);
-    eq = __reduce_add_sync(~0u, eq);
-    if (!lane) { hist[0][warp] = gt; hist[1][warp] = eq; }
-    __syncthreads();
-    gt = 0;
-    eq = K - rank;
-    for (int w = 0; w < warp; ++w) { gt += hist[0][w]; eq += hist[1][w]; }
-#pragma unroll unroll_factor
-    for (int i = start; i < end; i += 32) {
-        int b = i + lane;
-        unsigned key = b < end ? __float_as_uint(scores[b]) : 0;
-        unsigned high = __ballot_sync(~0u, b < end && key > threshold);
-        unsigned ties = __ballot_sync(~0u, b < end && key == threshold);
-        unsigned lower = (1u << lane) - 1;
-        int slot = key > threshold ? gt + __popc(high & lower) : eq + __popc(ties & lower);
-        if (b < end && key >= threshold && slot < K)
-            for (int j = 0; j < 4; ++j) dst[4*slot+j] = 4*b+j;
-        gt += __popc(high);
-        eq += __popc(ties);
-    }
-    if (!tid) {
-        counts[t] = 4*K + len%4;
-        for (int j = 0; j < len%4; ++j) dst[4*K+j] = 4*n+j;
-    }
+    qsa_emit_ordered<threads, true>(scores, prefix, K - int(rank), n, K, len,
+                                    hist[0], hist[1], dst, counts, t);
 }
 
 // Large blocks expose more independent loads on long rows. Short
