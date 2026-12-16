@@ -889,6 +889,26 @@ static void test_moe_router_and_experts() {
             moe_mma_err = std::max(moe_mma_err, std::fabs(bf16_to_f32_host(o_ref[i]) - bf16_to_f32_host(o_mma[i])));
         printf("moe_mma_err=%.5f ", moe_mma_err);
         if (moe_mma_err > 0.02f) { printf("FAIL\n"); exit(1); }
+        // Keep grouping and all inputs fixed. The policy must do nothing
+        // below 32 and exercise two distinguishable paths on this fixture at 32.
+        for (int n : {31, 32}) {
+            for (bool mma : {false, true}) {
+                auto& host = mma ? o_mma : o_ref;
+                launch_moe_experts_w4a16(dx, d_id, d_wt, d_gu_p, d_gu_s, d_dn_p, d_dn_s, d_im,
+                                         d_o_mma, n, H, INTERM, TOPK, 0, NE, d_off, d_stk, d_part, mma);
+                CUDA_CHECK(cudaMemcpy(host.data(), d_o_mma, n * H * 2, cudaMemcpyDeviceToHost));
+            }
+            int changed = 0;
+            for (int i = 0; i < n * H; ++i) {
+                const float delta = bf16_to_f32_host(o_ref[i]) - bf16_to_f32_host(o_mma[i]);
+                if (!std::isfinite(delta) || std::fabs(delta) > 0.02f) {
+                    printf("Expert prefill control failed n=%d at %d\n", n, i); exit(1);
+                }
+                changed += o_ref[i] != o_mma[i];
+            }
+            printf("changed_%d=%d ", n, changed);
+            if ((n == 31) != (changed == 0)) { printf("Dispatch threshold failed\n"); exit(1); }
+        }
         cudaFree(dx); cudaFree(d_im); cudaFree(d_o_mma); cudaFree(d_o_ref);
         cudaFree(d_id); cudaFree(d_wt); cudaFree(d_off); cudaFree(d_stk); cudaFree(d_part);
     }

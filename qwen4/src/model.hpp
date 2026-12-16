@@ -322,7 +322,9 @@ private:
     const ModelWeights* w_ = nullptr;
     DFlash2Drafter* dflash2_ = nullptr;
     bool radix_qsa_ = false;
-    bool tensor_prefill_ = false;
+    // Production defaults. VerifierTest can isolate either rounding change.
+    bool chunkwise_gdn_ = true;
+    bool tensor_prefill_ = true;
     bool fast_verify_ = false;
     PagedKvPool* kv_pool_ = nullptr;
     int32_t* d_block_table_ = nullptr;

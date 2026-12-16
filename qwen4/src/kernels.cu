@@ -6605,9 +6605,8 @@ void launch_moe_experts_w4a16(
             topk_ids, T * top_k, num_experts, d_exp_offsets, d_sorted_tk);
         const bool native = hidden == 2048 && interm == 512 && top_k == 8;
         // Register-dequant MMA (BM=32, BN=64, BK=128) applies exact FP32 group-128 scales
-        // and adapts M-tiles per expert, so it beats scalar SIMT for all prefill chunks T >= 32.
-        if (native && T >= 32) {
-            (void)tensor_prefill;
+        // and adapts M-tiles per expert. Keep the scalar path for paired controls.
+        if (tensor_prefill && native && T >= 32) {
             moe_grouped_gate_up_mma_kernel<<<dim3(interm / 64, num_experts), 128, 0, s>>>(
                 x, d_exp_offsets, d_sorted_tk, gate_up_packed, gate_up_scale, d_interm_buf,
                 hidden, interm, top_k);
@@ -7435,6 +7434,8 @@ __device__ __forceinline__ float penalized_logit_bf16(
 
 __device__ __forceinline__ uint32_t float_to_ordered_u32(float v) {
     if (isnan(v)) return 0u;
+    // Keep -0 and +0 in one cutoff bin so the lower token ID can win.
+    if (v == 0.0f) return 0x80000000u;
     uint32_t bits = __float_as_uint(v);
     uint32_t mask = (bits & 0x80000000u) ? 0xFFFFFFFFu : 0x80000000u;
     return bits ^ mask;

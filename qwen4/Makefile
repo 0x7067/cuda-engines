@@ -13,7 +13,7 @@ LDFLAGS   := -ldl -lpthread -lrt
 
 all: $(BUILD_DIR)/qwen4-cuda
 
-tests: $(BUILD_DIR)/test_serving $(BUILD_DIR)/test_stream_writer $(BUILD_DIR)/test_kernels $(BUILD_DIR)/test_decode_reductions $(BUILD_DIR)/test_parsers $(BUILD_DIR)/test_vision $(BUILD_DIR)/test_vision_linear $(BUILD_DIR)/qwen4-cuda
+tests: $(BUILD_DIR)/test_serving $(BUILD_DIR)/test_stream_writer $(BUILD_DIR)/test_kernels $(BUILD_DIR)/test_decode_reductions $(BUILD_DIR)/test_parsers $(BUILD_DIR)/test_vision $(BUILD_DIR)/test_vision_linear $(BUILD_DIR)/test_sample_host $(BUILD_DIR)/qwen4-cuda
 
 $(BUILD_DIR):
 	mkdir -p $(BUILD_DIR)
@@ -102,7 +102,8 @@ swift-baseline:
 $(BUILD_DIR)/sweep_swift: experiments/swift-gptq/sweep.cpp experiments/swift-gptq/swift_dense.hpp src/generation.hpp $(BUILD_DIR)/model.o $(BUILD_DIR)/dflash2.o $(BUILD_DIR)/weights.o $(BUILD_DIR)/kernels.o $(BUILD_DIR)/vision.o $(BUILD_DIR)/safetensors.o $(BUILD_DIR)/tokenizer.o
 	$(NVCC) $(NVCCFLAGS) -Isrc $(filter %.cpp %.o,$^) -o "$@" $(LDFLAGS)
 
-$(BUILD_DIR)/test_verifier: tests/test_verifier.cpp ../common/test_verifier.hpp $(BUILD_DIR)/model.o $(BUILD_DIR)/dflash2.o $(BUILD_DIR)/weights.o $(BUILD_DIR)/kernels.o $(BUILD_DIR)/vision.o $(BUILD_DIR)/safetensors.o $(BUILD_DIR)/tokenizer.o
+$(BUILD_DIR)/test_verifier: ../common/test_verifier.hpp
+$(BUILD_DIR)/test_sample_host $(BUILD_DIR)/test_verifier: $(BUILD_DIR)/%: tests/%.cpp $(BUILD_DIR)/model.o $(BUILD_DIR)/dflash2.o $(BUILD_DIR)/weights.o $(BUILD_DIR)/kernels.o $(BUILD_DIR)/vision.o $(BUILD_DIR)/safetensors.o $(BUILD_DIR)/tokenizer.o
 	$(NVCC) $(NVCCFLAGS) -Isrc $(filter %.cpp %.o,$^) -o "$@" $(LDFLAGS)
 
 .PHONY: swift-sweep-report

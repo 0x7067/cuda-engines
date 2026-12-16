@@ -10,52 +10,36 @@
 
 namespace qwen4 {
 
-int32_t sample_logits_cpu(std::vector<float>& logits, const SamplingParams& p,
-                          const std::vector<int32_t>& history, uint64_t& rng_state) {
-    int V = static_cast<int>(logits.size());
-    if (V <= 0) return 0;
-
-    if (!history.empty() &&
-        ((p.repetition_penalty != 1.0f && p.repetition_penalty > 0.0f) || p.presence_penalty != 0.0f)) {
-        std::vector<int32_t> uniq = history;
-        std::sort(uniq.begin(), uniq.end());
-        uniq.erase(std::unique(uniq.begin(), uniq.end()), uniq.end());
-        for (int32_t tid : uniq) {
-            if (tid >= 0 && tid < V) {
-                float& v = logits[tid];
-                if (p.repetition_penalty != 1.0f && p.repetition_penalty > 0.0f) {
-                    v = (v > 0.0f) ? (v / p.repetition_penalty) : (v * p.repetition_penalty);
-                }
-                if (p.presence_penalty != 0.0f) {
-                    v -= p.presence_penalty;
-                }
-            }
-        }
-    }
+// GPU compaction may deliver candidates in any order or overflow and
+// fall back to all V scores. Both cases must use the same tie order,
+// filtering, and RNG consumption. The ordinary path uses stack scratch.
+static int32_t finish_candidates(const SamplingParams& p, uint64_t& rng_state, int n, int k,
+                                 const float* logits, const int32_t* ids, int* order, float* probs) {
+    auto id = [&](int i) { return ids ? ids[i] : i; };
+    auto value = [&](int i) { return std::isnan(logits[i]) ? -INFINITY : logits[i]; };
+    auto better = [&](int a, int b) {
+        float va = value(a), vb = value(b);
+        return va != vb ? va > vb : id(a) < id(b);
+    };
 
     if (p.temperature <= 1e-5f) {
         int best = 0;
-        float best_v = logits[0];
-        for (int i = 1; i < V; ++i) {
-            if (logits[i] > best_v) { best_v = logits[i]; best = i; }
-        }
-        return best;
+        for (int i = 1; i < n; ++i) if (better(i, best)) best = i;
+        return value(best) == -INFINITY ? 0 : id(best);
     }
 
-    int k = (p.top_k > 0 && p.top_k < V) ? p.top_k : std::min(V, 256);
-    std::vector<int> idx(V);
-    std::iota(idx.begin(), idx.end(), 0);
-    std::nth_element(idx.begin(), idx.begin() + k, idx.end(),
-                     [&](int a, int b) { return logits[a] > logits[b]; });
-    idx.resize(k);
-    std::sort(idx.begin(), idx.end(), [&](int a, int b) { return logits[a] > logits[b]; });
-
+    std::iota(order, order + n, 0);
+    if (k < n) std::nth_element(order, order + k, order + n, better);
+    std::sort(order, order + k, better);
     float inv_t = 1.0f / p.temperature;
-    float max_l = logits[idx[0]] * inv_t;
-    std::vector<float> probs(k);
+    float highest = value(order[0]);
+    float max_l = highest * inv_t;
     float sum_p = 0.0f;
     for (int i = 0; i < k; ++i) {
-        probs[i] = std::exp(logits[idx[i]] * inv_t - max_l);
+        float v = value(order[i]);
+        // Split mass between tied infinities without evaluating inf - inf.
+        probs[i] = std::isfinite(max_l) ? std::exp(v * inv_t - max_l)
+                                       : (v == highest ? 1.0f : 0.0f);
         sum_p += probs[i];
     }
     float inv_sum = (sum_p > 0.0f) ? (1.0f / sum_p) : 1.0f;
@@ -87,14 +71,45 @@ int32_t sample_logits_cpu(std::vector<float>& logits, const SamplingParams& p,
     rng_state ^= rng_state << 25;
     rng_state ^= rng_state >> 27;
     double u = static_cast<double>((rng_state * 0x2545F4914F6CDD1DULL) >> 11) * (1.0 / 9007199254740992.0);
+    if (highest == -INFINITY) return 0;
     float target = static_cast<float>(u) * keep_sum;
 
     float acc = 0.0f;
     for (int i = 0; i < keep; ++i) {
         acc += probs[i];
-        if (acc >= target) return idx[i];
+        if (acc >= target) return id(order[i]);
     }
-    return idx[keep - 1];
+    return id(order[keep - 1]);
+}
+
+int32_t sample_logits_cpu(std::vector<float>& logits, const SamplingParams& p,
+                          const std::vector<int32_t>& history, uint64_t& rng_state) {
+    int V = static_cast<int>(logits.size());
+    if (V <= 0) return 0;
+
+    if (!history.empty() &&
+        ((p.repetition_penalty != 1.0f && p.repetition_penalty > 0.0f) || p.presence_penalty != 0.0f)) {
+        std::vector<int32_t> uniq = history;
+        std::sort(uniq.begin(), uniq.end());
+        uniq.erase(std::unique(uniq.begin(), uniq.end()), uniq.end());
+        for (int32_t tid : uniq) {
+            if (tid >= 0 && tid < V) {
+                float& v = logits[tid];
+                if (p.repetition_penalty != 1.0f && p.repetition_penalty > 0.0f) {
+                    v = (v > 0.0f) ? (v / p.repetition_penalty) : (v * p.repetition_penalty);
+                }
+                if (p.presence_penalty != 0.0f) {
+                    v -= p.presence_penalty;
+                }
+            }
+        }
+    }
+
+    int k = (p.top_k > 0 && p.top_k < V) ? p.top_k : std::min(V, 256);
+    const bool greedy = p.temperature <= 1e-5f;
+    std::vector<int> order(greedy ? 0 : V);
+    std::vector<float> probs(greedy ? 0 : k);
+    return finish_candidates(p, rng_state, V, k, logits.data(), nullptr, order.data(), probs.data());
 }
 
 bool PagedKvPool::init(int total_tokens_req, int total_full_layers, KvCacheMode mode) {
@@ -357,9 +372,11 @@ bool Qwen4Model::ensure_paged_blocks(int required_tokens) {
 }
 
 bool Qwen4Model::init(const ModelWeights& weights, int max_seq_len, int max_chunk, KvCacheMode kv_mode,
-                      bool radix_qsa, bool tensor_prefill, PagedKvPool* kv_pool, bool fast_verify) {
+                      bool radix_qsa, bool /*legacy_tensor_prefill*/, PagedKvPool* kv_pool, bool fast_verify) {
     free_all();
-    tensor_prefill_ = tensor_prefill;
+    // Since ce87479, both paths are automatic even without --tensor-prefill.
+    chunkwise_gdn_ = true;
+    tensor_prefill_ = true;
     radix_qsa_ = radix_qsa;
     fast_verify_ = fast_verify;
     kv_pool_ = kv_pool;
@@ -886,7 +903,7 @@ void Qwen4Model::run_layer(const LayerWeights& lw, int layer_idx, int lin_idx, i
             float* c_delta = capture_verify ? (d_gdn_c_delta_ + static_cast<size_t>(lin_idx) * MAX_MTP_VERIFY * ModelConfig::LIN_V_HEADS * 128) : nullptr;
 
             launch_causal_conv1d_silu(d_gdn_qkv_, conv_st, lw.lin.conv1d_w, T, ModelConfig::LIN_QKV_DIM, raw_in, stream_);
-            if (!capture_verify && T >= 32) {
+            if (chunkwise_gdn_ && !capture_verify && T >= 32) {
                 size_t ws_total_bytes = workspace_floats_ * sizeof(float);
                 size_t ws_used_bytes = static_cast<size_t>(reinterpret_cast<const char*>(d_gdn_norm_) -
                                                            reinterpret_cast<const char*>(d_moe_accum_));
@@ -1113,74 +1130,9 @@ int32_t Qwen4Model::finish_sample_from_host_buf(
         return sample_logits_cpu(logits, p, gen_history, rng_state);
     }
 
-    const int n = buf.cand_count;
-    if (p.temperature <= 1e-5f) {
-        int best_id = buf.ids[0];
-        float best_v = buf.vals[0];
-        for (int i = 1; i < n; ++i) {
-            float v = buf.vals[i];
-            int id = buf.ids[i];
-            if (v > best_v || (v == best_v && id < best_id)) {
-                best_v = v;
-                best_id = id;
-            }
-        }
-        return best_id;
-    }
-
-    int ord[GpuSampleCandBuf::MAX_CAND];
-    for (int i = 0; i < n; ++i) ord[i] = i;
-    auto cmp = [&](int a, int b) {
-        float va = buf.vals[a], vb = buf.vals[b];
-        if (va != vb) return va > vb;
-        return buf.ids[a] < buf.ids[b];
-    };
-    if (k < n) {
-        std::nth_element(ord, ord + k, ord + n, cmp);
-    }
-    std::sort(ord, ord + k, cmp);
-
-    float inv_t = 1.0f / p.temperature;
-    float max_l = buf.vals[ord[0]] * inv_t;
+    int order[GpuSampleCandBuf::MAX_CAND];
     float probs[256];
-    float sum_p = 0.0f;
-    for (int i = 0; i < k; ++i) {
-        probs[i] = std::exp(buf.vals[ord[i]] * inv_t - max_l);
-        sum_p += probs[i];
-    }
-    float inv_sum = (sum_p > 0.0f) ? (1.0f / sum_p) : 1.0f;
-    for (int i = 0; i < k; ++i) probs[i] *= inv_sum;
-
-    int keep = k;
-    if (p.min_p > 0.0f && p.min_p < 1.0f && keep > 1) {
-        float thresh = p.min_p * probs[0];
-        int mp_keep = 1;
-        while (mp_keep < keep && probs[mp_keep] >= thresh) ++mp_keep;
-        keep = mp_keep;
-    }
-    if (p.top_p > 0.0f && p.top_p < 1.0f) {
-        float cum = 0.0f;
-        for (int i = 0; i < keep; ++i) {
-            cum += probs[i];
-            if (cum >= p.top_p) { keep = i + 1; break; }
-        }
-    }
-    float keep_sum = 0.0f;
-    for (int i = 0; i < keep; ++i) keep_sum += probs[i];
-
-    if (rng_state == 0) rng_state = 0x9E3779B97F4A7C15ULL;
-    rng_state ^= rng_state >> 12;
-    rng_state ^= rng_state << 25;
-    rng_state ^= rng_state >> 27;
-    double u = static_cast<double>((rng_state * 0x2545F4914F6CDD1DULL) >> 11) * (1.0 / 9007199254740992.0);
-    float target = static_cast<float>(u) * keep_sum;
-
-    float acc = 0.0f;
-    for (int i = 0; i < keep; ++i) {
-        acc += probs[i];
-        if (acc >= target) return buf.ids[ord[i]];
-    }
-    return buf.ids[ord[keep - 1]];
+    return finish_candidates(p, rng_state, buf.cand_count, k, buf.vals, buf.ids, order, probs);
 }
 
 int32_t Qwen4Model::sample_last_logits_gpu(

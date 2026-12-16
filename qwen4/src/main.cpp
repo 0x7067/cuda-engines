@@ -199,7 +199,7 @@ static void print_usage(const char* prog) {
            "  --kv-cache <bf16|int8|wht4|k8v4|k8v5> KV cache format (default: int8)\n"
            "  --bench <N>                 Run N decode steps benchmark on loaded model\n"
            "  --profile                   Run CUDA-event per-component profiling breakdown\n"
-           "  --tensor-prefill            Use BF16 Tensor Core expert prefill (changes rounding)\n"
+           "  --tensor-prefill            Compatibility flag. Eligible batches already use Tensor Cores.\n"
            "  --prefill-chunk <N>         Prefill chunk size (64..2048, multiple of 64, default 512)\n"
            "  --parallel-workers <N>      Number of concurrent text workers (1..8, requires --serve --mtp 0)\n"
            "  --paged-kv-tokens <M>       Share one paged KV pool of M tokens across all workers (0 = static)\n"
