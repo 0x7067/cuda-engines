@@ -1763,14 +1763,18 @@ void QwenEngine::run_mtp_forward_and_draft(
     }
 }
 
-TokenLogprob QwenEngine::compute_row_token_logprob(int row_idx, int32_t chosen_tok, int top_k) {
+std::vector<float> QwenEngine::read_logits_row(int row_idx) const {
     const __nv_bfloat16* row = d_logits_ + static_cast<int64_t>(row_idx) * ModelConfig::VOCAB_SIZE;
     launch_bf16_to_f32(row, d_logits_f32_, ModelConfig::VOCAB_SIZE, stream_);
     std::vector<float> logits(ModelConfig::VOCAB_SIZE);
     CUDA_CHECK(cudaMemcpyAsync(logits.data(), d_logits_f32_,
                                ModelConfig::VOCAB_SIZE * sizeof(float), cudaMemcpyDeviceToHost, stream_));
     CUDA_CHECK(cudaStreamSynchronize(stream_));
+    return logits;
+}
 
+TokenLogprob QwenEngine::compute_row_token_logprob(int row_idx, int32_t chosen_tok, int top_k) {
+    const auto logits = read_logits_row(row_idx);
     float mx = *std::max_element(logits.begin(), logits.end());
     double sum_exp = 0.0;
     for (float v : logits) sum_exp += std::exp(static_cast<double>(v - mx));

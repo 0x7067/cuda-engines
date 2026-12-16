@@ -2,6 +2,7 @@
 
 #include <chrono>
 #include <cstdio>
+#include <fstream>
 #include <string>
 #include <vector>
 
@@ -104,6 +105,23 @@ int main(int argc, char** argv) {
 
     // Binary serialize/reload check
     auto bin = tok.serialize_binary();
+    if (argc > 2) {
+        // Little-endian .qbin v2 embeds the serialized tokenizer separately
+        // from the Marlin arena. Compare all pieces, flags and merge entries.
+        std::ifstream pack(argv[2], std::ios::binary);
+        uint32_t header[4]{};
+        uint64_t offset = 0, size = 0;
+        pack.read(reinterpret_cast<char*>(header), sizeof(header));
+        pack.read(reinterpret_cast<char*>(&offset), sizeof(offset));
+        pack.read(reinterpret_cast<char*>(&size), sizeof(size));
+        std::vector<uint8_t> data(bin.size());
+        if (!pack || header[0] != 0x4e425151u || header[1] != 2 || size != bin.size() ||
+            !pack.seekg(offset).read(reinterpret_cast<char*>(data.data()), data.size()) || data != bin) {
+            std::fprintf(stderr, "FAIL tokenizer in %s differs from %s\n", argv[2], tok_path.c_str());
+            return 1;
+        }
+        std::printf("PASS [packed_tokenizer] %zu bytes\n", data.size());
+    }
     qwen::Tokenizer tok2;
     if (!tok2.load_from_binary(bin.data(), bin.size())) {
         ++failures;

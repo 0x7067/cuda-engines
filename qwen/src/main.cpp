@@ -1,3 +1,4 @@
+#include "golden.hpp"
 #include "http_server.hpp"
 #include "model.hpp"
 #include <fstream>
@@ -52,7 +53,7 @@ void print_usage(const char* prog) {
         "  --default-top-p <F>         HTTP default top_p when omitted (default: 1.0)\n"
         "  --default-max-tokens <N>    HTTP default max_tokens when omitted (default: 16384)\n"
         "  --api-key <key>             Optional Bearer API token required for HTTP POST/models\n"
-        "  --verify-golden             Verify exact greedy token & logprob parity vs vLLM\n"
+        "  --verify-golden             Check Pi vLLM token fixtures and first logprob (abs <= 0.25)\n"
         "  --bench                     Run prefill & decode throughput benchmark\n"
         "  --self-test                 CPU/appliance sanity self-test (no GPU required)\n",
         prog);
@@ -127,8 +128,10 @@ int run_verify_golden(qwen::QwenEngine& engine, int mtp_steps) {
         for (auto [id, lp] : top5) std::printf(" %d:%.4f", id, lp);
         std::printf(" (expected %d:%.4f)\n", g.top1_id, g.top1_logprob);
 
-        if (top5[0].first != g.top1_id || std::fabs(top5[0].second - g.top1_logprob) > 0.25f) {
-            std::printf("WARN/FAIL [%s] 1st-tok top1 mismatch!\n", g.name);
+        if (!qwen::matches_golden_top1(top5, g.top1_id, g.top1_logprob)) {
+            std::printf("FAIL [%s] first token or logprob mismatch\n", g.name);
+            ++failures;
+            continue;
         }
 
         engine.reset_state();

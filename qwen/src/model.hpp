@@ -143,6 +143,9 @@ public:
                                  const std::function<bool(int32_t tok, const std::string& text_chunk)>& on_piece = nullptr,
                                  const std::function<void()>& on_admit = nullptr);
 
+    // Full vocabulary after a forward with compute_last_logits=true, all_logits=false.
+    std::vector<float> last_logits() const { return read_logits_row(0); }
+
     // Logprobs of top-k tokens from last forward pass's last token (or row `row_idx`)
     std::vector<std::pair<int32_t, float>> top_logprobs(int k, int row_idx = 0);
 
@@ -157,6 +160,7 @@ public:
     EngineMetricsSnapshot metrics_snapshot() const;
 
 private:
+    friend struct VerifierTest;
     static constexpr int KV_BLOCK_SIZE = 16;
     static constexpr int MAX_CHUNK = 1024;
     static constexpr int MAX_SPEC_K = 7;
@@ -480,6 +484,7 @@ private:
     void sample_target_probs_row(int row_idx, const GenParams& params, uint64_t& rng_state,
                                  const float* override_probs, const float* fallback_probs,
                                  int32_t& out_tok, float& out_prob);
+    std::vector<float> read_logits_row(int row_idx) const;
     TokenLogprob compute_row_token_logprob(int row_idx, int32_t chosen_tok, int top_k);
 
     // Continuous batching (2..4 slots) state & helpers

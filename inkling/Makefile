@@ -65,3 +65,6 @@ clean:
 # Full-model parity, opt-in only. Requires the serving model to be unloaded.
 $(BUILD_DIR)/test_greedy: tests/test_greedy.cpp $(BUILD_DIR)/model.o $(BUILD_DIR)/weights.o $(BUILD_DIR)/kernels.o $(BUILD_DIR)/vision.o $(BUILD_DIR)/safetensors.o $(BUILD_DIR)/tokenizer.o
 	$(NVCC) $(NVCCFLAGS) -Isrc $^ -o $@ $(LDFLAGS)
+
+$(BUILD_DIR)/test_vision: tests/test_vision.cu ../common/test_vision_reference.hpp $(BUILD_DIR)/vision.o $(BUILD_DIR)/kernels.o $(BUILD_DIR)/safetensors.o | $(BUILD_DIR)
+	$(NVCC) $(NVCCFLAGS) -Isrc $(filter %.cu %.o,$^) -o $@ $(LDFLAGS)

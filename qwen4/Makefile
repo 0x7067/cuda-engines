@@ -13,7 +13,7 @@ LDFLAGS   := -ldl -lpthread -lrt
 
 all: $(BUILD_DIR)/qwen4-cuda
 
-tests: $(BUILD_DIR)/test_serving $(BUILD_DIR)/test_stream_writer $(BUILD_DIR)/test_kernels $(BUILD_DIR)/test_decode_reductions $(BUILD_DIR)/test_parsers $(BUILD_DIR)/test_vision $(BUILD_DIR)/qwen4-cuda
+tests: $(BUILD_DIR)/test_serving $(BUILD_DIR)/test_stream_writer $(BUILD_DIR)/test_kernels $(BUILD_DIR)/test_decode_reductions $(BUILD_DIR)/test_parsers $(BUILD_DIR)/test_vision $(BUILD_DIR)/test_vision_linear $(BUILD_DIR)/qwen4-cuda
 
 $(BUILD_DIR):
 	mkdir -p $(BUILD_DIR)
@@ -57,8 +57,11 @@ $(BUILD_DIR)/test_decode_reductions: tests/test_decode_reductions.cu src/kernels
 $(BUILD_DIR)/test_parsers: tests/test_parsers.cpp src/generation.hpp src/response.hpp $(BUILD_DIR)/tokenizer.o src/parsers.hpp ../common/qwen_parsers.hpp src/json.hpp ../common/json.hpp | $(BUILD_DIR)
 	$(CXX) $(CXXFLAGS) -Isrc $(filter %.cpp %.o,$^) -o "$@" $(LDFLAGS)
 
-$(BUILD_DIR)/test_vision: tests/test_vision.cu $(BUILD_DIR)/vision.o $(BUILD_DIR)/safetensors.o | $(BUILD_DIR)
-	$(NVCC) $(NVCCFLAGS) -Isrc $^ -o "$@" $(LDFLAGS)
+$(BUILD_DIR)/test_vision: tests/test_vision.cu ../common/test_vision_reference.hpp $(BUILD_DIR)/vision.o $(BUILD_DIR)/safetensors.o | $(BUILD_DIR)
+	$(NVCC) $(NVCCFLAGS) -Isrc $(filter %.cu %.o,$^) -o "$@" $(LDFLAGS)
+
+$(BUILD_DIR)/test_vision_linear: tests/test_vision_linear.cu ../common/qwen_vision_linear.cuh | $(BUILD_DIR)
+	$(NVCC) $(NVCCFLAGS) $< -o "$@" $(LDFLAGS)
 
 clean:
 	rm -rf $(BUILD_DIR)
@@ -87,13 +90,19 @@ $(BUILD_DIR)/routed.so: experiments/swift-gptq/routed.cpp | $(BUILD_DIR)
 	$(CXX) $(CXXFLAGS) -march=native -fopenmp -shared -fPIC "$<" -o "$@"
 
 # Re-score existing logit dumps without fetching shards or reserving the GPU.
-.PHONY: swift-quality
+.PHONY: swift-quality swift-baseline
 SWIFT_EVAL_DIR ?= /data/development/model-cache/swift-eval
 PYTHON ?= python3
 swift-quality:
 	$(PYTHON) experiments/swift-gptq/compare.py "$(SWIFT_EVAL_DIR)" --routed
 
+swift-baseline:
+	$(PYTHON) experiments/swift-gptq/baseline.py "$(SWIFT_EVAL_DIR)"
+
 $(BUILD_DIR)/sweep_swift: experiments/swift-gptq/sweep.cpp experiments/swift-gptq/swift_dense.hpp src/generation.hpp $(BUILD_DIR)/model.o $(BUILD_DIR)/dflash2.o $(BUILD_DIR)/weights.o $(BUILD_DIR)/kernels.o $(BUILD_DIR)/vision.o $(BUILD_DIR)/safetensors.o $(BUILD_DIR)/tokenizer.o
+	$(NVCC) $(NVCCFLAGS) -Isrc $(filter %.cpp %.o,$^) -o "$@" $(LDFLAGS)
+
+$(BUILD_DIR)/test_verifier: tests/test_verifier.cpp ../common/test_verifier.hpp $(BUILD_DIR)/model.o $(BUILD_DIR)/dflash2.o $(BUILD_DIR)/weights.o $(BUILD_DIR)/kernels.o $(BUILD_DIR)/vision.o $(BUILD_DIR)/safetensors.o $(BUILD_DIR)/tokenizer.o
 	$(NVCC) $(NVCCFLAGS) -Isrc $(filter %.cpp %.o,$^) -o "$@" $(LDFLAGS)
 
 .PHONY: swift-sweep-report

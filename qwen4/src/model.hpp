@@ -316,6 +316,7 @@ public:
     Qwen4State& state() { return state_; }
 
 private:
+    friend struct VerifierTest;
     static constexpr int MAX_MTP_VERIFY = 8;  // 1 base + up to 7 draft tokens
 
     const ModelWeights* w_ = nullptr;

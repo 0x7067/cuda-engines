@@ -5,6 +5,7 @@
 #include "tokenizer.hpp"
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -21,13 +22,36 @@ static void check(bool ok, const std::string& what) {
     if (!ok) throw std::runtime_error(what);
 }
 
+// Export the exact forced prefixes to the independent CPU reference.
+static std::vector<std::vector<int32_t>> panel_inputs(Tokenizer& tokenizer) {
+    std::vector<std::vector<int32_t>> rows;
+    // Generate the same forced continuation in every mode.
+    for (const auto& [question, answer] : std::vector<std::pair<std::string, std::string>>{
+        {"Implement a stable merge of sorted lists in Python.", "def merge(a, b):\n    i = j = 0\n    out = []\n    while i < len(a) and j < len(b):\n        if a[i] <= b[j]:\n            out.append(a[i])"},
+        {"Call weather(city,date) for Recife on December 19, 2026. Return JSON.", R"({"name":"weather","arguments":{"city":"Recife","date":"2026-12-19","units":"celsius","language":"pt-BR","include_forecast":true,"include_hourly":false}})"},
+        {"Explique a diferença entre média e mediana.", "A média é a soma dos valores dividida pela quantidade de observações. A mediana é o valor central quando os dados estão em ordem crescente. Por exemplo, na sequência 1, 3, 11, a mediana é 3."},
+        {"Find the sum of the first 60 odd numbers. Explain.", "Pair consecutive squares: (n + 1)^2 - n^2 = 2n + 1. Summing from n = 0 to n = 59 cancels every intermediate square, leaving 60^2 = 3600."}}) {
+        ChatFormatOptions opts;
+        opts.reasoning_effort = "off";
+        auto prompt = tokenizer.encode_chat_tokens({{"user",question}}, opts);
+        auto text = tokenizer.encode(answer);
+        check(text.size() >= 32, "Panel needs 32 forced tokens");
+        check(prompt.size() > 1, "Empty panel prompt");
+        prompt.insert(prompt.end(), text.begin(), text.begin()+32);
+        rows.push_back(std::move(prompt));
+    }
+    return rows;
+}
+
 static void score(Qwen4Model& model, const fs::path& root, const std::string& name,
                   const std::vector<int32_t>& ids, Tokenizer& tokenizer, bool panel) {
     std::ofstream output(root / (name + ".f32"), std::ios::binary);
     std::vector<float> logits;
     auto step = [&](int32_t id) {
         model.forward_tokens(&id, 1, &logits);
-        check(logits.size() == ModelConfig::VOCAB_SIZE && cudaGetLastError() == cudaSuccess, "Logit failure");
+        check(logits.size() == ModelConfig::VOCAB_SIZE && cudaGetLastError() == cudaSuccess &&
+              std::all_of(logits.begin(), logits.end(), [](float x) { return std::isfinite(x); }),
+              "Logit failure");
         output.write(reinterpret_cast<char*>(logits.data()), logits.size() * sizeof(float));
     };
     model.reset_state();
@@ -36,21 +60,11 @@ static void score(Qwen4Model& model, const fs::path& root, const std::string& na
     check(bool(output), "Logit output failed");
     if (panel) {
         output.open(root / (name + ".panel"), std::ios::binary);
-        // Generate the same forced continuation in every mode.
-        for (const auto& [question, answer] : std::vector<std::pair<std::string, std::string>>{
-            {"Implement a stable merge of sorted lists in Python.", "def merge(a, b):\n    i = j = 0\n    out = []\n    while i < len(a) and j < len(b):\n        if a[i] <= b[j]:\n            out.append(a[i])"},
-            {"Call weather(city,date) for Recife on December 19, 2026. Return JSON.", R"({"name":"weather","arguments":{"city":"Recife","date":"2026-12-19","units":"celsius","language":"pt-BR","include_forecast":true,"include_hourly":false}})"},
-            {"Explique a diferença entre média e mediana.", "A média é a soma dos valores dividida pela quantidade de observações. A mediana é o valor central quando os dados estão em ordem crescente. Por exemplo, na sequência 1, 3, 11, a mediana é 3."},
-            {"Find the sum of the first 60 odd numbers. Explain.", "Pair consecutive squares: (n + 1)^2 - n^2 = 2n + 1. Summing from n = 0 to n = 59 cancels every intermediate square, leaving 60^2 = 3600."}}) {
-            ChatFormatOptions opts;
-            opts.reasoning_effort = "off";
-            auto prompt = tokenizer.encode_chat_tokens({{"user",question}}, opts);
-            auto text = tokenizer.encode(answer);
-            check(text.size() >= 32, "Panel needs 32 forced tokens");
+        for (const auto& row : panel_inputs(tokenizer)) {
+            size_t prefix = row.size()-32;
             model.reset_state();
-            model.forward_tokens(prompt.data(), prompt.size()-1);
-            step(prompt.back());
-            for (int i = 0; i < 31; ++i) step(text[i]);
+            model.forward_tokens(row.data(), prefix-1);
+            for (size_t i = prefix-1; i+1 < row.size(); ++i) step(row[i]);
         }
         output.close();
         check(bool(output), "Panel output failed");
@@ -233,11 +247,22 @@ static void compare_drafts(Qwen4Model& m, const Tokenizer& tok, const std::vecto
 }
 
 int main(int argc, char** argv) try {
+    if (argc == 3 && std::string(argv[1]) == "--panel-ids") {
+        Tokenizer tok;
+        check(tok.load_from_json_file(argv[2]), "Tokenizer failed");
+        for (auto& row : panel_inputs(tok)) {
+            for (size_t i = 0; i < row.size(); ++i) std::cout << (i ? " " : "") << row[i];
+            std::cout << '\n';
+        }
+        return 0;
+    }
+    const bool trace_dense = argc == 5 && std::string(argv[4]) == "--trace-dense";
+    const bool trace = trace_dense || (argc == 5 && std::string(argv[4]) == "--trace");
     const bool qualify = (argc == 5 || argc == 6) && std::string(argv[4]) == "--qualify";
     const bool with_draft = qualify && argc == 6;
     const bool verify = qualify || (argc == 5 && std::string(argv[4]) == "--check-dense");
-    check(argc == 4 || verify || (argc == 5 && std::string(argv[4]) == "--long"),
-          "Usage: sweep_swift QBIN EVAL_DIR TOKENIZER [--long|--check-dense|--qualify [DF2_DIR]]");
+    check(argc == 4 || verify || trace || (argc == 5 && std::string(argv[4]) == "--long"),
+          "Usage: sweep_swift QBIN EVAL_DIR TOKENIZER [--trace|--trace-dense|--long|--check-dense|--qualify [DF2_DIR]] or sweep_swift --panel-ids TOKENIZER");
     fs::path root(argv[2]);
     Tokenizer tok;
     check(tok.load_from_json_file(argv[3]), "Tokenizer failed");
@@ -247,7 +272,7 @@ int main(int argc, char** argv) try {
     check(tokens && tokens.peek()==EOF, "Invalid trace");
     for (auto t: ids) check(t>=0 && t<ModelConfig::VOCAB_SIZE, "Invalid token");
     ModelWeights w;
-    check(w.load_from_qbin(argv[1], false, verify ? (root/"dense.w8").string() : ""), "Weight load failed");
+    check(w.load_from_qbin(argv[1], false, (verify || trace_dense) ? (root/"dense.w8").string() : ""), "Weight load failed");
     auto original = w.layers;
     using K = KvCacheMode;
     auto run = [&](const std::string& name, K mode, bool panel) {
@@ -255,6 +280,16 @@ int main(int argc, char** argv) try {
         check(m.init(w,512,128,mode,true) && cudaGetLastError()==cudaSuccess, "Init failed");
         score(m,root,name,ids,tok,panel);
     };
+    if (trace) {
+        const std::string prefix = trace_dense ? "dense8-" : "kv-";
+        for (auto suffix : {"k8v5", "bf16"}) {
+            check(!fs::exists(root/(prefix+suffix+".f32")) && !fs::exists(root/(prefix+suffix+".panel")),
+                  "Refusing to overwrite existing trace");
+        }
+        run(prefix+"k8v5", K::K8V5, true);
+        run(prefix+"bf16", K::BF16, true);
+        return 0;
+    }
     if (verify) {
         // Compare directly with the previous run without overwriting its results.
         std::vector<float> logits, expected(ModelConfig::VOCAB_SIZE);

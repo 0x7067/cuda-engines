@@ -87,15 +87,31 @@ class Checkpoint:
 
 
 @torch.inference_mode()
-def run(root, out, start, stop):
+def run(root, out, start, stop, *, reader=None, panel=None, name="bf16", trace=None):
     out.mkdir(parents=True, exist_ok=True)
     torch.set_num_threads(6)
-    ckpt = Checkpoint(root)
+    ckpt = reader if reader is not None else Checkpoint(root)
     config = qwen.Qwen4MoeTextConfig.from_pretrained(root, local_files_only=True)
     config._attn_implementation = config._experts_implementation = "eager"
     if config.num_hidden_layers != 40 or not 0 <= start < stop <= 40:
         raise ValueError("Expected a nonempty layer range in Swift Qwen4")
-    ids = corpus(root)
+    if trace is None:
+        ids = corpus(root)
+    else:
+        if panel is None or len(trace) != LENGTH or min(trace) < 0 or max(trace) >= config.vocab_size:
+            raise ValueError("Only a full panel replay can use a supplied trace")
+        ids = torch.zeros(5, LENGTH, dtype=torch.long)
+        ids[-1] = torch.tensor(trace)
+    if panel is not None:
+        # Replace only the calibration sequences. The held-out trace stays
+        # in the same batch slot and is an independent reproducibility check.
+        if start or stop != 40 or len(panel) != len(ids)-1:
+            raise ValueError("A panel requires all layers and four independent rows")
+        for row, tokens in zip(ids[:-1], panel):
+            if not 32 < len(tokens) <= LENGTH or min(tokens) < 0 or max(tokens) >= config.vocab_size:
+                raise ValueError("Invalid panel tokens")
+            row.zero_()
+            row[:len(tokens)] = torch.tensor(tokens)
     if start:
         resume = torch.load(out / "resume.pt", weights_only=True)
         if resume["next"] != start or not torch.equal(ids, resume["ids"]):
@@ -105,7 +121,13 @@ def run(root, out, start, stop):
         hidden = ckpt.read(PREFIX + "embed_tokens.weight")[ids].repeat(
             1, 1, config.hc_count
         )
-        ids[-1].int().numpy().tofile(out / "tokens.i32")
+        frozen = out / "tokens.i32"
+        tokens = ids[-1].int().numpy().astype("<i4", copy=False).tobytes()
+        if frozen.exists():
+            if frozen.read_bytes() != tokens:
+                raise ValueError("Held-out token IDs differ from existing trace")
+        else:
+            frozen.write_bytes(tokens)
     positions = torch.arange(LENGTH).view(1, 1, -1).expand(3, len(ids), -1)
     rope = qwen.Qwen4MoeTextRotaryEmbedding(config)(hidden, positions)
     mask = qwen.create_compression_mask(
@@ -127,24 +149,34 @@ def run(root, out, start, stop):
         def capture(module, inputs, i=i):
             torch.save(inputs[0].clone(), out / f"inputs-{i}.pt")
 
-        layer.mlp.shared_expert.register_forward_pre_hook(capture)
+        if panel is None:
+            layer.mlp.shared_expert.register_forward_pre_hook(capture)
         hidden = layer.eval()(
             hidden, position_embeddings=rope, attention_mask=mask, ple_input_ids=ids
         )
         if not hidden.isfinite().all():
             raise ValueError(f"Non-finite output at layer {i}")
         del layer
-        torch.save({"next": i + 1, "ids": ids, "hidden": hidden}, out / "next.pt")
-        (out / "next.pt").replace(out / "resume.pt")
-        print("BF16 layer", i, flush=True)
+        if panel is None:
+            torch.save({"next": i + 1, "ids": ids, "hidden": hidden}, out / "next.pt")
+            (out / "next.pt").replace(out / "resume.pt")
+        print(name, "layer", i, flush=True)
     if stop == config.num_hidden_layers:
         with torch.device("meta"):
             mixer = qwen.Qwen4MoeTextGatedResidual(config, use_combine=False)
         ckpt.load(mixer, "hyper_connection_mixer.")
-        logits = torch.nn.functional.linear(
-            mixer(hidden[-1, :-1]), ckpt.read("lm_head.weight")
-        )
-        logits.float().numpy().tofile(out / "bf16.f32")
+        head = ckpt.read("lm_head.weight")
+
+        def save(rows, suffix):
+            logits = torch.nn.functional.linear(mixer(rows), head).float()
+            if not logits.isfinite().all():
+                raise ValueError("Non-finite logits")
+            logits.numpy().tofile(out / (name + suffix))
+
+        save(hidden[-1, :-1], ".f32")
+        if panel is not None:
+            # Each final prompt token predicts the first forced answer ID.
+            save(torch.cat([hidden[i, len(t)-33:len(t)-1] for i, t in enumerate(panel)]), ".panel")
 
 
 if __name__ == "__main__":

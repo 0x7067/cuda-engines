@@ -1,11 +1,11 @@
 #include "vision.hpp"
+#include "../../common/test_vision_reference.hpp"
 
 #include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
-#include <fstream>
 
 int main(int argc, char** argv) {
     const char* path = argc > 1 ? argv[1] : nullptr;
@@ -113,25 +113,6 @@ int main(int argc, char** argv) {
     }
     double mean = sum / result.size(), stddev = std::sqrt(squares / result.size() - mean * mean);
     std::printf("shape=[64,2048] min=%g max=%g mean=%g std=%g encode=%.1f ms\n", lo, hi, mean, stddev, ms);
-    if (argc > 2) {
-        std::vector<__nv_bfloat16> ref(result.size());
-        std::ifstream f(argv[2], std::ios::binary);
-        if (!f.read(reinterpret_cast<char*>(ref.data()), ref.size() * 2) || f.peek() != EOF) return 1;
-        double min_cos = 1, sq_error = 0;
-        for (int row = 0; row < 64; ++row) {
-            double xx = 0, yy = 0, xy = 0;
-            for (int d = 0; d < 2048; ++d) {
-                double x = float(result[row * 2048 + d]), y = float(ref[row * 2048 + d]);
-                xx += x * x;
-                yy += y * y;
-                xy += x * y;
-                sq_error += (x - y) * (x - y);
-            }
-            if (!(xy > 0)) return 1;
-            min_cos = std::min(min_cos, xy / std::sqrt(xx * yy));
-        }
-        std::printf("reference min row cosine=%.7f RMSE=%.7f\n", min_cos, std::sqrt(sq_error / result.size()));
-        if (min_cos < 0.995) return 1;
-    }
+    if (argc > 2 && !check_vision_reference<2048>(result, argv[2])) return 1;
     return stddev > 0 ? 0 : 1;
 }

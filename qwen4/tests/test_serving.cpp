@@ -79,6 +79,48 @@ static void check_chunk_replay(Workers& pool) {
     puts("PASS [two independent aligned GPU prefixes, divergent suffix, cold logits EXACT]");
 }
 
+static void check_greedy_verification(Qwen4Model& model) {
+    // Cross the 16-token page and QSA compression boundaries. Use only
+    // independent, single-row target calls for the reference trajectory.
+    const std::vector<int32_t> prompt{301, 379, 812, 912, 458, 390, 396, 375, 348, 362, 339, 390, 302, 800, 381};
+    model.reset_state();
+    const int32_t first = model.forward_tokens(prompt.data(), prompt.size());
+    model.remember_prompt(prompt, first);
+    std::vector<int32_t> serial{first};
+    std::vector<std::vector<float>> reference(10);
+    for (auto& logits : reference) {
+        serial.push_back(model.forward_tokens(&serial.back(), 1, &logits));
+        assert(!logits.empty());
+    }
+    for (int depth = 0; depth <= 7; ++depth) {
+        for (int matched = 0; matched <= depth; ++matched) {
+            int32_t anchor;
+            assert(model.replay_prompt(prompt, anchor) && anchor == first);
+            std::vector<int32_t> draft(serial.begin()+1, serial.begin()+depth+1);
+            if (matched < depth) draft[matched] ^= 1;
+            const auto got = model.verify_draft_tokens_greedy(anchor, draft);
+            assert(got.size() == size_t(matched + 1));
+            assert(std::equal(got.begin(), got.end(), serial.begin()+1));
+            assert(model.state().cur_pos == int(prompt.size() + got.size()));
+            // Exercise state left over after rollback. Checking only the
+            // emitted IDs could miss contamination from rejected rows.
+            int32_t pending = got.back();
+            for (size_t i = got.size(); i < got.size()+2; ++i) {
+                std::vector<float> logits;
+                pending = model.forward_tokens(&pending, 1, &logits);
+                assert(pending == serial[i+1]);
+                assert(logits.size() == reference[i].size());
+                if (std::memcmp(logits.data(), reference[i].data(), logits.size()*sizeof(float))) {
+                    std::fprintf(stderr, "post-verify logits differ depth=%d matched=%d row=%zu\n",
+                                 depth, matched, i);
+                    std::abort();
+                }
+            }
+        }
+    }
+    puts("PASS [36 greedy accept/reject paths, position and 2 continuation logit rows EXACT]");
+}
+
 static void check_sampled_verification(Qwen4Model& model) {
     const std::vector<int32_t> prompt{301, 379, 812, 912, 458, 390};
     model.reset_state();
@@ -155,6 +197,7 @@ int main() {
     ServerState secondary{b, tokenizer, nullptr, cfg, {1}, {}};
     secondary.cfg.prefix_cache_slots = 0;
     Workers pool{primary, &secondary, {}, {}, {}, 1, {}, {}, 0, {}, {}};
+    check_greedy_verification(a);
     check_sampled_verification(a);
     check_chunk_replay(pool);
     a.reset_state();
