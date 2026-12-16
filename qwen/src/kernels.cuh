@@ -253,6 +253,7 @@ void launch_softmax_probs_bf16(
     float inv_temp, float min_p, float* d_scratch, cudaStream_t s);
 
 // Filters M rows [M, V] in-place for top_k and/or top_p, re-normalizing each row to sum=1.
+// Top-k ties favor lower token IDs. Top-p includes all remaining ties at its cutoff.
 // d_scratch requires >= M * 16384 floats.
 void launch_topk_topp_filter_probs(
     float* probs_rows, int M, int V, int top_k, float top_p, float* d_scratch, cudaStream_t s);

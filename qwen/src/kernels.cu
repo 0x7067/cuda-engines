@@ -5043,44 +5043,60 @@ __device__ __forceinline__ float block_reduce_sum_1024(float v, int& cnt, float&
     return total;
 }
 
+// Each warp owns a contiguous interval, and visits it 32 tokens at a
+// time. Counting earlier warps, earlier groups, then earlier lanes gives
+// the exact rank among selected tokens. No atomic allocation or FP atomics.
+struct WarpRanks {
+    int prior;
+    int total;
+
+    __device__ __forceinline__ int next(bool selected) {
+        unsigned mask = __ballot_sync(0xffffffffu, selected);
+        unsigned earlier = (1u << (threadIdx.x & 31)) - 1u;
+        int rank = prior + __popc(mask & earlier);
+        prior += __popc(mask);
+        return rank;
+    }
+};
+
+__device__ __forceinline__ WarpRanks token_ranks(int local, int* warp_counts) {
+    int lane = threadIdx.x & 31;
+    int warp = threadIdx.x >> 5;
+    int sum = __reduce_add_sync(0xffffffffu, local);
+    if (lane == 0) warp_counts[warp] = sum;
+    __syncthreads();
+    int n = warp_counts[lane];
+    return {__reduce_add_sync(0xffffffffu, lane < warp ? n : 0),
+            __reduce_add_sync(0xffffffffu, n)};
+}
+
 __global__ void topk_topp_filter_kernel(
     float* __restrict__ probs_rows, int V, int top_k, float top_p,
     float* __restrict__ scratch_base) {
     int m = blockIdx.x;
     float* probs = probs_rows + static_cast<int64_t>(m) * V;
     float* c_vals = scratch_base + static_cast<int64_t>(m) * 16384;
-    int32_t* c_idxs = reinterpret_cast<int32_t*>(c_vals + 8192);
-
-    __shared__ int s_compact_cnt;
-    __shared__ int s_tie_budget;
-    __shared__ float s_keep_sum;
+    __shared__ int warp_counts[32];
     int tid = threadIdx.x;
-    if (tid == 0) {
-        s_compact_cnt = 0;
-        s_tie_budget = 0;
-        s_keep_sum = 0.0f;
-    }
-    __syncthreads();
+    int groups = (V + 1023) / 1024;
+    int begin = (tid >> 5) * groups * 32;
+    int end = min(begin + groups * 32, V);
+    int first = begin + (tid & 31);
 
     float l_sum = 0.0f;
     int l_cnt = 0;
     float l_mx = 0.0f;
-    for (int i = tid; i < V; i += 1024) {
+    for (int i = first; i < end; i += 32) {
         float p = probs[i];
         l_mx = fmaxf(l_mx, p);
         if (p > 1e-6f) {
             l_sum += p;
             ++l_cnt;
-            int slot = atomicAdd(&s_compact_cnt, 1);
-            if (slot < 8192) {
-                c_vals[slot] = p;
-                c_idxs[slot] = i;
-            }
         }
     }
     float p_max = l_mx;
-    float sum_gt = block_reduce_sum_1024(l_sum, l_cnt, p_max);
-    int n_comp = s_compact_cnt;
+    int n_comp = l_cnt;
+    float sum_gt = block_reduce_sum_1024(l_sum, n_comp, p_max);
     bool use_compact = (n_comp > 0 && n_comp <= 8192) &&
                        (top_p >= 0.9999f || sum_gt >= top_p) &&
                        (top_k <= 0 || n_comp >= top_k);
@@ -5090,6 +5106,19 @@ __global__ void topk_topp_filter_kernel(
         __syncthreads();
         if (tid == 0) probs[0] = 1.0f;
         return;
+    }
+
+    // Compact in token order. An atomic append here would change the
+    // rounding order of the subsequent probability sums on each run.
+    if (use_compact) {
+        auto ranks = token_ranks(l_cnt, warp_counts);
+        for (int base = begin; base < end; base += 32) {
+            int i = base + (tid & 31);
+            float p = i < end ? probs[i] : 0.0f;
+            int slot = ranks.next(p > 1e-6f);
+            if (p > 1e-6f) c_vals[slot] = p;
+        }
+        __syncthreads();
     }
 
     int search_n = use_compact ? n_comp : V;
@@ -5171,48 +5200,29 @@ __global__ void topk_topp_filter_kernel(
         }
     }
 
-    // Compute exact tie budget at `tau` if `top_k > 0`
+    // Keep all probabilities above tau, then the lowest token IDs
+    // tied at tau up to the remaining top-k budget. Top-p alone keeps
+    // the whole boundary group, just like the small-k radix path.
     float s_gt = 0.0f, dm = 0.0f;
-    int c_gt = 0;
-    for (int i = tid; i < V; i += 1024) {
+    int c_gt = 0, c_eq = 0;
+    for (int i = first; i < end; i += 32) {
         float p = probs[i];
         if (p > tau) { ++c_gt; s_gt += p; }
+        if (p == tau && tau > 0.0f) ++c_eq;
     }
     float total_kept_gt = block_reduce_sum_1024(s_gt, c_gt, dm);
-    if (tid == 0) {
-        if (top_k > 0 && top_k < V) {
-            s_tie_budget = max(0, top_k - c_gt);
-        } else {
-            s_tie_budget = V;
-        }
-        s_keep_sum = total_kept_gt;
-    }
-    __syncthreads();
-
-    for (int i = tid; i < V; i += 1024) {
-        float p = probs[i];
-        if (p > tau) {
-            // keep
-        } else if (p == tau && tau > 0.0f) {
-            int old = atomicSub(&s_tie_budget, 1);
-            if (old > 0) {
-                atomicAdd(&s_keep_sum, p);
-            } else {
-                probs[i] = 0.0f;
-            }
-        } else {
-            probs[i] = 0.0f;
-        }
-    }
-    __syncthreads();
-
-    float inv = (s_keep_sum > 1e-30f) ? (1.0f / s_keep_sum) : 0.0f;
-    if (inv > 0.0f) {
-        for (int i = tid; i < V; i += 1024) {
-            if (probs[i] > 0.0f) probs[i] *= inv;
-        }
-    } else if (tid == 0) {
-        probs[0] = 1.0f;
+    auto ranks = token_ranks(c_eq, warp_counts);
+    int budget = top_k > 0 && top_k < V ? max(0, top_k - c_gt) : V;
+    float kept = total_kept_gt + static_cast<float>(min(budget, ranks.total)) * tau;
+    float inv = kept > 1e-30f ? 1.0f / kept : 0.0f;
+    for (int base = begin; base < end; base += 32) {
+        int i = base + (tid & 31);
+        float p = i < end ? probs[i] : 0.0f;
+        bool tied = p == tau && tau > 0.0f;
+        int prior = ranks.next(tied);
+        bool keep = p > tau || (tied && prior < budget);
+        if (i < end)
+            probs[i] = inv > 0.0f ? (keep ? p * inv : 0.0f) : (i == 0 ? 1.0f : 0.0f);
     }
 }
 

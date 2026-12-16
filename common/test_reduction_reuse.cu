@@ -78,6 +78,10 @@ void exercise() {
     y.expect(5120, 5120, -1);
     repeated_stats<<<1,1024>>>(workspace.ptr);
     workspace.expect(0, 1024, 1);
+    Device<float> uniform(1025, 1.f / 1025), scratch(16384);
+    qwen::launch_topk_topp_filter_probs(uniform.ptr, 1, 1025, 65, 0.95f, scratch.ptr, nullptr);
+    uniform.expect(0, 65, 1.f / 65, 1e-7f);
+    uniform.expect(65, 960, 0);
 }
 #else
 void exercise() {

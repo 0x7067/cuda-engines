@@ -120,7 +120,7 @@ static void check_sampling() {
             original[vocabulary + token] = static_cast<float>((token * 73) % 997 + 1) / (vocabulary * 1000.0f);
             original[2 * vocabulary + token] = token >= vocabulary - 7 ? 1.0f / 7 : 0.0f;
         }
-        for (int top_k : {1, 20, 64}) {
+        for (int top_k : {1, 20, 64, 65, 128}) {
             for (float top_p : {0.6f, 0.95f, 1.0f}) {
                 check(cudaMemcpy(probabilities.data, original.data(), original.size() * sizeof(float), cudaMemcpyHostToDevice));
                 qwen::launch_topk_topp_filter_probs(probabilities.data, rows, vocabulary, top_k, top_p, scratch.data, nullptr);
@@ -152,7 +152,9 @@ static void check_sampling() {
                             if (value(indices[index]) >= threshold) expected[indices[index]] = value(indices[index]) * (1.0f / kept);
                     } else expected[0] = 1.0f;
                     for (int token = 0; token < vocabulary; ++token) {
-                        if (std::fabs(actual[row * vocabulary + token] - expected[token]) > 1e-7f) {
+                        float observed = actual[row * vocabulary + token];
+                        if (!std::isfinite(observed) || (observed > 0) != (expected[token] > 0) ||
+                            std::fabs(observed - expected[token]) > 1e-7f) {
                             std::fprintf(stderr, "sampling mismatch V=%d row=%d k=%d p=%g token=%d\n", vocabulary, row, top_k, top_p, token);
                             std::exit(1);
                         }
@@ -164,6 +166,46 @@ static void check_sampling() {
     std::puts("Sampling dense, tied, sparse, zero and partial tiles: PASS");
 }
 
+// Exercise both sides of the 8192-entry compaction limit. Dyadic inputs
+// make the expected kept mass exact. The first 32 nonzero scores
+// are strictly larger than every other score.
+static void check_fallback() {
+    constexpr int vocabulary = 248320;
+    Buffer<float> probabilities(vocabulary), scratch(16384);
+    std::vector<float> original(vocabulary), previous(vocabulary), actual(vocabulary);
+    for (int count : {8192, 8193}) {
+        std::fill(original.begin(), original.end(), 0.0f);
+        // The high scores account for 8224/16384. Split the last
+        // low score to obtain one extra positive without changing mass.
+        for (int i = 0; i < count; ++i)
+            original[i * 30] = (i < 32 ? 257 : 1) / 16384.0f;
+        if (count == 8193)
+            original[8191 * 30] = original[8192 * 30] = 0.5f / 16384;
+        for (int k : {0, 65, 8191}) {
+            for (float p : {0.5f, 0.999f}) {
+                int kept = p == 0.5f ? 32 : (k == 0 ? 8192 : k);
+                float mass = (8192 + kept - (count == 8193 && kept == 8192 ? 1 : 0)) / 16384.0f;
+                for (int rep = 0; rep < 4; ++rep) {
+                    check(cudaMemcpy(probabilities.data, original.data(), vocabulary * sizeof(float), cudaMemcpyHostToDevice));
+                    qwen::launch_topk_topp_filter_probs(probabilities.data, 1, vocabulary, k, p, scratch.data, nullptr);
+                    check(cudaMemcpy(actual.data(), probabilities.data, vocabulary * sizeof(float), cudaMemcpyDeviceToHost));
+                    for (int i = 0; i < vocabulary; ++i) {
+                        float expected = i < 30 * kept && original[i] >= 1.f / 16384
+                            ? original[i] * (1.0f / mass) : 0.0f;
+                        if (actual[i] != expected || (rep && previous[i] != actual[i])) {
+                            std::fprintf(stderr, "fallback n=%d k=%d p=%g rep=%d id=%d expected %.9g actual %.9g\n",
+                                         count, k, p, rep, i, expected, actual[i]);
+                            std::exit(1);
+                        }
+                    }
+                    previous = actual;
+                }
+            }
+        }
+    }
+    std::puts("Fallback compact and full rows, tied boundaries and replays: PASS");
+}
+
 int main(int argc, char** argv) {
     const bool bench = argc == 2 && !std::strcmp(argv[1], "--bench-pairs");
     if (argc > 1 && !bench) return 2;
@@ -171,6 +213,7 @@ int main(int argc, char** argv) {
     check_pair<256>(bench);
     if (bench) return 0;
     check_sampling();
+    check_fallback();
     Buffer<__nv_bfloat16> input(8 * 5120), weight(5120), residual(8 * 5120), reference_residual(8 * 5120);
     Buffer<__nv_bfloat16> output(8 * 5120), reference_output(8 * 5120), projection_weight(48 * 5120);
     Buffer<__nv_bfloat16> paired_weight(48 * 5120), paired_output(8 * 48);
