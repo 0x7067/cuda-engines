@@ -1990,7 +1990,7 @@ std::vector<int32_t> Qwen4Model::verify_draft_tokens_impl(
                 launch_qsa_indexer_qk_and_compress(
                     qk_raw, lw.full.indexer.q_layernorm, lw.full.indexer.k_layernorm,
                     nullptr, pos_start, n_accept, d_idx_q_, idx_ck, idx_tk, idx_tp,
-                    ModelConfig::ROPE_THETA, ModelConfig::RMS_EPS, true, stream_);
+                    ModelConfig::ROPE_THETA, ModelConfig::RMS_EPS, true, stream_, nullptr, d_rope_delta_);
                 ++fi;
             }
         }

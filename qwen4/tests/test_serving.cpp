@@ -121,6 +121,80 @@ static void check_greedy_verification(Qwen4Model& model) {
     puts("PASS [36 greedy accept/reject paths, position and 2 continuation logit rows EXACT]");
 }
 
+static void check_multimodal_rejection(const ModelWeights& weights) {
+    // Exercise sparse selection past the 2048-token budget. Use the actual
+    // image layout with stand-in embeddings from the small synthetic vocab.
+    constexpr int block = ModelConfig::IDX_COMPRESS_RATIO;
+    constexpr int start = ModelConfig::IDX_BUDGET_TOKENS + block;
+    std::vector<PreprocessedImage> images(1);
+    images[0].rows = 4;
+    images[0].cols = 8;
+    std::vector<int32_t> prompt(start, 301);
+    prompt[0] = VisionConfig::START;
+    std::fill_n(prompt.begin() + 1, images[0].num_tokens(), VisionConfig::PAD);
+    prompt[1 + images[0].num_tokens()] = VisionConfig::END;
+    std::unordered_map<uint64_t, int32_t> cache_ids;
+    ImageTokenLayout layout;
+    layout.layout(prompt.data(), start, 0, block, &images, cache_ids);
+    const int delta = layout.next_position - start;
+    assert(delta == -24);
+    std::fill_n(prompt.begin(), images[0].num_tokens() + 2, 302);
+
+    Qwen4Model model;
+    assert(model.init(weights, 2112, 64, KvCacheMode::WHT4));
+    const auto& state = model.state();
+    assert(state.num_full == 1);
+    const int32_t first = model.forward_multimodal(prompt.data(), start, layout.positions.data(),
+                                                   nullptr, nullptr, nullptr, delta);
+    Qwen4StateSnapshot prefix;
+    assert(first >= 0 && model.capture_state_snapshot(prefix) && prefix.rope_delta == delta);
+    // Only the live tail is defined until all four rows form a compressed key.
+    auto keys = [&](int n) {
+        constexpr int width = ModelConfig::IDX_HEAD_DIM;
+        auto* src = n < block ? state.idx_tail_k : state.idx_compressed_k + start / block * width;
+        std::vector<uint16_t> bits((n < block ? n : 1) * width);
+        assert(cudaMemcpy(bits.data(), src, bits.size() * sizeof(uint16_t),
+                          cudaMemcpyDeviceToHost) == cudaSuccess);
+        return bits;
+    };
+    std::vector<int32_t> serial{first};
+    std::vector<std::vector<uint16_t>> reference;
+    for (int n = 1; n <= block; ++n) {
+        serial.push_back(model.forward_tokens(&serial.back(), 1));
+        reference.push_back(keys(n));
+    }
+
+    bool exact = true;
+    for (int n = 1; n <= block; ++n) {
+        assert(model.restore_state_snapshot(prefix));
+        std::vector<int32_t> drafts(serial.begin() + 1, serial.end());
+        drafts[n - 1] ^= 1;  // force rejection after consuming n target inputs
+        auto got = model.verify_draft_tokens_greedy(first, drafts);
+        assert(int(got.size()) == n && std::equal(got.begin(), got.end(), serial.begin() + 1));
+        assert(state.cur_pos == start + n);
+        if (n < block) {
+            int3 pos[block];
+            assert(cudaMemcpy(pos, state.idx_tail_pos, n * sizeof(int3), cudaMemcpyDeviceToHost) == cudaSuccess);
+            assert(keys(n) == reference[n - 1]);
+            for (int j = 0; j < n; ++j) {
+                const int expected = layout.next_position + j;
+                if (pos[j].x != expected || pos[j].y != expected || pos[j].z != expected) {
+                    std::fprintf(stderr, "QSA replay n=%d tail[%d]=(%d,%d,%d) expected %d\n",
+                                 n, j, pos[j].x, pos[j].y, pos[j].z, expected);
+                    exact = false;
+                }
+            }
+            for (int j = n; j < block; ++j) model.forward_tokens(&serial[j], 1);
+        }
+        if (keys(block) != reference.back()) {
+            std::fprintf(stderr, "QSA compressed key differs from serial decode after replay n=%d\n", n);
+            exact = false;
+        }
+    }
+    assert(exact);
+    puts("PASS [QSA rejection after image layout, M-RoPE tail positions and compressed keys EXACT]");
+}
+
 static void check_sampled_verification(Qwen4Model& model) {
     const std::vector<int32_t> prompt{301, 379, 812, 912, 458, 390};
     model.reset_state();
@@ -176,6 +250,7 @@ int main() {
     alarm(60);
     ModelWeights weights;
     assert(weights.init_synthetic(4, 16, 4096, 64, false));
+    check_multimodal_rejection(weights);
     Qwen4Model a, b;
     for (auto* model : {&a, &b}) assert(model->init(weights, 1024, 32, KvCacheMode::WHT4));
     // Large decoded pieces fill a small socket in just a few tokens.
