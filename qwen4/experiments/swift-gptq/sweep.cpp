@@ -1,4 +1,5 @@
 #include "swift_dense.hpp"
+#include "../../../common/test_continuations.hpp"
 // Single-process, single-model quantization sweep. All overlays are device-only.
 #include "generation.hpp"
 #include "model.hpp"
@@ -146,12 +147,16 @@ static constexpr Trial trials[] = {
     {"count", "List every integer from 1 to 601 separated by commas. Start with 1.", "off"}
 };
 
-static DraftRun generate(Qwen4Model& m, const Tokenizer& tok, const Trial& trial,
-                         bool sample, int limit, bool suffix = false) {
+static std::vector<int32_t> render(const Tokenizer& tok, const Trial& trial) {
     ChatFormatOptions opts;
     opts.reasoning_effort = trial.effort;
     opts.add_generation_prompt = true;
-    auto prompt = tok.encode_chat_tokens({{"user", trial.question}}, opts);
+    return tok.encode_chat_tokens({{"user", trial.question}}, opts);
+}
+
+static DraftRun generate(Qwen4Model& m, const Tokenizer& tok, const Trial& trial,
+                         bool sample, int limit, bool suffix = false, int mtp = 0) {
+    auto prompt = render(tok, trial);
     m.reset_state();
     m.reset_sampling_seen();
     DraftRun result;
@@ -174,9 +179,11 @@ static DraftRun generate(Qwen4Model& m, const Tokenizer& tok, const Trial& trial
         const int depth = draft_limit(limit - int(result.ids.size()));
         const int drafts = m.dflash2() ? schedule.next(depth) : 0;
         const bool match = suffix && !cooldown && matcher.propose(cur, depth, depth, proposals);
-        if (drafts || match) {
+        if (drafts || match || mtp) {
             std::vector<int32_t> batch;
-            if (match) {
+            if (mtp) {
+                batch = m.decode_step_mtp_greedy(cur, std::min(mtp, depth));
+            } else if (match) {
                 batch = sample
                     ? m.verify_draft_tokens_sampled(cur, proposals, sp, result.ids, result.rng)
                     : m.verify_draft_tokens_greedy(cur, proposals);
@@ -187,6 +194,7 @@ static DraftRun generate(Qwen4Model& m, const Tokenizer& tok, const Trial& trial
                     : m.decode_step_dflash2_greedy(cur, drafts);
                 schedule.observe(int(batch.size()));
             }
+            check(!batch.empty(), "Empty verification result");
             ++result.verified;
             result.emitted += batch.size();
             for (auto id : batch) {
@@ -207,6 +215,66 @@ static DraftRun generate(Qwen4Model& m, const Tokenizer& tok, const Trial& trial
     result.rate = (result.ids.size() - 1) / std::chrono::duration<double>(Clock::now() - start).count();
     check(cudaGetLastError() == cudaSuccess && int(result.ids.size()) <= limit, "Bad draft generation");
     return result;
+}
+
+// Untimed evidence for the same greedy workloads as --bench-suite and
+// --qualify. Score download can alter scheduling. Compare the ordinary
+// production path with the instrumented serial history as well.
+static void continuations(const ModelWeights& w, const Tokenizer& tok,
+                          const fs::path& dir, const char* dflash) {
+    const int count = dflash ? 6 : 3, limit = dflash ? 192 : 128;
+    Continuations out(dir, ModelConfig::VOCAB_SIZE);
+    std::vector<DraftRun> serial;
+    int suffix_checks = 0;
+    {
+        Qwen4Model m;
+        check(m.init(w, dflash ? 262144 : 8192, 512, KvCacheMode::K8V5, true),
+              "Target allocation failed");
+        for (int i = 0; i < count; ++i) {
+            Trial t = trials[i];
+            if (!dflash) t.effort = "high";
+            const auto prompt = render(tok, t);
+            const auto& ref = serial.emplace_back(generate(m, tok, t, false, limit));
+            check(int(ref.ids.size()) == limit, "Unexpected stop in greedy workload");
+            out.record(t.name, "prompt", prompt);
+            out.record(t.name, "serial", ref.ids);
+            m.reset_state();
+            m.reset_sampling_seen();
+            std::vector<float> logits;
+            for (int j = 0; j < limit; ++j) {
+                auto id = j ? m.forward_tokens(&ref.ids[j-1], 1, &logits)
+                            : m.forward_tokens(prompt.data(), int(prompt.size()), &logits);
+                check(id == ref.ids[j] && cudaGetLastError() == cudaSuccess, "Serial readback changed ID");
+                out.scores(logits.data(), int(logits.size()), id);
+            }
+            if (dflash) {
+                auto suffix = generate(m, tok, t, false, limit, true);
+                check(suffix.ids == ref.ids && suffix.rng == ref.rng, "Suffix mismatch");
+                suffix_checks += suffix.verified;
+                out.record(t.name, "suffix", suffix.ids);
+            } else {
+                for (int depth = 1; depth <= 4; ++depth) {
+                    auto test = generate(m, tok, t, false, limit, false, depth);
+                    check(test.verified && test.ids == ref.ids, "MTP mismatch");
+                    out.record(t.name, ("mtp" + std::to_string(depth)).c_str(), test.ids);
+                }
+            }
+        }
+    }
+    if (dflash) {
+        check(suffix_checks > 0, "No suffix verification");
+        DFlash2Drafter draft;
+        Qwen4Model m;
+        check(draft.load(dflash, 512, true) && m.init(w, 262144, 512, KvCacheMode::K8V5, true)
+              && m.attach_dflash2(&draft), "Failed to attach DFlash");
+        for (int i = 0; i < count; ++i) {
+            auto test = generate(m, tok, trials[i], false, limit);
+            check(test.verified && test.ids == serial[i].ids && test.rng == serial[i].rng, "DFlash mismatch");
+            out.record(trials[i].name, "dflash", test.ids);
+        }
+    }
+    out.finish(count * limit);
+    std::printf("Greedy replay %d x %d IDs and serial choices EXACT\n", count, limit);
 }
 
 static std::vector<DraftRun> draft_baseline(const ModelWeights& w, const Tokenizer& tok) {
@@ -261,11 +329,20 @@ int main(int argc, char** argv) try {
     const bool qualify = (argc == 5 || argc == 6) && std::string(argv[4]) == "--qualify";
     const bool with_draft = qualify && argc == 6;
     const bool verify = qualify || (argc == 5 && std::string(argv[4]) == "--check-dense");
-    check(argc == 4 || verify || trace || (argc == 5 && std::string(argv[4]) == "--long"),
-          "Usage: sweep_swift QBIN EVAL_DIR TOKENIZER [--trace|--trace-dense|--long|--check-dense|--qualify [DF2_DIR]] or sweep_swift --panel-ids TOKENIZER");
+    const bool decode = (argc == 5 || argc == 7) && std::string(argv[4]) == "--continuations";
+    check(argc == 4 || verify || trace || decode || (argc == 5 && std::string(argv[4]) == "--long"),
+          "Usage: sweep_swift QBIN EVAL_DIR TOKENIZER [--trace|--trace-dense|--long|--check-dense|--qualify [DF2_DIR]|--continuations [DENSE_W8 DF2_DIR]] or sweep_swift --panel-ids TOKENIZER");
     fs::path root(argv[2]);
     Tokenizer tok;
     check(tok.load_from_json_file(argv[3]), "Tokenizer failed");
+    if (decode) {
+        ModelWeights target;
+        bool swift = argc == 7;
+        check(target.load_from_qbin(argv[1], !swift, swift ? argv[5] : "") &&
+              (swift || target.mtp.loaded), "Missing weights or MTP");
+        continuations(target, tok, root, swift ? argv[6] : nullptr);
+        return 0;
+    }
     std::vector<int32_t> ids(128);
     std::ifstream tokens(root/"tokens.i32", std::ios::binary);
     tokens.read(reinterpret_cast<char*>(ids.data()), ids.size()*4);

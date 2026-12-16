@@ -1,5 +1,6 @@
 // Full-model test. Run on an exclusive GPU after make check.
 #include "model.hpp"
+#include "../../common/test_continuations.hpp"
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -24,6 +25,21 @@ struct TargetTrace {
 
     static void check(bool ok, const char* msg) {
         if (!ok) throw std::runtime_error(msg);
+    }
+
+    // Replay the exact timed greedy history, including an emitted stop ID.
+    static void replay(InklingModel& model, Continuations& out, const Row& prompt, const Row& ids) {
+        model.reset_sequence();
+        check(!prompt.empty() && prompt.size() <= InklingModel::MAX_PREFILL_CHUNK &&
+              model.ensure_pages_for_len(int(prompt.size()+ids.size())+16), "Invalid greedy prefix");
+        model.forward_target(prompt.data(), int(prompt.size()), 0, false);
+        for (size_t i = 0; i < ids.size(); ++i) {
+            if (i) model.forward_target(&ids[i-1], 1, int(prompt.size()+i-1), false);
+            check(cudaMemcpyAsync(model.h_logits_, model.ws_logits_, vocab * sizeof(float),
+                                  cudaMemcpyDeviceToHost, model.stream_) == cudaSuccess &&
+                  cudaStreamSynchronize(model.stream_) == cudaSuccess, "Serial readback failed");
+            out.scores(model.h_logits_, vocab, ids[i]);
+        }
     }
 
     // Exercise the real input copies, including graph replays, with the
@@ -335,12 +351,18 @@ struct TargetTrace {
 }  // namespace inkling
 
 int main(int argc, char** argv) try {
+    std::unique_ptr<Continuations> capture;
+    if (argc >= 6 && std::string(argv[argc-2]) == "--continuations") {
+        if (std::string(argv[argc-3]) != "--bench") return 2;
+        capture = std::make_unique<Continuations>(argv[argc-1], inkling::TargetTrace::vocab);
+        argc -= 2;
+    }
     const bool limits = argc == 4 && std::string(argv[3]) == "--boundaries";
     if (limits) --argc;
     bool bench = argc >= 4 && std::string(argv[argc-1]) == "--bench";
     if (bench) --argc;
     if (argc != 3 && argc != 5) {
-        std::fprintf(stderr, "Usage: test_greedy MODEL.ibin TOKENIZER.json [--boundaries | [PANEL_IDS OUTPUT.panel] [--bench]]\n");
+        std::fprintf(stderr, "Usage: test_greedy MODEL.ibin TOKENIZER.json [--boundaries | [PANEL_IDS OUTPUT.panel] [--bench [--continuations DIR]]]\n");
         return 2;
     }
     inkling::InklingModel model;
@@ -350,6 +372,7 @@ int main(int argc, char** argv) try {
     if (argc == 5 && !inkling::TargetTrace::run(model, argv[3], argv[4])) ++failures;
     inkling::RenderOptions render;
     render.reasoning_effort = 0;
+    std::vector<std::pair<Continuations::Row, Continuations::Row>> histories;
     auto compare = [&](const char* name, const char* text, int limit, int stop_at = -1, int round = 0) {
         inkling::ChatMessage user;
         user.role = "user";
@@ -391,6 +414,14 @@ int main(int argc, char** argv) try {
                     name, ok ? "EXACT" : "FAIL", ref.token_ids.size(), got.token_ids.size(),
                     got.dspark_accepted_tokens, got.dspark_draft_tokens, ref.finish_reason.c_str(),
                     got.finish_reason.c_str(), round, ref.decode_ms, got.decode_ms);
+        if (capture && round && ok) {
+            if (round == 1) {
+                histories.emplace_back(prompt, ref.token_ids);
+                capture->record(name, "prompt", prompt);
+            }
+            capture->record(name, ("serial" + std::to_string(round)).c_str(), ref.token_ids);
+            capture->record(name, ("dspark" + std::to_string(round)).c_str(), got.token_ids);
+        }
         if (!ok) {
             auto [a, b] = std::mismatch(ref.token_ids.begin(), ref.token_ids.end(),
                                         got.token_ids.begin(), got.token_ids.end());
@@ -411,6 +442,11 @@ int main(int argc, char** argv) try {
             compare("python", code, 64, -1, round);
             compare("portuguese", "Explique em português a diferença entre média e mediana.", 64, -1, round);
             compare("arithmetic", "What is 2 + 2? Answer with just the number.", 64, -1, round);
+        }
+        if (capture && !failures) {
+            for (const auto& [prompt, ids] : histories)
+                inkling::TargetTrace::replay(model, *capture, prompt, ids);
+            capture->finish(64 + 64 + 39);
         }
     }
     if (proposals == 0 || accepted == 0 || proposals == accepted) {

@@ -99,7 +99,7 @@ swift-quality:
 swift-baseline:
 	$(PYTHON) experiments/swift-gptq/baseline.py "$(SWIFT_EVAL_DIR)"
 
-$(BUILD_DIR)/sweep_swift: experiments/swift-gptq/sweep.cpp experiments/swift-gptq/swift_dense.hpp src/generation.hpp $(BUILD_DIR)/model.o $(BUILD_DIR)/dflash2.o $(BUILD_DIR)/weights.o $(BUILD_DIR)/kernels.o $(BUILD_DIR)/vision.o $(BUILD_DIR)/safetensors.o $(BUILD_DIR)/tokenizer.o
+$(BUILD_DIR)/sweep_swift: experiments/swift-gptq/sweep.cpp experiments/swift-gptq/swift_dense.hpp ../common/test_continuations.hpp src/generation.hpp $(BUILD_DIR)/model.o $(BUILD_DIR)/dflash2.o $(BUILD_DIR)/weights.o $(BUILD_DIR)/kernels.o $(BUILD_DIR)/vision.o $(BUILD_DIR)/safetensors.o $(BUILD_DIR)/tokenizer.o
 	$(NVCC) $(NVCCFLAGS) -Isrc $(filter %.cpp %.o,$^) -o "$@" $(LDFLAGS)
 
 $(BUILD_DIR)/test_verifier: ../common/test_verifier.hpp
