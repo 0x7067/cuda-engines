@@ -1,5 +1,6 @@
 #include "model.hpp"
 #include "kernels.cuh"
+#include "dspark_verify.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -81,13 +82,13 @@ void InklingModel::free_all() {
     if (d_spec_probs_) { cudaFree(d_spec_probs_); d_spec_probs_ = nullptr; }
     if (scratch_arena_) { cudaFree(scratch_arena_); scratch_arena_ = nullptr; }
     if (h_logits_) { cudaFreeHost(h_logits_); h_logits_ = nullptr; }
-    if (h_tokens_pinned_) { cudaFreeHost(h_tokens_pinned_); h_tokens_pinned_ = nullptr; }
-    if (h_step_pos_pinned_) { cudaFreeHost(h_step_pos_pinned_); h_step_pos_pinned_ = nullptr; }
+    if (inputs_) { cudaFreeHost(inputs_); inputs_ = nullptr; }
     if (h_argmax_pinned_) { cudaFreeHost(h_argmax_pinned_); h_argmax_pinned_ = nullptr; }
     if (h_spec_pinned_) { cudaFreeHost(h_spec_pinned_); h_spec_pinned_ = nullptr; }
     if (h_spec_probs_pinned_) { cudaFreeHost(h_spec_probs_pinned_); h_spec_probs_pinned_ = nullptr; }
     if (h_stage_pinned_) { cudaFreeHost(h_stage_pinned_); h_stage_pinned_ = nullptr; }
     for (int i = 0; i < STAGE_SLOTS; ++i) {
+        if (copied_[i]) { cudaEventDestroy(copied_[i]); copied_[i] = nullptr; }
         if (stage_events_[i]) { cudaEventDestroy(stage_events_[i]); stage_events_[i] = nullptr; }
     }
 }
@@ -367,8 +368,10 @@ bool InklingModel::allocate_kv_and_workspace() {
     if (cudaMalloc(&d_argmax_, 8 * sizeof(int32_t)) != cudaSuccess) return false;
     if (cudaMalloc(&d_spec_probs_, 7 * sizeof(float)) != cudaSuccess) return false;
     if (cudaHostAlloc(&h_logits_, 8ull * V * sizeof(float), cudaHostAllocDefault) != cudaSuccess) return false;
-    if (cudaHostAlloc(&h_tokens_pinned_, MAX_T * sizeof(int32_t), cudaHostAllocDefault) != cudaSuccess) return false;
-    if (cudaHostAlloc(&h_step_pos_pinned_, sizeof(int32_t), cudaHostAllocDefault) != cudaSuccess) return false;
+    if (cudaHostAlloc(&inputs_, STAGE_SLOTS * sizeof(Input), cudaHostAllocDefault) != cudaSuccess) return false;
+    for (auto& event : copied_) {
+        if (cudaEventCreateWithFlags(&event, cudaEventDisableTiming) != cudaSuccess) return false;
+    }
     if (cudaHostAlloc(&h_argmax_pinned_, 8 * sizeof(int32_t), cudaHostAllocDefault) != cudaSuccess) return false;
     if (cudaHostAlloc(&h_spec_pinned_, 7 * sizeof(int32_t), cudaHostAllocDefault) != cudaSuccess) return false;
     if (cudaHostAlloc(&h_spec_probs_pinned_, 7 * sizeof(float), cudaHostAllocDefault) != cudaSuccess) return false;
@@ -714,19 +717,33 @@ bool InklingModel::restore_best_session_from_host(const std::vector<int32_t>& pr
     return true;
 }
 
+// A queued H2D transfer keeps reading pinned memory after cudaMemcpyAsync
+// returns. Stream order protects device consumers, but only a completed
+// copy releases its source slot for the next prefill chunk or graph step.
+void InklingModel::stage_inputs(const int32_t* tokens, int count, int position) {
+    auto& input = inputs_[input_slot_];
+    auto event = copied_[input_slot_];
+    input_slot_ = (input_slot_ + 1) % STAGE_SLOTS;
+    cudaEventSynchronize(event);  // initially complete before the first record
+    const size_t bytes = static_cast<size_t>(count) * sizeof(int32_t);
+    std::memcpy(input.tokens, tokens, bytes);
+    cudaMemcpyAsync(d_token_ids_, input.tokens, bytes, cudaMemcpyHostToDevice, stream_);
+    if (position >= 0) {
+        input.position = position;
+        cudaMemcpyAsync(d_step_pos_, &input.position, sizeof(int32_t), cudaMemcpyHostToDevice, stream_);
+    }
+    cudaEventRecord(event, stream_);
+}
+
 void InklingModel::forward_target(const int32_t* h_tokens, int T, int start_pos,
                                   bool compute_all_logits, bool record_verify_hist,
                                   const __nv_bfloat16* d_img_embeds,
                                   const std::vector<ImgSpan>* img_spans, bool use_graph) {
-    std::memcpy(h_tokens_pinned_, h_tokens, static_cast<size_t>(T) * sizeof(int32_t));
-    cudaMemcpyAsync(d_token_ids_, h_tokens_pinned_, static_cast<size_t>(T) * sizeof(int32_t),
-                    cudaMemcpyHostToDevice, stream_);
-
     const bool serial = T == 1 && !compute_all_logits && !record_verify_hist;
     const bool verify = T == 8 && compute_all_logits && record_verify_hist;
-    if ((serial || verify) && !d_img_embeds) {
-        *h_step_pos_pinned_ = start_pos;
-        cudaMemcpyAsync(d_step_pos_, h_step_pos_pinned_, sizeof(int32_t), cudaMemcpyHostToDevice, stream_);
+    const bool device_position = (serial || verify) && !d_img_embeds;
+    stage_inputs(h_tokens, T, device_position ? start_pos : -1);
+    if (device_position) {
         auto& graph = serial ? graph_t1_exec_ : graph_t8_exec_;
         if (use_graph && !graph) {
             cudaStreamSynchronize(stream_);
@@ -1071,10 +1088,7 @@ void InklingModel::draft_propose(int32_t anchor_token, int anchor_pos, int32_t o
     // Ensure pages exist up to anchor_pos + B BEFORE graph launch
     ensure_pages_for_len(anchor_pos + B);
 
-    *h_tokens_pinned_ = anchor_token;
-    cudaMemcpyAsync(d_token_ids_, h_tokens_pinned_, sizeof(int32_t), cudaMemcpyHostToDevice, stream_);
-    *h_step_pos_pinned_ = anchor_pos;
-    cudaMemcpyAsync(d_step_pos_, h_step_pos_pinned_, sizeof(int32_t), cudaMemcpyHostToDevice, stream_);
+    stage_inputs(&anchor_token, 1, anchor_pos);
 
     if (!graph_draft_exec_) {
         cudaStreamSynchronize(stream_);
@@ -1104,10 +1118,7 @@ void InklingModel::draft_propose_and_verify(int32_t anchor_token, int anchor_pos
     // Ensure pages exist up to anchor_pos + B BEFORE graph launch
     ensure_pages_for_len(anchor_pos + B);
 
-    *h_tokens_pinned_ = anchor_token;
-    cudaMemcpyAsync(d_token_ids_, h_tokens_pinned_, sizeof(int32_t), cudaMemcpyHostToDevice, stream_);
-    *h_step_pos_pinned_ = anchor_pos;
-    cudaMemcpyAsync(d_step_pos_, h_step_pos_pinned_, sizeof(int32_t), cudaMemcpyHostToDevice, stream_);
+    stage_inputs(&anchor_token, 1, anchor_pos);
 
     if (!graph_dspark_step_exec_) {
         cudaStreamSynchronize(stream_);
@@ -1247,7 +1258,7 @@ int32_t InklingModel::sample_token(const float* logits, const GenerateParams& pa
     // Fast greedy path
     if (params.temperature <= 1e-5f) {
         int best = 0;
-        float best_v = -1e30f;
+        float best_v = -INFINITY;
         for (int i = 0; i < V; ++i) {
             float v = logits[i];
             if (v > best_v) { best_v = v; best = i; }
@@ -1281,7 +1292,7 @@ int32_t InklingModel::sample_token(const float* logits, const GenerateParams& pa
     }
     if (cands.empty()) return 0;
 
-    std::sort(cands.begin(), cands.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
+    std::sort(cands.begin(), cands.end(), dspark::ranked);
     if (params.top_k > 0 && static_cast<int>(cands.size()) > params.top_k) {
         cands.resize(params.top_k);
     }
@@ -1332,7 +1343,8 @@ GenerateResult InklingModel::generate(const std::vector<int32_t>& prompt_ids,
     res.prompt_tokens = static_cast<int>(prompt_ids.size());
     stats_.prompt_tokens_total.fetch_add(res.prompt_tokens);
 
-    if (prompt_ids.empty() || static_cast<int>(prompt_ids.size()) >= max_model_len_) {
+    if (params.max_tokens <= 0 || prompt_ids.empty() ||
+        prompt_ids.size() >= static_cast<size_t>(max_model_len_)) {
         res.finish_reason = "length";
         stats_.requests_active.fetch_sub(1);
         return res;
@@ -1413,7 +1425,8 @@ GenerateResult InklingModel::generate(const std::vector<int32_t>& prompt_ids,
     double t_prefill0 = now_ms();
     int pos = common;
     int prompt_len = static_cast<int>(prompt_ids.size());
-    if (!ensure_pages_for_len(prompt_len + params.max_tokens + 16)) {
+    const int limit = std::min(params.max_tokens, max_model_len_ - prompt_len);
+    if (!ensure_pages_for_len(prompt_len + limit + 16)) {
         if (d_img_embeds) cudaFree(d_img_embeds);
         res.finish_reason = "length";
         stats_.requests_active.fetch_sub(1);
@@ -1526,9 +1539,8 @@ GenerateResult InklingModel::generate(const std::vector<int32_t>& prompt_ids,
         return res;
     }
 
-    // Decode loop (1-token or DSpark 7-token speculative verification with zero-cost conv rollback!)
-    // Supports BOTH greedy (temperature <= 1e-5) AND exact lossless probabilistic rejection sampling
-    // (temperature > 0, e.g. Inkling v3's recommended temperature=0.6)!
+    // Compare greedy IDs directly. Rejection sampling instead targets
+    // equality in distribution, subject to the numerical sampler's error.
     bool use_spec = dspark_enabled_ && params.use_dspark && (params.repetition_penalty == 1.0f);
 
     // Sparse top-candidate softmax helper (zero 200K vector allocations!)
@@ -1541,7 +1553,7 @@ GenerateResult InklingModel::generate(const std::vector<int32_t>& prompt_ids,
         float inv_t = 1.0f / temp;
         float cutoff = mx - 16.0f * temp;
         for (int i = 0; i < V; ++i) if (lg[i] >= cutoff) cands.emplace_back(lg[i], i);
-        std::sort(cands.begin(), cands.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
+        std::sort(cands.begin(), cands.end(), dspark::ranked);
         if (top_k > 0 && static_cast<int>(cands.size()) > top_k) cands.resize(top_k);
         double sum = 0.0;
         for (auto& c : cands) { c.first = std::exp((c.first - mx) * inv_t); sum += c.first; }
@@ -1589,35 +1601,52 @@ GenerateResult InklingModel::generate(const std::vector<int32_t>& prompt_ids,
         return false;
     };
 
-    while (res.completion_tokens < params.max_tokens && pos + 8 < max_model_len_) {
+    // Each output consumes one input. The last output remains pending,
+    // including on a cancellation, a stop or a reasoning transition.
+    auto commit_inputs = [&](int count, const int32_t* extra) {
+        if (dspark_enabled_) {
+            draft_store_context(count, pos);
+            if (count > 1) {
+                for (auto* tap : ws_dflare_taps_) {
+                    cudaMemcpyAsync(tap, tap + static_cast<size_t>(count - 1) * InklingConfig::HIDDEN,
+                                    InklingConfig::HIDDEN * sizeof(__nv_bfloat16),
+                                    cudaMemcpyDeviceToDevice, stream_);
+                }
+            }
+        }
+        seq_.tokens.push_back(next_tok);
+        seq_.tokens.insert(seq_.tokens.end(), extra, extra + (count - 1));
+        pos += count;
+    };
+    // Apply the same context reserve after every emitted token in both paths.
+    auto room = [&](int consumed) {
+        return res.completion_tokens < limit && pos + consumed + 8 < max_model_len_;
+    };
+    auto over_budget = [&] { return budget > 0 && in_thinking && thinking_tokens >= budget; };
+    while (room(0)) {
         bool rep_loop = detect_rep_loop();
         if (rep_loop && !in_thinking) {
             res.finish_reason = "stop";
             break;
         }
         // Check reasoning budget (or stuck thinking loop): inject <|end_message|><|message_model|><|content_text|>
-        if ((budget > 0 && in_thinking && thinking_tokens >= budget) || (rep_loop && in_thinking)) {
+        if (over_budget() || (rep_loop && in_thinking)) {
             int32_t forced[3] = {
                 tokenizer_.end_message_id(),
                 tokenizer_.message_model_id(),
                 tokenizer_.content_text_id()
             };
             int32_t batch[4] = { next_tok, forced[0], forced[1], forced[2] };
-            forward_target(batch, 4, pos, false, false);
-            if (dspark_enabled_) {
-                draft_store_context(4, pos);
-                for (int tap = 0; tap < 4; ++tap) {
-                    cudaMemcpyAsync(ws_dflare_taps_[tap],
-                                    ws_dflare_taps_[tap] + 3ull * InklingConfig::HIDDEN,
-                                    InklingConfig::HIDDEN * sizeof(__nv_bfloat16),
-                                    cudaMemcpyDeviceToDevice, stream_);
-                }
-            }
-            for (int k = 0; k < 4; ++k) seq_.tokens.push_back(batch[k]);
-            pos += 4;
-            in_thinking = false;
+            int count = 0;
             bool cont = true;
-            for (int k = 0; k < 3 && cont; ++k) cont = emit_tok(forced[k]);
+            for (int32_t tok : forced) {
+                ++count;
+                cont = emit_tok(tok) && !is_stop(tok) && room(count);
+                if (!cont) break;
+            }
+            if (cont) ++count;  // consume the third marker to sample the next output
+            forward_target(batch, count, pos, false, false);
+            commit_inputs(count, forced);
             if (!cont) break;
             cudaMemcpyAsync(h_logits_, ws_logits_, InklingConfig::VOCAB_SIZE * sizeof(float),
                             cudaMemcpyDeviceToHost, stream_);
@@ -1635,9 +1664,9 @@ GenerateResult InklingModel::generate(const std::vector<int32_t>& prompt_ids,
             res.dspark_draft_tokens += 7;
             stats_.dspark_draft_total.fetch_add(7);
 
-            int accepted = 0;
-            int32_t bonus = 0;
             const int32_t* spec = h_spec_pinned_;
+            const bool gpu_rejection = !greedy && params.top_p >= 1.0f && params.top_k <= 0 &&
+                                       params.min_p >= 0.0f && params.min_p <= 1.0f;
 
             if (greedy) {
                 launch_argmax_f32(ws_logits_, d_argmax_, 8, InklingConfig::UNPADDED_VOCAB_SIZE,
@@ -1645,10 +1674,8 @@ GenerateResult InklingModel::generate(const std::vector<int32_t>& prompt_ids,
                 cudaMemcpyAsync(h_argmax_pinned_, d_argmax_, 8 * sizeof(int32_t),
                                 cudaMemcpyDeviceToHost, stream_);
                 cudaStreamSynchronize(stream_);
-                while (accepted < 7 && h_argmax_pinned_[accepted] == spec[accepted]) ++accepted;
-                bonus = h_argmax_pinned_[accepted];
-            } else if (params.top_p >= 0.9999f && params.top_k <= 0) {
-                // Fast GPU exact speculative rejection sampling (Gumbel-Max residual with min_p):
+            } else if (gpu_rejection) {
+                // GPU rejection sampling (Gumbel-Max residual with min_p):
                 // Copies only 88 bytes D2H total (spec + probs + argmax) instead of 6.4 MB!
                 uint64_t step_seed = xorshift64(rng_state);
                 launch_spec_verify_sample_f32(
@@ -1661,114 +1688,63 @@ GenerateResult InklingModel::generate(const std::vector<int32_t>& prompt_ids,
                 cudaMemcpyAsync(h_argmax_pinned_, d_argmax_, 8 * sizeof(int32_t),
                                 cudaMemcpyDeviceToHost, stream_);
                 cudaStreamSynchronize(stream_);
-
-                bool rejected = false;
-                for (int s = 0; s < 7; ++s) {
-                    double r = static_cast<double>(xorshift64(rng_state) >> 11) * (1.0 / 9007199254740992.0);
-                    if (r < static_cast<double>(h_spec_probs_pinned_[s])) {
-                        ++accepted;
-                    } else {
-                        bonus = h_argmax_pinned_[s];
-                        rejected = true;
-                        break;
-                    }
-                }
-                if (!rejected) {
-                    bonus = h_argmax_pinned_[7];
-                }
             } else {
-                // Exact lossless speculative rejection sampling for deterministic (delta) draft proposal:
-                //   Accept spec[s] with probability p_s(spec[s]);
-                //   On reject, sample bonus from residual p_s'(x) = p_s(x) / (1 - p_s(spec[s])) for x != spec[s].
-                // Marginal output distribution is provably 100% identical to target p_s(x)!
                 cudaMemcpyAsync(h_logits_, ws_logits_, 8ull * InklingConfig::VOCAB_SIZE * sizeof(float),
                                 cudaMemcpyDeviceToHost, stream_);
                 cudaStreamSynchronize(stream_);
-
-                bool rejected = false;
-                for (int s = 0; s < 7; ++s) {
-                    const float* p_lg = h_logits_ + static_cast<size_t>(s) * InklingConfig::VOCAB_SIZE;
-                    build_target_cands(p_lg, params.temperature, params.top_p, params.top_k, params.min_p, cands_buf);
-                    int32_t tok = spec[s];
-                    float pt = 0.0f;
-                    for (const auto& c : cands_buf) {
-                        if (c.second == tok) { pt = c.first; break; }
-                    }
-                    double r = static_cast<double>(xorshift64(rng_state) >> 11) * (1.0 / 9007199254740992.0);
-                    if (r < static_cast<double>(pt)) {
-                        ++accepted;
-                    } else {
-                        double rsum = 0.0;
-                        for (const auto& c : cands_buf) if (c.second != tok) rsum += c.first;
-                        if (rsum > 1e-12) {
-                            double u = static_cast<double>(xorshift64(rng_state) >> 11) * (1.0 / 9007199254740992.0) * rsum;
-                            double acc = 0.0;
-                            bonus = cands_buf.back().second;
-                            for (const auto& c : cands_buf) {
-                                if (c.second == tok) continue;
-                                acc += c.first;
-                                if (acc >= u) { bonus = c.second; break; }
-                            }
-                        } else {
-                            bonus = tok;  // p(tok) == 1.0
-                        }
-                        rejected = true;
-                        break;
-                    }
-                }
-                if (!rejected) {
-                    bonus = sample_token(h_logits_ + 7ull * InklingConfig::VOCAB_SIZE,
-                                         params, seq_.tokens, rng_state);
-                }
             }
 
-            // Truncate accepted at first EOS or max_tokens BEFORE committing KV/conv state
-            // so post-EOS phantom tokens are never stored in seq_.tokens or prefix cache.
-            int emit_accepted = 0;
-            bool hit_stop_in_spec = false;
-            for (int k = 0; k < accepted; ++k) {
-                ++emit_accepted;
-                if (is_stop(spec[k]) || (res.completion_tokens + emit_accepted) >= params.max_tokens) {
-                    hit_stop_in_spec = true;
-                    break;
+            auto uniform = [&] {
+                return static_cast<double>(xorshift64(rng_state) >> 11) * 0x1p-53;
+            };
+            auto choose = [&](int row) -> dspark::Decision {
+                if (greedy) {
+                    const int32_t id = h_argmax_pinned_[row];
+                    return {id, row < 7 && id == spec[row]};
                 }
-            }
-            accepted = emit_accepted;
-
-            res.dspark_accepted_tokens += accepted;
-            stats_.dspark_accepted_total.fetch_add(accepted);
-
-            int commit_count = accepted + 1;  // next_tok + accepted spec tokens
-            // ZERO-COST exact conv-state rollback to exact `commit_count` (1..8)!
-            if (commit_count < 8) {
-                commit_conv_verify(commit_count);
-            }
-            // Store draft context KV for the exact committed tokens & copy tail DFlare tap to row 0
-            draft_store_context(commit_count, pos);
-            if (commit_count > 1) {
-                for (int tap = 0; tap < 4; ++tap) {
-                    cudaMemcpyAsync(ws_dflare_taps_[tap],
-                                    ws_dflare_taps_[tap] + static_cast<size_t>(commit_count - 1) * InklingConfig::HIDDEN,
-                                    InklingConfig::HIDDEN * sizeof(__nv_bfloat16),
-                                    cudaMemcpyDeviceToDevice, stream_);
+                if (gpu_rejection) {
+                    if (row < 7 && uniform() < h_spec_probs_pinned_[row]) return {spec[row], true};
+                    return {h_argmax_pinned_[row], false};
                 }
-            }
-            seq_.tokens.push_back(next_tok);
-            for (int k = 0; k < accepted; ++k) seq_.tokens.push_back(spec[k]);
-            pos += commit_count;
+                const float* lg = h_logits_ + static_cast<size_t>(row) * InklingConfig::VOCAB_SIZE;
+                if (row == 7) return {sample_token(lg, params, seq_.tokens, rng_state), false};
 
-            bool stopped = false;
-            for (int k = 0; k < accepted; ++k) {
-                if (is_stop(spec[k])) { emit_tok(spec[k]); stopped = true; break; }
-                if (!emit_tok(spec[k]) || res.completion_tokens >= params.max_tokens) {
-                    stopped = true; break;
+                // Deterministic proposal. Accept with its target probability.
+                // On rejection the residual is the target with this ID removed.
+                build_target_cands(lg, params.temperature, params.top_p, params.top_k, params.min_p, cands_buf);
+                if (cands_buf.empty()) return {0, false};
+                const int32_t tok = spec[row];
+                float pt = 0.0f;
+                for (const auto& c : cands_buf) {
+                    if (c.second == tok) { pt = c.first; break; }
                 }
-            }
-            if (stopped || hit_stop_in_spec) break;
+                if (uniform() < pt) return {tok, true};
+                double rsum = 0.0;
+                for (const auto& c : cands_buf) if (c.second != tok) rsum += c.first;
+                if (rsum <= 0.0) return {tok, false};
+                const double u = uniform() * rsum;
+                double acc = 0.0;
+                int32_t last = tok;
+                for (const auto& c : cands_buf) {
+                    if (c.second == tok) continue;
+                    last = c.second;
+                    acc += c.first;
+                    if (acc >= u) break;
+                }
+                return {last, false};
+            };
 
-            next_tok = bonus;
-            if (is_stop(next_tok)) { emit_tok(next_tok); break; }
-            if (!emit_tok(next_tok)) break;
+            bool cont = true;
+            const auto prefix = dspark::verify(choose, [&](int32_t id, int count) {
+                cont = emit_tok(id) && !is_stop(id) && room(count);
+                return cont && !over_budget() && !detect_rep_loop();
+            });
+            res.dspark_accepted_tokens += prefix.matches;
+            stats_.dspark_accepted_total.fetch_add(prefix.matches);
+            if (prefix.count < 8) commit_conv_verify(prefix.count);
+            commit_inputs(prefix.count, spec);
+            next_tok = prefix.pending;
+            if (!cont) break;
         } else {
             // Standard 1-token autoregressive decode step
             forward_target(&next_tok, 1, pos, /*compute_all_logits=*/false, false);
@@ -1795,7 +1771,7 @@ GenerateResult InklingModel::generate(const std::vector<int32_t>& prompt_ids,
         }
     }
 
-    if (res.completion_tokens >= params.max_tokens && !res.token_ids.empty() && !is_stop(res.token_ids.back())) {
+    if (!room(0) && !res.token_ids.empty() && !is_stop(res.token_ids.back())) {
         res.finish_reason = "length";
     }
     res.decode_ms = now_ms() - t_decode0;

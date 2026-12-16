@@ -139,6 +139,7 @@ private:
 
     void reset_sequence();
     bool ensure_pages_for_len(int needed_len);
+    void stage_inputs(const int32_t* tokens, int count, int position);
 
     // Core target forward pass for tokens[0..T-1] starting at `start_pos`
     // Computes logits_f32 [T, VOCAB_SIZE] (softcapped) on GPU and captures 4 DFlare taps [4, T, H]
@@ -238,7 +239,7 @@ private:
     cudaGraphExec_t graph_draft_exec_ = nullptr;
     cudaGraphExec_t graph_dspark_step_exec_ = nullptr;
 
-    // Activation scratch workspace (sized for MAX_PREFILL_CHUNK = 128 tokens)
+    // Activation scratch workspace (sized for MAX_PREFILL_CHUNK tokens)
     void* scratch_arena_ = nullptr;
     __nv_bfloat16* ws_stack_ = nullptr;          // [5, MAX_T, 2304]
     __nv_bfloat16* ws_prelude_partial_ = nullptr;// [MAX_T, 2304]
@@ -293,8 +294,13 @@ private:
     static constexpr int STAGE_SLOTS = 4;
     static constexpr size_t STAGE_CHUNK_BYTES = 16ull * 1024 * 1024;
     float* h_logits_ = nullptr;                  // [8, VOCAB_SIZE]
-    int32_t* h_tokens_pinned_ = nullptr;         // [MAX_PREFILL_CHUNK]
-    int32_t* h_step_pos_pinned_ = nullptr;       // [1]
+    struct Input {
+        int32_t tokens[MAX_PREFILL_CHUNK];
+        int32_t position;
+    };
+    Input* inputs_ = nullptr;                  // [STAGE_SLOTS]
+    cudaEvent_t copied_[STAGE_SLOTS] = {};
+    int input_slot_ = 0;
     int32_t* h_argmax_pinned_ = nullptr;         // [8]
     int32_t* h_spec_pinned_ = nullptr;           // [7]
     float* h_spec_probs_pinned_ = nullptr;       // [7]

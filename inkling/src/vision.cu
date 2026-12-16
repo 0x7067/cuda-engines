@@ -142,6 +142,7 @@ __global__ void vision_layernorm_kernel(
     }
     __syncthreads();
     float mean = sm[0];
+    __syncthreads();  // Finish all mean reads before warp 0 reuses sm[0] for variance.
 
     float vsum = 0.0f;
     for (int i = threadIdx.x; i < D; i += blockDim.x) {

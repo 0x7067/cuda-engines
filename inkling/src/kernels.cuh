@@ -334,14 +334,17 @@ void launch_markov_logits_argmax(const float* base_logits,   // [V]
                                  float softcap,
                                  cudaStream_t stream);
 
-// Simple GPU argmax over FP32 logits [T, V] -> out[T]
+// GPU argmax over FP32 logits [T, V] -> out[T]. Lowest ID wins ties.
+// Ignore NaNs and -infinity. Return zero if no other value occurs.
 void launch_argmax_f32(const float* logits, int32_t* out_ids, int T, int V, int ld,
                        cudaStream_t stream);
 
-// GPU exact speculative rejection sampling (for top_p=1, top_k=0, any min_p >= 0):
+// GPU speculative rejection sampling (top_p=1, top_k=0, min_p in [0,1]).
+// Uses FP32 reductions, a finite hash and the serial sampler's 16*T cutoff.
+// Near min_p, log/exp rounding can differ from the CPU implementation.
 // For each row r in 0..7:
-//   - computes exact target softmax prob p_r(spec_ids[r]) for r < 7 -> out_spec_probs[r]
-//   - samples exact residual token argmax_{i != spec_ids[r]} (lg[i]/T + Gumbel_i) (or full p_7 for r==7)
+//   - computes target softmax prob p_r(spec_ids[r]) for r < 7 -> out_spec_probs[r]
+//   - samples residual token argmax_{i != spec_ids[r]} (lg[i]/T + Gumbel_i) (or full p_7 for r==7)
 //     -> out_bonus_ids[r]
 // Eliminates the 6.4 MB D2H logits copy and CPU 200K-vocab scan!
 void launch_spec_verify_sample_f32(const float* logits,        // [8, ld]

@@ -1,4 +1,5 @@
 #include "kernels.cuh"
+#include "gumbel.cuh"
 #include "../../common/paired_sum.cuh"
 #include "weights.hpp"
 #include "../../common/wht4.cuh"
@@ -3647,6 +3648,12 @@ __global__ void argmax_reduce_stage2_kernel(const float* __restrict__ bval,
     out[0] = best_i;
 }
 
+// Within a thread IDs are visited in ascending order. Across threads the
+// shuffle and shared-memory trees visit IDs out of order.
+__device__ __forceinline__ bool better_f32(float value, int32_t id, float best, int32_t best_id) {
+    return value > best || (value == best && id < best_id);
+}
+
 __global__ void argmax_f32_kernel(const float* __restrict__ logits,
                                   int32_t* __restrict__ out_ids,
                                   int V, int ld) {
@@ -3669,7 +3676,7 @@ __global__ void argmax_f32_kernel(const float* __restrict__ logits,
     s_idx[tid] = best_i;
     __syncthreads();
     for (int s = 128; s > 0; s >>= 1) {
-        if (tid < s && s_val[tid + s] > s_val[tid]) {
+        if (tid < s && better_f32(s_val[tid + s], s_idx[tid + s], s_val[tid], s_idx[tid])) {
             s_val[tid] = s_val[tid + s];
             s_idx[tid] = s_idx[tid + s];
         }
@@ -4264,7 +4271,7 @@ __device__ __forceinline__ float warp_reduce_max(float v) {
     return v;
 }
 
-__device__ __forceinline__ float hash_uniform_open01(uint64_t seed, uint32_t row, uint32_t idx) {
+__device__ __forceinline__ float hash_gumbel(uint64_t seed, uint32_t row, uint32_t idx) {
     uint64_t x = seed ^ (static_cast<uint64_t>(row) * 0x9E3779B97F4A7C15ull) ^
                  (static_cast<uint64_t>(idx) * 0xBF58476D1CE4E5B9ull);
     x ^= x >> 30;
@@ -4272,18 +4279,17 @@ __device__ __forceinline__ float hash_uniform_open01(uint64_t seed, uint32_t row
     x ^= x >> 27;
     x *= 0x94D049BB133111EBull;
     x ^= x >> 31;
-    // Uniform in (0, 1) strictly away from 0 and 1 for safe -log(-log(u))
-    uint32_t r24 = static_cast<uint32_t>(x >> 40);
-    return (static_cast<float>(r24) + 0.5f) * (1.0f / 16777216.0f);
+    return gumbel_from_bucket(static_cast<uint32_t>(x >> 40));
 }
 
-// GPU exact speculative rejection sampling (8 blocks x 256 threads):
-//   - Row r < 7: computes exact p_r(spec_ids[r]) and Gumbel-Max sample over i != spec_ids[r]
+// GPU speculative rejection sampling (8 blocks x 256 threads):
+//   - Row r < 7: computes p_r(spec_ids[r]) and Gumbel-Max sample over i != spec_ids[r]
 //   - Row r == 7: computes Gumbel-Max sample over all i in [0..V)
 __global__ void spec_verify_sample_f32_kernel(
     const float* __restrict__ logits,
     const int32_t* __restrict__ spec_ids,
     float inv_temp,
+    float cutoff_width,
     float min_scaled,
     uint64_t rng_seed,
     float* __restrict__ out_spec_probs,
@@ -4301,6 +4307,7 @@ __global__ void spec_verify_sample_f32_kernel(
         if (v > mx) mx = v;
     }
     __shared__ float sm_val[8];
+    __shared__ float sm_row_max;  // sm_val[0] may be reused before the last warp reads the maximum.
     __shared__ int32_t sm_idx[8];
     mx = warp_reduce_max(mx);
     if ((tid & 31) == 0) sm_val[tid >> 5] = mx;
@@ -4308,22 +4315,23 @@ __global__ void spec_verify_sample_f32_kernel(
     if (tid == 0) {
         float m = sm_val[0];
         for (int w = 1; w < 8; ++w) if (sm_val[w] > m) m = sm_val[w];
-        sm_val[0] = m;
+        sm_row_max = m;
     }
     __syncthreads();
-    float row_max = sm_val[0];
+    const float row_max = sm_row_max;
+    const float cutoff = row_max - cutoff_width;
 
-    // Pass 2: min_p-filtered sum_exp + exact Gumbel-Max residual argmax
+    // Pass 2: the serial sampler always applies the raw logit cutoff
+    // before min_p, even when min_p is smaller than exp(-16).
     float sum_e = 0.0f;
     float best_g = -INFINITY;
     int32_t best_id = (excl >= 0 && excl < V) ? excl : 0;
     for (int i = tid; i < V; i += blockDim.x) {
         float scaled = (row[i] - row_max) * inv_temp;
-        if (scaled >= min_scaled) {
+        if (row[i] >= cutoff && scaled >= min_scaled) {
             sum_e += __expf(scaled);
             if (i != excl) {
-                float u = hash_uniform_open01(rng_seed, static_cast<uint32_t>(r), static_cast<uint32_t>(i));
-                float gumbel = -__logf(-__logf(u));
+                float gumbel = hash_gumbel(rng_seed, static_cast<uint32_t>(r), static_cast<uint32_t>(i));
                 float score = scaled + gumbel;
                 if (score > best_g) {
                     best_g = score;
@@ -4344,7 +4352,7 @@ __global__ void spec_verify_sample_f32_kernel(
             float p_tok = 0.0f;
             if (excl >= 0 && excl < V && tot > 0.0f) {
                 float sc = (row[excl] - row_max) * inv_temp;
-                p_tok = (sc >= min_scaled) ? (__expf(sc) / tot) : 0.0f;
+                p_tok = (row[excl] >= cutoff && sc >= min_scaled) ? (__expf(sc) / tot) : 0.0f;
             }
             out_spec_probs[r] = p_tok;
         }
@@ -4355,7 +4363,7 @@ __global__ void spec_verify_sample_f32_kernel(
     for (int off = 16; off > 0; off >>= 1) {
         float og = __shfl_down_sync(0xFFFFFFFFu, best_g, off);
         int32_t oi = __shfl_down_sync(0xFFFFFFFFu, best_id, off);
-        if (og > best_g) { best_g = og; best_id = oi; }
+        if (better_f32(og, oi, best_g, best_id)) { best_g = og; best_id = oi; }
     }
     if ((tid & 31) == 0) {
         sm_val[tid >> 5] = best_g;
@@ -4366,7 +4374,7 @@ __global__ void spec_verify_sample_f32_kernel(
         float bg = sm_val[0];
         int32_t bi = sm_idx[0];
         for (int w = 1; w < 8; ++w) {
-            if (sm_val[w] > bg) { bg = sm_val[w]; bi = sm_idx[w]; }
+            if (better_f32(sm_val[w], sm_idx[w], bg, bi)) { bg = sm_val[w]; bi = sm_idx[w]; }
         }
         if (r < 7) {
             // If no other token survived min_p (best_g == -INFINITY), clamp p_tok = 1.0
@@ -4394,10 +4402,11 @@ void launch_spec_verify_sample_f32(const float* logits,
                                    int V, int ld,
                                    cudaStream_t stream,
                                    float min_p) {
-    float inv_temp = 1.0f / fmaxf(temperature, 1e-6f);
-    float min_scaled = (min_p > 0.0f && min_p < 1.0f) ? logf(min_p) : -16.0f;
+    const float temp = fmaxf(temperature, 1e-6f);
+    const float min_scaled = min_p > 0.0f ? logf(fminf(min_p, 1.0f)) : -INFINITY;
     spec_verify_sample_f32_kernel<<<8, 256, 0, stream>>>(
-        logits, spec_ids, inv_temp, min_scaled, rng_seed, out_spec_probs, out_bonus_ids, V, ld);
+        logits, spec_ids, 1.0f / temp, 16.0f * temp, min_scaled, rng_seed,
+        out_spec_probs, out_bonus_ids, V, ld);
 }
 
 }  // namespace inkling

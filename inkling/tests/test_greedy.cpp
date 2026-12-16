@@ -1,7 +1,9 @@
 // Full-model test. Run on an exclusive GPU after make check.
 #include "model.hpp"
 #include <algorithm>
+#include <chrono>
 #include <cmath>
+#include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
@@ -9,6 +11,8 @@
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <thread>
+#include <utility>
 #include <vector>
 #include <cuda_runtime.h>
 
@@ -20,6 +24,229 @@ struct TargetTrace {
 
     static void check(bool ok, const char* msg) {
         if (!ok) throw std::runtime_error(msg);
+    }
+
+    // Exercise the real input copies, including graph replays, with the
+    // stream deliberately behind the CPU. Observe what the GPU received.
+    static bool staging(InklingModel& model) {
+        model.reset_sequence();
+        check(model.ensure_pages_for_len(2048), "Page allocation failed");
+        constexpr int chunk = InklingModel::MAX_PREFILL_CHUNK;
+        Row tokens(2*chunk+9);
+        for (size_t i = 0; i < tokens.size(); ++i) tokens[i] = 200 + int(i);
+        model.forward_target(tokens.data(), 1, 0, false);
+        check(cudaStreamSynchronize(model.stream_) == cudaSuccess, "Graph warmup failed");
+        model.reset_sequence();
+        check(model.ensure_pages_for_len(2048), "Page allocation failed");
+        int32_t* received = nullptr;
+        check(cudaHostAlloc(&received, (tokens.size()+9)*sizeof(int32_t), cudaHostAllocDefault)
+              == cudaSuccess, "Host staging allocation failed");
+        check(cudaLaunchHostFunc(model.stream_, [](void*) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        }, nullptr) == cudaSuccess, "Queue delay failed");
+        const auto copy = [&](int32_t* dst, const int32_t* src, int n) {
+            check(cudaMemcpyAsync(dst, src, n*sizeof(int32_t), cudaMemcpyDeviceToHost,
+                                  model.stream_) == cudaSuccess, "Input readback failed");
+        };
+        for (int i = 0; i < int(tokens.size());) {
+            int n = i < 2*chunk ? chunk : 1;
+            model.forward_target(tokens.data()+i, n, i, false);
+            copy(received+i, model.d_token_ids_, n);
+            if (n == 1) copy(received+tokens.size()+i-2*chunk, model.d_step_pos_, 1);
+            i += n;
+        }
+        check(cudaStreamSynchronize(model.stream_) == cudaSuccess, "Asynchronous prefill failed");
+        int ids = 0, positions = 0;
+        for (size_t i = 0; i < tokens.size(); ++i) ids += received[i] != tokens[i];
+        for (int i = 0; i < 9; ++i) positions += received[tokens.size()+i] != 2*chunk+i;
+        check(cudaFreeHost(received) == cudaSuccess, "Input readback release failed");
+        std::printf("queued inputs wrong IDs=%d/%zu positions=%d/9\n", ids, tokens.size(), positions);
+        return !ids && !positions;
+    }
+
+    struct Checkpoint {
+        std::vector<uint16_t> hidden, kv, taps;
+        std::vector<uint32_t> scores;
+    };
+
+    static Checkpoint resume(InklingModel& model, Row visible) {
+        // Capture the actual committed history before consuming the pending
+        // token. A matching host prefix alone cannot detect a wrong rollback.
+        using C = InklingConfig;
+        Checkpoint state;
+        check(cudaStreamSynchronize(model.stream_) == cudaSuccess, "Commit failed");
+        auto save = [](auto& dest, const __nv_bfloat16* src, size_t size) {
+            size_t offset = dest.size();
+            dest.resize(offset + size);
+            check(cudaMemcpy(dest.data() + offset, src, size * sizeof(*src), cudaMemcpyDeviceToHost)
+                  == cudaSuccess, "State readback failed");
+        };
+        constexpr size_t rows = C::NUM_VISITS * 2 * 3;
+        save(state.hidden, model.hidden_conv_states_, rows * C::HIDDEN);
+        save(state.kv, model.kv_conv_states_, rows * C::KV_DIM);
+        for (auto* tap : model.ws_dflare_taps_) save(state.taps, tap, C::HIDDEN);
+
+        // No reset. The entire prompt except the final token must be cached.
+        // Two one-output requests expose the first and second serial rows.
+        GenerateParams next;
+        next.use_dspark = false;
+        next.temperature = 0;
+        next.max_tokens = 1;
+        next.reasoning_budget = 0;
+        next.seed = 42;
+        state.scores.resize(2 * vocab);
+        for (int i = 0; i < 2; ++i) {
+            auto r = model.generate(visible, next);
+            check(r.cached_tokens == int(visible.size()) - 1 && model.seq_.tokens == visible &&
+                  r.finish_reason != "error" && r.token_ids.size() == 1 && r.completion_tokens == 1 &&
+                  r.dspark_draft_tokens == 0, "Serial resume missed the committed prefix");
+            const float* scores = model.h_logits_;
+            check(std::all_of(scores, scores + vocab, [](float x) { return std::isfinite(x); }) &&
+                  std::max_element(scores, scores + vocab) - scores == r.token_ids[0],
+                  "Invalid score row after resume");
+            std::memcpy(state.scores.data() + i * vocab, scores, vocab * sizeof(float));
+            visible.push_back(r.token_ids[0]);
+        }
+        return state;
+    }
+
+    static void sampled(InklingModel& model) {
+        ChatMessage msg;
+        msg.role = "user";
+        msg.content = "Write a Python function that merges two sorted lists. Return only code.";
+        RenderOptions opt;
+        opt.reasoning_effort = 0;
+        const auto prompt = model.tokenizer().render_chat_messages({msg}, nullptr, opt);
+        GenerateParams gp;
+        gp.max_tokens = 16;
+        gp.seed = 42;
+        gp.reasoning_budget = 0;
+        auto run = [&] {
+            model.reset_sequence();
+            auto r = model.generate(prompt, gp);
+            check(r.finish_reason != "error" && !r.token_ids.empty() &&
+                  r.cached_tokens == 0 && (!gp.use_dspark || r.dspark_draft_tokens > 0),
+                  "Sample did not exercise the requested path");
+            return r.token_ids;
+        };
+        // With a singleton support the residual and target are deterministic.
+        gp.temperature = 0;
+        gp.use_dspark = false;
+        const Row greedy = run();
+        gp.use_dspark = true;
+        gp.temperature = 0.6f;
+        gp.top_k = 1;
+        check(run() == greedy, "DSpark top-k=1 changed greedy output");
+        // For larger supports test reproducibility within each sampler.
+        // The GPU and CPU consume different random draws.
+        for (int k : {32, 0}) {
+            gp.top_k = k;
+            const Row first = run();
+            check(run() == first, "DSpark sampled replay changed at a fixed seed");
+            std::printf("Inkling sampled DSpark top_k=%d seed=42 repeated %zu IDs EXACT\n", k, first.size());
+        }
+    }
+
+    static bool boundaries(InklingModel& model) {
+        int failures = !staging(model);
+        const int capacity = model.max_model_len_;
+        int proposals = 0, accepted = 0, closures = 0, resumed = 0;
+        Row stop_at;
+        for (int i = 0; i < 17; ++i) {
+            const bool reasoning = i >= 9 && i != 15;
+            RenderOptions opt;
+            opt.reasoning_effort = reasoning ? 1 : 0;
+            ChatMessage msg;
+            msg.role = "user";
+            msg.content = "Write a Python function that merges two sorted lists. Return only code.";
+            auto prompt = model.tokenizer().render_chat_messages({msg}, nullptr, opt);
+            GenerateParams gp;
+            gp.temperature = 0;
+            gp.seed = 42;
+            gp.max_tokens = i == 0 ? 0 : i >= 9 && i < 15 ? i-6 : 16;
+            gp.reasoning_budget = reasoning ? 1 : 0;
+            if (i == 15) gp.stop_token_ids = stop_at;
+            // Stop at the first injected reasoning marker. The second
+            // marker, message_model, can also open the completion.
+            if (i == 16) gp.stop_token_ids = {model.tokenizer().end_message_id()};
+            int cancel_at = i >= 5 && i <= 8 ? i-3 : -1;
+            Checkpoint serial;
+            auto run = [&](bool draft) {
+                model.reset_sequence();
+                model.max_model_len_ = i >= 1 && i <= 4 ? int(prompt.size())+8+i : capacity;
+                gp.use_dspark = draft;
+                Row out;
+                auto r = model.generate(prompt, gp, [&](int32_t id) {
+                    out.push_back(id);
+                    return int(out.size()) != cancel_at;
+                });
+                model.max_model_len_ = capacity;
+                const size_t committed = model.seq_.tokens.size();
+                Row expected;
+                if (!out.empty()) {
+                    expected = prompt;
+                    expected.insert(expected.end(), out.begin(), out.end()-1);
+                }
+                bool ok = r.finish_reason != "error" && out == r.token_ids && r.cached_tokens == 0 &&
+                          r.completion_tokens == int(out.size()) && r.completion_tokens <= gp.max_tokens &&
+                          (i == 0 || !out.empty()) && (cancel_at < 0 || int(out.size()) == cancel_at) &&
+                          model.seq_.tokens == expected;
+                if (i <= 4) ok &= r.finish_reason == "length";
+                if (i >= 1 && i <= 4) ok &= r.completion_tokens == 1+i;
+                if (cancel_at > 0) ok &= r.finish_reason == "stop";
+                if (i == 8 && !draft && !out.empty()) {
+                    // Force a stop after at least one verified output using
+                    // a real token from the serial cancellation run.
+                    auto it = std::find_if(out.rbegin(), out.rend(),
+                                           [&](int32_t x) { return x != out.front(); });
+                    check(it != out.rend(), "No noninitial stop candidate");
+                    stop_at = {*it};
+                }
+                if (i >= 15)
+                    ok &= !gp.stop_token_ids.empty() && out.size() > 1 && r.finish_reason == "stop" &&
+                          out.back() == gp.stop_token_ids.front();
+                if (reasoning && std::find(out.begin(), out.end(), model.tokenizer().end_message_id())
+                                 != out.end()) ++closures;
+                proposals += r.dspark_draft_tokens;
+                accepted += r.dspark_accepted_tokens;
+                if (ok && !out.empty()) {
+                    expected.push_back(out.back());
+                    auto snapshot = resume(model, expected);
+                    expected.pop_back();
+                    if (!draft) serial = std::move(snapshot);
+                    else {
+                        ++resumed;
+                        auto same = [&](const char* name, const auto& a, const auto& b) {
+                            if (a == b) return;
+                            auto m = std::mismatch(a.begin(), a.end(), b.begin(), b.end());
+                            std::fprintf(stderr, "case %d %s mismatch at %td\n", i, name, m.first-a.begin());
+                            ok = false;
+                        };
+                        same("hidden conv", serial.hidden, snapshot.hidden);
+                        same("KV conv", serial.kv, snapshot.kv);
+                        same("DFlare", serial.taps, snapshot.taps);
+                        same("resumed logits", serial.scores, snapshot.scores);
+                    }
+                }
+                if (!ok) {
+                    std::printf("case %d draft=%d emitted=%zu limit=%d cached prefix=%zu expected=%zu FAIL\n",
+                                i, int(draft), out.size(), gp.max_tokens, committed, expected.size());
+                    ++failures;
+                }
+                return r;
+            };
+            auto ref = run(false);
+            auto got = run(true);
+            if (ref.token_ids != got.token_ids || ref.finish_reason != got.finish_reason) {
+                std::printf("case %d serial=%zu DSpark=%zu FAIL\n", i, ref.token_ids.size(), got.token_ids.size());
+                ++failures;
+            }
+        }
+        sampled(model);
+        std::printf("Inkling checkpoint pairs=%d resumed rows=%d vocab=%d\n", resumed, 2*resumed, vocab);
+        std::printf("Inkling limits, cancellation and reasoning closures=%d accepted=%d/%d failures=%d\n",
+                    closures, accepted, proposals, failures);
+        return failures == 0 && resumed == 16 && closures > 0 && accepted > 0;
     }
 
     static bool run(InklingModel& model, const char* input, const char* output) {
@@ -108,14 +335,17 @@ struct TargetTrace {
 }  // namespace inkling
 
 int main(int argc, char** argv) try {
+    const bool limits = argc == 4 && std::string(argv[3]) == "--boundaries";
+    if (limits) --argc;
     bool bench = argc >= 4 && std::string(argv[argc-1]) == "--bench";
     if (bench) --argc;
     if (argc != 3 && argc != 5) {
-        std::fprintf(stderr, "Usage: test_greedy MODEL.ibin TOKENIZER.json [PANEL_IDS OUTPUT.panel] [--bench]\n");
+        std::fprintf(stderr, "Usage: test_greedy MODEL.ibin TOKENIZER.json [--boundaries | [PANEL_IDS OUTPUT.panel] [--bench]]\n");
         return 2;
     }
     inkling::InklingModel model;
     if (!model.init(argv[1], argv[2], 4096, true, 4096, 0) || !model.dspark_enabled()) return 2;
+    if (limits) return inkling::TargetTrace::boundaries(model) ? 0 : 1;
     int failures = 0, proposals = 0, accepted = 0;
     if (argc == 5 && !inkling::TargetTrace::run(model, argv[3], argv[4])) ++failures;
     inkling::RenderOptions render;

@@ -13,9 +13,9 @@ LDFLAGS   := -ldl -lpthread -lrt
 
 all: $(BUILD_DIR)/inkling-cuda
 
-cpu-tests: $(BUILD_DIR)/test_tokenizer $(BUILD_DIR)/test_parsers $(BUILD_DIR)/test_loader
+cpu-tests: $(BUILD_DIR)/test_tokenizer $(BUILD_DIR)/test_parsers $(BUILD_DIR)/test_loader $(BUILD_DIR)/test_dspark_verify
 
-tests: cpu-tests $(BUILD_DIR)/test_kernels
+tests: cpu-tests $(BUILD_DIR)/test_kernels $(BUILD_DIR)/test_norm_reuse $(BUILD_DIR)/test_sampling
 
 $(BUILD_DIR):
 	mkdir -p $(BUILD_DIR)
@@ -29,7 +29,7 @@ $(BUILD_DIR)/safetensors.o: src/safetensors.cpp src/safetensors.hpp src/json.hpp
 $(BUILD_DIR)/http_server.o: src/http_server.cpp src/http_server.hpp src/json.hpp ../common/json.hpp src/parsers.hpp src/model.hpp src/tokenizer.hpp src/vision.hpp | $(BUILD_DIR)
 	$(CXX) $(CXXFLAGS) -I$(CUDA_ROOT)/targets/x86_64-linux/include -c $< -o $@
 
-$(BUILD_DIR)/kernels.o: src/kernels.cu src/kernels.cuh ../common/wht4.cuh ../common/paired_sum.cuh | $(BUILD_DIR)
+$(BUILD_DIR)/kernels.o: src/kernels.cu src/kernels.cuh src/gumbel.cuh ../common/wht4.cuh ../common/paired_sum.cuh | $(BUILD_DIR)
 	$(NVCC) $(NVCCFLAGS) -c $< -o $@
 
 $(BUILD_DIR)/vision.o: src/vision.cu src/vision.hpp src/kernels.cuh src/safetensors.hpp | $(BUILD_DIR)
@@ -38,7 +38,7 @@ $(BUILD_DIR)/vision.o: src/vision.cu src/vision.hpp src/kernels.cuh src/safetens
 $(BUILD_DIR)/weights.o: src/weights.cu src/weights.hpp src/safetensors.hpp src/json.hpp ../common/json.hpp | $(BUILD_DIR)
 	$(NVCC) $(NVCCFLAGS) -c $< -o $@
 
-$(BUILD_DIR)/model.o: src/model.cu src/model.hpp src/weights.hpp src/kernels.cuh src/tokenizer.hpp src/vision.hpp | $(BUILD_DIR)
+$(BUILD_DIR)/model.o: src/model.cu src/model.hpp src/weights.hpp src/kernels.cuh src/dspark_verify.hpp src/tokenizer.hpp src/vision.hpp | $(BUILD_DIR)
 	$(NVCC) $(NVCCFLAGS) -c $< -o $@
 
 $(BUILD_DIR)/main.o: src/main.cpp src/model.hpp src/http_server.hpp src/tokenizer.hpp src/json.hpp ../common/json.hpp src/vision.hpp | $(BUILD_DIR)
@@ -56,10 +56,16 @@ $(BUILD_DIR)/test_parsers: tests/test_parsers.cpp $(BUILD_DIR)/tokenizer.o src/p
 $(BUILD_DIR)/test_loader: tests/test_loader.cpp $(BUILD_DIR)/safetensors.o | $(BUILD_DIR)
 	$(CXX) $(CXXFLAGS) -Isrc $^ -o $@
 
-$(BUILD_DIR)/test_reduction_reuse: ../common/test_reduction_reuse.cu src/kernels.cu src/kernels.cuh src/weights.hpp ../common/wht4.cuh ../common/paired_sum.cuh | $(BUILD_DIR)
+$(BUILD_DIR)/test_dspark_verify: tests/test_dspark_verify.cpp src/dspark_verify.hpp | $(BUILD_DIR)
+	$(CXX) $(CXXFLAGS) -Isrc $< -o $@
+
+$(BUILD_DIR)/test_reduction_reuse: ../common/test_reduction_reuse.cu src/kernels.cu src/kernels.cuh src/gumbel.cuh src/weights.hpp ../common/wht4.cuh ../common/paired_sum.cuh | $(BUILD_DIR)
 	$(NVCC) $(NVCCFLAGS) -lineinfo $< -o $@ $(LDFLAGS)
 
-$(BUILD_DIR)/test_kernels: tests/test_kernels.cu $(BUILD_DIR)/kernels.o $(BUILD_DIR)/weights.o $(BUILD_DIR)/safetensors.o | $(BUILD_DIR)
+$(BUILD_DIR)/test_norm_reuse: tests/test_norm_reuse.cu src/vision.cu src/vision.hpp src/kernels.cuh src/safetensors.hpp third_party/stb_image.h $(BUILD_DIR)/kernels.o $(BUILD_DIR)/safetensors.o | $(BUILD_DIR)
+	$(NVCC) $(NVCCFLAGS) -lineinfo -Isrc $< $(filter %.o,$^) -o $@ $(LDFLAGS)
+
+$(BUILD_DIR)/test_sampling $(BUILD_DIR)/test_kernels: $(BUILD_DIR)/%: tests/%.cu $(BUILD_DIR)/kernels.o $(BUILD_DIR)/weights.o $(BUILD_DIR)/safetensors.o | $(BUILD_DIR)
 	$(NVCC) $(NVCCFLAGS) -Isrc $^ -o $@ $(LDFLAGS)
 
 clean:
