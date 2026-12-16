@@ -129,6 +129,7 @@ make qwen4     # build qwen4/build/qwen4-cuda
 make inkling   # build inkling/build/inkling-cuda
 make tests     # build all test binaries
 make check     # run static checks + core CPU/GPU tests + qwen4 --self-test
+make check-proofs  # verify Qwen4 DFlash key equivalence with Lean 4.19.0
 ```
 
 ### Qwen4 Quick Checks
@@ -146,3 +147,13 @@ python3 qwen4/tests/check_live_prefix.py PORT
 ```
 
 > Leave `--reuse-prefix` / prefix caching off on untrusted multi-tenant servers, as cache-hit timing reveals whether a prefix was previously processed.
+
+### Checking DFlash optimizations
+
+Run `make check-proofs` with elan or pass `LEAN=/absolute/path/to/lean`
+for Lean 4.19.0. The [proofs](proofs/Qwen4DraftKey.lean) use the Lean
+standard library. Keep the reference and candidate definitions in sync
+with the CUDA functions when changing the packed key. Run `make all &&
+make check` for the exhaustive device comparison and CPU top-16 checks,
+then `./qwen4/build/test_kernels --bench-keys` for the
+[RTX 3090 comparison](qwen4/PERFORMANCE-3090.md#integer-dflash-keys).

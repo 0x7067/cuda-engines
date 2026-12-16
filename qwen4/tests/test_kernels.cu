@@ -1060,7 +1060,74 @@ static void test_swift_decode_fusion() {
     printf("Swift W8 fused GDN, QSA and mixed MoE decode EXACT\n");
 }
 
-static void test_draft_top16() {
+// See proofs/Qwen4DraftKey.lean. Compare every BF16 encoding, including
+// NaN payloads and subnormals, before timing either implementation.
+struct ReferenceKey {
+    __device__ unsigned operator()(__nv_bfloat16 value, unsigned offset) const {
+        if (!(__bfloat162float(value) > -1e30f)) return 0;
+        unsigned bits = __bfloat16_as_ushort(value);
+        unsigned magnitude = bits & 0x7fffu;
+        unsigned rank = (bits & 0x8000u) ? 0x8000u - magnitude : 0x8000u + magnitude;
+        return (rank << 16) | (0xffffu - offset);
+    }
+};
+
+__global__ void check_keys(unsigned* mismatch) {
+    unsigned bits = blockIdx.x * blockDim.x + threadIdx.x;
+    auto x = __ushort_as_bfloat16(bits);
+    for (unsigned i = 0; i < 65536; ++i) {
+        if (DraftKey{}(x, i) != ReferenceKey{}(x, i)) {
+            atomicExch(mismatch, 1u);
+            break;
+        }
+    }
+}
+
+static void test_keys() {
+    unsigned* mismatch;
+    CUDA_CHECK(cudaMalloc(&mismatch, sizeof(unsigned)));
+    CUDA_CHECK(cudaMemset(mismatch, 0, sizeof(unsigned)));
+    check_keys<<<256, 256>>>(mismatch);
+    unsigned failed;
+    CUDA_CHECK(cudaMemcpy(&failed, mismatch, sizeof(unsigned), cudaMemcpyDeviceToHost));
+    CUDA_CHECK(cudaFree(mismatch));
+    if (failed) {
+        fprintf(stderr, "DFlash key mismatch\n");
+        exit(1);
+    }
+    puts("DFlash 2 draft keys, all BF16 encodings and 16-bit offsets EXACT");
+}
+
+static void bench_keys(__nv_bfloat16* logits, unsigned* scratch, int32_t* ids,
+                       float* values, int vocab) {
+    cudaEvent_t start, stop;
+    CUDA_CHECK(cudaEventCreate(&start));
+    CUDA_CHECK(cudaEventCreate(&stop));
+    constexpr int calls = 500;
+    std::vector<float> samples[2];
+    for (int round = 0; round <= 20; ++round) {
+        for (int order = 0; order < 2; ++order) {
+            int variant = order ^ (round & 1);
+            CUDA_CHECK(cudaEventRecord(start));
+            for (int i = 0; i < calls; ++i) {
+                if (!variant) draft_top16<ReferenceKey>(logits, scratch, ids, values, 2, vocab, 0);
+                else draft_top16(logits, scratch, ids, values, 2, vocab, 0);
+            }
+            CUDA_CHECK(cudaEventRecord(stop));
+            CUDA_CHECK(cudaEventSynchronize(stop));
+            float ms;
+            CUDA_CHECK(cudaEventElapsedTime(&ms, start, stop));
+            if (round) samples[variant].push_back(ms * 1000 / calls);
+        }
+    }
+    for (auto& v : samples) std::sort(v.begin(), v.end());
+    printf("vocab=%d median us reference=%.3f integer=%.3f\n", vocab,
+           (samples[0][9]+samples[0][10])/2, (samples[1][9]+samples[1][10])/2);
+    CUDA_CHECK(cudaEventDestroy(start));
+    CUDA_CHECK(cudaEventDestroy(stop));
+}
+
+static void test_draft_top16(bool bench) {
     constexpr int rows = 5, count = rows * TOPK_K;
     std::mt19937 rng(846);
     unsigned* scratch = nullptr;
@@ -1107,6 +1174,12 @@ static void test_draft_top16() {
                     std::exit(1);
                 }
             }
+        }
+        if (bench && (vocab == 98304 || vocab == ModelConfig::VOCAB_SIZE)) {
+            for (int i = 0; i < 2 * vocab; ++i)
+                scores[i] = f32_to_bf16((rng() % 801) * 0.125f - 50);
+            CUDA_CHECK(cudaMemcpy(logits, scores.data(), 2 * vocab * sizeof(uint16_t), cudaMemcpyHostToDevice));
+            bench_keys(logits, scratch, ids, values, vocab);
         }
         CUDA_CHECK(cudaFree(logits));
     }
@@ -1164,8 +1237,11 @@ static void test_draft_window() {
     puts("DFlash 2 three-row GQA vs CPU, start, wrap and 256K boundary PASS");
 }
 
-int main() {
-    test_draft_top16();
+int main(int argc, char** argv) {
+    test_keys();
+    bool bench = argc == 2 && !strcmp(argv[1], "--bench-keys");
+    test_draft_top16(bench);
+    if (bench) return 0;
     test_draft_window();
     test_swift_decode_fusion();
     test_hyper_connections();

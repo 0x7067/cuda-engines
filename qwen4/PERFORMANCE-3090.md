@@ -1025,3 +1025,31 @@ latency separately. The table excludes score computation and attention.
    [Marlin](https://arxiv.org/abs/2408.11743) motivates testing small-batch
    W4A16 tiling on Ampere. The existing WMMA path rounds dequantized values
    differently, so test numerical equivalence before switching dispatch.
+
+### Integer DFlash keys
+
+On 2026-12-16 the RTX 3090 at 300 W with CUDA 13.2 (SM86) ran
+`./qwen4/build/test_kernels --bench-keys` three times after `make check`.
+Each entry is the median of three run medians in µs per two-row top-16
+call, including the merge. Each run warmed both variants, then alternated
+order over 20 pairs of 500 calls timed by CUDA events. Both saw the same
+seeded synthetic BF16 scores. The serving model remained resident.
+KV, context length and sampling do not enter this kernel benchmark.
+
+| IDs | Reference (fa42818 logic) | Integer | Time saved |
+|---:|---:|---:|---:|
+| 98,304 | 9.765 | 9.191 | 5.9% |
+| 248,320 | 13.127 | 11.545 | 12.1% |
+
+The first stage uses 22 and 33 registers per thread respectively, up
+from 18 and 28, with no spills. No end-to-end throughput claim follows.
+
+[Lean 4.19.0](../proofs/Qwen4DraftKey.lean) verifies a hand model of the
+ordering, padding, offset recovery, both integer rewrites and merge
+rekeying under IEEE BF16 widening. The kernel uses the direct encoding
+checks. The alternative single rank interval showed no clear advantage
+in exploratory runs. The proofs use bv_decide with native reduction
+(Lean.ofReduceBool). They do not verify the compiler or warp scheduling.
+The compiled GPU comparison matched all 2^32 score and offset pairs.
+Top-16 IDs and score bits matched the CPU on both vocabulary sizes,
+ragged slices, ties and nonfinite values.

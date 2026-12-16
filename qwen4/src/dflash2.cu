@@ -456,13 +456,17 @@ static constexpr int TOPK_K = 16;
 // Sort by BF16 value, then by increasing offset in this slice. Both
 // signed zeroes have the same rank. As before, NaNs and scores at or
 // below the padding sentinel cannot win. A zero key denotes padding.
-__device__ __forceinline__ unsigned draft_key(__nv_bfloat16 value, unsigned offset) {
-    if (!(__bfloat162float(value) > -1e30f)) return 0;
-    unsigned bits = __bfloat16_as_ushort(value);
-    unsigned magnitude = bits & 0x7fffu;
-    unsigned rank = (bits & 0x8000u) ? 0x8000u - magnitude : 0x8000u + magnitude;
-    return (rank << 16) | (0xffffu - offset);
-}
+// See proofs/Qwen4DraftKey.lean (candidate). Positive infinity is
+// 0x7f80. The last negative BF16 above -1e30f (0xf149f2ca) is 0xf149.
+// Unsigned negation wraps and the shift retains only the low 16 bits.
+struct DraftKey {
+    __device__ unsigned operator()(__nv_bfloat16 value, unsigned offset) const {
+        unsigned x = __bfloat16_as_ushort(value);
+        unsigned rank = x < 0x8000u ? x ^ 0x8000u : -x;
+        return x <= 0x7f80u || (x >= 0x8000u && x <= 0xf149u)
+            ? (rank << 16) | (~offset & 0xffffu) : 0;
+    }
+};
 
 constexpr int TOPK_THREADS = 256;
 static_assert(ModelConfig::VOCAB_SIZE <= TOPK_BLOCKS * TOPK_THREADS * 16);
@@ -470,7 +474,7 @@ static_assert(TOPK_BLOCKS * TOPK_K == TOPK_THREADS * 4);
 
 // Slices are contiguous and each is already sorted when merged. For
 // equal scores the earliest merge slot therefore has the lowest token ID.
-template<int Items, bool Merge = false>
+template<int Items, bool Merge = false, class Key = DraftKey>
 __global__ void dflash2_topk16_kernel(
     const __nv_bfloat16* __restrict__ logits, unsigned* __restrict__ scratch,
     int32_t* __restrict__ ids, float* __restrict__ values, int vocab) {
@@ -489,7 +493,7 @@ __global__ void dflash2_topk16_kernel(
             unsigned rank = scratch[i] & 0xffff0000u;
             keys[j] = rank ? rank | (0xffffu - i) : 0;
         } else {
-            keys[j] = i < size ? draft_key(logits[start + i], i) : 0;
+            keys[j] = i < size ? Key{}(logits[start + i], i) : 0;
         }
     }
     __shared__ unsigned partial[TOPK_THREADS / 32], winner, selected[TOPK_K];
@@ -527,13 +531,14 @@ __global__ void dflash2_topk16_kernel(
     }
 }
 
+template<class Key = DraftKey>
 void draft_top16(const __nv_bfloat16* logits, unsigned* scratch, int32_t* ids, float* values,
                  int rows, int vocab, cudaStream_t stream) {
     dim3 slices(TOPK_BLOCKS, rows);
     if (vocab <= TOPK_BLOCKS * TOPK_THREADS * 6)
-        dflash2_topk16_kernel<6><<<slices, TOPK_THREADS, 0, stream>>>(logits, scratch, nullptr, nullptr, vocab);
+        dflash2_topk16_kernel<6, false, Key><<<slices, TOPK_THREADS, 0, stream>>>(logits, scratch, nullptr, nullptr, vocab);
     else
-        dflash2_topk16_kernel<16><<<slices, TOPK_THREADS, 0, stream>>>(logits, scratch, nullptr, nullptr, vocab);
+        dflash2_topk16_kernel<16, false, Key><<<slices, TOPK_THREADS, 0, stream>>>(logits, scratch, nullptr, nullptr, vocab);
     dflash2_topk16_kernel<4, true><<<dim3(1, rows), TOPK_THREADS, 0, stream>>>(
         logits, scratch, ids, values, vocab);
 }

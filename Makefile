@@ -41,3 +41,8 @@ clean:
 	$(MAKE) -C qwen clean
 	$(MAKE) -C qwen4 clean
 	$(MAKE) -C inkling clean
+
+LEAN ?= lean
+.PHONY: check-proofs
+check-proofs:
+	cd proofs && $(LEAN) -DwarningAsError=true Qwen4DraftKey.lean
