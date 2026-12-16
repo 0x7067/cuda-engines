@@ -56,6 +56,9 @@ $(BUILD_DIR)/test_parsers: tests/test_parsers.cpp $(BUILD_DIR)/tokenizer.o src/p
 $(BUILD_DIR)/test_loader: tests/test_loader.cpp $(BUILD_DIR)/safetensors.o | $(BUILD_DIR)
 	$(CXX) $(CXXFLAGS) -Isrc $^ -o $@
 
+$(BUILD_DIR)/test_reduction_reuse: ../common/test_reduction_reuse.cu src/kernels.cu src/kernels.cuh src/weights.hpp ../common/wht4.cuh | $(BUILD_DIR)
+	$(NVCC) $(NVCCFLAGS) -lineinfo $< -o $@ $(LDFLAGS)
+
 $(BUILD_DIR)/test_kernels: tests/test_kernels.cu $(BUILD_DIR)/kernels.o $(BUILD_DIR)/weights.o $(BUILD_DIR)/safetensors.o | $(BUILD_DIR)
 	$(NVCC) $(NVCCFLAGS) -Isrc $^ -o $@ $(LDFLAGS)
 

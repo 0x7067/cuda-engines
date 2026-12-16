@@ -25,13 +25,16 @@ check-static:
 	@echo "Static checks PASS (single WHT4 source of truth, zero direct constant-LUT indexing)"
 
 check: check-static tests
+	./qwen/build/test_golden
 	./qwen/build/test_parsers
 	./qwen/build/test_kernels
+	./qwen/build/test_decode_exact
 	./qwen/build/test_dflash2
 	./qwen4/build/test_stream_writer
 	./qwen4/build/test_serving
 	./qwen4/build/test_parsers
 	./qwen4/build/test_vision
+	./qwen4/build/test_vision_linear
 	./qwen4/build/test_kernels
 	./qwen4/build/test_decode_reductions
 	./qwen4/build/qwen4-cuda --self-test
@@ -41,6 +44,17 @@ clean:
 	$(MAKE) -C qwen clean
 	$(MAKE) -C qwen4 clean
 	$(MAKE) -C inkling clean
+
+SANITIZER ?= compute-sanitizer
+.PHONY: check-racecheck
+check-racecheck:
+	@set -eu; log=$$(mktemp); trap 'rm -f "$$log"' EXIT; \
+	for engine in qwen inkling; do \
+		$(MAKE) -C "$$engine" build/test_reduction_reuse; \
+		"$(SANITIZER)" --tool racecheck --error-exitcode 1 --print-limit 20 \
+			"$$engine/build/test_reduction_reuse" >"$$log" 2>&1 || { cat "$$log"; exit 1; }; \
+		cat "$$log"; grep -Eq 'RACECHECK SUMMARY: 0 hazards.*0 errors, 0 warnings' "$$log"; \
+	done
 
 LEAN ?= lean
 .PHONY: check-proofs

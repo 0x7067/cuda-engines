@@ -33,8 +33,12 @@ __device__ __forceinline__ float warp_reduce_sum(float v) {
     return v;
 }
 
+// Keep the broadcast result separate from partial sums in each block
+// reduction. The next call may start writing partials while a slower warp
+// still reads the result. Its first barrier protects the next result write.
 __device__ __forceinline__ float block_reduce_sum_256(float v) {
     __shared__ float smem[8];
+    __shared__ float result;
     int tid = threadIdx.x;
     int warp = tid >> 5;
     int lane = tid & 31;
@@ -45,10 +49,10 @@ __device__ __forceinline__ float block_reduce_sum_256(float v) {
     if (warp == 0) {
         total = (lane < 8) ? smem[lane] : 0.0f;
         total = warp_reduce_sum(total);
-        if (lane == 0) smem[0] = total;
+        if (lane == 0) result = total;
     }
     __syncthreads();
-    return smem[0];
+    return result;
 }
 
 __device__ __forceinline__ float warp_reduce_max(float v) {
@@ -61,6 +65,7 @@ __device__ __forceinline__ float warp_reduce_max(float v) {
 
 __device__ __forceinline__ float block_reduce_max_128(float v) {
     __shared__ float smem[4];
+    __shared__ float result;
     int tid = threadIdx.x;
     int warp = tid >> 5;
     int lane = tid & 31;
@@ -71,14 +76,15 @@ __device__ __forceinline__ float block_reduce_max_128(float v) {
     if (warp == 0) {
         total = (lane < 4) ? smem[lane] : -1e30f;
         total = warp_reduce_max(total);
-        if (lane == 0) smem[0] = total;
+        if (lane == 0) result = total;
     }
     __syncthreads();
-    return smem[0];
+    return result;
 }
 
 __device__ __forceinline__ float block_reduce_max_256(float v) {
     __shared__ float smem[8];
+    __shared__ float result;
     int tid = threadIdx.x;
     int warp = tid >> 5;
     int lane = tid & 31;
@@ -89,14 +95,15 @@ __device__ __forceinline__ float block_reduce_max_256(float v) {
     if (warp == 0) {
         total = (lane < 8) ? smem[lane] : -1e30f;
         total = warp_reduce_max(total);
-        if (lane == 0) smem[0] = total;
+        if (lane == 0) result = total;
     }
     __syncthreads();
-    return smem[0];
+    return result;
 }
 
 __device__ __forceinline__ float block_reduce_sum_128(float v) {
     __shared__ float smem[4];
+    __shared__ float result;
     int tid = threadIdx.x;
     int warp = tid >> 5;
     int lane = tid & 31;
@@ -107,10 +114,10 @@ __device__ __forceinline__ float block_reduce_sum_128(float v) {
     if (warp == 0) {
         total = (lane < 4) ? smem[lane] : 0.0f;
         total = warp_reduce_sum(total);
-        if (lane == 0) smem[0] = total;
+        if (lane == 0) result = total;
     }
     __syncthreads();
-    return smem[0];
+    return result;
 }
 
 __device__ __forceinline__ void mma_m16n8k16_bf16(
@@ -4997,6 +5004,8 @@ __device__ __forceinline__ float block_reduce_sum_1024(float v, int& cnt, float&
     __shared__ float s_sum[32];
     __shared__ int s_cnt[32];
     __shared__ float s_mx[32];
+    __shared__ float total, maximum;
+    __shared__ int count;
     int tid = threadIdx.x;
     int warp = tid >> 5;
     int lane = tid & 31;
@@ -5023,15 +5032,15 @@ __device__ __forceinline__ float block_reduce_sum_1024(float v, int& cnt, float&
             wm = fmaxf(wm, __shfl_xor_sync(0xFFFFFFFFu, wm, off));
         }
         if (lane == 0) {
-            s_sum[0] = ws;
-            s_cnt[0] = wc;
-            s_mx[0] = wm;
+            total = ws;
+            count = wc;
+            maximum = wm;
         }
     }
     __syncthreads();
-    cnt = s_cnt[0];
-    mx = s_mx[0];
-    return s_sum[0];
+    cnt = count;
+    mx = maximum;
+    return total;
 }
 
 __global__ void topk_topp_filter_kernel(

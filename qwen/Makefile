@@ -69,6 +69,9 @@ $(BUILD_DIR)/test_gemm: tests/test_gemm.cu $(BUILD_DIR)/kernels.o $(BUILD_DIR)/w
 $(BUILD_DIR)/test_kernels: tests/test_kernels.cu $(BUILD_DIR)/kernels.o $(BUILD_DIR)/weights.o $(BUILD_DIR)/safetensors.o | $(BUILD_DIR)
 	$(NVCC) $(NVCCFLAGS) -Isrc $^ -o $@ $(LDFLAGS)
 
+$(BUILD_DIR)/test_reduction_reuse: ../common/test_reduction_reuse.cu src/kernels.cu src/kernels.cuh ../common/wht4.cuh | $(BUILD_DIR)
+	$(NVCC) $(NVCCFLAGS) -lineinfo -DTEST_QWEN $< -o $@ $(LDFLAGS)
+
 $(BUILD_DIR)/test_decode_exact: tests/test_decode_exact.cu src/kernels.cu src/kernels.cuh ../common/wht4.cuh | $(BUILD_DIR)
 	$(NVCC) $(NVCCFLAGS) -Isrc $< -o $@ $(LDFLAGS)
 

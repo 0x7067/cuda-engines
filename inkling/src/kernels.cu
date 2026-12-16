@@ -79,6 +79,9 @@ __device__ __forceinline__ float warp_reduce_sum(float v) {
 }
 
 __device__ __forceinline__ float block_reduce_sum(float v, float* smem) {
+    // Another warp may already have begun the next reduction. Its partial
+    // sums must not overwrite a result that slow readers still need.
+    __shared__ float result;
     int tid = threadIdx.x;
     int lane = tid & 31;
     int warp = tid >> 5;
@@ -89,10 +92,10 @@ __device__ __forceinline__ float block_reduce_sum(float v, float* smem) {
     if (warp == 0) {
         float x = (lane < nwarps) ? smem[lane] : 0.0f;
         x = warp_reduce_sum(x);
-        if (lane == 0) smem[0] = x;
+        if (lane == 0) result = x;
     }
     __syncthreads();
-    return smem[0];
+    return result;
 }
 
 __device__ __forceinline__ float compute_tau(int pos) {
