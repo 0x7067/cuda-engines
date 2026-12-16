@@ -181,6 +181,57 @@ theorem warp_crossing {a bins : Nat → Nat} {k rank : Nat}
   unfold stop d at before
   omega
 
+-- Within a pass, a d counts entries in bins d through 255 plus the
+-- previously discarded entries above the current prefix. The intervals
+-- for distinct digits are disjoint, including when some bins are empty.
+theorem writer_unique {a bins : Nat → Nat} {k : Nat} {x y : Nat × Nat}
+    (counts : ∀ d < 256, a d = a (d+1) + bins d)
+    (hx : Found a k 256 x) (hy : Found a k 256 y) : x = y := by
+  obtain ⟨bx, hx, lx, rx⟩ := hx
+  obtain ⟨by', hy, ly, ry⟩ := hy
+  have anti : ∀ i j, i ≤ j → j < 256 → a j ≤ a i := by
+    intro i j h hj
+    have t := sum_counts counts i (j-i) (by omega)
+    rw [Nat.add_sub_of_le h] at t
+    omega
+  have same : x.1 = y.1 := by
+    by_cases lt : x.1 < y.1
+    · have := anti (x.1+1) y.1 lt by'
+      omega
+    by_cases gt : y.1 < x.1
+    · have := anti (y.1+1) x.1 gt bx
+      omega
+    omega
+  exact Prod.ext same (by rw [rx, ry, same])
+
+-- Model one epoch of the shared rank. The preceding block barrier
+-- publishes old, the next block barrier separates this epoch from the
+-- following pass. A warp barrier orders all 32 loads before every store.
+-- A shuffle on register values supplies no such memory-order assumption.
+def rankRead (old next read write : Nat) := if read < write then old else next
+
+theorem synchronized_pick {a bins : Nat → Nat} {k rank sync write : Nat}
+    (counts : ∀ d < 256, a d = a (d+1) + bins d)
+    (lo : k ≤ a 0) (hi : a 256 < k) (r : rank = k - a 256)
+    (load : Fin 32 → Nat) (before : ∀ lane, load lane < sync) (after : sync ≤ write)
+    (next : Nat) (lane : Fin 32) {v : Nat × Nat}
+    (crossing : Found a (a 256 + rankRead rank next (load lane) write) 256 v) :
+    v = pick bins rank := by
+  have seen : a 256 + rankRead rank next (load lane) write = k := by
+    rw [rankRead, if_pos (Nat.lt_of_lt_of_le (before lane) after)]
+    omega
+  rw [seen] at crossing
+  exact writer_unique counts crossing (pick_found counts lo hi r)
+
+-- With one score in each of the last two bins, the old rank 2 selects
+-- digit 254 and writes residual rank 1. A late read would select 255.
+-- This is a counterexample in the event model, not an observed GPU ID.
+theorem mixed_epoch :
+    let bins := fun i : Nat => if 254 ≤ i then 1 else 0
+    let chosen := pick bins (rankRead 2 1 0 1)
+    chosen = (254, 1) ∧ pick bins (rankRead 2 chosen.2 2 1) = (255, 1) := by
+  decide
+
 -- Four passes use s = 2^24, 2^16, 2^8 and 1 respectively. Prefix p
 -- accounts for the high bytes already fixed. No sorting occurs here.
 def refineBytes (xs : List Nat) : Nat → Nat → Nat → Nat × Nat

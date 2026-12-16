@@ -5,6 +5,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <numeric>
 #include <set>
 #include <vector>
@@ -53,7 +54,7 @@ static std::vector<int> reference(const std::vector<float>& scores) {
 
 enum Pattern { Zero, Distinct, Plateau, Mixed, Infinite, Invalid };
 static constexpr const char* names[] = {"zeros", "distinct", "plateau", "mixed", "infinite", "invalid"};
-static bool probe(int len, Pattern pattern) {
+static bool probe(int len, Pattern pattern, int runs = 24) {
     const int n = len / 4;
     std::vector<float> scores(n);
     for (int i = 0; i < n; ++i) {
@@ -111,7 +112,6 @@ static bool probe(int len, Pattern pattern) {
     const auto ref_out = attention();
     bool ok = true;
     for (bool radix : {false, true}) {
-        constexpr int runs = 24;
         int score_diff = 0, set_diff = 0, order_only = 0, attention_diff = 0;
         std::set<std::vector<int>> orders, sets;
         for (int run = 0; run < runs; ++run) {
@@ -157,7 +157,10 @@ static bool probe(int len, Pattern pattern) {
     return ok;
 }
 
-int main() {
+int main(int argc, char** argv) {
+    if (argc == 2 && std::strcmp(argv[1], "--racecheck") == 0)
+        return probe(4098, Mixed, 1) && probe(16387, Plateau, 1) ? 0 : 1;
+    if (argc != 1) return 2;
     bool ok = probe(2051, Zero);
     ok &= probe(2052, Zero);
     ok &= probe(8193, Distinct);

@@ -4778,6 +4778,9 @@ __global__ void qsa_indexer_radix_kernel(const float* scores, const int32_t* d_p
         __syncthreads();
         if (warp == 0) {
             unsigned left = rank;
+            // Every lane must have the old rank before the winning lane
+            // writes the next one. Shuffles do not order shared memory.
+            __syncwarp();
             for (int base = 255; base >= 0; base -= 32) {
                 int digit = base - lane;
                 unsigned sum = 0;
