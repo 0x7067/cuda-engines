@@ -25,20 +25,6 @@ namespace {
         }                                                                       \
     } while (0)
 
-inline uint64_t xorshift64(uint64_t& state) {
-    uint64_t x = state ? state : 0x9E3779B97F4A7C15ULL;
-    x ^= x >> 12;
-    x ^= x << 25;
-    x ^= x >> 27;
-    state = x;
-    return x * 0x2545F4914F6CDD1DULL;
-}
-
-inline double rand_uniform01(uint64_t& state) {
-    double u = static_cast<double>(xorshift64(state) >> 11) * (1.0 / 9007199254740992.0);
-    return (u >= 1.0) ? 0.9999999999 : u;
-}
-
 inline void dispatch_w4a16(const ModelWeights& w, const QuantLinear& ql,
                            const __nv_bfloat16* x, __nv_bfloat16* out,
                            int M, cudaStream_t s) {
@@ -431,16 +417,16 @@ int32_t QwenEngine::alloc_host_kv_slot() {
         // Stop further slab expansion if host pinned RAM is full
         host_kv_max_slots_ = host_slots_.size();
     }
-    if (host_slots_.empty()) return -1;
-    // LRU evict an existing host slot
-    int32_t vic = 0;
-    int64_t best = host_slots_[0].last_used_tick;
-    for (size_t i = 1; i < host_slots_.size(); ++i) {
+    // A nested spill must leave every page of an in-progress restore intact.
+    int32_t vic = -1;
+    int64_t best = std::numeric_limits<int64_t>::max();
+    for (size_t i = 0; i < host_slots_.size(); ++i) {
         if (host_slots_[i].last_used_tick < best) {
             best = host_slots_[i].last_used_tick;
             vic = static_cast<int32_t>(i);
         }
     }
+    if (vic < 0) return -1;
     host_slots_[vic].epoch++;
     host_slots_[vic].occupied = true;
     host_slots_[vic].last_used_tick = ++lru_clock_;
@@ -563,7 +549,7 @@ bool QwenEngine::alloc_runtime_buffers(bool need_mtp_buffers) {
     d_ver_p_ = static_cast<float*>(alloc_dev(MAX_SPEC_K * sizeof(float)));
     d_spec_u_ = static_cast<float*>(alloc_dev((MAX_SPEC_K + 1) * sizeof(float)));
     d_spec_accepted_ = static_cast<int32_t*>(alloc_dev(sizeof(int32_t)));
-    d_seen_toks_ = static_cast<int32_t*>(alloc_dev(MAX_SEEN_CAP * sizeof(int32_t)));
+    d_seen_toks_ = static_cast<int32_t*>(alloc_dev(ModelConfig::VOCAB_SIZE * sizeof(int32_t)));
     if (prefix_cache_slots_ > 0) {
         d_ckpt_conv_stg_ = static_cast<__nv_bfloat16*>(alloc_dev(ModelConfig::NUM_LINEAR * 10240ULL * 3 * sizeof(__nv_bfloat16)));
         d_ckpt_ssm_stg_ = static_cast<float*>(alloc_dev(ModelConfig::NUM_LINEAR * 48ULL * 128 * 128 * sizeof(float)));
@@ -819,23 +805,55 @@ QwenEngine::PrefixCheckpoint* QwenEngine::find_prefix_ckpt(uint64_t id) {
     return nullptr;
 }
 
-void QwenEngine::restore_host_pages_to_vram(uint64_t ckpt_id) {
+QwenEngine::PrefixCheckpoint* QwenEngine::acquire_prefix_blocks(
+    uint64_t ckpt_id, std::vector<int32_t>& blocks) {
     PrefixCheckpoint* cp = find_prefix_ckpt(ckpt_id);
-    if (!cp) return;
-    struct Pending { size_t pos_idx; int32_t hslot; uint64_t h_ep; };
+    if (!cp) return nullptr;
+    struct Pending { size_t pos_idx; int32_t hslot; uint64_t h_ep; int64_t tick; };
     std::vector<Pending> missing;
-    for (size_t j = 0; j < cp->block_ids.size(); ++j) {
-        if (cp->block_ids[j] < 0) {
-            int32_t hslot = -1 - cp->block_ids[j];
-            missing.push_back({j, hslot, cp->block_epochs[j]});
+    auto acquired = cp->block_ids;
+    for (size_t j = 0; j < acquired.size(); ++j) {
+        int32_t b = acquired[j];
+        if (b >= 0) {
+            if (b >= num_kv_blocks_ || kv_blocks_[b].epoch != cp->block_epochs[j]) return nullptr;
+        } else {
+            int32_t hslot = -1 - b;
+            if (static_cast<size_t>(hslot) >= host_slots_.size()) return nullptr;
+            const auto& hs = host_slots_[hslot];
+            if (!hs.occupied || hs.epoch != cp->block_epochs[j]) return nullptr;
+            missing.push_back({j, hslot, hs.epoch, hs.last_used_tick});
         }
     }
-    if (missing.empty()) return;
 
-    for (const auto& m : missing) {
-        if (m.hslot >= 0 && static_cast<size_t>(m.hslot) < host_slots_.size()) {
-            host_slots_[m.hslot].last_used_tick = std::numeric_limits<int64_t>::max();
+    if (!blocks.empty()) release_slot_blocks(blocks);
+    cp->lru_tick = ++lru_clock_;
+    // The resident pins and alloc_kv_block's initial references become the
+    // caller's ownership. A failed allocation must release both kinds.
+    for (int32_t b : acquired) {
+        if (b < 0) continue;
+        kv_blocks_[b].ref_count++;
+        kv_blocks_[b].sealed = true;
+        kv_blocks_[b].last_used_tick = cp->lru_tick;
+    }
+    if (missing.empty()) {
+        blocks.swap(acquired);
+        return cp;
+    }
+    struct Rollback {
+        QwenEngine& engine;
+        std::vector<int32_t>& pages;
+        const std::vector<Pending>& pending;
+        ~Rollback() {
+            if (pages.empty()) return;
+            engine.release_slot_blocks(pages);
+            for (const auto& p : pending) {
+                auto& hs = engine.host_slots_[p.hslot];
+                if (hs.occupied && hs.epoch == p.h_ep) hs.last_used_tick = p.tick;
+            }
         }
+    } rollback{*this, acquired, missing};
+    for (const auto& m : missing) {
+        host_slots_[m.hslot].last_used_tick = std::numeric_limits<int64_t>::max();
     }
 
     size_t off = 0;
@@ -846,7 +864,7 @@ void QwenEngine::restore_host_pages_to_vram(uint64_t ckpt_id) {
         // since alloc_kv_block() may spill cold blocks through host_spill_stage_.
         for (int i = 0; i < n; ++i) {
             dst_vram[i] = alloc_kv_block();
-            kv_blocks_[dst_vram[i]].sealed = true;
+            acquired[missing[off + i].pos_idx] = dst_vram[i];
         }
         // Phase 2: copy host pages into the staging buffer after nested spills complete.
         for (int i = 0; i < n; ++i) {
@@ -872,6 +890,7 @@ void QwenEngine::restore_host_pages_to_vram(uint64_t ckpt_id) {
             int32_t hs = missing[off + i].hslot;
             uint64_t old_hep = missing[off + i].h_ep;
             int32_t vbid = dst_vram[i];
+            kv_blocks_[vbid].sealed = true;
             uint64_t vep = kv_blocks_[vbid].epoch;
             for (auto& ck : prefix_checkpoints_) {
                 for (size_t j = 0; j < ck.block_ids.size(); ++j) {
@@ -892,10 +911,14 @@ void QwenEngine::restore_host_pages_to_vram(uint64_t ckpt_id) {
         }
         off += n;
     }
-    update_live_kv_gauges();
+    // Nested spills can prune checkpoints and move the vector's elements.
+    cp = find_prefix_ckpt(ckpt_id);
+    if (!cp) return nullptr;
+    blocks.swap(acquired);
+    return cp;
 }
 
-int32_t QwenEngine::alloc_kv_block() {
+int32_t QwenEngine::alloc_kv_block(int32_t replacing) {
     auto find_unsealed_or_free = [&]() -> int32_t {
         int32_t victim = -1;
         int64_t best_tick = std::numeric_limits<int64_t>::max();
@@ -926,6 +949,11 @@ int32_t QwenEngine::alloc_kv_block() {
             }
         }
     }
+    // At exact capacity there is no free page for a temporary copy.
+    // A sole owner can keep its bytes and invalidate detached snapshots
+    // by changing the epoch. Never overwrite another live owner's page.
+    if (victim < 0 && replacing >= 0 && kv_blocks_[replacing].ref_count == 1)
+        victim = replacing;
     if (victim < 0) {
         throw std::runtime_error("KV block pool exhausted");
     }
@@ -1008,9 +1036,11 @@ void QwenEngine::ensure_blocks_writable(int pos_start, int count, bool include_m
     for (int lb = first_lb; lb <= last_lb; ++lb) {
         int32_t cur_b = active_blocks_[lb];
         if (kv_blocks_[cur_b].sealed || kv_blocks_[cur_b].ref_count > 1) {
-            int32_t new_b = alloc_kv_block();
-            copy_kv_page_dev(cur_b, new_b);
-            if (kv_blocks_[cur_b].ref_count > 0) kv_blocks_[cur_b].ref_count--;
+            int32_t new_b = alloc_kv_block(cur_b);
+            if (new_b != cur_b) {
+                copy_kv_page_dev(cur_b, new_b);
+                kv_blocks_[cur_b].ref_count--;
+            }
             active_blocks_[lb] = new_b;
             mark_dirty(lb);
         }
@@ -1056,9 +1086,8 @@ void QwenEngine::mark_seen_token(int32_t tok) {
     if (tok < 0 || tok >= ModelConfig::VOCAB_SIZE) return;
     if (!seen_mask_[tok]) {
         seen_mask_[tok] = 1;
-        if (static_cast<int>(unique_seen_toks_.size()) < MAX_SEEN_CAP) {
-            unique_seen_toks_.push_back(tok);
-        }
+        // Every set bit must be listed so that the next reset clears it.
+        unique_seen_toks_.push_back(tok);
     }
 }
 
@@ -1127,21 +1156,27 @@ void QwenEngine::save_prefix_checkpoint(const std::vector<int32_t>& tokens_prefi
     }
     update_live_kv_gauges();
 
-    for (auto& ck : prefix_checkpoints_) {
-        if (ck.tokens == tokens_prefix) {
-            ck.block_ids = std::move(bids);
-            ck.block_epochs = std::move(bepochs);
+    // An equal token key can come from a different prefill. Reuse the
+    // activation snapshot only if it still describes these exact KV pages.
+    int reuse_idx = -1;
+    for (size_t i = 0; i < prefix_checkpoints_.size(); ++i) {
+        auto& ck = prefix_checkpoints_[i];
+        if (ck.tokens != tokens_prefix) continue;
+        pinned_keep = pinned_keep || ck.pinned_keep;
+        if (ck.block_ids == bids && ck.block_epochs == bepochs &&
+            ck.rope_delta == live_rope_delta_ &&
+            (!dflash2_.loaded() || ck.dflash_rings.size() == dflash2_.ring_bytes())) {
             ck.lru_tick = tick;
-            ck.rope_delta = live_rope_delta_;
             ck.has_mtp_kv = has_mtp_kv;
-            if (pinned_keep) ck.pinned_keep = true;
+            ck.pinned_keep = pinned_keep;
             return;
         }
+        reuse_idx = static_cast<int>(i);
+        break;
     }
 
     // Reuse an existing non-pinned session-tip checkpoint if this extends it cleanly
-    int reuse_idx = -1;
-    if (!pinned_keep) {
+    if (reuse_idx < 0 && !pinned_keep) {
         for (size_t i = 0; i < prefix_checkpoints_.size(); ++i) {
             const auto& ck = prefix_checkpoints_[i];
             if (!ck.pinned_keep &&
@@ -1227,15 +1262,13 @@ void QwenEngine::save_prefix_checkpoint(const std::vector<int32_t>& tokens_prefi
     prefix_checkpoints_.push_back(std::move(ck));
 }
 
-void QwenEngine::restore_prefix_checkpoint(uint64_t ckpt_id) {
+void QwenEngine::restore_prefix_checkpoint(uint64_t ckpt_id) try {
     wait_ckpt_inflight();
-    PrefixCheckpoint* cp = find_prefix_ckpt(ckpt_id);
+    PrefixCheckpoint* cp = acquire_prefix_blocks(ckpt_id, active_blocks_);
     if (!cp) {
         reset_state();
         return;
     }
-    int64_t tick = ++lru_clock_;
-    cp->lru_tick = tick;
     if (dflash2_.loaded()) {
         if (cp->dflash_rings.size() != dflash2_.ring_bytes()) {
             reset_state();
@@ -1250,37 +1283,6 @@ void QwenEngine::restore_prefix_checkpoint(uint64_t ckpt_id) {
     CUDA_CHECK(cudaMemcpyAsync(ssm_state_buf_, cp->ssm_host, ssm_bytes, cudaMemcpyHostToDevice, stream_));
     CUDA_CHECK(cudaMemcpyAsync(d_cur_last_hid_, cp->last_hid_host, 5120ULL * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice, stream_));
 
-    clear_active_block_flags();
-    // Protect VRAM-resident blocks of cp BEFORE restoring any host-spilled pages
-    std::vector<int32_t> protected_blocks;
-    protected_blocks.reserve(cp->block_ids.size());
-    for (int32_t b : cp->block_ids) {
-        if (b >= 0) {
-            kv_blocks_[b].ref_count++;
-            kv_blocks_[b].sealed = true;
-            kv_blocks_[b].last_used_tick = tick;
-            protected_blocks.push_back(b);
-        }
-    }
-    restore_host_pages_to_vram(ckpt_id);
-
-    cp = find_prefix_ckpt(ckpt_id);
-    if (!cp) {
-        for (int32_t b : protected_blocks) {
-            if (kv_blocks_[b].ref_count > 0) kv_blocks_[b].ref_count--;
-        }
-        reset_state();
-        return;
-    }
-    for (int32_t b : protected_blocks) {
-        if (kv_blocks_[b].ref_count > 0) kv_blocks_[b].ref_count--;
-    }
-    active_blocks_ = cp->block_ids;
-    for (int32_t b : active_blocks_) {
-        kv_blocks_[b].ref_count++;
-        kv_blocks_[b].sealed = true;
-        kv_blocks_[b].last_used_tick = tick;
-    }
     sync_block_table_range(0, static_cast<int>(active_blocks_.size()));
     CUDA_CHECK(cudaStreamSynchronize(stream_));
     update_live_kv_gauges();
@@ -1291,6 +1293,11 @@ void QwenEngine::restore_prefix_checkpoint(uint64_t ckpt_id) {
     reset_suffix_index();
     mtp_kv_valid_len_ = cp->has_mtp_kv ? std::max(0, cur_pos_ - 1) : 0;
     mtp_last_synced_tok_ = -1;
+} catch (...) {
+    // Acquisition can release the previous pages before exhausting the
+    // pool. The next request must not see their old key as a live hit.
+    reset_state();
+    throw;
 }
 
 void QwenEngine::run_target_layers(int T, int pos_start, bool use_d_pos, bool save_compact, const int3* positions) {
@@ -1746,7 +1753,7 @@ void QwenEngine::run_mtp_forward_and_draft(
             launch_topk_topp_filter_probs(q_row, 1, ModelConfig::MTP_DRAFT_VOCAB,
                                           samp->top_k, samp->top_p, d_sample_scratch_, stream_);
         }
-        float u = static_cast<float>(rand_uniform01(*rng_state));
+        float u = rand_uniform01(*rng_state);
         launch_sample_from_probs(q_row, nullptr, ModelConfig::MTP_DRAFT_VOCAB, u, nullptr,
                                  d_sample_tok_, d_sample_prob_, d_sample_scratch_, stream_);
         launch_map_draft_id(d_sample_tok_, w_.mtp.draft_vocab_ids, d_argmax_out_, stream_);
@@ -1882,7 +1889,7 @@ void QwenEngine::sample_target_probs_row(
         }
     }
 
-    float u = static_cast<float>(rand_uniform01(rng_state));
+    float u = rand_uniform01(rng_state);
     launch_sample_from_probs(prob_row, fallback_probs, ModelConfig::VOCAB_SIZE, u, nullptr,
                              d_sample_tok_, d_sample_prob_, d_sample_scratch_, stream_);
     CUDA_CHECK(cudaMemcpyAsync(&out_tok, d_sample_tok_, sizeof(int32_t), cudaMemcpyDeviceToHost, stream_));
@@ -1970,7 +1977,9 @@ GenStats QwenEngine::generate_internal(
     CUDA_CHECK(cudaMemcpyAsync(d_rope_delta_, &decode_delta, sizeof(decode_delta), cudaMemcpyHostToDevice, stream_));
     stats.cached_tokens = cached;
     active_tokens_.resize(cur_pos_);
-    if (cur_pos_ == 0) {
+    // A target-only extension can replace the last predicted token
+    // without recomputing its draft pair. Never reuse that pair later.
+    if (cur_pos_ == 0 || use_mtp == 0) {
         mtp_kv_valid_len_ = 0;
         mtp_last_synced_tok_ = -1;
     }
@@ -2095,7 +2104,7 @@ GenStats QwenEngine::generate_internal(
                 CUDA_CHECK(cudaMemcpyAsync(d_mtp_pos_in_, &mtp_pos0, sizeof(int32_t),
                                            cudaMemcpyHostToDevice, stream_));
                 if (params.temperature > 0.0f) {
-                    float u0 = static_cast<float>(rand_uniform01(rng));
+                    float u0 = rand_uniform01(rng);
                     CUDA_CHECK(cudaMemcpyAsync(d_draft_u_, &u0, sizeof(float), cudaMemcpyHostToDevice, stream_));
                 }
                 run_mtp_sync_graph(1, (params.temperature > 0.0f) ? &params : nullptr);
@@ -2227,7 +2236,7 @@ GenStats QwenEngine::generate_internal(
             CUDA_CHECK(cudaMemcpyAsync(d_mtp_pos_in_, &mtp_pos0, sizeof(int32_t),
                                        cudaMemcpyHostToDevice, stream_));
             if (params.temperature > 0.0f) {
-                float u0 = static_cast<float>(rand_uniform01(rng));
+                float u0 = rand_uniform01(rng);
                 CUDA_CHECK(cudaMemcpyAsync(d_draft_u_, &u0, sizeof(float), cudaMemcpyHostToDevice, stream_));
             }
             run_mtp_sync_graph(1, (params.temperature > 0.0f) ? &params : nullptr);
@@ -2257,23 +2266,32 @@ GenStats QwenEngine::generate_internal(
         return stats;
     }
 
+    // The scheduler supplies handoff only for a batchable request.
+    // Queue occupancy alone cannot tell us whether a peer can join.
+    auto try_handoff = [&]() {
+        if (!handoff || pending_count_.load(std::memory_order_acquire) == 0) return false;
+        const int reserved = batch_pages(max_ctx_, N, params.max_tokens, use_mtp > 0,
+                                         static_cast<int>(active_blocks_.size()));
+        {
+            std::lock_guard<std::mutex> lk(sched_mu_);
+            if (!head_fits_locked(num_kv_blocks_ - reserved)) return false;
+        }
+        handoff->active = true;
+        handoff->next_tok = next_tok;
+        handoff->rng = rng;
+        handoff->in_thinking = in_thinking;
+        handoff->think_tokens = think_tokens;
+        handoff->last_ckpt_pos = last_ckpt_pos;
+        handoff->utf8_dec = std::move(utf8_dec);
+        handoff->accum_text = std::move(accum_text);
+        handoff->stats = stats;
+        handoff->t_prefill = t_prefill;
+        return true;
+    };
+
     if (!has_spec_mode) {
         while (stats.gen_tokens < params.max_tokens && cur_pos_ < max_ctx_) {
-            if (handoff != nullptr && num_batch_slots_ >= 2 &&
-                pending_count_.load(std::memory_order_acquire) > 0 &&
-                !params.return_logprobs) {
-                handoff->active = true;
-                handoff->next_tok = next_tok;
-                handoff->rng = rng;
-                handoff->in_thinking = in_thinking;
-                handoff->think_tokens = think_tokens;
-                handoff->last_ckpt_pos = last_ckpt_pos;
-                handoff->utf8_dec = std::move(utf8_dec);
-                handoff->accum_text = std::move(accum_text);
-                handoff->stats = stats;
-                handoff->t_prefill = t_prefill;
-                return stats;
-            }
+            if (try_handoff()) return stats;
             ensure_blocks_writable(cur_pos_, 1, w_.mtp.loaded);
             CUDA_CHECK(cudaMemcpyAsync(d_tok_ids_, &next_tok, sizeof(int32_t),
                                        cudaMemcpyHostToDevice, stream_));
@@ -2357,21 +2375,7 @@ GenStats QwenEngine::generate_internal(
 
         std::vector<int32_t> suff_cand;
         while (stats.gen_tokens < params.max_tokens && cur_pos_ + 2 <= max_ctx_) {
-            if (handoff != nullptr && num_batch_slots_ >= 2 &&
-                pending_count_.load(std::memory_order_acquire) > 0 &&
-                !params.return_logprobs) {
-                handoff->active = true;
-                handoff->next_tok = next_tok;
-                handoff->rng = rng;
-                handoff->in_thinking = in_thinking;
-                handoff->think_tokens = think_tokens;
-                handoff->last_ckpt_pos = last_ckpt_pos;
-                handoff->utf8_dec = std::move(utf8_dec);
-                handoff->accum_text = std::move(accum_text);
-                handoff->stats = stats;
-                handoff->t_prefill = t_prefill;
-                return stats;
-            }
+            if (try_handoff()) return stats;
             bool step_suffix = false;
             int K_eff = use_dflash ? dflash2_.max_drafts() : use_mtp;
             if (use_suffix) {
@@ -2451,7 +2455,7 @@ GenStats QwenEngine::generate_internal(
                 float draft_uniforms[MAX_SPEC_K] = {};
                 if (params.temperature > 0.0f)
                     for (int position = 0; position < K_eff; ++position)
-                        draft_uniforms[position] = static_cast<float>(rand_uniform01(rng));
+                        draft_uniforms[position] = rand_uniform01(rng);
                 dflash2_.draft(next_tok, pos_before, w_, d_logits_, K_eff, stream_, drafts,
                               params.temperature, draft_uniforms);
                 int32_t verify_tokens[MAX_T_VER];
@@ -2479,7 +2483,7 @@ GenStats QwenEngine::generate_internal(
                 } else {
                     if (K_eff >= 2) {
                         float h_u[MAX_SPEC_K];
-                        for (int d = 1; d < K_eff; ++d) h_u[d] = static_cast<float>(rand_uniform01(rng));
+                        for (int d = 1; d < K_eff; ++d) h_u[d] = rand_uniform01(rng);
                         CUDA_CHECK(cudaMemcpyAsync(d_draft_u_ + 1, h_u + 1, (K_eff - 1) * sizeof(float),
                                                    cudaMemcpyHostToDevice, stream_));
                     }
@@ -2510,19 +2514,21 @@ GenStats QwenEngine::generate_internal(
             } else {
                 // Single-sync GPU speculative rejection + residual bonus sampling!
                 float h_spec_u[MAX_SPEC_K + 1];
-                for (int d = 0; d <= K_eff; ++d) h_spec_u[d] = static_cast<float>(rand_uniform01(rng));
+                for (int d = 0; d <= K_eff; ++d) h_spec_u[d] = rand_uniform01(rng);
                 CUDA_CHECK(cudaMemcpyAsync(d_spec_u_, h_spec_u, (K_eff + 1) * sizeof(float),
                                            cudaMemcpyHostToDevice, stream_));
+                if (need_penalties) {
+                    upload_new_seen_tokens(seen_uploaded);
+                    const int seen = static_cast<int>(unique_seen_toks_.size());
+                    launch_apply_penalties_bf16(d_logits_, T_ver, ModelConfig::VOCAB_SIZE,
+                        d_seen_toks_, seen, params.repetition_penalty, params.presence_penalty, stream_);
+                    // Row j has consumed the pending token and drafts [0,j).
+                    // This kernel uses no drafter state. It skips duplicate IDs
+                    // and tokens already penalized by the prefix pass above.
+                    dflash2_.penalize_verify(d_logits_, d_tok_ids_, T_ver, d_seen_toks_, seen,
+                        params.repetition_penalty, params.presence_penalty, stream_);
+                }
                 if (use_dflash) {
-                    if (need_penalties) {
-                        upload_new_seen_tokens(seen_uploaded);
-                        launch_apply_penalties_bf16(d_logits_, T_ver, ModelConfig::VOCAB_SIZE,
-                            d_seen_toks_, static_cast<int>(unique_seen_toks_.size()),
-                            params.repetition_penalty, params.presence_penalty, stream_);
-                        dflash2_.penalize_verify(d_logits_, d_tok_ids_, T_ver, d_seen_toks_,
-                            static_cast<int>(unique_seen_toks_.size()), params.repetition_penalty,
-                            params.presence_penalty, stream_);
-                    }
                     launch_softmax_probs_bf16(d_logits_, d_probs_f32_, T_ver, ModelConfig::VOCAB_SIZE,
                         1.0f / params.temperature, params.min_p, d_sample_scratch_, stream_);
                     if (params.top_p < 0.9999f || (params.top_k > 0 && params.top_k < ModelConfig::VOCAB_SIZE))
@@ -2540,10 +2546,6 @@ GenStats QwenEngine::generate_internal(
                     launch_sample_from_probs(d_residual_row_, d_probs_f32_, ModelConfig::VOCAB_SIZE, 0.0f,
                         d_spec_u_ + K_eff, d_sample_tok_, d_sample_prob_, d_sample_scratch_, stream_, d_spec_accepted_);
                 } else if (need_penalties) {
-                    upload_new_seen_tokens(seen_uploaded);
-                    launch_apply_penalties_bf16(d_logits_, T_ver, ModelConfig::VOCAB_SIZE,
-                                                d_seen_toks_, static_cast<int>(unique_seen_toks_.size()),
-                                                params.repetition_penalty, params.presence_penalty, stream_);
                     launch_softmax_probs_bf16(d_logits_, d_probs_f32_, T_ver, ModelConfig::VOCAB_SIZE,
                                               1.0f / params.temperature, params.min_p,
                                               d_sample_scratch_, stream_);
@@ -2697,7 +2699,7 @@ GenStats QwenEngine::generate_internal(
                 CUDA_CHECK(cudaMemcpyAsync(d_mtp_pos_in_, &pos_before, sizeof(int32_t),
                                            cudaMemcpyHostToDevice, stream_));
                 if (!greedy) {
-                    float u0 = static_cast<float>(rand_uniform01(rng));
+                    float u0 = rand_uniform01(rng);
                     CUDA_CHECK(cudaMemcpyAsync(d_draft_u_, &u0, sizeof(float), cudaMemcpyHostToDevice, stream_));
                 }
                 run_mtp_sync_graph(keep_steps, greedy ? nullptr : &params);
@@ -2783,9 +2785,11 @@ void QwenEngine::ensure_blocks_writable_slot(int slot, std::vector<int32_t>& blo
     for (int lb = first_lb; lb <= last_lb; ++lb) {
         int32_t cur_b = blocks[lb];
         if (kv_blocks_[cur_b].sealed || kv_blocks_[cur_b].ref_count > 1) {
-            int32_t new_b = alloc_kv_block();
-            copy_kv_page_dev(cur_b, new_b);
-            if (kv_blocks_[cur_b].ref_count > 0) kv_blocks_[cur_b].ref_count--;
+            int32_t new_b = alloc_kv_block(cur_b);
+            if (new_b != cur_b) {
+                copy_kv_page_dev(cur_b, new_b);
+                kv_blocks_[cur_b].ref_count--;
+            }
             blocks[lb] = new_b;
             mark_dirty(lb);
         }
@@ -2802,41 +2806,14 @@ bool QwenEngine::restore_prefix_to_slot(int slot, uint64_t ckpt_id,
                                         std::vector<int32_t>& out_tokens,
                                         int& out_pos) {
     wait_ckpt_inflight();
-    PrefixCheckpoint* cp = find_prefix_ckpt(ckpt_id);
+    PrefixCheckpoint* cp = acquire_prefix_blocks(ckpt_id, out_blocks);
     if (!cp) return false;
-    int64_t tick = ++lru_clock_;
-    cp->lru_tick = tick;
 
     constexpr size_t conv_bytes = ModelConfig::NUM_LINEAR * 10240ULL * 3 * sizeof(__nv_bfloat16);
     constexpr size_t ssm_bytes = ModelConfig::NUM_LINEAR * 48ULL * 128 * 128 * sizeof(float);
     CUDA_CHECK(cudaMemcpyAsync(batch_slots_[slot].conv_buf, cp->conv_host, conv_bytes, cudaMemcpyHostToDevice, stream_));
     CUDA_CHECK(cudaMemcpyAsync(batch_slots_[slot].ssm_buf, cp->ssm_host, ssm_bytes, cudaMemcpyHostToDevice, stream_));
 
-    release_slot_blocks(out_blocks);
-    std::vector<int32_t> protected_blocks;
-    protected_blocks.reserve(cp->block_ids.size());
-    for (int32_t b : cp->block_ids) {
-        if (b >= 0) {
-            kv_blocks_[b].ref_count++;
-            kv_blocks_[b].sealed = true;
-            kv_blocks_[b].last_used_tick = tick;
-            protected_blocks.push_back(b);
-        }
-    }
-    restore_host_pages_to_vram(ckpt_id);
-
-    cp = find_prefix_ckpt(ckpt_id);
-    for (int32_t b : protected_blocks) {
-        if (kv_blocks_[b].ref_count > 0) kv_blocks_[b].ref_count--;
-    }
-    if (!cp) return false;
-
-    out_blocks = cp->block_ids;
-    for (int32_t b : out_blocks) {
-        kv_blocks_[b].ref_count++;
-        kv_blocks_[b].sealed = true;
-        kv_blocks_[b].last_used_tick = tick;
-    }
     sync_slot_block_table(slot, out_blocks, 0, static_cast<int>(out_blocks.size()));
     if (cp->last_hid_host) {
         CUDA_CHECK(cudaMemcpyAsync(batch_slots_[slot].d_last_hid, cp->last_hid_host,
@@ -2851,7 +2828,7 @@ bool QwenEngine::restore_prefix_to_slot(int slot, uint64_t ckpt_id,
 }
 
 void QwenEngine::save_prefix_from_slot(int slot, const std::vector<int32_t>& tokens,
-                                       const std::vector<int32_t>& blocks, bool pinned_keep) {
+                                       const std::vector<int32_t>& blocks, bool pinned_keep, bool has_mtp_kv) {
     if (prefix_cache_slots_ <= 0 || tokens.size() < 64) return;
     int need_blocks = (static_cast<int>(tokens.size()) + KV_BLOCK_SIZE - 1) / KV_BLOCK_SIZE;
     if (need_blocks > static_cast<int>(blocks.size())) return;
@@ -2866,15 +2843,20 @@ void QwenEngine::save_prefix_from_slot(int slot, const std::vector<int32_t>& tok
         beps[i] = kv_blocks_[bids[i]].epoch;
     }
 
-    for (auto& ck : prefix_checkpoints_) {
-        if (ck.tokens.size() == tokens.size() && ck.tokens == tokens) {
-            ck.block_ids = std::move(bids);
-            ck.block_epochs = std::move(beps);
-            ck.has_mtp_kv = false;
+    int vic = -1;
+    for (size_t i = 0; i < prefix_checkpoints_.size(); ++i) {
+        auto& ck = prefix_checkpoints_[i];
+        if (ck.tokens != tokens) continue;
+        pinned_keep = pinned_keep || ck.pinned_keep;
+        if (ck.block_ids == bids && ck.block_epochs == beps &&
+            ck.rope_delta == 0 && ck.dflash_rings.empty()) {
+            ck.has_mtp_kv = has_mtp_kv;
             ck.lru_tick = tick;
-            ck.pinned_keep = ck.pinned_keep || pinned_keep;
+            ck.pinned_keep = pinned_keep;
             return;
         }
+        vic = static_cast<int>(i);
+        break;
     }
 
     constexpr size_t conv_bytes = ModelConfig::NUM_LINEAR * 10240ULL * 3 * sizeof(__nv_bfloat16);
@@ -2882,8 +2864,7 @@ void QwenEngine::save_prefix_from_slot(int slot, const std::vector<int32_t>& tok
     constexpr size_t hid_bytes = 5120ULL * sizeof(__nv_bfloat16);
 
     PrefixCheckpoint ck;
-    if (static_cast<int>(prefix_checkpoints_.size()) >= prefix_cache_slots_) {
-        int vic = -1;
+    if (vic < 0 && static_cast<int>(prefix_checkpoints_.size()) >= prefix_cache_slots_) {
         int64_t oldest = std::numeric_limits<int64_t>::max();
         for (int i = 0; i < static_cast<int>(prefix_checkpoints_.size()); ++i) {
             if (!prefix_checkpoints_[i].pinned_keep && prefix_checkpoints_[i].lru_tick < oldest) {
@@ -2899,12 +2880,12 @@ void QwenEngine::save_prefix_from_slot(int slot, const std::vector<int32_t>& tok
                 }
             }
         }
-        if (vic >= 0) {
-            ck.conv_host = prefix_checkpoints_[vic].conv_host;
-            ck.ssm_host = prefix_checkpoints_[vic].ssm_host;
-            ck.last_hid_host = prefix_checkpoints_[vic].last_hid_host;
-            prefix_checkpoints_.erase(prefix_checkpoints_.begin() + vic);
-        }
+    }
+    if (vic >= 0) {
+        ck.conv_host = prefix_checkpoints_[vic].conv_host;
+        ck.ssm_host = prefix_checkpoints_[vic].ssm_host;
+        ck.last_hid_host = prefix_checkpoints_[vic].last_hid_host;
+        prefix_checkpoints_.erase(prefix_checkpoints_.begin() + vic);
     }
     if (!ck.conv_host) CUDA_CHECK(cudaMallocHost(&ck.conv_host, conv_bytes));
     if (!ck.ssm_host) CUDA_CHECK(cudaMallocHost(&ck.ssm_host, ssm_bytes));
@@ -2915,12 +2896,13 @@ void QwenEngine::save_prefix_from_slot(int slot, const std::vector<int32_t>& tok
     ck.block_ids = std::move(bids);
     ck.block_epochs = std::move(beps);
     ck.lru_tick = tick;
-    ck.has_mtp_kv = false;
+    ck.has_mtp_kv = has_mtp_kv;
     ck.pinned_keep = pinned_keep;
 
     CUDA_CHECK(cudaMemcpyAsync(ck.conv_host, batch_slots_[slot].conv_buf, conv_bytes, cudaMemcpyDeviceToHost, stream_));
     CUDA_CHECK(cudaMemcpyAsync(ck.ssm_host, batch_slots_[slot].ssm_buf, ssm_bytes, cudaMemcpyDeviceToHost, stream_));
-    CUDA_CHECK(cudaMemsetAsync(ck.last_hid_host, 0, hid_bytes, stream_));
+    CUDA_CHECK(cudaMemcpyAsync(ck.last_hid_host, batch_slots_[slot].d_last_hid,
+                               hid_bytes, cudaMemcpyDeviceToHost, stream_));
     CUDA_CHECK(cudaStreamSynchronize(stream_));
     prefix_checkpoints_.push_back(std::move(ck));
     update_live_kv_gauges();
@@ -3092,8 +3074,7 @@ void QwenEngine::run_target_layers_batch(const int* slot_ids, const int* positio
                 qkv_ptr = d_lin_qkv_;
                 z_ptr = d_lin_z_;
             }
-            launch_bf16_linear(d_norm_, lin.in_proj_a, d_lin_a_, B, 48, 5120, stream_);
-            launch_bf16_linear(d_norm_, lin.in_proj_b, d_lin_b_, B, 48, 5120, stream_);
+            launch_gdn_projections(d_norm_, lin.in_proj_a, lin.in_proj_b, d_lin_a_, d_lin_b_, B, stream_);
 
             for (int b = 0; b < B; ++b) {
                 const auto& sa = batch_slots_[slot_ids[b]];
@@ -3244,7 +3225,16 @@ void QwenEngine::run_target_batch_graph(const int* slot_ids, const int* position
 }
 
 void QwenEngine::run_target_layers_batch_spec(const int* slot_ids, int B, int T_ver, int kv_hint) {
-    int M = B * T_ver;
+    const int M = B * T_ver;
+    // Marlin uses the same split tree up to 16 rows. Legacy packed
+    // weights switch from GEMV to a different MMA sum above eight rows.
+    // For those weights keep one verification group per slot.
+    auto project = [&](auto dispatch, const QuantLinear& matrix, const __nv_bfloat16* in, __nv_bfloat16* out) {
+        const int rows = w_.is_marlin ? M : T_ver;
+        for (int start = 0; start < M; start += rows) {
+            dispatch(w_, matrix, in + start * matrix.K, out + start * matrix.N, rows, stream_);
+        }
+    };
     int lin_idx = 0;
     int full_idx = 0;
 
@@ -3263,19 +3253,19 @@ void QwenEngine::run_target_layers_batch_spec(const int* slot_ids, int B, int T_
             int qkv_stride = 10240;
             int z_stride = 6144;
             if (w_.has_fused_qkv) {
-                dispatch_w4a16(w_, lin.in_proj_qkvz, d_norm_, d_lin_qkvz_, M, stream_);
+                project(dispatch_w4a16, lin.in_proj_qkvz, d_norm_, d_lin_qkvz_);
                 qkv_ptr = d_lin_qkvz_;
                 z_ptr = d_lin_qkvz_ + 10240;
                 qkv_stride = 16384;
                 z_stride = 16384;
             } else {
-                dispatch_w4a16(w_, lin.in_proj_qkv, d_norm_, d_lin_qkv_, M, stream_);
-                dispatch_w4a16(w_, lin.in_proj_z, d_norm_, d_lin_z_, M, stream_);
+                project(dispatch_w4a16, lin.in_proj_qkv, d_norm_, d_lin_qkv_);
+                project(dispatch_w4a16, lin.in_proj_z, d_norm_, d_lin_z_);
                 qkv_ptr = d_lin_qkv_;
                 z_ptr = d_lin_z_;
             }
-            launch_bf16_linear(d_norm_, lin.in_proj_a, d_lin_a_, M, 48, 5120, stream_);
-            launch_bf16_linear(d_norm_, lin.in_proj_b, d_lin_b_, M, 48, 5120, stream_);
+            launch_gdn_projections(d_norm_, lin.in_proj_a, lin.in_proj_b, d_lin_a_, d_lin_b_,
+                                   M, stream_, /*batch_verify=*/true);
 
             for (int b = 0; b < B; ++b) {
                 const auto& sa = batch_slots_[slot_ids[b]];
@@ -3297,7 +3287,7 @@ void QwenEngine::run_target_layers_batch_spec(const int* slot_ids, int B, int T_
             }
             launch_rmsnorm_gated_silu(d_lin_core_, z_ptr, lin.norm_w, d_attn_out_,
                                       M, 48, 128, ModelConfig::RMS_EPS, stream_, z_stride);
-            dispatch_w4a16(w_, lin.out_proj, d_attn_out_, d_proj_out_, M, stream_);
+            project(dispatch_w4a16, lin.out_proj, d_attn_out_, d_proj_out_);
             ++lin_idx;
         } else {
             const auto& fa = lw.full;
@@ -3307,16 +3297,16 @@ void QwenEngine::run_target_layers_batch_spec(const int* slot_ids, int B, int T_
             int qg_stride = 12288;
             int kv_stride = 1024;
             if (w_.has_fused_qkv) {
-                dispatch_w4a16(w_, fa.qkv_proj, d_norm_, d_full_qkv_, M, stream_);
+                project(dispatch_w4a16, fa.qkv_proj, d_norm_, d_full_qkv_);
                 qg_ptr = d_full_qkv_;
                 k_ptr = d_full_qkv_ + 12288;
                 v_ptr = d_full_qkv_ + 13312;
                 qg_stride = 14336;
                 kv_stride = 14336;
             } else {
-                dispatch_w4a16(w_, fa.q_proj, d_norm_, d_q_gate_, M, stream_);
-                dispatch_w4a16(w_, fa.k_proj, d_norm_, d_k_in_, M, stream_);
-                dispatch_w4a16(w_, fa.v_proj, d_norm_, d_v_in_, M, stream_);
+                project(dispatch_w4a16, fa.q_proj, d_norm_, d_q_gate_);
+                project(dispatch_w4a16, fa.k_proj, d_norm_, d_k_in_);
+                project(dispatch_w4a16, fa.v_proj, d_norm_, d_v_in_);
                 qg_ptr = d_q_gate_;
                 k_ptr = d_k_in_;
                 v_ptr = d_v_in_;
@@ -3388,7 +3378,7 @@ void QwenEngine::run_target_layers_batch_spec(const int* slot_ids, int B, int T_
                         sa.d_block_table);
                 }
             }
-            dispatch_w4a16(w_, fa.o_proj, d_attn_out_, d_proj_out_, M, stream_);
+            project(dispatch_w4a16, fa.o_proj, d_attn_out_, d_proj_out_);
             ++full_idx;
         }
 
@@ -3396,18 +3386,19 @@ void QwenEngine::run_target_layers_batch_spec(const int* slot_ids, int B, int T_
                                        M, 5120, ModelConfig::RMS_EPS, stream_);
 
         if (w_.has_fused_qkv) {
-            dispatch_w4a16(w_, lw.gate_up_proj, d_norm_, d_mlp_gate_up_, M, stream_);
+            project(dispatch_w4a16, lw.gate_up_proj, d_norm_, d_mlp_gate_up_);
             launch_swiglu_split(d_mlp_gate_up_, d_mlp_act_, M, 17408, stream_);
         } else {
-            dispatch_w4a16(w_, lw.gate_proj, d_norm_, d_mlp_gate_, M, stream_);
-            dispatch_w4a16(w_, lw.up_proj, d_norm_, d_mlp_up_, M, stream_);
+            project(dispatch_w4a16, lw.gate_proj, d_norm_, d_mlp_gate_);
+            project(dispatch_w4a16, lw.up_proj, d_norm_, d_mlp_up_);
             launch_swiglu(d_mlp_gate_, d_mlp_up_, d_mlp_act_, M * 17408, stream_);
         }
-        dispatch_w4a16(w_, lw.down_proj, d_mlp_act_, d_proj_out_, M, stream_);
+        project(dispatch_w4a16, lw.down_proj, d_mlp_act_, d_proj_out_);
     }
 
     launch_fused_add_gemma_rmsnorm(d_proj_out_, d_x_, w_.final_norm, d_last_hid_,
                                    M, 5120, ModelConfig::RMS_EPS, stream_);
+    project(dispatch_w8a16, w_.lm_head, d_last_hid_, d_logits_);
 }
 
 void QwenEngine::run_target_batch_spec_graph(const int* slot_ids, const int* positions, int B, bool long_ctx) {
@@ -3425,7 +3416,6 @@ void QwenEngine::run_target_batch_spec_graph(const int* slot_ids, const int* pos
         launch_embed_lookup_w8(d_tok_ids_, M, w_.embed_tokens.packed, w_.embed_tokens.scale,
                                d_x_, stream_);
         run_target_layers_batch_spec(slot_ids, B, T_ver, kv_hint);
-        dispatch_w8a16(w_, w_.lm_head, d_last_hid_, d_logits_, M, stream_);
         cudaGraph_t g = nullptr;
         CUDA_CHECK(cudaStreamEndCapture(stream_, &g));
         CUDA_CHECK(cudaGraphInstantiate(&graph_batch_spec_exec_[bkt][mask], g, nullptr, nullptr, 0));
@@ -3482,7 +3472,6 @@ void QwenEngine::run_batch_spec_greedy_full_graph(const int* slot_ids, const int
         launch_embed_lookup_w8(d_tok_ids_, M, w_.embed_tokens.packed, w_.embed_tokens.scale,
                                d_x_, stream_);
         run_target_layers_batch_spec(slot_ids, B, T_ver, kv_hint);
-        dispatch_w8a16(w_, w_.lm_head, d_last_hid_, d_logits_, M, stream_);
         launch_argmax_bf16(d_logits_, M, ModelConfig::VOCAB_SIZE,
                            d_argmax_out_, d_argmax_vals_, d_argmax_idxs_, stream_);
         cudaGraph_t g = nullptr;
@@ -3741,6 +3730,19 @@ GenStats QwenEngine::generate_concurrent(
     return req.stats;
 }
 
+int QwenEngine::queued_pages(const ConcurrentReq& req) const {
+    return batch_pages(max_ctx_, static_cast<int>(req.prompt_tokens->size()), req.params.max_tokens,
+                       w_.mtp.loaded && req.params.mtp_steps > 0, 0);
+}
+
+// The scheduler is the only consumer. A fitting FIFO head stays at the
+// front until pop_pending, even if another producer appends a request.
+bool QwenEngine::head_fits_locked(int available) const {
+    if (pending_reqs_.empty()) return false;
+    const auto& head = *pending_reqs_.front();
+    return !solo_only(head.params) && queued_pages(head) <= available;
+}
+
 void QwenEngine::scheduler_loop() {
     struct ActiveSlot {
         int slot_id = -1;
@@ -3750,6 +3752,7 @@ void QwenEngine::scheduler_loop() {
         int pos = 0;
         int32_t next_tok = 0;
         uint64_t rng = 0;
+        bool has_mtp_kv = false;  // All pairs through pos - 2 are present.
         bool in_thinking = false;
         int think_tokens = 0;
         int last_ckpt_pos = 0;
@@ -3761,13 +3764,29 @@ void QwenEngine::scheduler_loop() {
     };
 
     auto finish_req = [&](ConcurrentReq* req, const GenStats& st, std::exception_ptr err) {
-        {
-            std::lock_guard<std::mutex> lk(req->mu);
-            req->stats = st;
-            req->error = err;
-            req->done = true;
-        }
+        // The caller owns req on its stack and may return as soon as it
+        // observes done, even before a notification on a spurious wake.
+        std::lock_guard<std::mutex> lk(req->mu);
+        req->stats = st;
+        req->error = err;
+        req->done = true;
         req->cv.notify_one();
+    };
+
+    // The penalty scratch belongs to the engine. Reload just this slot's
+    // history before sampling. Each call synchronizes before the next slot.
+    auto sample_slot = [&](ActiveSlot& as, int row, bool consuming_pending) {
+        const auto& gp = as.req->params;
+        if (gp.repetition_penalty != 1.0f || gp.presence_penalty != 0.0f) {
+            sync_seen_tokens_from_prefix(as.tokens);
+            if (consuming_pending) mark_seen_token(as.next_tok);
+            int uploaded = 0;
+            upload_new_seen_tokens(uploaded);
+        }
+        float prob = 0.0f;
+        int32_t token = 0;
+        sample_target_probs_row(row, gp, as.rng, nullptr, nullptr, token, prob);
+        return token;
     };
 
     auto emit_slot_tok = [&](ActiveSlot& as, int32_t tok) -> bool {
@@ -3797,6 +3816,53 @@ void QwenEngine::scheduler_loop() {
         return as.stats.gen_tokens < as.req->params.max_tokens;
     };
 
+    auto budget_due = [](const ActiveSlot& as) {
+        return as.in_thinking && as.req->params.reasoning_budget >= 0 &&
+               as.think_tokens >= as.req->params.reasoning_budget;
+    };
+
+    // Both single-step and verified slots leave the boundary token pending.
+    // Feed it once, then checkpoint the actual final hidden row in either path.
+    auto close_thinking = [&](ActiveSlot& as) {
+        as.in_thinking = false;
+        as.stats.reasoning_budget_triggered = true;
+        m_reasoning_budget_hits_.fetch_add(1, std::memory_order_relaxed);
+        std::vector<int32_t> feed{as.next_tok};
+        for (int32_t ct : think_close_toks_) {
+            feed.push_back(ct);
+            if (!emit_slot_tok(as, ct)) return false;
+        }
+        const int fl = static_cast<int>(feed.size());
+        if (as.pos + fl >= max_ctx_) return false;
+        const int prev = as.has_mtp_kv ? 1 : 0;
+        ensure_blocks_writable_slot(as.slot_id, as.blocks, as.pos - prev, fl + prev);
+        CUDA_CHECK(cudaMemcpyAsync(d_tok_ids_, feed.data(), fl * sizeof(int32_t),
+                                   cudaMemcpyHostToDevice, stream_));
+        launch_embed_lookup_w8(d_tok_ids_, fl, w_.embed_tokens.packed, w_.embed_tokens.scale,
+                               d_x_, stream_);
+        run_target_layers_slot(as.slot_id, fl, as.pos);
+        auto* last = batch_slots_[as.slot_id].d_last_hid;
+        if (as.has_mtp_kv) {
+            emit_mtp_forward_ops_slot(as.slot_id, 1, d_tok_ids_, last, as.pos - 1);
+            if (fl >= 2) emit_mtp_forward_ops_slot(as.slot_id, fl - 1, d_tok_ids_ + 1, d_last_hid_, as.pos);
+        }
+        CUDA_CHECK(cudaMemcpyAsync(last, d_last_hid_ + static_cast<int64_t>(fl - 1) * 5120,
+                                   5120ULL * sizeof(__nv_bfloat16), cudaMemcpyDeviceToDevice, stream_));
+        as.tokens.insert(as.tokens.end(), feed.begin(), feed.end());
+        as.pos += fl;
+        dispatch_w8a16(w_, w_.lm_head, last, d_logits_, 1, stream_);
+        if (as.req->params.temperature <= 0.0f) {
+            launch_argmax_bf16(d_logits_, 1, ModelConfig::VOCAB_SIZE, d_argmax_out_,
+                               d_argmax_vals_, d_argmax_idxs_, stream_);
+            CUDA_CHECK(cudaMemcpyAsync(&as.next_tok, d_argmax_out_, sizeof(int32_t),
+                                       cudaMemcpyDeviceToHost, stream_));
+            CUDA_CHECK(cudaStreamSynchronize(stream_));
+        } else {
+            as.next_tok = sample_slot(as, 0, false);
+        }
+        return emit_slot_tok(as, as.next_tok);
+    };
+
     auto retire_slot = [&](ActiveSlot& as, std::exception_ptr err) {
         if (!err && as.req->on_piece) {
             std::string tail = as.utf8_dec.flush();
@@ -3804,7 +3870,7 @@ void QwenEngine::scheduler_loop() {
         }
         if (!err && prefix_cache_slots_ > 0 && as.req->params.enable_prefix_cache &&
             as.pos >= 64 && (as.pos > as.last_ckpt_pos || as.stats.gen_tokens > 0)) {
-            save_prefix_from_slot(as.slot_id, as.tokens, as.blocks, false);
+            save_prefix_from_slot(as.slot_id, as.tokens, as.blocks, false, as.has_mtp_kv);
         }
         release_slot_blocks(as.blocks);
         as.stats.decode_ms = std::chrono::duration<double, std::milli>(
@@ -3817,7 +3883,15 @@ void QwenEngine::scheduler_loop() {
 
     auto pop_pending = [&]() -> ConcurrentReq* {
         std::lock_guard<std::mutex> lk(sched_mu_);
-        if (pending_reqs_.empty() || pending_reqs_.front()->params.images) return nullptr;
+        if (pending_reqs_.empty()) return nullptr;
+        // One shared pool backs all slots. Delay admission in FIFO order
+        // when a later decode or COW could exhaust it mid-graph.
+        int available = num_kv_blocks_;
+        for (const auto& as : active) {
+            available -= batch_pages(max_ctx_, as.stats.prompt_tokens, as.req->params.max_tokens,
+                                     as.has_mtp_kv, static_cast<int>(as.blocks.size()));
+        }
+        if (!head_fits_locked(available)) return nullptr;
         ConcurrentReq* r = pending_reqs_.front();
         pending_reqs_.pop_front();
         pending_count_.fetch_sub(1, std::memory_order_release);
@@ -3831,6 +3905,7 @@ void QwenEngine::scheduler_loop() {
         as.req->out_tokens->clear();
         as.stats.prompt_tokens = static_cast<int>(req->prompt_tokens->size());
         as.rng = req->params.seed;
+        as.has_mtp_kv = w_.mtp.loaded && req->params.mtp_steps > 0;
         as.in_thinking = req->params.start_in_thinking;
         for (const auto& st : req->params.stop_sequences) {
             if (st.size() > as.max_stop_len) as.max_stop_len = st.size();
@@ -3849,6 +3924,10 @@ void QwenEngine::scheduler_loop() {
             }
 
             auto t_start = std::chrono::steady_clock::now();
+            // Slot zero aliases the solo arenas. A direct batch admission
+            // replaces their contents, invalidating the previous live key.
+            // Detached checkpoints remain available for reuse.
+            if (s == 0 && (cur_pos_ > 0 || !active_blocks_.empty())) reset_state();
             int cached = 0;
             prune_invalid_checkpoints();
             if (req->params.enable_prefix_cache) {
@@ -3856,6 +3935,7 @@ void QwenEngine::scheduler_loop() {
                 uint64_t best_id = 0;
                 size_t best_len = 0;
                 for (const auto& ck : prefix_checkpoints_) {
+                    if (as.has_mtp_kv && !ck.has_mtp_kv) continue;
                     size_t lcp = common_prefix_len(ck.tokens, prompt);
                     if (lcp == ck.tokens.size() && lcp < static_cast<size_t>(N) && lcp > best_len) {
                         best_id = ck.id;
@@ -3881,13 +3961,16 @@ void QwenEngine::scheduler_loop() {
             int offset = cached;
             while (offset < N) {
                 int c = std::min(N - offset, MAX_CHUNK);
-                ensure_blocks_writable_slot(s, as.blocks, as.pos, c);
+                // The first MTP pair updates the *preceding* position,
+                // which can still be a shared page at a prefix boundary.
+                const int prev = as.has_mtp_kv && offset > 0 ? 1 : 0;
+                ensure_blocks_writable_slot(s, as.blocks, as.pos - prev, c + prev);
                 CUDA_CHECK(cudaMemcpyAsync(d_tok_ids_, prompt.data() + offset,
                                            c * sizeof(int32_t), cudaMemcpyHostToDevice, stream_));
                 launch_embed_lookup_w8(d_tok_ids_, c, w_.embed_tokens.packed, w_.embed_tokens.scale,
                                        d_x_, stream_);
                 run_target_layers_slot(s, c, as.pos);
-                if (w_.mtp.loaded) {
+                if (as.has_mtp_kv) {
                     if (offset > 0) {
                         emit_mtp_forward_ops_slot(s, 1, d_tok_ids_, batch_slots_[s].d_last_hid, as.pos - 1);
                     }
@@ -3913,12 +3996,11 @@ void QwenEngine::scheduler_loop() {
                                            cudaMemcpyDeviceToHost, stream_));
                 CUDA_CHECK(cudaStreamSynchronize(stream_));
             } else {
-                float p_dummy = 0.0f;
-                sample_target_probs_row(0, req->params, as.rng, nullptr, nullptr, as.next_tok, p_dummy);
+                as.next_tok = sample_slot(as, 0, false);
             }
 
             if (prefix_cache_slots_ > 0 && req->params.enable_prefix_cache && N - cached >= 64) {
-                save_prefix_from_slot(s, as.tokens, as.blocks, false);
+                save_prefix_from_slot(s, as.tokens, as.blocks, false, as.has_mtp_kv);
                 as.last_ckpt_pos = as.pos;
             }
 
@@ -3926,7 +4008,7 @@ void QwenEngine::scheduler_loop() {
             as.stats.prefill_ms = std::chrono::duration<double, std::milli>(as.t_prefill - t_start).count();
             as.stats.first_token_ms = as.stats.prefill_ms;
 
-            if (!emit_slot_tok(as, as.next_tok)) {
+            if (!emit_slot_tok(as, as.next_tok) || (budget_due(as) && !close_thinking(as))) {
                 retire_slot(as, nullptr);
                 return false;
             }
@@ -3944,7 +4026,8 @@ void QwenEngine::scheduler_loop() {
     while (true) {
         if (active.empty()) {
             ConcurrentReq* req = nullptr;
-            bool more_pending = false;
+            bool batchable = false;
+            bool start_batch = false;
             {
                 std::unique_lock<std::mutex> lk(sched_mu_);
                 sched_cv_.wait(lk, [&] { return sched_stop_ || !pending_reqs_.empty(); });
@@ -3952,18 +4035,18 @@ void QwenEngine::scheduler_loop() {
                 req = pending_reqs_.front();
                 pending_reqs_.pop_front();
                 pending_count_.fetch_sub(1, std::memory_order_release);
-                more_pending = !pending_reqs_.empty();
+                batchable = num_batch_slots_ >= 2 && !solo_only(req->params);
+                start_batch = batchable && head_fits_locked(num_kv_blocks_ - queued_pages(*req));
             }
 
-            // Solo fast path: zero-overhead MTP-5 + suffix CUDA-graph decode on slot 0!
-            // If a 2nd request arrives mid-generation, generate_internal hands off slot 0 cleanly.
-            if (!more_pending || num_batch_slots_ < 2 || req->params.images) {
+            // Preserve solo speculation until a second request can actually run.
+            if (!start_batch) {
                 if (req->on_admit) req->on_admit();
                 SoloHandoff handoff;
                 try {
                     GenStats st = generate_internal(*req->prompt_tokens, req->params, *req->out_tokens,
                                                     req->on_piece,
-                                                    (num_batch_slots_ >= 2 && !req->params.images) ? &handoff : nullptr);
+                                                    batchable ? &handoff : nullptr);
                     if (!handoff.active) {
                         finish_req(req, st, nullptr);
                         continue;
@@ -3977,6 +4060,8 @@ void QwenEngine::scheduler_loop() {
                     as.tokens = std::move(active_tokens_);
                     active_tokens_.clear();
                     as.pos = cur_pos_;
+                    as.has_mtp_kv = w_.mtp.loaded && req->params.mtp_steps > 0 &&
+                                    mtp_kv_valid_len_ >= as.pos - 1;
                     cur_pos_ = 0;
                     mtp_kv_valid_len_ = 0;
                     mtp_last_synced_tok_ = -1;
@@ -4037,7 +4122,7 @@ void QwenEngine::scheduler_loop() {
             positions[b] = as.pos;
             h_toks[b] = as.next_tok;
             if (as.req->params.temperature > 0.0f) all_greedy = false;
-            if (as.req->params.mtp_steps <= 0 ||
+            if (!as.has_mtp_kv ||
                 as.pos < 1 ||
                 as.pos + T_ver + 2 > max_ctx_ ||
                 (as.req->params.max_tokens - as.stats.gen_tokens) < 2 ||
@@ -4061,7 +4146,7 @@ void QwenEngine::scheduler_loop() {
                     m_draft_prop_pos_[k].fetch_add(1, std::memory_order_relaxed);
                 }
             }
-            bool long_ctx = (max_pos >= 1024);
+            const bool long_ctx = batch_full_splits(max_ctx_, max_pos, T_ver);
 
             int32_t draft_tok[MAX_BATCH_SLOTS][MAX_BATCH_SPEC_K] = {};
             int n_acc_arr[MAX_BATCH_SLOTS] = {};
@@ -4101,10 +4186,10 @@ void QwenEngine::scheduler_loop() {
                 for (int b = 0; b < B; ++b) {
                     mtp_pos[b] = positions[b] - 1;
                     for (int k = 0; k < K_eff; ++k) {
-                        h_draft_u[b * K_eff + k] = static_cast<float>(rand_uniform01(active[b].rng));
+                        h_draft_u[b * K_eff + k] = rand_uniform01(active[b].rng);
                     }
                     for (int d = 0; d <= K_eff; ++d) {
-                        h_spec_u[b * T_ver + d] = static_cast<float>(rand_uniform01(active[b].rng));
+                        h_spec_u[b * T_ver + d] = rand_uniform01(active[b].rng);
                     }
                     CUDA_CHECK(cudaMemcpyAsync(d_mtp_batch_hids_ + static_cast<int64_t>(b) * 5120,
                                                batch_slots_[slot_ids[b]].d_last_hid,
@@ -4237,20 +4322,39 @@ void QwenEngine::scheduler_loop() {
                 }
             }
 
-            // Commit GDN/conv1d state, update per-slot last_hid + MTP KV, emit tokens & retire
-            for (int b = 0; b < B; ++b) {
+            // Stop, cancellation and budget decisions can truncate a run of
+            // matching drafts. Commit only the rows represented by the slot's
+            // token history. Finish all commits before a forced forward reuses
+            // the shared token and hidden buffers.
+            bool continuing[MAX_BATCH_SLOTS] = {};
+            for (int b = B - 1; b >= 0; --b) {
+                auto& as = active[b];
+                const int keep_steps = consume_verified_batch(
+                    as.tokens, as.next_tok, draft_tok[b], n_acc_arr[b], bonus_arr[b],
+                    [&](int32_t token) {
+                        continuing[b] = emit_slot_tok(as, token);
+                        return continuing[b] && !budget_due(as);
+                    });
+                as.pos += keep_steps;
+                const int emitted_matches = std::min(n_acc_arr[b], keep_steps);
+                as.stats.draft_accepted += emitted_matches;
+                m_draft_accepted_.fetch_add(emitted_matches, std::memory_order_relaxed);
+                for (int d = 0; d < emitted_matches; ++d) {
+                    as.stats.draft_accepted_per_pos[d]++;
+                    m_draft_acc_pos_[d].fetch_add(1, std::memory_order_relaxed);
+                }
+
                 const auto& sa = batch_slots_[slot_ids[b]];
-                int n_acc = n_acc_arr[b];
-                int keep_steps = n_acc + 1;
+                const int consumed_matches = keep_steps - 1;
                 launch_conv_commit_compact(sa.conv_buf, sa.d_conv_raw_in, keep_steps, stream_);
                 launch_gdn_commit_compact(sa.ssm_buf, sa.d_gdn_decay, sa.d_gdn_knorm, sa.d_gdn_delta,
                                           keep_steps, stream_);
                 CUDA_CHECK(cudaMemcpyAsync(sa.d_last_hid,
-                                           d_last_hid_ + static_cast<int64_t>(b * T_ver + n_acc) * 5120,
+                                           d_last_hid_ + static_cast<int64_t>(b * T_ver + consumed_matches) * 5120,
                                            5120ULL * sizeof(__nv_bfloat16),
                                            cudaMemcpyDeviceToDevice, stream_));
-                if (n_acc >= 1) {
-                    emit_mtp_forward_ops_slot(slot_ids[b], n_acc,
+                if (consumed_matches > 0) {
+                    emit_mtp_forward_ops_slot(slot_ids[b], consumed_matches,
                                               d_tok_ids_ + b * T_ver + 1,
                                               d_last_hid_ + static_cast<int64_t>(b * T_ver) * 5120,
                                               positions[b]);
@@ -4259,75 +4363,8 @@ void QwenEngine::scheduler_loop() {
 
             for (int b = B - 1; b >= 0; --b) {
                 auto& as = active[b];
-                int n_acc = n_acc_arr[b];
-                as.stats.draft_accepted += n_acc;
-                m_draft_accepted_.fetch_add(n_acc, std::memory_order_relaxed);
-                for (int d = 0; d < n_acc; ++d) {
-                    as.stats.draft_accepted_per_pos[d]++;
-                    m_draft_acc_pos_[d].fetch_add(1, std::memory_order_relaxed);
-                }
-
-                as.tokens.push_back(as.next_tok);
-                as.pos += 1;
-                bool keep = true;
-                for (int d = 0; d < n_acc; ++d) {
-                    if (!emit_slot_tok(as, draft_tok[b][d])) {
-                        keep = false;
-                        break;
-                    }
-                    as.tokens.push_back(draft_tok[b][d]);
-                    as.pos += 1;
-                }
-                if (keep) {
-                    as.next_tok = bonus_arr[b];
-                    keep = (as.pos < max_ctx_) && emit_slot_tok(as, as.next_tok);
-                }
-                if (keep && as.in_thinking && as.req->params.reasoning_budget >= 0 &&
-                    as.think_tokens >= as.req->params.reasoning_budget) {
-                    as.in_thinking = false;
-                    as.stats.reasoning_budget_triggered = true;
-                    m_reasoning_budget_hits_.fetch_add(1, std::memory_order_relaxed);
-                    std::vector<int32_t> feed;
-                    feed.push_back(as.next_tok);
-                    for (int32_t ct : think_close_toks_) {
-                        feed.push_back(ct);
-                        if (!emit_slot_tok(as, ct)) { keep = false; break; }
-                    }
-                    if (keep && as.pos + static_cast<int>(feed.size()) < max_ctx_) {
-                        int fl = static_cast<int>(feed.size());
-                        ensure_blocks_writable_slot(as.slot_id, as.blocks, as.pos, fl);
-                        CUDA_CHECK(cudaMemcpyAsync(d_tok_ids_, feed.data(), fl * sizeof(int32_t),
-                                                   cudaMemcpyHostToDevice, stream_));
-                        launch_embed_lookup_w8(d_tok_ids_, fl, w_.embed_tokens.packed, w_.embed_tokens.scale,
-                                               d_x_, stream_);
-                        run_target_layers_slot(as.slot_id, fl, as.pos);
-                        if (w_.mtp.loaded) {
-                            emit_mtp_forward_ops_slot(as.slot_id, 1, d_tok_ids_, batch_slots_[as.slot_id].d_last_hid, as.pos - 1);
-                            if (fl >= 2) emit_mtp_forward_ops_slot(as.slot_id, fl - 1, d_tok_ids_ + 1, d_last_hid_, as.pos);
-                        }
-                        CUDA_CHECK(cudaMemcpyAsync(batch_slots_[as.slot_id].d_last_hid,
-                                                   d_last_hid_ + static_cast<int64_t>(fl - 1) * 5120,
-                                                   5120ULL * sizeof(__nv_bfloat16),
-                                                   cudaMemcpyDeviceToDevice, stream_));
-                        for (int32_t ft : feed) as.tokens.push_back(ft);
-                        as.pos += fl;
-                        dispatch_w8a16(w_, w_.lm_head, batch_slots_[as.slot_id].d_last_hid,
-                                       d_logits_, 1, stream_);
-                        if (as.req->params.temperature <= 0.0f) {
-                            launch_argmax_bf16(d_logits_, 1, ModelConfig::VOCAB_SIZE, d_argmax_out_,
-                                               d_argmax_vals_, d_argmax_idxs_, stream_);
-                            CUDA_CHECK(cudaMemcpyAsync(&as.next_tok, d_argmax_out_, sizeof(int32_t),
-                                                       cudaMemcpyDeviceToHost, stream_));
-                            CUDA_CHECK(cudaStreamSynchronize(stream_));
-                        } else {
-                            float p_dummy = 0.0f;
-                            sample_target_probs_row(0, as.req->params, as.rng, nullptr, nullptr, as.next_tok, p_dummy);
-                        }
-                        keep = emit_slot_tok(as, as.next_tok);
-                    } else {
-                        keep = false;
-                    }
-                }
+                bool keep = continuing[b];
+                if (keep && budget_due(as)) keep = close_thinking(as);
                 if (!keep) {
                     int sid = as.slot_id;
                     retire_slot(as, nullptr);
@@ -4340,12 +4377,19 @@ void QwenEngine::scheduler_loop() {
 
         // Fallback: 1-token-per-slot CUDA-graphed batched decode (B=1 or non-MTP edge cases)
         for (int b = 0; b < B; ++b) {
-            ensure_blocks_writable_slot(active[b].slot_id, active[b].blocks, active[b].pos, 1);
+            const int prev = active[b].has_mtp_kv ? 1 : 0;
+            ensure_blocks_writable_slot(active[b].slot_id, active[b].blocks, active[b].pos - prev, 1 + prev);
         }
 
         CUDA_CHECK(cudaMemcpyAsync(d_tok_ids_, h_toks, B * sizeof(int32_t), cudaMemcpyHostToDevice, stream_));
         run_target_batch_graph(slot_ids, positions, B);
         for (int b = 0; b < B; ++b) {
+            // A temporary fallback can be followed by a speculative batch.
+            // Fill the missing pair before overwriting its previous hidden row.
+            if (active[b].has_mtp_kv) {
+                emit_mtp_forward_ops_slot(slot_ids[b], 1, d_tok_ids_ + b,
+                                          batch_slots_[slot_ids[b]].d_last_hid, positions[b] - 1);
+            }
             CUDA_CHECK(cudaMemcpyAsync(batch_slots_[slot_ids[b]].d_last_hid,
                                        d_last_hid_ + static_cast<int64_t>(b) * 5120,
                                        5120ULL * sizeof(__nv_bfloat16),
@@ -4370,8 +4414,7 @@ void QwenEngine::scheduler_loop() {
                                                cudaMemcpyDeviceToHost, stream_));
                     CUDA_CHECK(cudaStreamSynchronize(stream_));
                 } else {
-                    float p_dummy = 0.0f;
-                    sample_target_probs_row(b, gp, active[b].rng, nullptr, nullptr, sampled[b], p_dummy);
+                    sampled[b] = sample_slot(active[b], b, true);
                 }
             }
         }
@@ -4384,44 +4427,7 @@ void QwenEngine::scheduler_loop() {
             as.next_tok = sampled[b];
 
             bool keep = (as.pos < max_ctx_) && emit_slot_tok(as, as.next_tok);
-            if (keep && as.in_thinking && as.req->params.reasoning_budget >= 0 &&
-                as.think_tokens >= as.req->params.reasoning_budget) {
-                as.in_thinking = false;
-                as.stats.reasoning_budget_triggered = true;
-                m_reasoning_budget_hits_.fetch_add(1, std::memory_order_relaxed);
-                std::vector<int32_t> feed;
-                feed.push_back(as.next_tok);
-                for (int32_t ct : think_close_toks_) {
-                    feed.push_back(ct);
-                    if (!emit_slot_tok(as, ct)) { keep = false; break; }
-                }
-                if (keep && as.pos + static_cast<int>(feed.size()) < max_ctx_) {
-                    int fl = static_cast<int>(feed.size());
-                    ensure_blocks_writable_slot(as.slot_id, as.blocks, as.pos, fl);
-                    CUDA_CHECK(cudaMemcpyAsync(d_tok_ids_, feed.data(), fl * sizeof(int32_t),
-                                               cudaMemcpyHostToDevice, stream_));
-                    launch_embed_lookup_w8(d_tok_ids_, fl, w_.embed_tokens.packed, w_.embed_tokens.scale,
-                                           d_x_, stream_);
-                    run_target_layers_slot(as.slot_id, fl, as.pos);
-                    for (int32_t ft : feed) as.tokens.push_back(ft);
-                    as.pos += fl;
-                    dispatch_w8a16(w_, w_.lm_head, d_last_hid_ + static_cast<int64_t>(fl - 1) * 5120,
-                                   d_logits_, 1, stream_);
-                    if (as.req->params.temperature <= 0.0f) {
-                        launch_argmax_bf16(d_logits_, 1, ModelConfig::VOCAB_SIZE, d_argmax_out_,
-                                           d_argmax_vals_, d_argmax_idxs_, stream_);
-                        CUDA_CHECK(cudaMemcpyAsync(&as.next_tok, d_argmax_out_, sizeof(int32_t),
-                                                   cudaMemcpyDeviceToHost, stream_));
-                        CUDA_CHECK(cudaStreamSynchronize(stream_));
-                    } else {
-                        float p_dummy = 0.0f;
-                        sample_target_probs_row(0, as.req->params, as.rng, nullptr, nullptr, as.next_tok, p_dummy);
-                    }
-                    keep = emit_slot_tok(as, as.next_tok);
-                } else {
-                    keep = false;
-                }
-            }
+            if (keep && budget_due(as)) keep = close_thinking(as);
 
             if (!keep) {
                 int sid = as.slot_id;

@@ -73,6 +73,33 @@ struct VerifierTest {
 };
 }  // namespace qwen
 
+// Independent free-running greedy control. Feed the winning ID back
+// through the one-token graph, never a forced answer or draft token.
+static void capture_greedy(qwen::VerifierTest& driver, const std::vector<Tokens>& rows,
+                           const fs::path& root) {
+    auto path = root / "serial.greedy";
+    check(!fs::exists(path) && !fs::is_symlink(path), "Refusing to overwrite greedy rows");
+    std::ofstream out(path, std::ios::binary);
+    check(bool(out), "Could not create greedy control");
+    for (const auto& row : rows) {
+        driver.m.reset_state();
+        driver.m.forward_tokens(row.data(), int(row.size()) - 32, true);
+        int32_t previous = -1;
+        for (int j = 0; j < 64; ++j) {
+            const int32_t gpu_id = j ? driver.step({previous}).at(0) : -1;
+            auto logits = driver.m.last_logits();
+            check(logits.size() == driver.vocab &&
+                  std::all_of(logits.begin(), logits.end(), [](float x){ return std::isfinite(x); }),
+                  "Bad greedy logits");
+            previous = int32_t(std::max_element(logits.begin(), logits.end()) - logits.begin());
+            check(!j || previous == gpu_id, "GPU disagrees with greedy replay");
+            out.write(reinterpret_cast<const char*>(logits.data()), logits.size() * sizeof(float));
+        }
+    }
+    out.close();
+    check(bool(out), "Greedy control write failed");
+}
+
 static void compare_greedy(qwen::QwenEngine& model, const std::vector<Tokens>& rows) {
     // Keep the weights, KV precision, prompts and process fixed. Warm each
     // path and alternate order. Exclude prefill and the first prediction.
@@ -95,6 +122,11 @@ static void compare_greedy(qwen::QwenEngine& model, const std::vector<Tokens>& r
                 check(!output.empty() && output.size() == size_t(stats.gen_tokens) &&
                       stats.cached_tokens == 0, "Unexpected generation result");
                 if (round == 0 && !spec) reference[i] = output;
+                if (round) {
+                    std::printf("generated %d %d %d %zu", round, order, params.mtp_steps, i);
+                    for (int id : output) std::printf(" %d", id);
+                    std::putchar('\n');
+                }
                 if (reference[i] != output) {
                     auto first = std::mismatch(reference[i].begin(), reference[i].end(), output.begin(), output.end());
                     std::fprintf(stderr, "row %zu round %d mtp %d at token %td\n", i, round, params.mtp_steps,
@@ -125,8 +157,9 @@ static void compare_greedy(qwen::QwenEngine& model, const std::vector<Tokens>& r
 
 int main(int argc, char** argv) try {
     const bool codecs = argc == 5 && std::string(argv[4]) == "--codecs";
-    check(argc == 4 || codecs || (argc == 5 && std::string(argv[4]) == "--trace-only"),
-          "Usage: test_reference PACK.qbin EVAL_DIR panel.i32.txt [--trace-only|--codecs] or "
+    const bool greedy = argc == 5 && std::string(argv[4]) == "--trace-greedy";
+    check(argc == 4 || codecs || greedy || (argc == 5 && std::string(argv[4]) == "--trace-only"),
+          "Usage: test_reference PACK.qbin EVAL_DIR panel.i32.txt [--trace-only|--trace-greedy|--codecs] or "
           "test_reference PACK.qbin --audit panel.i32.txt");
     constexpr int vocab = qwen::ModelConfig::VOCAB_SIZE;
     auto rows = verifier_test::load_panel(argv[3], vocab);
@@ -148,6 +181,7 @@ int main(int argc, char** argv) try {
         qwen::VerifierTest driver{model};
         auto name = codecs ? std::string("kv-") + qwen::kv_cache_type_name(mode) : "native";
         verifier_test::capture(driver, ids, rows, root, name);
+        if (greedy) capture_greedy(driver, rows, root);
         if (codecs) verifier_test::exercise(driver, rows);
         if (argc == 4) compare_greedy(model, rows);
     }

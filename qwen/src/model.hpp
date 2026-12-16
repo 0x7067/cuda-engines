@@ -161,6 +161,7 @@ public:
 
 private:
     friend struct VerifierTest;
+    friend struct CacheLifetimeTest;
     static constexpr int KV_BLOCK_SIZE = 16;
     static constexpr int MAX_CHUNK = 1024;
     static constexpr int MAX_SPEC_K = 7;
@@ -171,6 +172,52 @@ private:
     static constexpr int MAX_BATCH_SPEC_ROWS = 16; // B=2->K=5(M=12), B=3->K=4(M=15), B=4->K=3(M=16)
     static constexpr int batch_spec_k_for_b(int B) {
         return (B == 2) ? 5 : ((B == 3) ? 4 : 3);
+    }
+
+    static constexpr float rand_uniform01(uint64_t& state) {
+        uint64_t x = state ? state : 0x9E3779B97F4A7C15ULL;
+        x ^= x >> 12;
+        x ^= x << 25;
+        x ^= x >> 27;
+        state = x;
+        const uint64_t bits = (x * 0x2545F4914F6CDD1DULL) >> 11;
+        // The GPU consumes binary32. Even a double below one can round
+        // to one and reject a draft with the same target probability.
+        const float u = static_cast<float>(static_cast<double>(bits) * 0x1p-53);
+        return u < 1.0f ? u : 0x1.fffffep-1f;
+    }
+
+    // Reserve a complete request even if none of its pages remain shared.
+    // The last output stays pending. At least two more outputs must be
+    // requested for a speculative launch, which touches up to pos + K + 2
+    // (exclusive). A handoff may already hold pages for a longer solo draft.
+    static constexpr int batch_pages(int ctx, int prompt, int limit, bool mtp, int held) {
+        if (prompt <= 0 || limit <= 0) return held;
+        const int extra = mtp && limit >= 3 ? MAX_BATCH_SPEC_K : 0;
+        const int64_t end = static_cast<int64_t>(prompt) + limit - 1 + extra;
+        const int pages = static_cast<int>(((end < ctx ? end : ctx) + KV_BLOCK_SIZE - 1) / KV_BLOCK_SIZE);
+        return held > pages ? held : pages;
+    }
+
+    // With at most eight 16-token pages each nonempty split gets one
+    // page, including in the 16- and 32-split serial graphs. For a
+    // smaller serial grid or a ninth page we need the serial hint.
+    static constexpr bool batch_full_splits(int ctx, int max_pos, int rows) {
+        return ctx < 64 || max_pos > 8 * KV_BLOCK_SIZE - rows;
+    }
+
+    // Each emitted prediction consumes exactly its input row. The last
+    // prediction stays pending, even when it matches a draft but the
+    // request stops or switches to forced tokens at that point.
+    template<class Emit>
+    static int consume_verified_batch(std::vector<int32_t>& tokens, int32_t& pending,
+                                      const int32_t* drafts, int matched, int32_t bonus,
+                                      Emit emit) {
+        for (int i = 0; ; ++i) {
+            tokens.push_back(pending);
+            pending = i == matched ? bonus : drafts[i];
+            if (!emit(pending) || i == matched) return i + 1;
+        }
     }
 
     struct KvBlock {
@@ -397,7 +444,7 @@ private:
     float* d_ver_p_ = nullptr;               // [MAX_SPEC_K]
     float* d_spec_u_ = nullptr;              // [MAX_SPEC_K + 1] (K accept uniforms + 1 bonus uniform)
     int32_t* d_spec_accepted_ = nullptr;     // [1]
-    int32_t* d_seen_toks_ = nullptr;         // [MAX_SEEN_CAP]
+    int32_t* d_seen_toks_ = nullptr;         // [VOCAB_SIZE], deduplicated
 
     // Async prefix-checkpoint device staging buffers (overlaps 147 MiB PCIe D2H with next prefill chunk)
     __nv_bfloat16* d_ckpt_conv_stg_ = nullptr;
@@ -409,7 +456,6 @@ private:
     std::vector<int32_t> suffix_ht_;
     std::vector<int32_t> suffix_prev_;
     int suffix_indexed_len_ = 0;
-    static constexpr int MAX_SEEN_CAP = 32768;
     std::vector<uint8_t> seen_mask_;         // [VOCAB_SIZE]
     std::vector<int32_t> unique_seen_toks_;
     int32_t mtp_last_synced_tok_ = -1;
@@ -446,8 +492,8 @@ private:
     int32_t alloc_host_kv_slot();
     bool spill_coldest_vram_blocks_to_host(int max_pages);
     PrefixCheckpoint* find_prefix_ckpt(uint64_t id);
-    void restore_host_pages_to_vram(uint64_t ckpt_id);
-    int32_t alloc_kv_block();
+    PrefixCheckpoint* acquire_prefix_blocks(uint64_t ckpt_id, std::vector<int32_t>& blocks);
+    int32_t alloc_kv_block(int32_t replacing = -1);
     void copy_kv_page_dev(int32_t src_blk, int32_t dst_blk);
     void sync_block_table_range(int first_lb, int end_lb);
     void ensure_blocks_writable(int pos_start, int count, bool include_mtp_prev);
@@ -514,13 +560,16 @@ private:
     void start_scheduler_if_needed();
     void stop_scheduler();
     void scheduler_loop();
+    static bool solo_only(const GenParams& gp) { return gp.images || gp.return_logprobs; }
+    int queued_pages(const ConcurrentReq& req) const;
+    bool head_fits_locked(int available) const;
     void ensure_blocks_writable_slot(int slot, std::vector<int32_t>& blocks, int pos_start, int count);
     void release_slot_blocks(std::vector<int32_t>& blocks);
     void sync_slot_block_table(int slot, const std::vector<int32_t>& blocks, int first_lb, int end_lb);
     bool restore_prefix_to_slot(int slot, uint64_t ckpt_id, std::vector<int32_t>& out_blocks,
                                 std::vector<int32_t>& out_tokens, int& out_pos);
     void save_prefix_from_slot(int slot, const std::vector<int32_t>& tokens,
-                               const std::vector<int32_t>& blocks, bool pinned_keep = false);
+                               const std::vector<int32_t>& blocks, bool pinned_keep, bool has_mtp_kv);
     void run_target_layers_slot(int slot, int T, int pos_start);
     void run_target_layers_batch(const int* slot_ids, const int* positions, int B, bool use_d_pos = false);
     void run_target_batch_graph(const int* slot_ids, const int* positions, int B);

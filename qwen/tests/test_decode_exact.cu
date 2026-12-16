@@ -206,7 +206,62 @@ static void check_fallback() {
     std::puts("Fallback compact and full rows, tied boundaries and replays: PASS");
 }
 
+// Four exactly representable probabilities with exact sum 1. Subtracting
+// p[1] from the rounded prefix p[0] + p[1] overestimates p[0] by 3 ULPs.
+// The draw one ULP above p[0] must pick the second token in either scan.
+static void check_cdf() {
+    constexpr int vocabulary = 248320, chunk = vocabulary / 256;
+    constexpr float delta = 0x1p-27f, first = 0.0625f + 5*delta;
+    Buffer<float> rows(2*vocabulary), sums(256), prob(1), draw(1);
+    Buffer<int32_t> token(1), fallback_idx(1);
+    int32_t second = 1;
+    check(cudaMemcpy(fallback_idx.data, &second, sizeof(second), cudaMemcpyHostToDevice));
+    check(cudaMemset(rows.data, 0, vocabulary * sizeof(float)));
+    auto exercise = [&](int start, int stride, const std::vector<float>& probs,
+                        const std::vector<float>& draws) {
+        std::vector<float> row(vocabulary);
+        for (int i = 0; i < int(probs.size()); ++i) row[start+i*stride] = probs[i];
+        check(cudaMemcpy(rows.data + vocabulary, row.data(), vocabulary*sizeof(float), cudaMemcpyHostToDevice));
+        for (bool fallback : {false, true}) {
+            for (float u : draws) {
+                double cumulative = 0;
+                int expected = -1;
+                for (int i = 0; i < int(probs.size()); ++i) {
+                    cumulative += probs[i];
+                    if (cumulative >= u) { expected = start+i*stride; break; }
+                }
+                check(cudaMemcpy(draw.data, &u, sizeof(u), cudaMemcpyHostToDevice));
+                qwen::launch_sample_from_probs(
+                    fallback ? rows.data : rows.data + vocabulary, fallback ? rows.data : nullptr,
+                    vocabulary, fallback ? 0.0f : u, fallback ? draw.data : nullptr,
+                    token.data, prob.data, sums.data, nullptr, fallback ? fallback_idx.data : nullptr);
+                int32_t id;
+                float weight;
+                check(cudaMemcpy(&id, token.data, sizeof(id), cudaMemcpyDeviceToHost));
+                check(cudaMemcpy(&weight, prob.data, sizeof(weight), cudaMemcpyDeviceToHost));
+                if (expected < 0 || id != expected || weight != row[expected]) {
+                    std::fprintf(stderr, "CDF stride=%d fallback=%d u=%.9g expected=%d got=%d weight=%.9g\n",
+                                 stride, int(fallback), u, expected, id, weight);
+                    std::exit(1);
+                }
+            }
+        }
+    };
+    // Adjacent tokens, successive 256-token tiles, and separate chunks.
+    for (int stride : {1, 300, chunk})
+        exercise(17, stride, {first, 0.5f, 0.125f - 5*delta, 0.3125f},
+                 {first+delta, 0.0f, first, 0.625f, 1.0f});
+    // These masses sum to one. The last positive entry's FP32 inclusive
+    // scan ends at 1 - 2^-24 while the total rounds to one. Even when no
+    // positive entry reaches the draw, the last positive must still win.
+    for (int stride : {1, chunk})
+        exercise(0, stride, {0.0625f - 9*delta, 0.5f - 12*delta, 0.125f,
+                             0.25f - 12*delta, 0.0625f + 33*delta}, {1.0f});
+    std::puts("Sampling CDF chunk, token, fallback and boundary draws: PASS");
+}
+
 int main(int argc, char** argv) {
+    if (argc == 2 && !std::strcmp(argv[1], "--cdf")) { check_cdf(); return 0; }
     const bool bench = argc == 2 && !std::strcmp(argv[1], "--bench-pairs");
     if (argc > 1 && !bench) return 2;
     check_pair<128>(bench);
@@ -214,9 +269,10 @@ int main(int argc, char** argv) {
     if (bench) return 0;
     check_sampling();
     check_fallback();
-    Buffer<__nv_bfloat16> input(8 * 5120), weight(5120), residual(8 * 5120), reference_residual(8 * 5120);
+    check_cdf();
+    Buffer<__nv_bfloat16> input(16 * 5120), weight(5120), residual(8 * 5120), reference_residual(8 * 5120);
     Buffer<__nv_bfloat16> output(8 * 5120), reference_output(8 * 5120), projection_weight(48 * 5120);
-    Buffer<__nv_bfloat16> paired_weight(48 * 5120), paired_output(8 * 48);
+    Buffer<__nv_bfloat16> paired_weight(48 * 5120), paired_output(16 * 48);
     input.fill(2.0f, 17); weight.fill(0.2f, 29); projection_weight.fill(0.5f, 37);
     paired_weight.fill(0.5f, 83);
     for (int rows = 1; rows <= 8; ++rows) {
@@ -237,6 +293,20 @@ int main(int argc, char** argv) {
         qwen::bf16_linear_small_m_kernel<8><<<12, 128>>>(input.data, reinterpret_cast<uint16_t*>(paired_weight.data), reference_output.data, 48, 5120);
         reference_output.equal(paired_output, rows * 48, "paired projection b");
     }
+    for (int rows : {12, 15, 16}) {
+        const auto* a = reinterpret_cast<uint16_t*>(projection_weight.data);
+        const auto* b = reinterpret_cast<uint16_t*>(paired_weight.data);
+        qwen::launch_gdn_projections(input.data, a, b, output.data, paired_output.data,
+                                     rows, nullptr, /*batch_verify=*/true);
+        for (const auto* w : {a, b}) {
+            for (int i = 0; i < rows; ++i) {
+                qwen::launch_bf16_linear(input.data + i * 5120, w, reference_output.data + i * 48,
+                                         1, 48, 5120, nullptr);
+            }
+            reference_output.equal(w == a ? output : paired_output, rows * 48, "batch verifier projection");
+        }
+    }
+    std::puts("Batch GDN projections M=12,15,16 vs T=1 EXACT");
     Buffer<__nv_bfloat16> qkv(8 * 16384), gate_a(8 * 48), gate_b(8 * 48), core(8 * 6144), reference_core(8 * 6144);
     Buffer<float> decay_weight(48), bias(48), state(48 * 128 * 128), reference_state(48 * 128 * 128);
     Buffer<float> decay(8 * 48), reference_decay(8 * 48), key(8 * 2048), reference_key(8 * 2048);

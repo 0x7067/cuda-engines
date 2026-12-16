@@ -155,7 +155,7 @@ private:
 };
 
 // CPU Marlin repacking helpers for W4 [N, K/8], W8 [N, K/4], and FP16 scales [N, K/128]
-// Requires N % 64 == 0 and K % 128 == 0.
+// Requires N % 16 == 0 and K % 128 == 0.
 std::vector<uint8_t> repack_w4_to_marlin(const uint8_t* src_bytes, int N, int K);
 std::vector<uint8_t> repack_w8_to_marlin(const uint8_t* src_bytes, int N, int K);
 std::vector<uint8_t> repack_scales_to_marlin(const uint8_t* src_bytes, int N, int K);

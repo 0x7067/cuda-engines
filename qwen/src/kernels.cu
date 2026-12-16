@@ -1241,8 +1241,11 @@ void launch_bf16_linear(
 
 void launch_gdn_projections(
     const __nv_bfloat16* input, const uint16_t* weight_a, const uint16_t* weight_b,
-    __nv_bfloat16* output_a, __nv_bfloat16* output_b, int rows, cudaStream_t stream) {
-    if (rows <= 8) {
+    __nv_bfloat16* output_a, __nv_bfloat16* output_b, int rows, cudaStream_t stream,
+    bool batch_verify) {
+    // The verification batch has 12, 15 or 16 independent decode rows.
+    // A prefill MMA here changes the FP32 tree and the saved GDN state.
+    if (rows <= 8 || batch_verify) {
         bf16_linear_kernel<<<dim3(24, rows), 128, 0, stream>>>(
             input, weight_a, output_a, rows, 48, 5120, weight_b, output_b);
     } else {
@@ -5305,7 +5308,9 @@ void launch_topk_topp_filter_probs(
 
 __device__ __forceinline__ float block_inclusive_scan_256(float val, float& block_total) {
     __shared__ float warp_totals[8];
-    __shared__ float s_tot;
+    // A residual fallback can issue a second scan immediately. Separate
+    // its partial writes from the first scan's outstanding prefix reads.
+    __shared__ float warp_prefix[8];
     int tid = threadIdx.x;
     int warp = tid >> 5;
     int lane = tid & 31;
@@ -5325,13 +5330,12 @@ __device__ __forceinline__ float block_inclusive_scan_256(float val, float& bloc
             float n = __shfl_up_sync(0xFFFFFFFFu, wt, off);
             if (lane >= off) wt += n;
         }
-        if (lane < 8) warp_totals[lane] = wt;
-        if (lane == 7) s_tot = wt;
+        if (lane < 8) warp_prefix[lane] = wt;
     }
     __syncthreads();
 
-    float add = (warp > 0) ? warp_totals[warp - 1] : 0.0f;
-    block_total = s_tot;
+    float add = (warp > 0) ? warp_prefix[warp - 1] : 0.0f;
+    block_total = warp_prefix[7];
     return val + add;
 }
 
@@ -5349,21 +5353,37 @@ __global__ void sample_chunk_sums_kernel(
     if (threadIdx.x == 0) chunk_sums[c] = sum;
 }
 
+// Minimize one key across the row. Pick the first positive entry whose
+// cumulative mass reaches the draw. If rounding left every prefix below it,
+// use the last positive entry. Keep zero mass and padding behind both.
+// Reconstructing an interval start as (prefix - mass) can leave gaps.
+__device__ __forceinline__ void cdf_update(
+    unsigned* best, int i, int n, float mass, float cumulative, float target) {
+    unsigned key = 2u * n;
+    if (i < n && mass > 0.0f)
+        key = cumulative >= target ? static_cast<unsigned>(i) : 2u * n - 1u - i;
+    key = __reduce_min_sync(0xffffffffu, key);
+    if (!(threadIdx.x & 31) && key < 2u * n) atomicMin(best, key);
+}
+
+__device__ __forceinline__ int cdf_index(unsigned key, int n) {
+    if (key >= 2u * n) return 0;
+    return key < static_cast<unsigned>(n) ? key : 2u * n - 1u - key;
+}
+
 __global__ void sample_pick_kernel(
     const float* __restrict__ probs_row, const float* __restrict__ fallback_row,
     const int32_t* __restrict__ d_fallback_row_idx,
     int V, int chunks, float u_rand, const float* __restrict__ d_u_rand,
     float* __restrict__ chunk_sums,
     int32_t* __restrict__ out_tok, float* __restrict__ out_prob) {
-    __shared__ int win_c;
-    __shared__ float win_rem;
-    __shared__ int picked_tok;
+    __shared__ unsigned chunk_key, token_key;
+    __shared__ float chunk_cdf[256];
     int tid = threadIdx.x;
 
     float cs_val = (tid < chunks) ? chunk_sums[tid] : 0.0f;
     float total = 0.0f;
     float c_incl = block_inclusive_scan_256(cs_val, total);
-    float c_excl = c_incl - cs_val;
 
     const float* active = probs_row;
     if (total <= 1e-8f && fallback_row != nullptr) {
@@ -5377,7 +5397,6 @@ __global__ void sample_pick_kernel(
         for (int i = s; i < e; ++i) sum += active[i];
         cs_val = sum;
         c_incl = block_inclusive_scan_256(cs_val, total);
-        c_excl = c_incl - cs_val;
     }
 
     if (total <= 0.0f) {
@@ -5390,68 +5409,34 @@ __global__ void sample_pick_kernel(
 
     float u = (d_u_rand != nullptr) ? d_u_rand[0] : u_rand;
     float target = u * total;
-    if (tid == 0) win_c = chunks;
-    __syncthreads();
-
-    bool hit = (tid < chunks && cs_val > 0.0f && c_excl <= target && c_incl >= target);
-    if (hit) {
-        atomicMin(&win_c, tid);
+    chunk_cdf[tid] = c_incl;
+    if (tid == 0) {
+        chunk_key = 2u * chunks;
+        token_key = 2u * V;
     }
     __syncthreads();
-
-    if (win_c >= chunks) {
-        if (tid == 0) win_c = -1;
-        __syncthreads();
-        if (cs_val > 0.0f) atomicMax(&win_c, tid);
-        __syncthreads();
-        if (win_c < 0) win_c = 0;
-        __syncthreads();
-    }
-
-    if (tid == win_c) {
-        win_rem = fmaxf(0.0f, target - c_excl);
-    }
-    if (tid == 0) picked_tok = V;
+    cdf_update(&chunk_key, tid, chunks, cs_val, c_incl, target);
     __syncthreads();
-
-    int c = win_c;
-    float rem = win_rem;
+    int c = cdf_index(chunk_key, chunks);
+    float rem = fmaxf(0.0f, target - (c > 0 ? chunk_cdf[c - 1] : 0.0f));
     int cs = (V + chunks - 1) / chunks;
     int s = c * cs;
     int e = min(V, s + cs);
     float running = 0.0f;
-    int last_nz = s;
 
     for (int base = s; base < e; base += 256) {
         int idx = base + tid;
         float pv = (idx < e) ? active[idx] : 0.0f;
         float wtot = 0.0f;
         float w_incl = block_inclusive_scan_256(pv, wtot);
-        float p_excl = running + (w_incl - pv);
-        float p_incl = running + w_incl;
-        if (idx < e && pv > 0.0f) {
-            last_nz = idx;
-            if (p_excl <= rem && p_incl >= rem) {
-                atomicMin(&picked_tok, idx);
-            }
-        }
+        cdf_update(&token_key, idx, V, pv, running + w_incl, rem);
         __syncthreads();
-        if (picked_tok < V) break;
+        if (token_key < static_cast<unsigned>(V)) break;
         running += wtot;
     }
 
-    if (picked_tok >= V) {
-        __shared__ int fallback_idx;
-        if (tid == 0) fallback_idx = s;
-        __syncthreads();
-        if (last_nz > s) atomicMax(&fallback_idx, last_nz);
-        __syncthreads();
-        if (tid == 0) picked_tok = fallback_idx;
-        __syncthreads();
-    }
-
     if (tid == 0) {
-        int tok = min(picked_tok, V - 1);
+        int tok = cdf_index(token_key, V);
         *out_tok = tok;
         *out_prob = active[tok];
     }

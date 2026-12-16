@@ -81,7 +81,8 @@ void launch_gated_deltanet_recurrent(
 
 void launch_gdn_projections(
     const __nv_bfloat16* input, const uint16_t* weight_a, const uint16_t* weight_b,
-    __nv_bfloat16* output_a, __nv_bfloat16* output_b, int rows, cudaStream_t stream);
+    __nv_bfloat16* output_a, __nv_bfloat16* output_b, int rows, cudaStream_t stream,
+    bool batch_verify = false);
 
 void launch_gdn_commit_compact(
     float* ssm_state_buf,          // [48, 48, 128, 128]

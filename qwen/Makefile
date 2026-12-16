@@ -13,7 +13,7 @@ LDFLAGS   := -ldl -lpthread -lrt
 
 all: $(BUILD_DIR)/qwen-cuda
 
-tests: $(BUILD_DIR)/test_golden $(BUILD_DIR)/test_tokenizer $(BUILD_DIR)/test_loader $(BUILD_DIR)/test_gemm $(BUILD_DIR)/test_parsers $(BUILD_DIR)/test_kernels $(BUILD_DIR)/test_vision $(BUILD_DIR)/test_dflash2 $(BUILD_DIR)/test_decode_exact
+tests: $(BUILD_DIR)/test_golden $(BUILD_DIR)/test_tokenizer $(BUILD_DIR)/test_loader $(BUILD_DIR)/test_gemm $(BUILD_DIR)/test_parsers $(BUILD_DIR)/test_kernels $(BUILD_DIR)/test_vision $(BUILD_DIR)/test_dflash2 $(BUILD_DIR)/test_decode_exact $(BUILD_DIR)/test_batch_retirement
 
 $(BUILD_DIR):
 	mkdir -p $(BUILD_DIR)
@@ -42,20 +42,25 @@ $(BUILD_DIR)/model.o: src/model.cu src/model.hpp src/dflash2.hpp src/vision.hpp 
 $(BUILD_DIR)/main.o: src/main.cpp src/golden.hpp src/model.hpp src/dflash2.hpp src/vision.hpp src/http_server.hpp src/tokenizer.hpp src/json.hpp ../common/json.hpp | $(BUILD_DIR)
 	$(CXX) $(CXXFLAGS) -I$(CUDA_ROOT)/targets/x86_64-linux/include -c $< -o $@
 
+$(BUILD_DIR)/marlin_layout.o: src/marlin_layout.cpp src/weights.hpp src/safetensors.hpp | $(BUILD_DIR)
+	$(CXX) $(CXXFLAGS) -c $< -o $@
+
+WEIGHT_OBJECTS := $(BUILD_DIR)/weights.o $(BUILD_DIR)/marlin_layout.o
+
 $(BUILD_DIR)/vision.o: src/vision.cu ../common/qwen_vision_linear.cuh src/vision.hpp src/safetensors.hpp third_party/stb_image.h | $(BUILD_DIR)
 	$(NVCC) $(NVCCFLAGS) -c $< -o $@
 
 $(BUILD_DIR)/test_vision: tests/test_vision.cu ../common/test_vision_reference.hpp $(BUILD_DIR)/vision.o $(BUILD_DIR)/safetensors.o | $(BUILD_DIR)
 	$(NVCC) $(NVCCFLAGS) -Isrc $(filter %.cu %.o,$^) -o $@ $(LDFLAGS)
 
-$(BUILD_DIR)/qwen-cuda: $(BUILD_DIR)/dflash2.o $(BUILD_DIR)/vision.o $(BUILD_DIR)/main.o $(BUILD_DIR)/model.o $(BUILD_DIR)/weights.o $(BUILD_DIR)/kernels.o $(BUILD_DIR)/safetensors.o $(BUILD_DIR)/tokenizer.o $(BUILD_DIR)/http_server.o | $(BUILD_DIR)
+$(BUILD_DIR)/qwen-cuda: $(BUILD_DIR)/dflash2.o $(BUILD_DIR)/vision.o $(BUILD_DIR)/main.o $(BUILD_DIR)/model.o $(WEIGHT_OBJECTS) $(BUILD_DIR)/kernels.o $(BUILD_DIR)/safetensors.o $(BUILD_DIR)/tokenizer.o $(BUILD_DIR)/http_server.o | $(BUILD_DIR)
 	$(NVCC) -arch=sm_86 -cudart static $^ -o $@ $(LDFLAGS)
 
 $(BUILD_DIR)/test_golden: tests/test_golden.cpp src/golden.hpp | $(BUILD_DIR)
 	$(CXX) $(CXXFLAGS) -Isrc $< -o $@
 
-$(BUILD_DIR)/test_marlin_layout: tests/test_marlin_layout.cpp $(BUILD_DIR)/weights.o $(BUILD_DIR)/safetensors.o | $(BUILD_DIR)
-	$(NVCC) $(NVCCFLAGS) -Isrc $^ -o $@ $(LDFLAGS)
+$(BUILD_DIR)/test_marlin_layout: tests/test_marlin_layout.cpp $(BUILD_DIR)/marlin_layout.o | $(BUILD_DIR)
+	$(CXX) $(CXXFLAGS) -Isrc $^ -o $@
 
 $(BUILD_DIR)/test_tokenizer: tests/test_tokenizer.cpp $(BUILD_DIR)/tokenizer.o | $(BUILD_DIR)
 	$(CXX) $(CXXFLAGS) -Isrc $^ -o $@
@@ -63,10 +68,10 @@ $(BUILD_DIR)/test_tokenizer: tests/test_tokenizer.cpp $(BUILD_DIR)/tokenizer.o |
 $(BUILD_DIR)/test_loader: tests/test_loader.cpp $(BUILD_DIR)/safetensors.o $(BUILD_DIR)/tokenizer.o | $(BUILD_DIR)
 	$(CXX) $(CXXFLAGS) -Isrc $^ -o $@
 
-$(BUILD_DIR)/test_gemm: tests/test_gemm.cu $(BUILD_DIR)/kernels.o $(BUILD_DIR)/weights.o $(BUILD_DIR)/safetensors.o | $(BUILD_DIR)
+$(BUILD_DIR)/test_gemm: tests/test_gemm.cu $(BUILD_DIR)/kernels.o $(WEIGHT_OBJECTS) $(BUILD_DIR)/safetensors.o | $(BUILD_DIR)
 	$(NVCC) $(NVCCFLAGS) -Isrc $^ -o $@ $(LDFLAGS)
 
-$(BUILD_DIR)/test_kernels: tests/test_kernels.cu $(BUILD_DIR)/kernels.o $(BUILD_DIR)/weights.o $(BUILD_DIR)/safetensors.o | $(BUILD_DIR)
+$(BUILD_DIR)/test_kernels: tests/test_kernels.cu $(BUILD_DIR)/kernels.o $(WEIGHT_OBJECTS) $(BUILD_DIR)/safetensors.o | $(BUILD_DIR)
 	$(NVCC) $(NVCCFLAGS) -Isrc $^ -o $@ $(LDFLAGS)
 
 $(BUILD_DIR)/test_reduction_reuse: ../common/test_reduction_reuse.cu src/kernels.cu src/kernels.cuh ../common/wht4.cuh ../common/paired_sum.cuh | $(BUILD_DIR)
@@ -78,11 +83,12 @@ $(BUILD_DIR)/test_decode_exact: tests/test_decode_exact.cu src/kernels.cu src/ke
 $(BUILD_DIR)/test_parsers: tests/test_parsers.cpp $(BUILD_DIR)/tokenizer.o src/parsers.hpp ../common/qwen_parsers.hpp src/json.hpp ../common/json.hpp | $(BUILD_DIR)
 	$(CXX) $(CXXFLAGS) -Isrc $(filter %.cpp %.o,$^) -o $@
 
-$(BUILD_DIR)/test_dflash2: tests/test_dflash2.cu src/dflash2.cu src/dflash2.hpp $(BUILD_DIR)/kernels.o $(BUILD_DIR)/weights.o $(BUILD_DIR)/safetensors.o | $(BUILD_DIR)
-	$(NVCC) $(NVCCFLAGS) -Isrc $< $(BUILD_DIR)/kernels.o $(BUILD_DIR)/weights.o $(BUILD_DIR)/safetensors.o -o $@ $(LDFLAGS)
+$(BUILD_DIR)/test_dflash2: tests/test_dflash2.cu src/dflash2.cu src/dflash2.hpp $(BUILD_DIR)/kernels.o $(WEIGHT_OBJECTS) $(BUILD_DIR)/safetensors.o | $(BUILD_DIR)
+	$(NVCC) $(NVCCFLAGS) -Isrc $< $(BUILD_DIR)/kernels.o $(WEIGHT_OBJECTS) $(BUILD_DIR)/safetensors.o -o $@ $(LDFLAGS)
 
-$(BUILD_DIR)/test_reference: ../common/test_verifier.hpp
-$(BUILD_DIR)/test_dflash_integration $(BUILD_DIR)/test_reference: $(BUILD_DIR)/%: tests/%.cpp $(BUILD_DIR)/model.o $(BUILD_DIR)/dflash2.o $(BUILD_DIR)/weights.o $(BUILD_DIR)/kernels.o $(BUILD_DIR)/vision.o $(BUILD_DIR)/safetensors.o $(BUILD_DIR)/tokenizer.o | $(BUILD_DIR)
+$(BUILD_DIR)/test_reference $(BUILD_DIR)/test_batch_retirement: ../common/test_verifier.hpp
+$(BUILD_DIR)/test_batch_retirement: tests/cache_lifetime.hpp tests/penalty_history.hpp
+$(BUILD_DIR)/test_dflash_integration $(BUILD_DIR)/test_reference $(BUILD_DIR)/test_batch_retirement: $(BUILD_DIR)/%: tests/%.cpp $(BUILD_DIR)/model.o $(BUILD_DIR)/dflash2.o $(WEIGHT_OBJECTS) $(BUILD_DIR)/kernels.o $(BUILD_DIR)/vision.o $(BUILD_DIR)/safetensors.o $(BUILD_DIR)/tokenizer.o | $(BUILD_DIR)
 	$(NVCC) $(NVCCFLAGS) -Isrc $(filter %.cpp %.o,$^) -o $@ $(LDFLAGS)
 
 clean:
