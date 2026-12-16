@@ -74,4 +74,114 @@ theorem old_tree_differs :
     bounds true 21 8 0 = (0, 2) ∧ bounds true 21 16 0 = (0, 1) ∧
     bounds true 21 16 1 = (2, 3) := by decide
 
+-- launch_rel_attention, where scratch means both split buffers exist.
+-- The host's max_pos estimate only affects immediate-position launches.
+def splitCount (swa device scratch : Bool) (rows start : Nat) : Option Nat :=
+  let len := start + rows
+  let effective := if swa then min len 1024 else len
+  if 0 < rows ∧ rows ≤ 8 ∧ scratch ∧ (device ∨ 257 ≤ len) then
+    some (if device then 16 else min 32 (max 2 ((effective + 63) / 64)))
+  else none
+
+theorem device_launch (swa : Bool) (rows start : Nat) (p : 0 < rows) (h : rows ≤ 8) :
+    splitCount swa true true rows start = some 16 := by
+  simp [splitCount, p, h]
+
+-- It matters which entry point the test exercises.
+theorem immediate_difference :
+    splitCount true false true 1 21 = none ∧
+    splitCount true false true 1 256 = some 5 ∧
+    splitCount false false true 1 4095 = some 32 := by decide
+
+-- Local K/V is a circular buffer. The whole chunk is stored before the
+-- earliest query reads the window. Keeping only 1024 positions would alias
+-- future writes with older visible keys. The actual ring has 1536 slots.
+theorem local_ring (start rows t k j : Nat)
+    (len : rows ≤ 512) (row : t < rows)
+    (lo : first true (start + t) ≤ k) (hi : k ≤ start + t)
+    (stored : first true start ≤ j) (last : j < start + rows) :
+    k % 1536 = j % 1536 ↔ k = j := by
+  simp only [first, ↓reduceIte] at lo stored
+  omega
+
+theorem short_ring_overwrite :
+    contains (bounds true 1023 16 0) 0 ∧
+      0 % 1024 = 1024 % 1024 ∧ 0 % 1536 ≠ 1024 % 1536 := by
+  unfold contains
+  decide
+
+-- Keys are visited in increasing order in each nonempty split. An empty
+-- tail contributes no steps, even when its lower bound is past the end.
+def keys (swa : Bool) (pos split : Nat) : List Nat :=
+  let b := bounds swa pos 16 split
+  (List.range (b.2 + 1 - b.1)).map (b.1 + ·)
+
+theorem key_bounds (swa : Bool) (pos split key : Nat) (h : key ∈ keys swa pos split) :
+    first swa pos ≤ key ∧ key ≤ pos := by
+  simp only [keys, List.mem_map, List.mem_range] at h
+  obtain ⟨j, hj, rfl⟩ := h
+  unfold bounds at *
+  dsimp at *
+  omega
+
+-- Model one whole 128-component head as a value. The reader supplies
+-- all per-key inputs (query, decoded KV and relative bias). The update
+-- and summary may use rounded, non-associative operations. The reduction
+-- receives the complete ordered list of split summaries, including empty
+-- slots. It can therefore compute its maximum before its weighted sum.
+variable {I A B C : Type}
+abbrev Read (I : Type) := Nat → Nat → Nat → Nat → I
+variable (seed : A) (update : A → I → A) (summary : A → B)
+
+def worker (swa : Bool) (start y g split : Nat) (read : Read I) : B :=
+  let row := y / 8
+  let kv := y % 8
+  let input := read row kv g
+  let visits := keys swa (start + row) split
+  summary ((visits.map input).foldl update seed)
+
+-- Decode the producer for a linear split_lse index (or the same
+-- split_out base divided by 128). One group owns one query head.
+def producer (slot : Nat) : Nat × Nat × Nat :=
+  let th := slot / 16
+  (th / 24 * 8 + th % 24 / 3, th % 3, slot % 16)
+
+def slot (t kv g split : Nat) := (t * 24 + kv * 3 + g) * 16 + split
+
+theorem scratch_owner (t : Nat) (kv : Fin 8) (g : Fin 3) (i : Nat) (hi : i < 16) :
+    producer (slot t kv g i) = (t * 8 + kv.val, g.val, i) := by
+  simp only [producer, slot, Prod.mk.injEq]
+  omega
+
+def orderedRow (swa : Bool) (start t kv g : Nat) (read : Read I) : List B :=
+  (List.range 16).map fun i =>
+    let (y, group, s) := producer (slot t kv g i)
+    worker seed update summary swa start y group s read
+
+-- Only the visible portion of this head must agree, independently of
+-- the hypothetical future keys in the eight-row verification buffer.
+theorem same_row (swa : Bool) (start : Nat) (t kv : Fin 8) (g : Fin 3)
+    (batch single : Read I) (reduce : List B → C)
+    (ok : ∀ k, first swa (start + t.val) ≤ k → k ≤ start + t.val →
+      batch t kv g k = single 0 kv g k) :
+    reduce (orderedRow seed update summary swa start t kv g batch) =
+    reduce (orderedRow seed update summary swa (start + t) 0 kv g single) := by
+  congr 1
+  apply List.map_congr_left
+  intro i hi
+  have h := List.mem_range.mp hi
+  rw [scratch_owner _ kv g i h, scratch_owner _ kv g i h]
+  have qt : (t.val * 8 + kv.val) / 8 = t.val := by omega
+  have rt : (t.val * 8 + kv.val) % 8 = kv.val := by omega
+  have q0 : (0 * 8 + kv.val) / 8 = 0 := by omega
+  have r0 : (0 * 8 + kv.val) % 8 = kv.val := by omega
+  simp only [worker, qt, rt, q0, r0, Nat.add_zero]
+  have same : (keys swa (start + t) i).map (batch t kv g) =
+      (keys swa (start + t) i).map (single 0 kv g) := by
+    apply List.map_congr_left
+    intro k hk
+    obtain ⟨a, b⟩ := key_bounds _ _ _ _ hk
+    exact ok k a b
+  rw [same]
+
 end Attention
