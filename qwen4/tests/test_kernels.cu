@@ -1124,7 +1124,10 @@ static void bench_keys(__nv_bfloat16* logits, unsigned* scratch, int32_t* ids,
     CUDA_CHECK(cudaEventCreate(&start));
     CUDA_CHECK(cudaEventCreate(&stop));
     constexpr int calls = 500;
-    std::vector<float> samples[2];
+    constexpr int count = 2 * TOPK_K;
+    int32_t reference_ids[count], got_ids[count];
+    float reference_values[count], got_values[count];
+    std::vector<double> samples[2];
     for (int round = 0; round <= 20; ++round) {
         for (int order = 0; order < 2; ++order) {
             int variant = order ^ (round & 1);
@@ -1137,7 +1140,24 @@ static void bench_keys(__nv_bfloat16* logits, unsigned* scratch, int32_t* ids,
             CUDA_CHECK(cudaEventSynchronize(stop));
             float ms;
             CUDA_CHECK(cudaEventElapsedTime(&ms, start, stop));
-            if (round) samples[variant].push_back(ms * 1000 / calls);
+            // Check the actual timed inputs outside the CUDA events, even
+            // when the two variants happen to be equally fast.
+            CUDA_CHECK(cudaMemcpy(got_ids, ids, sizeof(got_ids), cudaMemcpyDeviceToHost));
+            CUDA_CHECK(cudaMemcpy(got_values, values, sizeof(got_values), cudaMemcpyDeviceToHost));
+            if (!round && !order) {
+                memcpy(reference_ids, got_ids, sizeof(got_ids));
+                memcpy(reference_values, got_values, sizeof(got_values));
+            } else if (memcmp(got_ids, reference_ids, sizeof(got_ids)) ||
+                       memcmp(got_values, reference_values, sizeof(got_values))) {
+                fprintf(stderr, "Timed DFlash top-16 changed at round %d order %d\n", round, order);
+                exit(1);
+            }
+            if (round) {
+                const double us = double(ms) * 1000 / calls;
+                samples[variant].push_back(us);
+                printf("key_sample vocab=%d round=%d order=%d integer=%d calls=%d us=%.6f EXACT\n",
+                       vocab, round, order, variant, calls, us);
+            }
         }
     }
     for (auto& v : samples) std::sort(v.begin(), v.end());
