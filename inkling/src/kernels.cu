@@ -683,6 +683,7 @@ __global__ void rms_norm_kernel(const __nv_bfloat16* __restrict__ X,
 
 // Block AttnRes: 1 block per (query_idx, token)
 // Matches vllm/models/inkling2/nvidia/ops/attn_res.py (normalize_values = true)
+template<int Sources = 0>
 __global__ void attn_res_kernel(
     const __nv_bfloat16* __restrict__ stack,
     size_t stack_stride_elems,
@@ -694,31 +695,39 @@ __global__ void attn_res_kernel(
     __nv_bfloat16* __restrict__ out_bf16,
     float* __restrict__ out_f32,
     int T, int H, float eps) {
-    constexpr int MAX_SRC = 8;
+    // The model visits two to five sources. In those specializations
+    // each thread owns nine columns and keeps their source values until
+    // the softmax weights arrive. Other shapes use the original loops.
+    constexpr int MAX_SRC = Sources ? Sources : 8;
+    constexpr int COLS = InklingConfig::HIDDEN / 256;
+    static_assert(COLS * 256 == InklingConfig::HIDDEN);
     __shared__ float smem[32];
     __shared__ float s_probs[MAX_SRC];
-
-    int q_idx = blockIdx.x;
-    int t = blockIdx.y;
-    int tid = threadIdx.x;
-    int n_src = n_stack + 1;
+    const int q_idx = blockIdx.x;
+    const int t = blockIdx.y;
+    const int tid = threadIdx.x;
+    const int n_src = Sources ? Sources : n_stack + 1;
     const float* q_ptr = queries + static_cast<size_t>(q_idx) * H;
-    size_t row_off = static_cast<size_t>(t) * H;
+    const size_t row_off = static_cast<size_t>(t) * H;
+    auto load = [&](int n, int d) {
+        if (n + 1 < n_src) {
+            return __bfloat162float(stack[static_cast<size_t>(n) * stack_stride_elems + row_off + d]);
+        }
+        float x = __bfloat162float(last[row_off + d]);
+        if (addend) x += __bfloat162float(addend[row_off + d]);
+        return x;
+    };
 
-    float logits[MAX_SRC];
-    float inv_rms[MAX_SRC];
-
+    float logits[MAX_SRC], inv_rms[MAX_SRC];
+    float cache[MAX_SRC][COLS];
+    #pragma unroll
     for (int n = 0; n < n_src; ++n) {
         float sq = 0.0f;
         float dot = 0.0f;
-        for (int d = tid; d < H; d += blockDim.x) {
-            float x;
-            if (n < n_stack) {
-                x = __bfloat162float(stack[static_cast<size_t>(n) * stack_stride_elems + row_off + d]);
-            } else {
-                x = __bfloat162float(last[row_off + d]);
-                if (addend) x += __bfloat162float(addend[row_off + d]);
-            }
+        #pragma unroll
+        for (int j = 0, d = tid; Sources ? j < COLS : d < H; ++j, d += 256) {
+            float x = load(n, d);
+            if constexpr (Sources != 0) cache[n][j] = x;
             sq = fmaf(x, x, sq);
             dot = fmaf(q_ptr[d], x, dot);
         }
@@ -743,22 +752,25 @@ __global__ void attn_res_kernel(
     }
     __syncthreads();
 
-    // Compute mixed vector and optional RMSNorm
+    // Keep the exact order of both sums. The last addend, the mixed
+    // vector and its squared norm are all FP32 until the output cast.
+    auto mix = [&](int j, int d) {
+        float acc = 0.0f;
+        #pragma unroll
+        for (int n = 0; n < n_src; ++n) {
+            float x = Sources ? cache[n][j] : load(n, d);
+            acc = fmaf(s_probs[n], x, acc);
+        }
+        return acc;
+    };
+    float mixed[COLS];
     float out_rstd = 1.0f;
-    if (norm_w != nullptr) {
+    if (norm_w) {
         float sum_sq = 0.0f;
-        for (int d = tid; d < H; d += blockDim.x) {
-            float acc = 0.0f;
-            for (int n = 0; n < n_src; ++n) {
-                float x;
-                if (n < n_stack) {
-                    x = __bfloat162float(stack[static_cast<size_t>(n) * stack_stride_elems + row_off + d]);
-                } else {
-                    x = __bfloat162float(last[row_off + d]);
-                    if (addend) x += __bfloat162float(addend[row_off + d]);
-                }
-                acc = fmaf(s_probs[n], x, acc);
-            }
+        #pragma unroll
+        for (int j = 0, d = tid; Sources ? j < COLS : d < H; ++j, d += 256) {
+            float acc = mix(j, d);
+            if constexpr (Sources != 0) mixed[j] = acc;
             sum_sq = fmaf(acc, acc, sum_sq);
         }
         float total_sq = block_reduce_sum(sum_sq, smem);
@@ -767,18 +779,9 @@ __global__ void attn_res_kernel(
 
     size_t out_off = (static_cast<size_t>(q_idx) * T + t) * H;
     const __nv_bfloat16* nw = norm_w ? (norm_w + static_cast<size_t>(q_idx) * H) : nullptr;
-    for (int d = tid; d < H; d += blockDim.x) {
-        float acc = 0.0f;
-        for (int n = 0; n < n_src; ++n) {
-            float x;
-            if (n < n_stack) {
-                x = __bfloat162float(stack[static_cast<size_t>(n) * stack_stride_elems + row_off + d]);
-            } else {
-                x = __bfloat162float(last[row_off + d]);
-                if (addend) x += __bfloat162float(addend[row_off + d]);
-            }
-            acc = fmaf(s_probs[n], x, acc);
-        }
+    #pragma unroll
+    for (int j = 0, d = tid; Sources ? j < COLS : d < H; ++j, d += 256) {
+        float acc = (Sources && nw) ? mixed[j] : mix(j, d);
         if (nw) {
             float y = acc * out_rstd * __bfloat162float(nw[d]);
             out_bf16[out_off + d] = __float2bfloat16_rn(y);
@@ -2102,41 +2105,65 @@ __global__ void rel_attention_splitk_reduce_kernel(
 // 6. MoE Router, NVFP4 & MXFP8 Experts + Softcapped SiTU + Combine
 // ============================================================================
 
+// Preserve the serial scan's strict comparison against an initial -infinity.
+// NaNs, -infinity and removed entries tie below every eligible score.
+__device__ __forceinline__ unsigned route_key(float score) {
+    if (!(score > -INFINITY)) return 0u;
+    if (score == 0.0f) return 0x80000000u;
+    unsigned bits = __float_as_uint(score);
+    return (bits & 0x80000000u) ? ~bits : bits ^ 0x80000000u;
+}
+
 __global__ void moe_route_kernel(const float* __restrict__ logits,
                                  const float* __restrict__ bias,
                                  int32_t* __restrict__ topk_ids,
                                  float* __restrict__ topk_weights,
                                  float route_scale) {
     // 1 block of 128 threads per token (1 thread per expert)
-    __shared__ float s_score[128];
+    __shared__ unsigned s_key[128];
     __shared__ float s_logit[128];
-    __shared__ int32_t s_ids[8];
     __shared__ float s_logp[8];
 
     int t = blockIdx.x;
     int e = threadIdx.x;
     float lg = logits[static_cast<size_t>(t) * 128 + e];
     float sig = 1.0f / (1.0f + expf(-lg));
-    s_score[e] = sig + bias[e];
+    s_key[e] = route_key(sig + bias[e]);
     s_logit[e] = lg;
     __syncthreads();
+    if (e >= 32) return;
 
-    if (e == 0) {
-        for (int k = 0; k < 8; ++k) {
-            int best_e = 0;
-            float best_s = -INFINITY;
-            for (int j = 0; j < 128; ++j) {
-                if (s_score[j] > best_s) {
-                    best_s = s_score[j];
-                    best_e = j;
-                }
-            }
-            s_score[best_e] = -INFINITY;
-            s_ids[k] = best_e;
-            float sel = s_logit[best_e];
-            // log_sigmoid(sel) = min(sel, 0) - log1p(exp(-|sel|))
-            s_logp[k] = fminf(sel, 0.0f) - log1pf(expf(-fabsf(sel)));
+    // Warp 0 selects the lowest expert ID attaining each maximum. With
+    // all keys zero this returns ID 0, even if it was already selected.
+    unsigned keys[4];
+    #pragma unroll
+    for (int j = 0; j < 4; ++j) keys[j] = s_key[e + 32 * j];
+    int selected = 0;
+    #pragma unroll
+    for (int k = 0; k < 8; ++k) {
+        unsigned local = max(max(keys[0], keys[1]), max(keys[2], keys[3]));
+        unsigned best = __reduce_max_sync(~0u, local);
+        int id = 128;
+        #pragma unroll
+        for (int j = 3; j >= 0; --j) {
+            if (keys[j] == best) id = e + 32 * j;
         }
+        int winner = __reduce_min_sync(~0u, id);
+        if (e == k) selected = winner;
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            if (e + 32 * j == winner) keys[j] = 0;
+        }
+    }
+
+    if (e < 8) {
+        topk_ids[t * 8 + e] = selected;
+        float sel = s_logit[selected];
+        s_logp[e] = fminf(sel, 0.0f) - log1pf(expf(-fabsf(sel)));
+    }
+    __syncwarp();
+    // Keep the serial normalization order for bitwise identical weights.
+    if (e == 0) {
         float mx = s_logp[0];
         for (int k = 1; k < 8; ++k) mx = fmaxf(mx, s_logp[k]);
         float sum = 0.0f;
@@ -2147,7 +2174,6 @@ __global__ void moe_route_kernel(const float* __restrict__ logits,
         }
         float lse = mx + logf(sum);
         for (int k = 0; k < 8; ++k) {
-            topk_ids[t * 8 + k] = s_ids[k];
             topk_weights[t * 8 + k] = expf(s_logp[k] - lse) * route_scale;
         }
     }
@@ -3763,9 +3789,20 @@ void launch_attn_res(const __nv_bfloat16* stack, size_t stack_stride_elems, int 
                      cudaStream_t stream) {
     if (T <= 0 || num_queries <= 0) return;
     dim3 grid(num_queries, T);
-    attn_res_kernel<<<grid, 256, 0, stream>>>(
-        stack, stack_stride_elems, n_stack, last, addend, queries,
-        norm_w, out_bf16, out_f32, T, H, eps);
+    auto launch = [&]<int Sources>() {
+        attn_res_kernel<Sources><<<grid, 256, 0, stream>>>(
+            stack, stack_stride_elems, n_stack, last, addend, queries,
+            norm_w, out_bf16, out_f32, T, H, eps);
+    };
+    if (H == InklingConfig::HIDDEN) {
+        switch (n_stack) {
+            case 1: return launch.template operator()<2>();
+            case 2: return launch.template operator()<3>();
+            case 3: return launch.template operator()<4>();
+            case 4: return launch.template operator()<5>();
+        }
+    }
+    launch.template operator()<0>();
 }
 
 void launch_pair_rms_norm(const float* dest, int dest_streams,

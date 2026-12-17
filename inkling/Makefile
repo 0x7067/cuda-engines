@@ -15,7 +15,7 @@ all: $(BUILD_DIR)/inkling-cuda
 
 cpu-tests: $(BUILD_DIR)/test_tokenizer $(BUILD_DIR)/test_parsers $(BUILD_DIR)/test_loader $(BUILD_DIR)/test_dspark_verify
 
-tests: cpu-tests $(BUILD_DIR)/test_kernels $(BUILD_DIR)/test_norm_reuse $(BUILD_DIR)/test_sampling
+tests: cpu-tests $(BUILD_DIR)/test_kernels $(BUILD_DIR)/test_norm_reuse $(BUILD_DIR)/test_sampling $(BUILD_DIR)/test_route $(BUILD_DIR)/test_attn_res
 
 $(BUILD_DIR):
 	mkdir -p $(BUILD_DIR)
@@ -64,6 +64,9 @@ $(BUILD_DIR)/test_reduction_reuse: ../common/test_reduction_reuse.cu src/kernels
 
 $(BUILD_DIR)/test_norm_reuse: tests/test_norm_reuse.cu src/vision.cu src/vision.hpp src/kernels.cuh src/safetensors.hpp third_party/stb_image.h $(BUILD_DIR)/kernels.o $(BUILD_DIR)/safetensors.o | $(BUILD_DIR)
 	$(NVCC) $(NVCCFLAGS) -lineinfo -Isrc $< $(filter %.o,$^) -o $@ $(LDFLAGS)
+
+$(BUILD_DIR)/test_route $(BUILD_DIR)/test_attn_res: $(BUILD_DIR)/%: tests/%.cu $(BUILD_DIR)/kernels.o | $(BUILD_DIR)
+	$(NVCC) $(NVCCFLAGS) -Isrc $^ -o $@ $(LDFLAGS)
 
 $(BUILD_DIR)/test_sampling $(BUILD_DIR)/test_kernels: $(BUILD_DIR)/%: tests/%.cu $(BUILD_DIR)/kernels.o $(BUILD_DIR)/weights.o $(BUILD_DIR)/safetensors.o | $(BUILD_DIR)
 	$(NVCC) $(NVCCFLAGS) -Isrc $^ -o $@ $(LDFLAGS)

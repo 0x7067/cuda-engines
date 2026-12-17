@@ -44,6 +44,8 @@ check: check-static tests
 	./inkling/build/test_kernels
 	./inkling/build/test_norm_reuse
 	./inkling/build/test_sampling
+	./inkling/build/test_route
+	./inkling/build/test_attn_res
 	./inkling/build/test_dspark_verify
 
 clean:
@@ -57,12 +59,12 @@ check-racecheck:
 	@set -eu; log=$$(mktemp); trap 'rm -f "$$log"' EXIT; \
 	$(MAKE) -C qwen build/test_reduction_reuse build/test_decode_exact build/test_dflash2; \
 	$(MAKE) -C qwen4 build/test_qsa_selection; \
-	$(MAKE) -C inkling build/test_reduction_reuse build/test_norm_reuse build/test_sampling; \
+	$(MAKE) -C inkling build/test_reduction_reuse build/test_norm_reuse build/test_sampling build/test_attn_res build/test_route; \
 	for test in qwen/build/test_reduction_reuse inkling/build/test_reduction_reuse \
-		inkling/build/test_norm_reuse inkling/build/test_sampling qwen/build/test_decode_exact \
+		inkling/build/test_norm_reuse inkling/build/test_sampling inkling/build/test_attn_res inkling/build/test_route qwen/build/test_decode_exact \
 		qwen/build/test_dflash2 qwen4/build/test_qsa_selection; do \
 		set -- "$$test"; if [ "$$test" = qwen/build/test_decode_exact ]; then set -- "$$test" --cdf; fi; \
-		if [ "$$test" = qwen4/build/test_qsa_selection ]; then set -- "$$test" --racecheck; fi; \
+		case "$$test" in qwen4/build/test_qsa_selection|inkling/build/test_attn_res) set -- "$$test" --racecheck;; esac; \
 		"$(SANITIZER)" --tool racecheck --error-exitcode 1 --print-limit 20 \
 			"$$@" >"$$log" 2>&1 || { cat "$$log"; exit 1; }; \
 		cat "$$log"; grep -Eq 'RACECHECK SUMMARY: 0 hazards.*0 errors, 0 warnings' "$$log"; \
@@ -71,7 +73,7 @@ check-racecheck:
 LEAN ?= lean
 PYTHON ?= python3
 LEAN_DEPS := Algebra.lean Gated.lean Packing.lean Reference.lean Binary32.lean Rollback.lean Selection.lean Speculative.lean Trace.lean \
-             Memory.lean Position.lean Sparse.lean Rates.lean Work.lean WordCap.lean StrictPair.lean
+             Memory.lean Position.lean Reduction.lean Sparse.lean Rates.lean Work.lean WordCap.lean StrictPair.lean
 LEAN_MODULES := $(filter-out Check.lean $(LEAN_DEPS),$(notdir $(wildcard proofs/*.lean)))
 # Every executable timing checker contributes literal examples to this
 # private file. Keep it only on request, after the Lean kernel has checked it.
