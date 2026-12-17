@@ -1,0 +1,31 @@
+{
+  "commits": {
+    "after": "ddca28b188129b9eca48bdff673b06e34ea8d38f",
+    "before": "86796fa484ecf728bc2c260da3f99c6628f85d3f"
+  },
+  "engine": "inkling",
+  "gpu": {
+    "driver": "595.91.07",
+    "name": "NVIDIA GeForce RTX 3090",
+    "watts": "300.00"
+  },
+  "inputs": {
+    "after": "49f6f496393363fe4303960f150698d8314cdcfa04f43940ec2766ef9bf5c7df",
+    "before": "7cdbaf16457568f93a9f37bb591c7541c9d33a3c5998f56bb8cba3c677953232",
+    "input_ids": "ea2f782651632ea1b1cab37dc920d3706713d8277cee08a8ba995fa7f803b744",
+    "pack": "0db5e44af5ce466df5d7075a7504ed50f510bd9bb0af48766f54a4ce90d8baa5",
+    "tokenizer": "7f332727f9a3f093dd452a39cc978e6757627e5dad1b0673aa4e75174f236dd6"
+  },
+  "order": [
+    "after",
+    "before"
+  ],
+  "outputs": {
+    "inkling/after.panel": "b6c0ae5eeb6703156105cad10e1b57807e6ebad77ca8407b0fcf0493190661db",
+    "inkling/after.prefix": "41779456159db05340f178c1d9d3d1eba95bdf74c29f385ba1e29512b219cdff",
+    "inkling/after.txt": "d59a2409be2b044915db022627041f2c22c61dc782fd478a6048f5ad1312bd6b",
+    "inkling/before.panel": "b6c0ae5eeb6703156105cad10e1b57807e6ebad77ca8407b0fcf0493190661db",
+    "inkling/before.prefix": "41779456159db05340f178c1d9d3d1eba95bdf74c29f385ba1e29512b219cdff",
+    "inkling/before.txt": "ef4ed80c529432f1bc447522704e15fb919521e8a123d108193cb7f4101ebd7a"
+  }
+}

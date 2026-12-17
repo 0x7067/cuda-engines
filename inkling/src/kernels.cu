@@ -38,7 +38,7 @@ __device__ __forceinline__ float round_bf16_f32(float x) {
     return __bfloat162float(__float2bfloat16_rn(x));
 }
 
-// Exact software E4M3 -> FP32 (matching vLLM Ampere _e4m3_to_f16)
+// Exact for finite E4M3. The weight audit excludes reserved 0x7f/0xff.
 __device__ __forceinline__ float e4m3_to_f32(uint8_t b) {
     uint16_t hbits = static_cast<uint16_t>(((b & 0x7Fu) << 7) | ((b & 0x80u) << 8));
     __half h = *reinterpret_cast<const __half*>(&hbits);
@@ -2577,8 +2577,9 @@ __global__ void moe_mxfp8_w2_grouped_kernel(
 // ============================================================================
 // SM86 Tensor Core (mma.sync.m16n8k16) Grouped MoE Prefill Kernels (T >= 16)
 // Tile: BM=32, BN=64, BK=32, 128 threads (4 warps: 1x4 warps -> 32x16 per warp)
-// Both NVFP4 (E2M1 * E4M3) and MXFP8 (E4M3 * E8M0) dequantize BIT-EXACTLY into
-// BF16 shared memory, achieving 4x higher FLOP/s with zero quantization loss!
+// Finite E2M1 * E4M3 fits BF16. For E4M3 * E8M0, scale codes 3..246
+// suffice for every finite weight. Outside that range, check the group
+// (proofs/Experts.lean and check_pack.py). MMA accumulation can still differ.
 // ============================================================================
 __device__ __forceinline__ void dequant_nvfp4_16_to_smem(
     const uint8_t* __restrict__ w_row_ptr,

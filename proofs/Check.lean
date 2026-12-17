@@ -6,12 +6,15 @@ import Attention
 import BatchSplit
 import Binary32
 import Boundary
+import Captured
 import Cdf
 import DFlashSample
 import DraftState
 import Experts
 import Fusion
 import Gated
+import FirstChoice
+import Generation
 import Graph
 import Marlin
 import Memory
@@ -35,13 +38,16 @@ import Sampling
 import Selection
 import Sparse
 import Speculative
+import StrictPair
 import Target5120
 import TieOrder
+import Timing
 import Tiles
 import TopK
 import Trace
 import Uniform
 import Vision
+import WordCap
 import Work
 import WorkerPool
 import WY
@@ -61,11 +67,17 @@ run_cmd do
     let some idx := env.getModuleIdx? mod | throwError "Missing proof module {mod}"
     let mut proved := 0
     for decl in env.header.moduleData[idx]!.constNames do
-      if decl.isInternal then continue
       match env.find? decl with
-      | some (.axiomInfo _) => throwError "Axiom declared in {mod}: {decl}"
+      | some (.axiomInfo _) =>
+        -- The compiler emits internal executable specializations such as
+        -- List.flatMapTR.go._at.*._spec_*. No theorem may depend on them.
+        unless decl.isInternal do throwError "Axiom declared in {mod}: {decl}"
       | some (.thmInfo _) =>
-        let primary := decl.getPrefix == (if mod == `Qwen4DraftKey then `Draft else mod)
+        -- Audit helper declarations too. Count only public statements
+        -- in the named proof namespaces, excluding generated recursors.
+        let primary := !decl.isInternal &&
+          (decl.getPrefix == (if mod == `Qwen4DraftKey then `Draft else mod) ||
+           (mod == `WorkerPool && decl.getPrefix == `WorkerPool.AdmissionId))
         for ax in ← collectAxioms decl do
           unless #[``propext, ``Classical.choice, ``Quot.sound].contains ax do
             throwError "{decl} depends on unexpected axiom {ax}"

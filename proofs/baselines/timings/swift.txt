@@ -1,0 +1,24 @@
+chat  greedy  suffix EXACT 190.9 tok/s  1 verifies
+code  greedy  suffix EXACT 188.0 tok/s  4 verifies
+math  greedy  suffix EXACT 187.5 tok/s  6 verifies
+pt    greedy  suffix EXACT 189.8 tok/s  4 verifies
+json  greedy  suffix EXACT 186.7 tok/s  14 verifies
+count greedy  suffix EXACT 185.1 tok/s  3 verifies
+chat  sampled suffix EXACT 193.6 tok/s  0 verifies
+code  sampled suffix EXACT 188.4 tok/s  4 verifies
+math  sampled suffix EXACT 193.7 tok/s  5 verifies
+pt    sampled suffix EXACT 188.4 tok/s  3 verifies
+json  sampled suffix EXACT 179.6 tok/s  14 verifies
+count sampled suffix EXACT 184.6 tok/s  3 verifies
+chat greedy    192 IDs + RNG EXACT  target 194.8  DFlash 201.6 tok/s  86 steps 2.20 tok/verify
+code greedy    192 IDs + RNG EXACT  target 194.7  DFlash 237.6 tok/s  74 steps 2.58 tok/verify
+math greedy    192 IDs + RNG EXACT  target 194.4  DFlash 250.2 tok/s  70 steps 2.71 tok/verify
+pt greedy      192 IDs + RNG EXACT  target 189.1  DFlash 206.7 tok/s  73 steps 2.27 tok/verify
+json greedy    192 IDs + RNG EXACT  target 194.7  DFlash 247.4 tok/s  71 steps 2.69 tok/verify
+count greedy   192 IDs + RNG EXACT  target 194.7  DFlash 273.9 tok/s  63 steps 3.00 tok/verify
+chat sampled   192 IDs + RNG EXACT  target 193.7  DFlash 187.2 tok/s  58 steps 2.03 tok/verify
+code sampled   192 IDs + RNG EXACT  target 193.7  DFlash 194.6 tok/s  66 steps 2.15 tok/verify
+math sampled   192 IDs + RNG EXACT  target 193.9  DFlash 234.1 tok/s  74 steps 2.57 tok/verify
+pt sampled     192 IDs + RNG EXACT  target 193.7  DFlash 203.6 tok/s  74 steps 2.26 tok/verify
+json sampled   192 IDs + RNG EXACT  target 193.5  DFlash 253.1 tok/s  69 steps 2.77 tok/verify
+count sampled  192 IDs + RNG EXACT  target 193.9  DFlash 272.3 tok/s  63 steps 3.00 tok/verify

@@ -1,6 +1,56 @@
 # qwen-cuda-engine
 
-Minimal single-binary C++20 / CUDA (`sm_86`) inference engine and bootable Linux+NVIDIA appliance for **Qwen3.8-27B** hybrid models (`qwen3.8-pi` and `qwen3.8-27b-cyber` v2) on an NVIDIA RTX 3090 (24 GiB).
+Top-k ties favor lower token IDs. Top-p retains all ties at the cutoff
+within the selected set. The fallback for large or disabled top-k now
+uses deterministic compaction and renormalization. Older builds could
+select a different token set across identical runs. This changes some
+sampled outputs. See [the tie controls](../proofs/COVERAGE.md#sampling).
+
+## Optimization checks
+
+The [fixed-input comparison](../proofs/baselines/COMPARISONS.md)
+separates changes in precision from changes in execution.
+[Generation timings](../proofs/baselines/PERFORMANCE.md) compare MTP-4
+with serial greedy decode on the **same** pack. The [checkpoint replay](../proofs/baselines/GREEDY.md)
+checks the first point at which the original CPU model would choose a
+different token on those same generations.
+
+A [two-order target comparison](../proofs/baselines/README.md#checking-a-new-change)
+measured 44.86 → 47.83 tok/s from `ffc24ed` to `3f00280` on Terminal,
+with all 132 captured score rows equal. This measures eager decode
+with BF16 KV and no drafts on a 300 W RTX 3090.
+
+[Switching two kernels independently](../proofs/baselines/TARGET.md)
+in the later build reproduced this gain. Generic RMSNorm and separate
+GDN projections ran at 44.58 tok/s. Caching the 5,120-element input
+for RMSNorm alone reached 47.05, pairing the projections alone reached
+45.01 and combining them reached 47.48. The combined path exceeded a
+5% gain across all 64 timing comparisons. Pairing alone won each matched
+round, but its slowest run overlapped the control.
+
+The batch scheduler now commits only the rows consumed before a stop,
+cancellation or reasoning cutoff. It keeps the preceding MTP page
+writable and applies penalties to each request's own history. Requests
+for logprobs use the single-request path. A request may wait if its
+maximum page use would exhaust the shared KV pool. When a queued peer
+cannot join, the current solo request can keep drafting. At capacity a sole
+owner can invalidate an older snapshot without making a scratch copy.
+See the [memory model](../proofs/COVERAGE.md#memory-and-scheduling) and
+[full-model tests](../proofs/baselines/README.md#qwen38).
+
+Sampled MTP and suffix verification now include each consumed token
+exactly once when computing penalties. A cumulative-probability draw
+uses the first positive crossing. These changes correct sampling errors
+and can change outputs. No throughput improvement is assumed for them.
+
+DFlash now uses double precision for the acceptance product and excludes
+zero-mass entries from the sampling fallback. See the [rejection
+regressions](../proofs/COVERAGE.md#sampling) for cases where the older
+comparison or sparse padding changed the result.
+The [DFlash and suffix measurements](../proofs/baselines/DRAFT.md)
+use the same serial target histories as the MTP comparison.
+
+Minimal single-binary C++20 / CUDA (`sm_86`) inference engine and bootable Linux+NVIDIA appliance for **Qwen3.8-27B** hybrid models (Pi, Terminal-RSI and Cyber) on an NVIDIA RTX 3090 (24 GiB).
 
 Zero Python, zero PyTorch, zero external runtime dependencies beyond the standard C/C++ runtime and the NVIDIA kernel/driver (`libcudart_static.a` linked statically, compatible with Ubuntu 24.04 `GLIBC_2.38` / `GLIBCXX_3.4.32`).
 
@@ -10,20 +60,31 @@ Zero Python, zero PyTorch, zero external runtime dependencies beyond the standar
 - **Models**: 64-layer hybrid Qwen3.5 (`48` Gated DeltaNet linear attention layers + `16` gated GQA full attention layers) + 1-layer MTP speculative drafter (`40,960` draft vocabulary, `--mtp 0..7`). Supports both pre-quantized MTP checkpoints (`qwen3.8-pi`) and checkpoints with `F16` `embed_tokens` scales + BF16 `mtp.*` tensors (`qwen3.8-27b-cyber` v2) via `--draft-vocab`.
 - **Quantization, Paged KV & Host-RAM KV Spill (`172,032` tokens on 24 GiB)**:
   - AutoRound symmetric INT4 `g128` layer weights (`in_proj_qkvz`, `qkv_proj`, `gate_up_proj` fused & Marlin `16x64`-tiled in `.qbin` v2) and INT8 `g128` for `embed_tokens` (host UVA pinned), `lm_head`, and MTP (`--draft-vocab` slices `lm_head` -> `mtp.draft_lm_head` and quantizes BF16 `mtp.*` tensors + fuses `mtp.qkv`/`mtp.gate_up` during `--pack`).
-  - Selectable `--kv-cache <bf16|int8>` backed by a 16-token **paged KV block pool** (`int8` uses per-head FP16 scales: `6.10 GiB` runtime VRAM at `ctx=172032`, `19.63 GiB` total VRAM).
+  - Selectable `--kv-cache <bf16|int8|wht4>` backed by a 16-token **paged KV block pool** (`int8` uses per-head FP16 scales: `6.10 GiB` runtime VRAM at `ctx=172032`, `19.63 GiB` total VRAM).
   - **Host-RAM KV Spill** (`--host-kv-gb <F>`): lazy `512`-page pinned host-RAM slabs with async GPU gather/scatter page transfers so alternating long-context sessions spill cold pages instead of evicting and restore over PCIe DMA in ~`100 ms`.
   - Multi-threaded `.qbin` v2 loader (`posix_fadvise` + 4 parallel `pread`/H2D double-buffered streams overlapped with `embed_tokens`).
 - **Execution, Prefill & Speculative Decoding**:
   - Full-rate `sm_86` FP16-accumulate `mma.sync.m16n8k16.f16` `BM=64, BN=128` 2-stage `cp.async` + L2-swizzled Marlin prefill kernels (`M > 32`) with per-row scaling, `ldmatrix.x4`, overlapped weight preloading, `100 KiB` shared memory carveout, and FP32 outer group accumulation; Tensor-Core MMA `bf16_linear` (`in_proj_a`/`in_proj_b`), chunkwise Tensor-Core **Gated DeltaNet** prefill, and GQA-6 grouped 12-warp **FlashAttention-2 paged prefill** up to `MAX_CHUNK=1024`.
-  - Bit-exact `compact_gdn` + `compact_conv` speculative rollback (`max_abs=0`, dropping `576 MiB` of history VRAM), fused `mtp.qkv` + `mtp.gate_up`, variable `--mtp 0..7` (`MAX_SPEC_K=7`), graph-captured sampled MTP & `mtp_sync`, and optional lossless hybrid suffix/n-gram speculation (`--spec-suffix`).
-  - Batched GPU sampling pipeline (`temperature`, `top_p`, `top_k`, `min_p`, `repetition_penalty`, `presence_penalty`) with lossless Leviathan MTP rejection sampling and **reasoning budget** enforcement (`--reasoning-budget <N>` CLI default or per-request `reasoning_budget`, cleanly injecting `\n</think>\n\n`).
+  - Bit-exact `compact_gdn` + `compact_conv` speculative rollback (`max_abs=0`, dropping `576 MiB` of history VRAM), fused `mtp.qkv` + `mtp.gate_up`, variable `--mtp 0..7` (`MAX_SPEC_K=7`), graph-captured sampled MTP & `mtp_sync`, and optional hybrid suffix/n-gram speculation (`--spec-suffix`).
+  - Batched GPU sampling pipeline (`temperature`, `top_p`, `top_k`, `min_p`, `repetition_penalty`, `presence_penalty`) with MTP rejection sampling and **reasoning budget** enforcement (`--reasoning-budget <N>` CLI default or per-request `reasoning_budget`, cleanly injecting `\n</think>\n\n`).
 - **Serving & OpenAI Compatibility**:
   - Interactive multi-turn `--chat` REPL, single `--prompt`, `--bench`, `--verify-golden`.
   - Concurrent multi-threaded OpenAI HTTP/1.1 + SSE `--serve`: `/health`, `/healthz`, `/v1/models`, Prometheus `/metrics` (`vllm:*` + `qwen_cuda_*` counters & gauges), Bearer auth (`--api-key`), `logprobs` / `top_logprobs`, `response_format` (`json_object` / `json_schema`), `stop` sequences, `stream_options.include_usage`, `reasoning_effort: "none"`, streaming `<think>` (`reasoning_content`) splitter + budget enforcement, and `qwen3_xml` `tool_calls`.
 
 ## Build & Test
 
-Native **DFlash 2 W4A16** is available through `--dflash2 <file.dfbin>` for CLI and HTTP serving. The 5-layer drafter uses bidirectional block attention, post-layer target taps, CUDA graphs, sampled rejection, and prefix-ring snapshots. `--pack-dflash2 <hf_dir> <out.dfbin>` creates the 1,128.5 MiB pack. On `terminal-rsi-27b`, the exact nginx CLI workload measures **131.4 tok/s median** against **117.1 tok/s** MTP-5, at 262K WHT4 context and `temp=0.6/top_p=0.95/top_k=20`, with suffix enabled (five alternating runs). See [DFLASH2.md](DFLASH2.md) for commands, acceptance, parity, memory, and serving limitations.
+Native **DFlash 2 W4A16** is available through `--dflash2 <file.dfbin>`
+for CLI and HTTP serving. The five-layer drafter uses bidirectional block
+attention, post-layer target taps, CUDA graphs, sampled rejection and
+prefix-ring snapshots. `--pack-dflash2 <hf_dir> <out.dfbin>` creates the
+1,128.5 MiB pack. With greedy decoding, context 4,096 and BF16 KV,
+[DFlash](../proofs/baselines/DRAFT.md) raised median decode throughput
+from 49.43 to **135.85 tok/s** on Pi, 49.04 to **150.24** on Terminal
+and 49.22 to **148.80** on Cyber v3. All four prompts on each pack
+reproduced the saved serial IDs in both process orders. Adding suffix
+lookup to DFlash reduced median throughput slightly on all three.
+The older [sampled nginx comparison](DFLASH2.md) used 262K WHT4
+context, suffix lookup and a different rejection implementation.
 
 Requires the CUDA 13.2 toolchain path configured in [Makefile](Makefile) and `g++`:
 
@@ -38,9 +99,30 @@ make tests
 ./build/qwen-cuda --self-test
 ```
 
+## Matched greedy controls
+
+On 2026-12-16 we compared MTP depth 0 and 4 on the same pack and process. The RTX 3090 ran at a 300 W limit with CUDA 13.2, context 4,096, BF16 KV, W4A16 Marlin, W8 embeddings and head, no suffix or prefix reuse. Each mode ran one warm pass and five timed passes in alternating order over four prompts. Each pass generated 256 IDs and measured the 252 tokens after the first predictions. All ID sequences matched. These are median decode rates.
+
+| Pack | Serial tok/s | MTP4 tok/s | Ratio | Accepted / proposed |
+|---|---:|---:|---:|---:|
+| Pi | 49.20 | 102.43 | 2.082× | 795 / 1,920 |
+| Terminal-RSI | 48.78 | 120.32 | 2.467× | 875 / 1,620 |
+| Cyber | 48.26 | 119.35 | 2.473× | 865 / 1,620 |
+
+The [repeat measurements](../proofs/baselines/PERFORMANCE.md) gave
+49.06 → 102.20 tok/s on Pi, 48.87 → 120.62 on Terminal and 49.08 → 121.11
+on Cyber v3. Every one of the 7,680 timed IDs across the three packs
+also matched the winner of a separate full-score serial replay.
+
+For each pack the verifier graphs and compact state commits also matched serial BF16 logits in 56 cases (364 full rows). We forced a mismatch at each proposal position and checked two more steps after each commit. Run `make -C qwen build/test_reference` from the repository root, then `qwen/build/test_reference "$PACK" --audit proofs/baselines/panel.i32.txt` after `make check` on an exclusive GPU.
+
+These tests isolate speculative decoding. In the [source checkpoint comparisons](../proofs/baselines/COMPARISONS.md), the BF16-to-W4/W8 conversion can change both predictions and probabilities. `--verify-golden` checks the Pi vLLM fixtures, including the specified generation prefixes and a first-token log probability tolerance of 0.25 nats. The first-token check now fails the command on a mismatch or nonfinite value.
+
 ## Pack, Stage & Run
 
 Pack checkpoints into `.qbin` v2 Marlin files (keep `.qbin` off the root NVMe OS SSD):
+
+The file format version is separate from the checkpoint revision. The archived Cyber v2 example below produces a historical pack. Its embedding bytes already differ from the December serving file. The latter uses Cyber v3, whose calibrated W4 intermediate was unavailable. See the [baseline guide](../proofs/baselines/README.md) for the scope of the comparison.
 
 ```bash
 # 1. Qwen3.8-27B-Pi
@@ -52,7 +134,7 @@ Pack checkpoints into `.qbin` v2 Marlin files (keep `.qbin` off the root NVMe OS
 ./build/qwen-cuda \
   --model /mnt/hdd/cyber-campaign-artifacts/legacy-serving-20261118/qwen3.8-27b-cyber-w4a16 \
   --draft-vocab /srv/llama-nvme/production-models/text/Qwen3.8-27B-pi-merged-W4A16-AutoRound/mtp_draft_vocab_ids.pt \
-  --pack /data/development/llama-serving/qwen-cuda/qwen3.8-27b-cyber.qbin
+  --pack /data/development/model-cache/qwen3.8-27b-cyber-v2-archive.qbin
 ```
 
 Atomically stage binary and `.qbin`s into `/data/development/llama-serving/qwen-cuda/`:
@@ -61,10 +143,10 @@ Atomically stage binary and `.qbin`s into `/data/development/llama-serving/qwen-
 ./scripts/stage.sh
 ```
 
-Run verification, benchmarks, or daily OpenAI servers (`172K` INT8 KV + MTP-5 + lossless `--spec-suffix` + `16 GiB` host KV spill):
+Run verification, benchmarks, or daily OpenAI servers (`172K` INT8 KV + MTP-5 + `--spec-suffix` + `16 GiB` host KV spill):
 
 ```bash
-# Exact greedy token & logprob parity check at 172K INT8 KV
+# Pi token fixtures and first-token log probability at 172K INT8 KV
 ./build/qwen-cuda --qbin /data/development/llama-serving/qwen-cuda/qwen3.8-pi.qbin \
   --ctx 172032 --kv-cache int8 --mtp 4 --verify-golden
 
@@ -74,7 +156,7 @@ Run verification, benchmarks, or daily OpenAI servers (`172K` INT8 KV + MTP-5 + 
   --default-temp 0.8 --default-max-tokens 16384 --served-model-name qwen3.8-pi \
   --serve --host 127.0.0.1 --port 8000
 
-# Production OpenAI server: qwen3.8-27b-cyber v2 (thinking + 512-token reasoning budget)
+# Cyber (thinking + 512-token reasoning budget)
 ./build/qwen-cuda --qbin /data/development/llama-serving/qwen-cuda/qwen3.8-27b-cyber.qbin \
   --ctx 172032 --kv-cache int8 --mtp 5 --spec-suffix --think --reasoning-budget 512 \
   --host-kv-gb 16 --default-temp 0.8 --default-max-tokens 16384 \

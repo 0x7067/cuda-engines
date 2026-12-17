@@ -87,7 +87,8 @@ class Checkpoint:
 
 
 @torch.inference_mode()
-def run(root, out, start, stop, *, reader=None, panel=None, name="bf16", trace=None):
+def run(root, out, start, stop, *, reader=None, panel=None, name="bf16", trace=None,
+        histories=None):
     out.mkdir(parents=True, exist_ok=True)
     torch.set_num_threads(6)
     ckpt = reader if reader is not None else Checkpoint(root)
@@ -95,7 +96,19 @@ def run(root, out, start, stop, *, reader=None, panel=None, name="bf16", trace=N
     config._attn_implementation = config._experts_implementation = "eager"
     if config.num_hidden_layers != 40 or not 0 <= start < stop <= 40:
         raise ValueError("Expected a nonempty layer range in Swift Qwen4")
-    if trace is None:
+    if histories is not None:
+        if start or stop != 40 or panel is not None or trace is not None or not histories:
+            raise ValueError("Generation needs a separate full forward pass")
+        size = max(len(p) + len(a) - 1 for p, a in histories)
+        # Right-pad only. The final chosen ID is never an input to its own
+        # prediction. Equal lengths keep all rows in the same layer pass.
+        ids = torch.zeros(len(histories), size, dtype=torch.long)
+        for row, (prompt, answer) in zip(ids, histories):
+            inputs = prompt + answer[:-1]
+            if not prompt or not answer or min(inputs) < 0 or max(inputs) >= config.vocab_size:
+                raise ValueError("Invalid continuation")
+            row[:len(inputs)] = torch.tensor(inputs)
+    elif trace is None:
         ids = corpus(root)
     else:
         if panel is None or len(trace) != LENGTH or min(trace) < 0 or max(trace) >= config.vocab_size:
@@ -121,14 +134,15 @@ def run(root, out, start, stop, *, reader=None, panel=None, name="bf16", trace=N
         hidden = ckpt.read(PREFIX + "embed_tokens.weight")[ids].repeat(
             1, 1, config.hc_count
         )
-        frozen = out / "tokens.i32"
-        tokens = ids[-1].int().numpy().astype("<i4", copy=False).tobytes()
-        if frozen.exists():
-            if frozen.read_bytes() != tokens:
-                raise ValueError("Held-out token IDs differ from existing trace")
-        else:
-            frozen.write_bytes(tokens)
-    positions = torch.arange(LENGTH).view(1, 1, -1).expand(3, len(ids), -1)
+        if histories is None:
+            frozen = out / "tokens.i32"
+            tokens = ids[-1].int().numpy().astype("<i4", copy=False).tobytes()
+            if frozen.exists():
+                if frozen.read_bytes() != tokens:
+                    raise ValueError("Held-out token IDs differ from existing trace")
+            else:
+                frozen.write_bytes(tokens)
+    positions = torch.arange(ids.size(1)).view(1, 1, -1).expand(3, len(ids), -1)
     rope = qwen.Qwen4MoeTextRotaryEmbedding(config)(hidden, positions)
     mask = qwen.create_compression_mask(
         config=config, inputs_embeds=hidden, attention_mask=None, cache=None
@@ -139,17 +153,24 @@ def run(root, out, start, stop, *, reader=None, panel=None, name="bf16", trace=N
         ckpt.load(layer, f"layers.{i}.")
         if layer.ple is not None:
             emb = layer.ple.ple_embedding
-            emb.layer_multipliers = qwen._build_layer_multipliers(
-                emb.unigram_vocab_size, emb.ngram_size, emb.ple_layer_index, emb.seed
-            )
-            emb.ngram_heads_vocab_sizes = torch.tensor(emb.head_vocab_sizes)
-            emb.ngram_heads_offsets = torch.tensor(emb.head_offsets)
+            # Keep the checkpoint buffers. Changing the hash would silently
+            # select different rows from the 38 GiB embedding table.
+            for key, expected in (
+                ("layer_multipliers", qwen._build_layer_multipliers(
+                    emb.unigram_vocab_size, emb.ngram_size, emb.ple_layer_index, emb.seed
+                )),
+                ("ngram_heads_vocab_sizes", torch.tensor(emb.head_vocab_sizes)),
+                ("ngram_heads_offsets", torch.tensor(emb.head_offsets)),
+            ):
+                actual = getattr(emb, key)
+                if actual.dtype != expected.dtype or not torch.equal(actual, expected):
+                    raise ValueError(f"PLE buffer disagrees with config: {key}")
             emb.ngram_embedding.forward = ckpt.lookup
 
         def capture(module, inputs, i=i):
             torch.save(inputs[0].clone(), out / f"inputs-{i}.pt")
 
-        if panel is None:
+        if panel is None and histories is None:
             layer.mlp.shared_expert.register_forward_pre_hook(capture)
         hidden = layer.eval()(
             hidden, position_embeddings=rope, attention_mask=mask, ple_input_ids=ids
@@ -157,7 +178,7 @@ def run(root, out, start, stop, *, reader=None, panel=None, name="bf16", trace=N
         if not hidden.isfinite().all():
             raise ValueError(f"Non-finite output at layer {i}")
         del layer
-        if panel is None:
+        if panel is None and histories is None:
             torch.save({"next": i + 1, "ids": ids, "hidden": hidden}, out / "next.pt")
             (out / "next.pt").replace(out / "resume.pt")
         print(name, "layer", i, flush=True)
@@ -167,11 +188,21 @@ def run(root, out, start, stop, *, reader=None, panel=None, name="bf16", trace=N
         ckpt.load(mixer, "hyper_connection_mixer.")
         head = ckpt.read("lm_head.weight")
 
-        def save(rows, suffix):
+        def project(rows):
             logits = torch.nn.functional.linear(mixer(rows), head).float()
             if not logits.isfinite().all():
                 raise ValueError("Non-finite logits")
-            logits.numpy().tofile(out / (name + suffix))
+            return logits.numpy()
+
+        if histories is not None:
+            with (out / (name + ".decode")).open("xb") as stream:
+                for row, (prompt, answer) in zip(hidden, histories):
+                    first = len(prompt) - 1
+                    project(row[first:first+len(answer)]).tofile(stream)
+            return
+
+        def save(rows, suffix):
+            project(rows).tofile(out / (name + suffix))
 
         save(hidden[-1, :-1], ".f32")
         if panel is not None:

@@ -6,6 +6,14 @@ Zero-dependency native C++/CUDA inference engine for **Inkling-2-Mini-Unbound** 
 
 The 23-layer vision encoder runs bidirectional attention in tiles of 64 queries and 32 keys per head. On an RTX 3090 (300 W, CUDA 13.2), median synchronized encode time over five runs fell from 83.57 ms to 23.03 ms with resident BF16 weights and a 640×640 RGB gradient (1,024 patches plus CLS). Minimum cosine similarity across the 256 output rows was 0.99695 against the previous encoder. These measurements exclude preprocessing, weight loading and text generation. The live Qwen4 worker remained resident.
 
+The December 16 [paired probe](../proofs/baselines/VISION.md) uses the
+specified 640×640 repeating gradient and checkerboard on an exclusive 3090.
+Five alternating pairs gave **83.969 → 22.615 ms** (3.71×) against
+`ce87479`. The output changed. Minimum row cosine was **0.9899369**
+between the kernels and **0.9828905** between the new encoder and the
+upstream CUDA model. Both miss the 0.995 comparison threshold. The new
+kernel rounds the online probabilities to BF16 for the value MMA.
+
 For prefill chunks of at least 16 tokens without verification history, hidden and KV convolutions read the prior three taps in parallel and save the final three inputs in a separate kernel. DSpark uses Tensor Cores for aligned, uncapped INT8 draft projections with 5–8 rows. Softcapped target verification keeps single-token reduction order.
 
 ## DSpark parity on the v3 pack
@@ -16,12 +24,34 @@ An eight-row verification used eight local attention splits while serial decode 
 
 On an RTX 3090 at 300 W, CUDA 13.2, context 4,096, global WHT-KV4, local BF16 and prefix reuse off, five alternating pairs gave median combined decode rates of 88.58 tok/s serial and 76.56 tok/s with DSpark. Arithmetic improved from 88.81 to 102.97 tok/s. Python and Portuguese slowed down. These rates exclude prefill and count generated tokens after the first. They apply to the tested prompts only.
 
+The [repeat run](../proofs/baselines/PERFORMANCE.md) after the boundary
+fixes measured 89.32 versus 76.81 tok/s overall and 89.56 versus 103.12
+on arithmetic. The arithmetic speedup cleared 14% across all 25 comparisons
+in this run. The original 15% lower bound failed on the repeat.
+The [final capture](../proofs/baselines/timings/final/inkling.txt)
+measured 89.26 versus 76.85 overall and 89.36 versus 103.41 on
+arithmetic. The smallest arithmetic ratio was 1.14687×. The three
+timed prompts produced 167 IDs per mode, including the arithmetic stop.
+The [checkpoint replay](../proofs/baselines/CONTINUATIONS.md) compared
+the 167 next-token choices to the original NVFP4/MXFP8 model and to
+the same CPU hidden states with a reconstructed INT8 output head.
+Each control disagreed on one Portuguese choice on the forced history.
+
+The engine now checkpoints only consumed inputs at a stop, reasoning
+cutoff, cancellation or context boundary. CUDA events protect reused
+host buffers. The [sampling checks](../proofs/COVERAGE.md#sampling)
+cover the Gumbel endpoint and deterministic ties. Host draws stop at
+the emitted prefix. The fixes can change sampled output. After 16
+interrupted generations the saved convolutions, draft taps and all 32
+resumed rows of 200,058 logits matched the serial control byte for byte.
+
 Run from the repository root. Use a new output path and an exclusive GPU for the full-model command.
 
 ```bash
 make all && make check
 make -C inkling build/test_greedy
 inkling/build/test_greedy "$PACK" "$TOKENIZER" proofs/baselines/inkling.i32.txt "$OUT/native.panel" --bench
+inkling/build/test_greedy "$PACK" "$TOKENIZER" --boundaries
 ```
 
 ## Architecture & Memory Budget (RTX 3090 24 GiB)
@@ -40,7 +70,7 @@ inkling/build/test_greedy "$PACK" "$TOKENIZER" proofs/baselines/inkling.i32.txt 
   - SM86 Tensor Core `mma.sync.aligned.m16n8k16` BF16 GEMM (prefill) + vectorized 128-bit BF16 GEMV (decode)
   - Expert-grouped NVFP4 & MXFP8 MoE (`w13 + fused softcapped SiTU`, `w2 + top-8 combine`) sharing one weight load across up to 8 tokens per expert
   - GQA-3-in-one-warp online FlashAttention with Rademacher-signed WHT-128 + 16-level Lloyd-Max WHT-KV4 global KV, exact BF16 local SWA-1024 KV, relative bias, split-K long-context decode, and fused `sigmoid(gate) * sigmoid(lse - sink)` epilogue
-  - Zero-cost exact conv-state verify history rollback for DSpark speculative decoding (supports both greedy and lossless probabilistic rejection sampling)
+  - Convolution state rollback for DSpark verification with greedy decoding or probabilistic rejection sampling
   - Host-RAM LRU multi-session prefix cache (`--host-kv-mb 12288`) with 64 MiB pipelined pinned staging ring, active-window-only SWA saving, and prompt-end checkpointing
 
 ## Build & Usage

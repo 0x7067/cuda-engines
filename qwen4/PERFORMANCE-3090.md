@@ -1,5 +1,90 @@
 # Qwen4 on RTX 3090: measured tuning and DFlash 2 research
 
+## Checking optimization claims
+
+The [revision replay](../proofs/baselines/REVISIONS.md) holds the base
+pack, token sequence and cache mode fixed across builds. The
+[checkpoint comparisons](../proofs/baselines/COMPARISONS.md) vary the
+weights, execution backend and KV precision in separate steps.
+
+On the [paired generation recheck](../proofs/baselines/PERFORMANCE.md),
+Swift DFlash 2 gave 194.63 → 233.26 tok/s greedy (1.198×) and
+193.53 → 219.50 sampled (1.134×). Suffix alone gave 0.966× and 0.969×.
+These are six 192-ID trials per mode at K8V5, context 262144, with the
+dense W8 overlay. Every sequence and final RNG state matched. The initial
+1.205× greedy result did not sustain a strict 1.20× bound.
+
+The [fast verifier](../proofs/baselines/FAST-VERIFY.md) is an approximate
+option. With Swift dense W8 at context 8192, K8V5, radix and DFlash
+depth 4, it improved the six-prompt median by 7.8%. Scores changed
+on every prompt. Four continuations diverged within 128 generated IDs.
+Leave `--fast-verify` off for exact greedy verification.
+
+### Batched decode
+
+With eight workers, the [batch comparison](../proofs/baselines/WORKERS.md)
+measured 222.39 → 331.84 predictions/s for Unbound v1.4 and
+193.71 → 335.80 for Swift dense W8. Those are aggregate rates against
+the same paged workers running serially. The fixture uses context 128,
+radix QSA, K8V5 and 32 greedy decode inputs per worker. On all four
+packs, every timed trial matched the greedy IDs and final BF16 score
+rows. The untimed checks compare the intermediate rows too.
+
+### Native MTP
+
+The former MTP layer read unwritten history after target prefill. The
+[cache probes](../proofs/baselines/WORKERS.md) show a difference in
+proposal scores even with the same committed prefix. The corrected
+version starts an independent KV chain on every proposal block and
+uses absolute RoPE positions. The target and drafter have separate
+hidden buffers. The two older Unbound timing sweeps describe the former
+proposal policy.
+
+The [current sweep](../proofs/baselines/PERFORMANCE.md) used K8V5,
+radix QSA, chunk 512, context 8192 and three 128-ID greedy generations
+per pack on a 300 W RTX 3090. Each entry is the harmonic mean of the
+three reported rates in tok/s. The suite counts 128 IDs in the time
+to decode 127 transitions. All 15 hashes per pack match the corresponding
+[serial IDs](../proofs/baselines/CONTINUATIONS.md).
+
+| Pack | Serial | MTP 1 | MTP 2 | MTP 3 | MTP 4 |
+|---|---:|---:|---:|---:|---:|
+| Unbound v1.4 W4 + PLE W8 | 226.17 | 205.76 | 177.61 | 148.57 | 123.77 |
+| Base W4 | 225.46 | 206.58 | 166.11 | 133.69 | 109.52 |
+
+For these inputs use `--mtp 0`. The extra work for drafting and verifying
+outweighs the reduction in target calls on both packs.
+
+### Fixed-input controls
+
+The [two-order replay](../proofs/baselines/README.md#checking-a-new-change)
+of `9b4d3db` and `5350d83` reproduced all 256 score rows per KV mode.
+For the same 127 forced decode steps, the ratio of median elapsed times
+was 1.0201× with BF16 KV and 1.0195× with WHT4. All 100 WHT4 ratios
+exceeded 1.01. The BF16 minimum was 1.00425. The control is the base W4
+pack with speculation off, on a single RTX 3090 at 300 W. The result does
+not isolate one of the several changes in that commit.
+
+Since `ce87479`, eligible prefill chunks use Tensor Cores automatically.
+`--tensor-prefill` remains accepted for compatibility. On the Swift pack
+without a dense overlay, the [128-token prefill comparison](../proofs/baselines/PREFILL.md)
+measured 1.218× with BF16 KV and 1.209× with K8V5 for the combined
+GDN and expert changes. Scores started to diverge at 32 tokens.
+The [four-prompt K8V5 panel](../proofs/baselines/SWIFT-HISTORY.md)
+kept 122 of 128 top picks. Restoring both former dispatches recovered
+all 128 rows byte for byte.
+
+For the 256-expert router, the cooperative decode kernel and its
+eight-warp verification path agree byte for byte on the two synthetic
+inputs with routing enabled in `test_decode_reductions`. The one-warp
+path changed 177 and 190 of 256 scores and changed the top-eight weights
+on both inputs. The largest score difference was 2.98e-8. A separate
+cancellation case with contributions 1, 2⁻²⁴ and −1 at features 0, 256
+and 512 changes the winning expert from 8 to 0. See the
+[binary32 proof](../proofs/Binary32.lean). The fallback now uses the
+decode reduction order and `match_decode` takes priority over the
+single-token shortcut. Ordinary one-warp routing remains available.
+
 ## Two-worker context check
 
 Run `python3 -u qwen4/tests/check_dual_context.py PORT` against a freshly loaded native Qwen4 server with `--ctx 262144 --parallel-text --prefill-chunk 512 --mtp 0 --reuse-prefix`. Reserve both workers for this test. It replaces cached prompts and can take several minutes. Two greedy requests retrieve distinct codes placed a quarter and three quarters of the way into repeated padding. Edits leave eight and then one generation slot on each worker. The check requires aligned prefix hits, identical exact retries and HTTP 400 when no slot remains. This synthetic test measures capacity and simple retrieval only.
@@ -7,6 +92,13 @@ Run `python3 -u qwen4/tests/check_dual_context.py PORT` against a freshly loaded
 ## BF16 vision projections
 
 The shared 64×64 Tensor Core kernel tiles the inner dimension in groups of 32 and handles the 4304-wide MLP tail. Attention retains its BF16 rounding steps. On the RTX 3090, `tests/test_vision.cu` with `qwen4-35b-a3b-vision.vbin` produced identical embeddings to revision `ce87479` for the 256×256 gradient (RMSE 0). Streamed and resident weights also matched bit for bit.
+
+The December 16 paired run measured **16.371 → 10.027 ms** for a resident
+encode (1.63×, five pairs, five synchronized encodes per build and pair).
+`test_vision_linear` also matched the old WMMA projection on 310 shapes.
+The [upstream vision comparison](../proofs/baselines/VISION.md) fails the
+0.995 minimum row cosine requirement both before and after tiling.
+Transformers on CPU and CUDA also disagree with one another on this image.
 
 ## Swift Qwen4 on SM86
 
@@ -18,7 +110,8 @@ an independent KV cache with INT8 keys and rotated 5-bit values (K8V5).
 They share W4A16 routed experts, W8 GDN/QSA projections, W8 shared expert
 projections and a W8 host-mapped PLE table. Radix QSA and prefix reuse are
 enabled. Both workers share one DFlash 2 drafter with two proposals and
-independent state. MTP, suffix lookup and `--tensor-prefill` are off. The server defaults
+independent state. MTP and suffix lookup are off. Tensor prefill selection
+is automatic. The server defaults
 to `xhigh`, temperature 1, top-p 0.95, top-k 20 and no penalties.
 Clients can override `reasoning_effort` per request.
 
@@ -545,7 +638,8 @@ experts. The fix applies to both modes. Earlier Swift measurements below
 predate this correction. Their chat, code and math hashes changed after
 the fix. Speculative parity alone could not detect a shared prefill bug.
 
-The optional `--tensor-prefill` path uses the existing BF16 WMMA expert
+In the historical builds before `ce87479`, the optional
+`--tensor-prefill` path used the existing BF16 WMMA expert
 kernels with FP32 accumulation, splitting each busy expert's 16-route
 tiles across blocks. On 512-token chunks there are 4,096 routes for 256
 experts. The down projection uses two splits starting at 256 tokens and
@@ -688,12 +782,39 @@ Neither this test nor the greedy suite measures reasoning quality against BF16.
 emits blocks above the cutoff in index order, then cutoff ties in index
 order. Short prefills use 256 threads per row. Long rows use 1,024 threads
 and four-way loop unrolling. Captured graphs choose the launch size using
-the allocated context and read the active position on device. Both paths
-use 40 registers and zero spills on SM86. The default selector remains
-available because its atomic output order can change attention rounding
-and which tied blocks are selected.
+the allocated context and read the active position on device. Both radix
+sizes use 40 registers and 8,208 shared bytes. The binary default uses
+38 registers and 112 shared bytes. All three compiled without spills.
 
-On the 300 W RTX 3090 with CUDA 13.2, `make -C qwen4 bench-qsa-select`
+Both searches now use the same ordered emission. A zero of either sign
+is tied. Invalid negative scores and NaNs follow valid scores. A warp
+barrier protects the read of the shared rank before the next digit
+update. CUDA racecheck flagged both radix sizes before that barrier and
+reported zero hazards afterwards. The [Lean model](../proofs/Sparse.lean)
+assumes synchronized histogram updates, counts and scans.
+
+The [Unbound v1.4 replay](../proofs/baselines/SPARSE.md) shows why the
+binary ordering changed. The original cursor reordered 2,080 sparse
+rows despite selecting identical block sets. This changed 1,527 BF16
+attention rows and a greedy prediction before a stop token in a code
+prompt. The repaired binary and radix selectors agreed through all
+2,240 rows on four inputs, including restore and partial rejection.
+
+On the RTX 3090 at 300 W with CUDA 13.2, the [paired decode test](../proofs/baselines/PERFORMANCE.md)
+used Unbound v1.4 W4, PLE W8, K8V5, one chat sequence, no draft and
+512-token chunks. Capacity was prompt length plus 64. Each pair timed
+the same 64 greedy decode calls with warm graphs, alternating order
+across five pairs. Prefill, snapshot restore and score readback were
+outside the timer. Each selector computed its own prefill snapshot and
+65 full score rows before timing. The snapshots, rows and IDs matched
+byte for byte.
+
+| Prompt | Binary median tok/s | Radix median tok/s | Median gain | Lower bound across all 25 comparisons |
+|---|---:|---:|---:|---:|
+| 4,096 | 208.49 | 212.11 | 1.74% | >1.1% |
+| 16,384 | 200.27 | 210.95 | 5.33% | >5.0% |
+
+An earlier `make -C qwen4 bench-qsa-select` on the same device
 measured 1,276.23 → 46.12 µs for one synthetic row at 262,144 positions
 and 5,704.70 → 841.45 µs for 512 rows. The radix outputs matched CPU
 partial sort. These times cover selection alone. `make check` also exercises
@@ -768,7 +889,7 @@ Same RTX 3090 24 GiB (300 W limit, driver 595.91.07, CUDA 13.2), same
 
 Round 2 additions (`qwen4/src/kernels.cu`, `kernels.cuh`, `model.cu`, `model.hpp`, `main.cpp`):
 - **238 fewer decode kernel launches/token**: fused GDN input projections (`qkv` + `z` + `a` + `b`, 30×3 = 90 fewer), fused QSA input + indexer projections (`q` + `k` + `v` + `idx_qk`, 10×3 = 30 fewer), fused `hc_inject_and_gemma_rmsnorm` (40× attn→MLP + 38× cross-layer MLP→next-attn = 78 fewer), and fused `moe_shared_down_gate_add_w4a16` (40×1 = 40 fewer).
-- **Bit-exact 1-warp register-only router** (`moe_router_topk8_warp256_kernel`, 0 `__syncthreads()`) + 128-block (2-warp) `moe_router_logits_kernel` + WMMA router logits for `T >= 128`.
+- **One-warp register-only router** (`moe_router_topk8_warp256_kernel`, 0 `__syncthreads()`) + 128-block (2-warp) `moe_router_logits_kernel` + WMMA router logits for `T >= 128`. See the [reduction-order counterexample](#checking-optimization-claims) above.
 - **40-split double-buffered GQA QSA** (`80` blocks saturating 82 SMs, 1 `__syncthreads()`/token; isolated `pos=3000` `qsa_attn` 0.72 → 0.62 ms).
 - **Zero-spill K2×V4 GDN prefill recurrence** (`gated_deltanet_recurrent_k2_v4_kernel`, `T >= 16`, 128 blocks × 64 threads, `s_reg[64]` in registers; isolated `T=256` `gdn_recur` 27.02 → 19.98 ms).
 - **Narrow-N `w8a16_gemm_wmma<16>`** (`N <= 512`, `T >= 64` for HC `W_down` prefill) + `max_chunk = 512` for 2× higher expert reuse during prefill.
@@ -964,7 +1085,7 @@ profile/benchmark suite. Keep progress visible for model downloads and builds.
 
 The following historical experiment compared two prototype selectors with
 the original implementation. The current `make -C qwen4 bench-qsa-select`
-compares the original and tuned radix paths without loading model weights.
+compares the repaired binary and tuned radix paths without loading model weights.
 
 ### Measurements
 
@@ -996,18 +1117,16 @@ output order, count, tail and lowest-index tie breaking. It emits blocks
 above the threshold in ascending index order, then boundary ties in ascending
 index order. Inputs here are finite nonnegative scores.
 
-The existing atomic output cursor changed the order or membership of 477
+The historical atomic output cursor changed the order or membership of 477
 of 512 rows across two identical launches at length 2,563. Sorting the
 results still left 105 different sets (110 on another run). Many rows
 include zeros at the threshold. This demonstrates a reproducibility issue
-on synthetic inputs. Its incidence on production prompts is unknown.
+on synthetic inputs. The [later chat replay](#sparse-selection) supplies
+a real-weight example. Neither workload estimates the incidence in live traffic.
 
 Sparse GQA consumes the list in order. Changing it can change floating-point
-rounding even with identical membership. Before promoting, capture real score
-rows and compare selected blocks, attention outputs, and greedy IDs across
-cold, restored and speculative runs. Include the 2,051/2,052 transition,
-ties, partial tails, graph replay and full context. Measure whole-model
-latency separately. The table excludes score computation and attention.
+rounding even with identical membership. The table excludes score computation
+and attention. See [the later measurements](#sparse-selection) for full decode.
 
 ### Other experiments ranked after selection
 
@@ -1048,8 +1167,16 @@ from 18 and 28, with no spills. No end-to-end throughput claim follows.
 ordering, padding, offset recovery, both integer rewrites and merge
 rekeying under IEEE BF16 widening. The kernel uses the direct encoding
 checks. The alternative single rank interval showed no clear advantage
-in exploratory runs. The proofs use bv_decide with native reduction
-(Lean.ofReduceBool). They do not verify the compiler or warp scheduling.
+in exploratory runs. Lean checks the bit-vector proof through exact integer
+identities. The axiom audit rejects native reduction. Compiler behavior
+and warp scheduling remain outside this proof.
 The compiled GPU comparison matched all 2^32 score and offset pairs.
 Top-16 IDs and score bits matched the CPU on both vocabulary sizes,
 ragged slices, ties and nonfinite values.
+
+An [exclusive-device repeat](../proofs/baselines/timings/recheck/keys.txt)
+reduced the median from 9.901 to 9.355 µs at 98,304 IDs and from 13.278
+to 11.694 µs at 248,320 IDs. Both rows' IDs and score bits were read
+back after every timed sample. For each size all 400 pairwise ratios
+exceeded one, including the worst integer sample against the best
+reference sample.

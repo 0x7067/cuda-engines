@@ -1,0 +1,15 @@
+  MTP chat depth=0 : 128 tok in  0.57s ( 225.5 tok/s, 1.01 tok/step) parity=EXACT hash=e36388579dc1ce76
+  MTP chat depth=1 : 128 tok in  0.64s ( 200.0 tok/s, 1.64 tok/step) parity=EXACT hash=e36388579dc1ce76
+  MTP chat depth=2 : 128 tok in  0.68s ( 188.1 tok/s, 2.10 tok/step) parity=EXACT hash=e36388579dc1ce76
+  MTP chat depth=3 : 128 tok in  0.85s ( 149.7 tok/s, 2.10 tok/step) parity=EXACT hash=e36388579dc1ce76
+  MTP chat depth=4 : 128 tok in  0.92s ( 138.6 tok/s, 2.37 tok/step) parity=EXACT hash=e36388579dc1ce76
+  MTP code depth=0 : 128 tok in  0.57s ( 225.0 tok/s, 1.01 tok/step) parity=EXACT hash=f1ad90cef6d58f65
+  MTP code depth=1 : 128 tok in  0.63s ( 203.0 tok/s, 1.66 tok/step) parity=EXACT hash=f1ad90cef6d58f65
+  MTP code depth=2 : 128 tok in  0.73s ( 175.0 tok/s, 1.97 tok/step) parity=EXACT hash=f1ad90cef6d58f65
+  MTP code depth=3 : 128 tok in  0.82s ( 155.9 tok/s, 2.21 tok/step) parity=EXACT hash=f1ad90cef6d58f65
+  MTP code depth=4 : 128 tok in  0.93s ( 137.3 tok/s, 2.42 tok/step) parity=EXACT hash=f1ad90cef6d58f65
+  MTP math depth=0 : 128 tok in  0.57s ( 224.7 tok/s, 1.01 tok/step) parity=EXACT hash=695c1d75089c4fbb
+  MTP math depth=1 : 128 tok in  0.56s ( 229.8 tok/s, 1.88 tok/step) parity=EXACT hash=695c1d75089c4fbb
+  MTP math depth=2 : 128 tok in  0.55s ( 234.6 tok/s, 2.61 tok/step) parity=EXACT hash=695c1d75089c4fbb
+  MTP math depth=3 : 128 tok in  0.62s ( 207.9 tok/s, 2.98 tok/step) parity=EXACT hash=695c1d75089c4fbb
+  MTP math depth=4 : 128 tok in  0.70s ( 183.1 tok/s, 3.20 tok/step) parity=EXACT hash=695c1d75089c4fbb

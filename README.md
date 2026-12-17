@@ -6,6 +6,72 @@ Qwen3.8 and Qwen4 share a [tiled BF16 vision projection](common/qwen_vision_line
 
 All three HTTP servers answer `GET /` and `GET /health` with HTTP 200 and `{"status":"ok"}` for llama-swap startup. Run `python3 common/check_preload.py PORT` on the native server's loopback interface to check both routes and the 404 fallback.
 
+## Which speedups preserve the result?
+
+The [optimization inventory](proofs/HISTORY.md) links the changes to
+[Lean contracts, implementation tests and remaining gaps](proofs/COVERAGE.md).
+Use a fixed checkpoint, tokenizer, prompt and cache precision to test a
+kernel change. Compare the packed weights to the original checkpoint in a
+separate run. Those comparisons can give different answers.
+
+Of [81 historical comparisons](proofs/baselines/HISTORY-RESULTS.md),
+58 kept stable, identical top choices and matching decode score digests at
+the same KV precision. Fourteen were faster across all 25 original timing
+pairs. [Repeating those 14 in both orders](proofs/baselines/REPEATS.md)
+left **four** faster across all 100 ratios, including **two** with a
+strict gain above 1%. Each result covers the path and prompts exercised
+by the test. In a [separate Terminal control](proofs/baselines/TARGET.md),
+cached RMSNorm and paired projections together raised greedy target decode
+from 44.58 to 47.48 tokens/s at context 4,096 with BF16 KV.
+
+On the 300 W RTX 3090, Qwen3.8 reproduced all serial greedy IDs on four
+prompts per pack with BF16 KV and context 4,096. Each sweep used its own
+serial baseline. The gains below use median decode times.
+
+| Qwen3.8 pack | [MTP-4 recheck](proofs/baselines/PERFORMANCE.md) | [DFlash 2](proofs/baselines/DRAFT.md) | Serial → DFlash tokens/s | DFlash lower bound over all 16 ratios |
+|---|---:|---:|---:|---:|
+| Pi | 2.083× | 2.749× | 49.43 → 135.85 | >2.717× |
+| Terminal | 2.468× | 3.064× | 49.04 → 150.24 | >3.040× |
+| Cyber v3 | 2.468× | 3.023× | 49.22 → 148.80 | >2.992× |
+
+The lower bounds cover the recorded runs in both process orders.
+Other paths slowed down, including Qwen4 Unbound MTP on the three-prompt
+aggregate. See [timings and reproduction steps](proofs/baselines/README.md).
+
+The [generation comparisons](proofs/baselines/GREEDY.md) give the
+first disagreement with a checkpoint on those exact histories. In the
+Qwen3.8 run the CPU controls agreed on **733 of 768** next-token choices.
+Every prompt had at least one difference. The [Qwen4 and Inkling
+results](proofs/baselines/CONTINUATIONS.md) use the same method.
+
+Qwen4 now uses serial arithmetic in [worker batches](proofs/baselines/WORKERS.md),
+copies the logical prefix when restoring paged KV, and keeps MTP scratch
+separate from target state. Use default verification for exact greedy
+tests. The optional [fast verifier](proofs/baselines/FAST-VERIFY.md)
+changed four of six Swift continuations.
+
+There is a strict counterexample to full equivalence with the original
+weights. On Swift trace row 52 the BF16 checkpoint picks **1698** and the
+mixed W4/W8 weights pick **6851**, even with both runs using the same
+Transformers CPU code. Lean checks all 248,320 scores in each captured
+row. See [text comparisons](proofs/baselines/COMPARISONS.md) and
+[vision results](proofs/baselines/VISION.md). These measurements do not
+establish task accuracy.
+
+For another change, [record both run orders](proofs/baselines/README.md#checking-a-new-change)
+and run `make check-pair`. It rechecks the inputs and score bytes, then
+compares ten times per build against a stated threshold. By default the
+two builds must reproduce every score byte. For recognized packs it also
+reports agreement with the checkpoint. Set `SOURCE_PARITY=top1` to require
+every forced decode choice to match that checkpoint. Use a new
+`PROOF_OUT=/tmp/Change.lean` to keep the kernel-checked numbers and IDs.
+Recheck just those statements with
+`make check-certificate CERTIFICATE=/tmp/Change.lean`.
+Run `make check-evidence` for the offline
+proofs, recorded measurements and regression tests. Run `make check-portable`
+with the numerical fixtures to check original score rows and strict
+counterexamples as well.
+
 ## Summary of Verified RTX 3090 Results
 
 All measurements below are from an NVIDIA RTX 3090 (24 GiB, 300 W power limit, CUDA 13.2).
@@ -75,11 +141,15 @@ A separate lower-precision experiment using patched Strata + Unsloth `UD-IQ3_XXS
 
 ---
 
-### 2. `qwen-cuda` (`qwen/`) — Qwen3.8-27B (`qwen3.8-pi`, `qwen3.8-27b-cyber` v2)
+### 2. `qwen-cuda` (`qwen/`) — Qwen3.8-27B (Pi, Terminal RSI and Cyber)
+
+The prefill numbers for Cyber v2 below and in the summary are historical.
+The December checkpoint and equivalence controls use Cyber v3. Both packs
+use file format v2.
 
 Native W4A16 DFlash 2 now supports `terminal-rsi-27b`: on the RTX 3090 with `--ctx 262144 --kv-cache wht4`, the sampled nginx CLI benchmark reaches **131.4 tok/s median** versus **117.1 tok/s** for MTP-5 (five alternating runs, suffix enabled). Greedy 128-token IDs match exactly. See [DFlash 2 implementation, validation, and measurements](qwen/DFLASH2.md).
 
-64-layer hybrid Gated DeltaNet (`48`) + gated GQA (`16`) engine with W4A16/W8A16 Marlin GEMMs, 1-layer MTP (`--mtp 0..7`) + lossless suffix speculation (`--spec-suffix`), paged INT8 (`172K`) / WHT-KV4 (`256K`) KV cache, host-RAM KV spill, and native BF16 vision with interleaved M-RoPE. See [qwen/README.md](qwen/README.md) for full details.
+64-layer hybrid Gated DeltaNet (`48`) + gated GQA (`16`) engine with W4A16/W8A16 Marlin GEMMs, 1-layer MTP (`--mtp 0..7`) + verified suffix proposals (`--spec-suffix`), paged INT8 (`172K`) / WHT-KV4 (`256K`) KV cache, host-RAM KV spill, and native BF16 vision with interleaved M-RoPE. See [qwen/README.md](qwen/README.md) for full details.
 
 | Workload (`qwen-cuda`) | Result | Notes |
 |---|---:|---|
@@ -129,7 +199,8 @@ make qwen4     # build qwen4/build/qwen4-cuda
 make inkling   # build inkling/build/inkling-cuda
 make tests     # build all test binaries
 make check     # run static checks + core CPU/GPU tests + qwen4 --self-test
-make check-proofs  # verify Qwen4 DFlash key equivalence with Lean 4.19.0
+make check-proofs    # Lean 4.19.0 proofs, axiom audit and recorded timing bounds
+make check-evidence  # also check the measurements, Python tests and production Marlin layout
 ```
 
 ### Qwen4 Quick Checks

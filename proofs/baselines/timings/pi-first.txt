@@ -1,0 +1,2 @@
+Pi greedy EXACT, 4 prompts x 5 pairs, 252 decode tokens per run, MTP accepted 795/1920
+median tokens/s plain 48.31 MTP4 100.39 ratio 2.078

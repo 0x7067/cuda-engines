@@ -1,0 +1,15 @@
+python EXACT greedy=64 DSpark=64 accepted=41/154 finish=length/length pair=1 plain_ms=704.136218 spec_ms=804.390940
+portuguese EXACT greedy=64 DSpark=64 accepted=37/182 finish=length/length pair=1 plain_ms=704.351472 spec_ms=959.543354
+arithmetic EXACT greedy=39 DSpark=39 accepted=29/70 finish=stop/stop pair=1 plain_ms=423.745602 spec_ms=367.304806
+python EXACT greedy=64 DSpark=64 accepted=41/154 finish=length/length pair=2 plain_ms=707.103290 spec_ms=806.654241
+portuguese EXACT greedy=64 DSpark=64 accepted=37/182 finish=length/length pair=2 plain_ms=704.736018 spec_ms=960.258912
+arithmetic EXACT greedy=39 DSpark=39 accepted=29/70 finish=stop/stop pair=2 plain_ms=424.206472 spec_ms=367.703458
+python EXACT greedy=64 DSpark=64 accepted=41/154 finish=length/length pair=3 plain_ms=705.409203 spec_ms=805.270004
+portuguese EXACT greedy=64 DSpark=64 accepted=37/182 finish=length/length pair=3 plain_ms=705.744695 spec_ms=961.253862
+arithmetic EXACT greedy=39 DSpark=39 accepted=29/70 finish=stop/stop pair=3 plain_ms=424.283712 spec_ms=368.505751
+python EXACT greedy=64 DSpark=64 accepted=41/154 finish=length/length pair=4 plain_ms=708.247494 spec_ms=807.906294
+portuguese EXACT greedy=64 DSpark=64 accepted=37/182 finish=length/length pair=4 plain_ms=705.771669 spec_ms=962.421722
+arithmetic EXACT greedy=39 DSpark=39 accepted=29/70 finish=stop/stop pair=4 plain_ms=424.339184 spec_ms=368.802657
+python EXACT greedy=64 DSpark=64 accepted=41/154 finish=length/length pair=5 plain_ms=706.460600 spec_ms=807.252452
+portuguese EXACT greedy=64 DSpark=64 accepted=37/182 finish=length/length pair=5 plain_ms=707.619932 spec_ms=965.629815
+arithmetic EXACT greedy=39 DSpark=39 accepted=29/70 finish=stop/stop pair=5 plain_ms=425.602500 spec_ms=370.227201

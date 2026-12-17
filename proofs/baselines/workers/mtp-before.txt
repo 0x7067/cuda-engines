@@ -1,0 +1,2 @@
+poison A/B P=16 k=0 token=0 BF16=403d/403a draft=220/220
+FAIL MTP proposal logits differ

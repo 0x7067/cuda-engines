@@ -1,0 +1,1 @@
+worker_dflash B=2 ctx=128 chunk=64 graphs=3 rekeys=2 forced=16 sampled=4 depth=2 verified=3,3 post=8 bf16_rows=68 vocab=248320 rng_checks=8 ring_checks=6 ring_bytes=10813440 EXACT

@@ -1,0 +1,21 @@
+Qwen4 K8V5 radix ctx=128 chunk=64 dense8=0 no draft, four forced histories
+paged B=1 batch_captures=0 batch_replays=0 page_crossings=8
+paged B=1 vs static serial rows=136 ID_drift=0 BF16_drift_rows=0 cells=0/33771520 EXACT
+static B=2 vs static serial first BF16 drift worker=0 leader=0 lane=0 step=0 pos=32 input=248069 token=0 reference=4124 actual=4125 changed=206256/248320
+static B=2 vs static serial first ID drift worker=0 leader=0 lane=0 step=1 pos=33 input=727 reference=14733 actual=10562
+static B=2 batch_captures=8 batch_replays=56 page_crossings=0
+static B=2 vs static serial rows=136 ID_drift=3 BF16_drift_rows=131 cells=31211557/33771520 DIFFERENT
+paged B=2 vs static serial first BF16 drift worker=0 leader=0 lane=0 step=0 pos=32 input=248069 token=0 reference=4124 actual=4125 changed=206256/248320
+paged B=2 vs static serial first ID drift worker=0 leader=0 lane=0 step=1 pos=33 input=727 reference=14733 actual=10562
+paged B=2 batch_captures=8 batch_replays=56 page_crossings=8
+paged B=2 vs static serial rows=136 ID_drift=3 BF16_drift_rows=131 cells=31211557/33771520 DIFFERENT
+paged B=2 vs static batch rows=136 ID_drift=0 BF16_drift_rows=0 cells=0/33771520 EXACT
+static B=4 vs static serial first BF16 drift worker=0 leader=0 lane=0 step=0 pos=32 input=248069 token=0 reference=4124 actual=4125 changed=206600/248320
+static B=4 vs static serial first ID drift worker=0 leader=0 lane=0 step=1 pos=33 input=727 reference=14733 actual=10562
+static B=4 batch_captures=4 batch_replays=28 page_crossings=0
+static B=4 vs static serial rows=136 ID_drift=3 BF16_drift_rows=132 cells=31326198/33771520 DIFFERENT
+paged B=4 vs static serial first BF16 drift worker=0 leader=0 lane=0 step=0 pos=32 input=248069 token=0 reference=4124 actual=4125 changed=206600/248320
+paged B=4 vs static serial first ID drift worker=0 leader=0 lane=0 step=1 pos=33 input=727 reference=14733 actual=10562
+paged B=4 batch_captures=4 batch_replays=28 page_crossings=8
+paged B=4 vs static serial rows=136 ID_drift=3 BF16_drift_rows=132 cells=31326198/33771520 DIFFERENT
+paged B=4 vs static batch rows=136 ID_drift=0 BF16_drift_rows=0 cells=0/33771520 EXACT

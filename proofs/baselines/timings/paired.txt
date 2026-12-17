@@ -1,0 +1,22 @@
+Paired sums vs separate, 128 threads, 526336 component results EXACT
+threads=128 pair=1 order=0 fused=0 launches=256 us=7.036000 EXACT
+threads=128 pair=1 order=1 fused=1 launches=256 us=5.692000 EXACT
+threads=128 pair=2 order=0 fused=1 launches=256 us=5.688000 EXACT
+threads=128 pair=2 order=1 fused=0 launches=256 us=7.031750 EXACT
+threads=128 pair=3 order=0 fused=0 launches=256 us=7.032000 EXACT
+threads=128 pair=3 order=1 fused=1 launches=256 us=5.684000 EXACT
+threads=128 pair=4 order=0 fused=1 launches=256 us=5.700000 EXACT
+threads=128 pair=4 order=1 fused=0 launches=256 us=7.032000 EXACT
+threads=128 pair=5 order=0 fused=0 launches=256 us=7.036000 EXACT
+threads=128 pair=5 order=1 fused=1 launches=256 us=5.691750 EXACT
+Paired sums vs separate, 256 threads, 1052672 component results EXACT
+threads=256 pair=1 order=0 fused=0 launches=256 us=12.466500 EXACT
+threads=256 pair=1 order=1 fused=1 launches=256 us=11.840000 EXACT
+threads=256 pair=2 order=0 fused=1 launches=256 us=11.840000 EXACT
+threads=256 pair=2 order=1 fused=0 launches=256 us=12.488000 EXACT
+threads=256 pair=3 order=0 fused=0 launches=256 us=12.468000 EXACT
+threads=256 pair=3 order=1 fused=1 launches=256 us=11.832000 EXACT
+threads=256 pair=4 order=0 fused=1 launches=256 us=11.854875 EXACT
+threads=256 pair=4 order=1 fused=0 launches=256 us=12.476000 EXACT
+threads=256 pair=5 order=0 fused=0 launches=256 us=12.484000 EXACT
+threads=256 pair=5 order=1 fused=1 launches=256 us=11.811625 EXACT

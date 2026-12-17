@@ -1,0 +1,14 @@
+29409d5f6ebd3ed41deb757cb2d5d0d23abda7086306eeaa6eef21c67a0d0d4d  model-cache/qwen4/swift-qwen4-35b-a3b-w4-ple-w8.qbin
+0db5e44af5ce466df5d7075a7504ed50f510bd9bb0af48766f54a4ce90d8baa5  llama-serving/inkling-cuda/inkling-2-mini-unbound-v3.ibin
+93ffa0eac1cea864971ce0e35a248acddf1d06471cdf5b78ba68c80c0baca636  model-cache/qwen4/qwen4-35b-a3b-w4.qbin
+076904e37efac01e7ad4462a9d79d9e86c8abc68aee6890215d6e5bdccfdb27b  llama-serving/qwen-cuda/terminal-rsi-27b.qbin
+bf33a55fe784d0a608c55d809da991846f0e97ce3af0471e487a11002673dd13  llama-serving/qwen-cuda/qwen3.8-pi.qbin
+f05ddd40493a29ed0c97f1b23c93e3e92d0a0cbb7d071cb1a9f6a87950b83dbd  model-cache/qwen4/qwen4-35b-a3b-unbound-v1.4-w4-ple-w8.qbin
+62812584d0cb5a1824a8141d7996cd546a97df952fe785a8e6e0c07e96a0801f  model-cache/qwen4-dflash2/config.json
+50dd263ecee4e8e8ec26c1a7c3d3b9630450305483c35cad2f4b60cb7ad3dc9d  model-cache/qwen4-dflash2/model.safetensors
+acfb8b5f1aefe5b6705cb33f4bd82e0525efcd6c26658f26a15397696983262e  llama-serving/qwen4-cuda/tokenizer.json
+d053e3fb018eb28cb8cd6191dc5403795d2a9548baf10eb33537603fbdc93b78  llama-serving/qwen-cuda/qwen3.8-27b-cyber.qbin
+47f4006cfd2574625b43521ce6985a40b70d6ced3ab27c09d6d65db67fcbdf3b  llama-serving/inkling-cuda/inkling-2-mini-unbound-v3.vbin
+3c54b6520cc08564131d3f7dac9d46e3863b607520cc9d680ba54cefab8783e1  llama-serving/qwen-cuda/qwen3.8-vision.vbin
+101a3a4765a0615ff17edbfacfa6be62c76fdfc34b17ae0102bfd2c557493a75  llama-serving/qwen4-cuda/qwen4-35b-a3b-vision.vbin
+f5715c885b834e4fa8d2ea0de48ebbdd934c4ad7a69ca8107ae3bab473b34fdc  llama-serving/qwen-cuda/qwen3.8-27b-dflash2.dfbin

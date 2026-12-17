@@ -4,6 +4,19 @@ This offline comparison measures how quantization changes the next-token distrib
 It uses the original BF16 Swift text weights and the existing native W4A16 pack.
 No server or production weight file is modified.
 
+## Comparing against the published weights
+
+The [December controls](../../../proofs/baselines/README.md) replay the
+same 127 positions and four independent 32-token answers from pinned IDs.
+They also reconstruct the native pack on CPU. That comparison holds the
+decoder implementation fixed while changing the weights. It identified
+a strict winner change at row 52, including for the dense W8 overlay.
+Use `make check-row SWIFT_CONTROL_DIR=/path/to/witness` at the repository
+root to check the three captured rows with Lean. Use
+`python3 qwen4/experiments/swift-gptq/baseline.py "$SWIFT_EVAL_DIR"`
+to verify the older four-file capture against its hashes and count
+positions whose top-1 margin exceeds the span of the logit errors.
+
 ## Read the last run
 
 Start with `make -C qwen4 swift-quality` in a Python environment with NumPy.

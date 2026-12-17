@@ -1,0 +1,149 @@
+# Matched input controls
+
+Every row compares the same input prefix and forced next token. The trace
+has 127 positions. The panel has 32 positions each for Python, JSON,
+Portuguese and arithmetic. Inkling has its own tokenizer and panel.
+A match uses the lowest-index maximum. Byte equality covers the whole
+vocabulary in the captured binary32 arrays, including the sign of zero.
+KL is mean KL(reference ‖ candidate) in nats. The perplexity ratio is
+candidate divided by reference on the forced targets. Small panels
+cannot establish task accuracy or production quality. See the
+[reproduction guide](README.md) for the precise checkpoints and controls.
+
+| Pack | Reference | Candidate | Input | Top-1 | Identical rows | KL | PPL ratio |
+|---|---|---|---|---:|---:|---:|---:|
+| swift | bf16 | kv-bf16 | trace | 95/127 | 0/127 | 0.2898436 | 1.05869 |
+| swift | bf16 | kv-bf16 | panel | 110/128 | 0/128 | 0.1880027 | 0.91286 |
+| swift | bf16 | reconstructed | trace | 91/127 | 0/127 | 0.2964621 | 1.09308 |
+| swift | bf16 | reconstructed | panel | 109/128 | 0/128 | 0.1841976 | 0.91340 |
+| swift | reconstructed | kv-bf16 | trace | 115/127 | 0/127 | 0.0440399 | 0.96854 |
+| swift | reconstructed | kv-bf16 | panel | 124/128 | 0/128 | 0.0218126 | 0.99941 |
+| swift | kv-bf16 | kv-int8 | trace | 114/127 | 0/127 | 0.0279932 | 1.00497 |
+| swift | kv-bf16 | kv-int8 | panel | 123/128 | 0/128 | 0.0080093 | 0.98296 |
+| swift | bf16 | kv-int8 | trace | 98/127 | 0/127 | 0.2890398 | 1.06395 |
+| swift | bf16 | kv-int8 | panel | 109/128 | 0/128 | 0.1657483 | 0.89730 |
+| swift | kv-bf16 | kv-wht4 | trace | 110/127 | 0/127 | 0.0675530 | 1.01148 |
+| swift | kv-bf16 | kv-wht4 | panel | 122/128 | 0/128 | 0.0225644 | 1.00734 |
+| swift | bf16 | kv-wht4 | trace | 96/127 | 0/127 | 0.2853839 | 1.07084 |
+| swift | bf16 | kv-wht4 | panel | 110/128 | 0/128 | 0.1549956 | 0.91956 |
+| swift | kv-bf16 | kv-k8v4 | trace | 116/127 | 0/127 | 0.0480720 | 0.99136 |
+| swift | kv-bf16 | kv-k8v4 | panel | 119/128 | 0/128 | 0.0160527 | 0.99473 |
+| swift | bf16 | kv-k8v4 | trace | 95/127 | 0/127 | 0.2867769 | 1.04954 |
+| swift | bf16 | kv-k8v4 | panel | 114/128 | 0/128 | 0.1611969 | 0.90805 |
+| swift | kv-bf16 | kv-k8v5 | trace | 116/127 | 0/127 | 0.0536947 | 1.03308 |
+| swift | kv-bf16 | kv-k8v5 | panel | 122/128 | 0/128 | 0.0209984 | 1.02395 |
+| swift | bf16 | kv-k8v5 | trace | 96/127 | 0/127 | 0.2859840 | 1.09371 |
+| swift | bf16 | kv-k8v5 | panel | 111/128 | 0/128 | 0.1437287 | 0.93472 |
+| swift | bf16 | reconstructed-dense | trace | 103/127 | 0/127 | 0.1930417 | 1.07277 |
+| swift | bf16 | reconstructed-dense | panel | 121/128 | 0/128 | 0.0438149 | 1.03442 |
+| swift | reconstructed-dense | dense8-bf16 | trace | 112/127 | 0/127 | 0.0512180 | 0.98165 |
+| swift | reconstructed-dense | dense8-bf16 | panel | 125/128 | 0/128 | 0.0099346 | 0.99603 |
+| swift | bf16 | dense8-bf16 | trace | 98/127 | 0/127 | 0.1677870 | 1.05308 |
+| swift | bf16 | dense8-bf16 | panel | 121/128 | 0/128 | 0.0418067 | 1.03031 |
+| swift | dense8-bf16 | dense8-int8 | trace | 115/127 | 0/127 | 0.0419756 | 0.93887 |
+| swift | dense8-bf16 | dense8-int8 | panel | 121/128 | 0/128 | 0.0160591 | 1.03145 |
+| swift | bf16 | dense8-int8 | trace | 101/127 | 0/127 | 0.1652111 | 0.98870 |
+| swift | bf16 | dense8-int8 | panel | 119/128 | 0/128 | 0.0713343 | 1.06271 |
+| swift | dense8-bf16 | dense8-wht4 | trace | 108/127 | 0/127 | 0.0818492 | 0.84590 |
+| swift | dense8-bf16 | dense8-wht4 | panel | 123/128 | 0/128 | 0.0134964 | 1.01704 |
+| swift | bf16 | dense8-wht4 | trace | 105/127 | 0/127 | 0.1729918 | 0.89080 |
+| swift | bf16 | dense8-wht4 | panel | 120/128 | 0/128 | 0.0468286 | 1.04787 |
+| swift | dense8-bf16 | dense8-k8v4 | trace | 112/127 | 0/127 | 0.0562754 | 0.98295 |
+| swift | dense8-bf16 | dense8-k8v4 | panel | 123/128 | 0/128 | 0.0187770 | 1.00776 |
+| swift | bf16 | dense8-k8v4 | trace | 99/127 | 0/127 | 0.1891031 | 1.03512 |
+| swift | bf16 | dense8-k8v4 | panel | 120/128 | 0/128 | 0.0502641 | 1.03830 |
+| swift | dense8-bf16 | dense8-k8v5 | trace | 111/127 | 0/127 | 0.0435594 | 0.97899 |
+| swift | dense8-bf16 | dense8-k8v5 | panel | 123/128 | 0/128 | 0.0132945 | 1.04000 |
+| swift | bf16 | dense8-k8v5 | trace | 104/127 | 0/127 | 0.1576435 | 1.03095 |
+| swift | bf16 | dense8-k8v5 | panel | 117/128 | 0/128 | 0.0544327 | 1.07152 |
+| swift | kv-k8v5 | dense8-k8v5 | trace | 92/127 | 0/127 | 0.2543460 | 0.94261 |
+| swift | kv-k8v5 | dense8-k8v5 | panel | 112/128 | 0/128 | 0.1322049 | 1.14636 |
+| unbound | bf16 | kv-bf16 | trace | 103/127 | 0/127 | 0.2822992 | 1.13803 |
+| unbound | bf16 | kv-bf16 | panel | 114/128 | 0/128 | 0.0819563 | 0.96294 |
+| unbound | bf16 | reconstructed | trace | 102/127 | 0/127 | 0.2918874 | 1.19187 |
+| unbound | bf16 | reconstructed | panel | 115/128 | 0/128 | 0.1015337 | 0.92231 |
+| unbound | reconstructed | kv-bf16 | trace | 117/127 | 0/127 | 0.0363303 | 0.95483 |
+| unbound | reconstructed | kv-bf16 | panel | 123/128 | 0/128 | 0.0225573 | 1.04405 |
+| unbound | kv-bf16 | kv-int8 | trace | 121/127 | 0/127 | 0.0212389 | 1.01763 |
+| unbound | kv-bf16 | kv-int8 | panel | 125/128 | 0/128 | 0.0071929 | 1.01430 |
+| unbound | bf16 | kv-int8 | trace | 104/127 | 0/127 | 0.3013140 | 1.15810 |
+| unbound | bf16 | kv-int8 | panel | 116/128 | 0/128 | 0.0961010 | 0.97671 |
+| unbound | kv-bf16 | kv-wht4 | trace | 112/127 | 0/127 | 0.0502650 | 1.06359 |
+| unbound | kv-bf16 | kv-wht4 | panel | 125/128 | 0/128 | 0.0297146 | 0.99083 |
+| unbound | bf16 | kv-wht4 | trace | 100/127 | 0/127 | 0.3198010 | 1.21040 |
+| unbound | bf16 | kv-wht4 | panel | 115/128 | 0/128 | 0.1236719 | 0.95411 |
+| unbound | kv-bf16 | kv-k8v4 | trace | 118/127 | 0/127 | 0.0360941 | 1.04533 |
+| unbound | kv-bf16 | kv-k8v4 | panel | 125/128 | 0/128 | 0.0224850 | 0.94113 |
+| unbound | bf16 | kv-k8v4 | trace | 104/127 | 0/127 | 0.2704968 | 1.18962 |
+| unbound | bf16 | kv-k8v4 | panel | 117/128 | 0/128 | 0.0975370 | 0.90625 |
+| unbound | kv-bf16 | kv-k8v5 | trace | 119/127 | 0/127 | 0.0362387 | 0.97499 |
+| unbound | kv-bf16 | kv-k8v5 | panel | 125/128 | 0/128 | 0.0124477 | 1.01289 |
+| unbound | bf16 | kv-k8v5 | trace | 97/127 | 0/127 | 0.3014217 | 1.10957 |
+| unbound | bf16 | kv-k8v5 | panel | 115/128 | 0/128 | 0.1019600 | 0.97536 |
+| qwen4 | bf16 | kv-bf16 | trace | 92/127 | 0/127 | 0.3256376 | 1.03702 |
+| qwen4 | bf16 | kv-bf16 | panel | 115/128 | 0/128 | 0.1627132 | 0.87731 |
+| qwen4 | bf16 | reconstructed | trace | 99/127 | 0/127 | 0.3113402 | 1.11986 |
+| qwen4 | bf16 | reconstructed | panel | 111/128 | 0/128 | 0.1877070 | 0.92831 |
+| qwen4 | reconstructed | kv-bf16 | trace | 108/127 | 0/127 | 0.0972552 | 0.92603 |
+| qwen4 | reconstructed | kv-bf16 | panel | 122/128 | 0/128 | 0.0260000 | 0.94506 |
+| qwen4 | kv-bf16 | kv-int8 | trace | 115/127 | 0/127 | 0.0398008 | 0.97991 |
+| qwen4 | kv-bf16 | kv-int8 | panel | 120/128 | 0/128 | 0.0160000 | 0.99558 |
+| qwen4 | bf16 | kv-int8 | trace | 93/127 | 0/127 | 0.3205395 | 1.01619 |
+| qwen4 | bf16 | kv-int8 | panel | 110/128 | 0/128 | 0.1787342 | 0.87344 |
+| qwen4 | kv-bf16 | kv-wht4 | trace | 113/127 | 0/127 | 0.0671590 | 0.99866 |
+| qwen4 | kv-bf16 | kv-wht4 | panel | 117/128 | 0/128 | 0.0267885 | 1.01425 |
+| qwen4 | bf16 | kv-wht4 | trace | 93/127 | 0/127 | 0.3475983 | 1.03563 |
+| qwen4 | bf16 | kv-wht4 | panel | 109/128 | 0/128 | 0.1839663 | 0.88982 |
+| qwen4 | kv-bf16 | kv-k8v4 | trace | 115/127 | 0/127 | 0.0610330 | 1.06482 |
+| qwen4 | kv-bf16 | kv-k8v4 | panel | 117/128 | 0/128 | 0.0248948 | 0.97945 |
+| qwen4 | bf16 | kv-k8v4 | trace | 93/127 | 0/127 | 0.3041172 | 1.10424 |
+| qwen4 | bf16 | kv-k8v4 | panel | 112/128 | 0/128 | 0.1633602 | 0.85928 |
+| qwen4 | kv-bf16 | kv-k8v5 | trace | 113/127 | 0/127 | 0.0705416 | 1.08586 |
+| qwen4 | kv-bf16 | kv-k8v5 | panel | 118/128 | 0/128 | 0.0216691 | 0.97934 |
+| qwen4 | bf16 | kv-k8v5 | trace | 94/127 | 0/127 | 0.2957397 | 1.12606 |
+| qwen4 | bf16 | kv-k8v5 | panel | 109/128 | 0/128 | 0.1564743 | 0.85919 |
+| pi | bf16 | native | trace | 115/127 | 0/127 | 0.0986902 | 0.87526 |
+| pi | bf16 | native | panel | 124/128 | 0/128 | 0.0259872 | 0.97403 |
+| pi | bf16 | autoround | trace | 115/127 | 0/127 | 0.1103452 | 0.87822 |
+| pi | bf16 | autoround | panel | 124/128 | 0/128 | 0.0246097 | 0.97181 |
+| pi | autoround | native | trace | 127/127 | 0/127 | 0.0011247 | 0.99663 |
+| pi | autoround | native | panel | 128/128 | 0/128 | 0.0005845 | 1.00229 |
+| pi | native | kv-int8 | trace | 126/127 | 0/127 | 0.0016506 | 1.00987 |
+| pi | native | kv-int8 | panel | 128/128 | 0/128 | 0.0018062 | 1.01527 |
+| pi | bf16 | kv-int8 | trace | 115/127 | 0/127 | 0.0905517 | 0.88390 |
+| pi | bf16 | kv-int8 | panel | 124/128 | 0/128 | 0.0242795 | 0.98891 |
+| pi | native | kv-wht4 | trace | 121/127 | 0/127 | 0.0106120 | 1.03544 |
+| pi | native | kv-wht4 | panel | 127/128 | 0/128 | 0.0099664 | 1.03463 |
+| pi | bf16 | kv-wht4 | trace | 115/127 | 0/127 | 0.1311073 | 0.90629 |
+| pi | bf16 | kv-wht4 | panel | 123/128 | 0/128 | 0.0257865 | 1.00776 |
+| terminal | bf16 | native | trace | 110/127 | 0/127 | 0.1277268 | 0.83393 |
+| terminal | bf16 | native | panel | 122/128 | 0/128 | 0.0272028 | 1.02767 |
+| terminal | bf16 | autoround | trace | 109/127 | 0/127 | 0.1220502 | 0.82223 |
+| terminal | bf16 | autoround | panel | 122/128 | 0/128 | 0.0246956 | 1.03223 |
+| terminal | autoround | native | trace | 126/127 | 0/127 | 0.0008537 | 1.01423 |
+| terminal | autoround | native | panel | 128/128 | 0/128 | 0.0007422 | 0.99557 |
+| terminal | native | kv-int8 | trace | 126/127 | 0/127 | 0.0011098 | 1.01194 |
+| terminal | native | kv-int8 | panel | 127/128 | 0/128 | 0.0004258 | 1.00637 |
+| terminal | bf16 | kv-int8 | trace | 111/127 | 0/127 | 0.1299421 | 0.84389 |
+| terminal | bf16 | kv-int8 | panel | 121/128 | 0/128 | 0.0279310 | 1.03421 |
+| terminal | native | kv-wht4 | trace | 123/127 | 0/127 | 0.0151518 | 0.98932 |
+| terminal | native | kv-wht4 | panel | 125/128 | 0/128 | 0.0078648 | 1.02474 |
+| terminal | bf16 | kv-wht4 | trace | 107/127 | 0/127 | 0.1131397 | 0.82502 |
+| terminal | bf16 | kv-wht4 | panel | 121/128 | 0/128 | 0.0525243 | 1.05309 |
+| cyber | bf16 | native | trace | 110/127 | 0/127 | 0.1669254 | 0.85771 |
+| cyber | bf16 | native | panel | 120/128 | 0/128 | 0.0493610 | 0.95319 |
+| cyber | bf16 | reconstructed | trace | 111/127 | 0/127 | 0.1687746 | 0.86018 |
+| cyber | bf16 | reconstructed | panel | 122/128 | 0/128 | 0.0427322 | 0.94749 |
+| cyber | reconstructed | native | trace | 126/127 | 0/127 | 0.0014141 | 0.99713 |
+| cyber | reconstructed | native | panel | 126/128 | 0/128 | 0.0006277 | 1.00602 |
+| cyber | native | kv-int8 | trace | 127/127 | 0/127 | 0.0012363 | 0.99713 |
+| cyber | native | kv-int8 | panel | 127/128 | 0/128 | 0.0005004 | 0.99844 |
+| cyber | bf16 | kv-int8 | trace | 110/127 | 0/127 | 0.1710164 | 0.85524 |
+| cyber | bf16 | kv-int8 | panel | 121/128 | 0/128 | 0.0513410 | 0.95170 |
+| cyber | native | kv-wht4 | trace | 124/127 | 0/127 | 0.0060865 | 0.97943 |
+| cyber | native | kv-wht4 | panel | 126/128 | 0/128 | 0.0025256 | 1.03556 |
+| cyber | bf16 | kv-wht4 | trace | 109/127 | 0/127 | 0.1827704 | 0.84007 |
+| cyber | bf16 | kv-wht4 | panel | 122/128 | 0/128 | 0.0541204 | 0.98708 |
+| inkling | source | native | panel | 124/128 | 0/128 | 0.0063671 | 1.03560 |
+| inkling | source | head8 | panel | 128/128 | 0/128 | 0.0001563 | 0.99937 |
+| inkling | head8 | native | panel | 124/128 | 0/128 | 0.0062429 | 1.03626 |

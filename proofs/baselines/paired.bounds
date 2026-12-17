@@ -1,0 +1,8 @@
+paired qwen before after prefill 984 996 4 128
+paired qwen before after decode 985 1000 4 128
+paired-reverse qwen before after prefill 1004 1012 4 128
+paired-reverse qwen before after decode 1001 1011 4 128
+paired inkling before after prefill 995 1003 4 128
+paired inkling before after decode 1000 1005 4 128
+paired-reverse inkling before after prefill 1000 1008 4 128
+paired-reverse inkling before after decode 1007 1012 4 128

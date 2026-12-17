@@ -1,5 +1,26 @@
 # Native DFlash 2 on RTX 3090
 
+The historical timing tables below predate the [sampled rejection
+corrections](../proofs/COVERAGE.md#sampling). Acceptance now compares
+the exact binary64 product of the two binary32 inputs to the target
+mass. A true tie is rejected. Proposal sampling takes the first positive
+crossing and falls back to the last positive candidate. Missing candidates
+carry an invalid ID so they cannot shadow token 0. These changes can
+alter sampled sequences, including at the same seed.
+
+For the corrected build see the [greedy measurements](../proofs/baselines/DRAFT.md)
+and [full reproduction steps](../proofs/baselines/README.md#qwen38).
+The top-k 1 controls force a single possible output for each history.
+They do not test the distribution at top-k 20.
+
+The corrected [integration test](tests/test_dflash_integration.cpp)
+on Terminal with context 262,144, WHT4 and four cache slots restored
+5,055 of 5,062 prompt tokens after an intervening request. All 64
+greedy output IDs matched the uncached request. With top-k 20, top-p
+0.95 and presence penalty 1.5, three 64-token generations at temperatures
+0.6, 0.9 and 0.6 accepted 50/98, 48/112 and 50/98 proposals. The test
+checks range, length and draft activity in these sampled runs.
+
 Implementation and measurements: 2026-12-09, `denguinho-server`, RTX 3090 24 GiB, 300 W power limit, CUDA 13.2, SM86, C++20, static CUDA runtime. Target: `/data/development/llama-serving/qwen-cuda/terminal-rsi-27b.qbin`. Drafter: `/data/models/qwen3.8/z-lab/Qwen3.8-27B-DFlash2`.
 
 ## Run

@@ -1,0 +1,14 @@
+qwen4/9b4d3db-5350d83-bf16-before.prefix	248320	262
+qwen4/f0f2b11-8fedab5-bf16-before.prefix	248320	262
+qwen4/ee2f6fc-d56b1da-wht4-before.prefix	248320	262
+qwen4/9b4d3db-5350d83-wht4-before.prefix	248320	262
+qwen4/f0f2b11-8fedab5-wht4-before.prefix	248320	262
+qwen4/66dde35-6f8c44a-wht4-before.prefix	248320	262
+qwen4/ce87479-1a90a20-wht4-before.prefix	248320	262
+qwen/cee3323-721acc5-bf16-before.prefix	248320	271	271	271	271
+qwen/b6d9b64-8b8aa1e-bf16-before.prefix	248320	271	271	271	271
+qwen/98b3631-140ea96-bf16-before.prefix	248320	271	271	271	271
+qwen/ffc24ed-3f00280-bf16-before.prefix	248320	271	271	271	271
+inkling/86796fa-ddca28b-fp8-before.prefix	200058	68014	68014	68014	68014
+inkling/3383599-d57efb0-fp8-before.prefix	200058	68014	68014	68014	68014
+inkling/a074dcf-425d9eb-wht4-swa-bf16-before.prefix	200058	68014	68014	68014	68014

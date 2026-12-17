@@ -1,0 +1,12 @@
+Qwen pair=1 order=0 mtp=4 tokens=252 ms=2443.289015 EXACT
+Qwen pair=1 order=1 mtp=0 tokens=252 ms=5083.706775 EXACT
+Qwen pair=2 order=0 mtp=0 tokens=252 ms=5092.409346 EXACT
+Qwen pair=2 order=1 mtp=4 tokens=252 ms=2455.389368 EXACT
+Qwen pair=3 order=0 mtp=4 tokens=252 ms=2460.256971 EXACT
+Qwen pair=3 order=1 mtp=0 tokens=252 ms=5122.131286 EXACT
+Qwen pair=4 order=0 mtp=0 tokens=252 ms=5127.457930 EXACT
+Qwen pair=4 order=1 mtp=4 tokens=252 ms=2468.468588 EXACT
+Qwen pair=5 order=0 mtp=4 tokens=252 ms=2470.911291 EXACT
+Qwen pair=5 order=1 mtp=0 tokens=252 ms=5149.408163 EXACT
+Qwen greedy EXACT, 4 prompts x 5 pairs, 252 decode tokens per run, MTP accepted 795/1920
+median tokens/s plain 49.20 MTP4 102.43 ratio 2.082

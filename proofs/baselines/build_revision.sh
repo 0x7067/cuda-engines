@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Build an engine revision with an external test driver. The only supported
-# modification is a separate, explicitly labelled race diagnosis.
+# Build an engine revision with an external test driver. All modified
+# controls carry a marker which excludes them from the historical gate.
 # Requires Git history and the local CUDA 13.2 toolchain, no GPU access.
 set -euo pipefail
 cd "$(dirname "$0")/../.."
@@ -8,7 +8,12 @@ commit=$(git rev-parse --verify --end-of-options "${1:?expected a revision}^{com
 out=$(realpath -m "${2:?expected a fresh build directory}")
 engine=${3:-qwen4}
 option=${4:-}
-if [[ -n $option ]]; then
+if [[ $option == --target-control ]]; then
+    if [[ $commit != 3f00280367a337a1f7e8911f803ee4f42333d3d0 || $engine != qwen ]]; then
+        echo "The single-token dispatch control applies only to Qwen 3f00280" >&2
+        exit 2
+    fi
+elif [[ -n $option ]]; then
     if [[ $option != --isolate-result || $engine != qwen ]] ||
             ! head -n 4 proofs/baselines/revisions.list | grep -Fxq "qwen $commit"; then
         echo "The isolated reduction control only applies to the first four Qwen snapshots" >&2
@@ -36,6 +41,10 @@ fi
 printf '%s\n' "$commit" > "$out/commit"
 if [[ $option == --isolate-result ]]; then
     patch -d "$out/qwen" -p1 -F0 < proofs/baselines/isolated.patch
+elif [[ $option == --target-control ]]; then
+    patch -d "$out/qwen" -p1 -F0 < proofs/baselines/target-control.patch
+fi
+if [[ -n $option ]]; then
     sha256sum "$out/qwen/src/kernels.cu" > "$out/modified.sha256"
 fi
 driver=revision.cpp
@@ -45,6 +54,7 @@ if [[ $engine != qwen4 ]]; then
     options=-fno-access-control
     if [[ $engine == qwen ]]; then
         options+=" -DPANEL_QWEN"
+        if [[ $option == --target-control ]]; then driver=target_control.cpp; fi
         if grep -q 'constexpr uint32_t QBIN_VERSION = 1;' "$out/qwen/src/weights.cu"; then
             options+=" -DORIGINAL_LAYOUT"
         fi

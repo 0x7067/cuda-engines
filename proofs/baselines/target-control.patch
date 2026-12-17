@@ -1,0 +1,21 @@
+--- a/src/kernels.cu
++++ b/src/kernels.cu
+@@ -319,1 +319,3 @@
++unsigned panel_decode_mask = 3;
++
+ void launch_gemma_rmsnorm(
+@@ -321,3 +323,3 @@
+     __nv_bfloat16* out, int T, int hidden, float eps, cudaStream_t s) {
+-    if (hidden == 5120)
++    if (hidden == 5120 && (T != 1 || (panel_decode_mask & 1)))
+         gemma_rmsnorm_kernel<5120><<<T, 256, 0, s>>>(x, weight_bf16, out, hidden, eps);
+@@ -331,3 +333,3 @@
+     int T, int hidden, float eps, cudaStream_t s) {
+-    if (hidden == 5120)
++    if (hidden == 5120 && (T != 1 || (panel_decode_mask & 1)))
+         fused_add_gemma_rmsnorm_kernel<5120><<<T, 256, 0, s>>>(x, residual, weight_bf16, out, hidden, eps);
+@@ -1236,3 +1238,3 @@
+     __nv_bfloat16* output_a, __nv_bfloat16* output_b, int rows, cudaStream_t stream) {
+-    if (rows <= 8) {
++    if (rows <= 8 && (rows != 1 || (panel_decode_mask & 2))) {
+         bf16_linear_kernel<<<dim3(24, rows), 128, 0, stream>>>(

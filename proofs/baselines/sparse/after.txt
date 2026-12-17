@@ -1,0 +1,157 @@
+case=repeat stop_check=0
+K8V5 ctx=2064 chunk=128 prefix=2050 full_layers=10 greedy verifier_width=8
+dense_prefix_ms=1445.926 pending=198
+example cold len=2052 layer=3 score0=9.23568439 cutoff=1.77623641 tied=1 take=1 same_set=1
+cold greedy=24342,286,4879,369,716,310,830,11553,13,248046,198,248044,248044,37,
+QSA cold rows=140 scored=130 cutoff_ties=0 set_diff=0 order_only=0 bf16_rows=0 bf16_elements=0 max_abs=0 vs_cold_scores=0 vs_cold_ids=0 vs_cold_bf16=0
+example restored len=2052 layer=3 score0=9.23568439 cutoff=1.77623641 tied=1 take=1 same_set=1
+restored greedy=24342,286,4879,369,716,310,830,11553,13,248046,198,248044,248044,37,
+QSA restored rows=140 scored=130 cutoff_ties=0 set_diff=0 order_only=0 bf16_rows=0 bf16_elements=0 max_abs=0 vs_cold_scores=0 vs_cold_ids=0 vs_cold_bf16=0
+accept7 committed=8 expected=8
+example accept7 len=2052 layer=3 score0=9.23568439 cutoff=1.77623641 tied=1 take=1 same_set=1
+accept7 greedy=24342,286,4879,369,716,310,830,11553,13,248046,198,248044,248044,37,
+QSA accept7 rows=140 scored=130 cutoff_ties=0 set_diff=0 order_only=0 bf16_rows=0 bf16_elements=0 max_abs=0 vs_cold_scores=0 vs_cold_ids=0 vs_cold_bf16=0
+reject2 committed=3 expected=3
+example reject2 len=2052 layer=3 score0=9.23568439 cutoff=1.77623641 tied=1 take=1 same_set=1
+reject2 greedy=24342,286,4879,369,716,310,830,11553,13,248046,198,248044,248044,37,
+QSA reject2 rows=140 scored=130 cutoff_ties=0 set_diff=0 order_only=0 bf16_rows=0 bf16_elements=0 max_abs=0 vs_cold_scores=0 vs_cold_ids=0 vs_cold_bf16=0
+binary greedy=24342,286,4879,369,716,310,830,11553,13,248046,198,248044,248044,37,
+binary_time1 greedy=24342,286,4879,369,716,310,830,11553,13,248046,198,248044,248044,37,
+binary_time2 greedy=24342,286,4879,369,716,310,830,11553,13,248046,198,248044,248044,37,
+binary_time3 greedy=24342,286,4879,369,716,310,830,11553,13,248046,198,248044,248044,37,
+binary_time4 greedy=24342,286,4879,369,716,310,830,11553,13,248046,198,248044,248044,37,
+binary_time5 greedy=24342,286,4879,369,716,310,830,11553,13,248046,198,248044,248044,37,
+binary decode_tokens=14 ms=65.910,65.728,65.207,65.272,65.623, median_ms=65.623 tok_s=213.341 repeat_drift=0 vs_cold=EXACT
+accept7 committed=8 expected=8
+binary accept7 vs_serial=EXACT
+reject2 committed=3 expected=3
+binary reject2 vs_serial=EXACT
+radix greedy=24342,286,4879,369,716,310,830,11553,13,248046,198,248044,248044,37,
+radix_time1 greedy=24342,286,4879,369,716,310,830,11553,13,248046,198,248044,248044,37,
+radix_time2 greedy=24342,286,4879,369,716,310,830,11553,13,248046,198,248044,248044,37,
+radix_time3 greedy=24342,286,4879,369,716,310,830,11553,13,248046,198,248044,248044,37,
+radix_time4 greedy=24342,286,4879,369,716,310,830,11553,13,248046,198,248044,248044,37,
+radix_time5 greedy=24342,286,4879,369,716,310,830,11553,13,248046,198,248044,248044,37,
+radix decode_tokens=14 ms=64.376,64.674,64.873,64.856,64.732, median_ms=64.732 tok_s=216.276 repeat_drift=0 vs_cold=EXACT
+accept7 committed=8 expected=8
+radix accept7 vs_serial=EXACT
+reject2 committed=3 expected=3
+radix reject2 vs_serial=EXACT
+case=code stop_check=1
+K8V5 ctx=2064 chunk=128 prefix=2050 full_layers=10 greedy verifier_width=8
+dense_prefix_ms=1404.171 pending=760
+example cold len=2052 layer=3 score0=11.1829052 cutoff=0.848681808 tied=1 take=1 same_set=1
+cold greedy=1156,6587,264,12654,1957,421,68434,279,26555,37780,11,25419,4881,11,
+QSA cold rows=140 scored=130 cutoff_ties=0 set_diff=0 order_only=0 bf16_rows=0 bf16_elements=0 max_abs=0 vs_cold_scores=0 vs_cold_ids=0 vs_cold_bf16=0
+example restored len=2052 layer=3 score0=11.1829052 cutoff=0.848681808 tied=1 take=1 same_set=1
+restored greedy=1156,6587,264,12654,1957,421,68434,279,26555,37780,11,25419,4881,11,
+QSA restored rows=140 scored=130 cutoff_ties=0 set_diff=0 order_only=0 bf16_rows=0 bf16_elements=0 max_abs=0 vs_cold_scores=0 vs_cold_ids=0 vs_cold_bf16=0
+accept7 committed=8 expected=8
+example accept7 len=2052 layer=3 score0=11.1829052 cutoff=0.848681808 tied=1 take=1 same_set=1
+accept7 greedy=1156,6587,264,12654,1957,421,68434,279,26555,37780,11,25419,4881,11,
+QSA accept7 rows=140 scored=130 cutoff_ties=0 set_diff=0 order_only=0 bf16_rows=0 bf16_elements=0 max_abs=0 vs_cold_scores=0 vs_cold_ids=0 vs_cold_bf16=0
+reject2 committed=3 expected=3
+example reject2 len=2052 layer=3 score0=11.1829052 cutoff=0.848681808 tied=1 take=1 same_set=1
+reject2 greedy=1156,6587,264,12654,1957,421,68434,279,26555,37780,11,25419,4881,11,
+QSA reject2 rows=140 scored=130 cutoff_ties=0 set_diff=0 order_only=0 bf16_rows=0 bf16_elements=0 max_abs=0 vs_cold_scores=0 vs_cold_ids=0 vs_cold_bf16=0
+binary greedy=1156,6587,264,12654,1957,421,68434,279,26555,37780,11,25419,4881,11,
+binary_time1 greedy=1156,6587,264,12654,1957,421,68434,279,26555,37780,11,25419,4881,11,
+binary_time2 greedy=1156,6587,264,12654,1957,421,68434,279,26555,37780,11,25419,4881,11,
+binary_time3 greedy=1156,6587,264,12654,1957,421,68434,279,26555,37780,11,25419,4881,11,
+binary_time4 greedy=1156,6587,264,12654,1957,421,68434,279,26555,37780,11,25419,4881,11,
+binary_time5 greedy=1156,6587,264,12654,1957,421,68434,279,26555,37780,11,25419,4881,11,
+binary decode_tokens=14 ms=65.594,65.618,65.537,65.318,65.131, median_ms=65.537 tok_s=213.619 repeat_drift=0 vs_cold=EXACT
+accept7 committed=8 expected=8
+binary accept7 vs_serial=EXACT
+reject2 committed=3 expected=3
+binary reject2 vs_serial=EXACT
+radix greedy=1156,6587,264,12654,1957,421,68434,279,26555,37780,11,25419,4881,11,
+radix_time1 greedy=1156,6587,264,12654,1957,421,68434,279,26555,37780,11,25419,4881,11,
+radix_time2 greedy=1156,6587,264,12654,1957,421,68434,279,26555,37780,11,25419,4881,11,
+radix_time3 greedy=1156,6587,264,12654,1957,421,68434,279,26555,37780,11,25419,4881,11,
+radix_time4 greedy=1156,6587,264,12654,1957,421,68434,279,26555,37780,11,25419,4881,11,
+radix_time5 greedy=1156,6587,264,12654,1957,421,68434,279,26555,37780,11,25419,4881,11,
+radix decode_tokens=14 ms=64.858,64.381,64.308,64.975,64.957, median_ms=64.858 tok_s=215.855 repeat_drift=0 vs_cold=EXACT
+accept7 committed=8 expected=8
+radix accept7 vs_serial=EXACT
+reject2 committed=3 expected=3
+radix reject2 vs_serial=EXACT
+case=portuguese stop_check=1
+K8V5 ctx=2064 chunk=128 prefix=2050 full_layers=10 greedy verifier_width=8
+dense_prefix_ms=1393.597 pending=760
+example cold len=2052 layer=3 score0=11.3777151 cutoff=0.692450225 tied=1 take=1 same_set=1
+cold greedy=1156,6587,449,15673,303,40790,314,1204,310,9150,279,16827,11,39664,
+QSA cold rows=140 scored=130 cutoff_ties=0 set_diff=0 order_only=0 bf16_rows=0 bf16_elements=0 max_abs=0 vs_cold_scores=0 vs_cold_ids=0 vs_cold_bf16=0
+example restored len=2052 layer=3 score0=11.3777151 cutoff=0.692450225 tied=1 take=1 same_set=1
+restored greedy=1156,6587,449,15673,303,40790,314,1204,310,9150,279,16827,11,39664,
+QSA restored rows=140 scored=130 cutoff_ties=0 set_diff=0 order_only=0 bf16_rows=0 bf16_elements=0 max_abs=0 vs_cold_scores=0 vs_cold_ids=0 vs_cold_bf16=0
+accept7 committed=8 expected=8
+example accept7 len=2052 layer=3 score0=11.3777151 cutoff=0.692450225 tied=1 take=1 same_set=1
+accept7 greedy=1156,6587,449,15673,303,40790,314,1204,310,9150,279,16827,11,39664,
+QSA accept7 rows=140 scored=130 cutoff_ties=0 set_diff=0 order_only=0 bf16_rows=0 bf16_elements=0 max_abs=0 vs_cold_scores=0 vs_cold_ids=0 vs_cold_bf16=0
+reject2 committed=3 expected=3
+example reject2 len=2052 layer=3 score0=11.3777151 cutoff=0.692450225 tied=1 take=1 same_set=1
+reject2 greedy=1156,6587,449,15673,303,40790,314,1204,310,9150,279,16827,11,39664,
+QSA reject2 rows=140 scored=130 cutoff_ties=0 set_diff=0 order_only=0 bf16_rows=0 bf16_elements=0 max_abs=0 vs_cold_scores=0 vs_cold_ids=0 vs_cold_bf16=0
+binary greedy=1156,6587,449,15673,303,40790,314,1204,310,9150,279,16827,11,39664,
+binary_time1 greedy=1156,6587,449,15673,303,40790,314,1204,310,9150,279,16827,11,39664,
+binary_time2 greedy=1156,6587,449,15673,303,40790,314,1204,310,9150,279,16827,11,39664,
+binary_time3 greedy=1156,6587,449,15673,303,40790,314,1204,310,9150,279,16827,11,39664,
+binary_time4 greedy=1156,6587,449,15673,303,40790,314,1204,310,9150,279,16827,11,39664,
+binary_time5 greedy=1156,6587,449,15673,303,40790,314,1204,310,9150,279,16827,11,39664,
+binary decode_tokens=14 ms=65.841,65.626,65.516,65.282,65.249, median_ms=65.516 tok_s=213.690 repeat_drift=0 vs_cold=EXACT
+accept7 committed=8 expected=8
+binary accept7 vs_serial=EXACT
+reject2 committed=3 expected=3
+binary reject2 vs_serial=EXACT
+radix greedy=1156,6587,449,15673,303,40790,314,1204,310,9150,279,16827,11,39664,
+radix_time1 greedy=1156,6587,449,15673,303,40790,314,1204,310,9150,279,16827,11,39664,
+radix_time2 greedy=1156,6587,449,15673,303,40790,314,1204,310,9150,279,16827,11,39664,
+radix_time3 greedy=1156,6587,449,15673,303,40790,314,1204,310,9150,279,16827,11,39664,
+radix_time4 greedy=1156,6587,449,15673,303,40790,314,1204,310,9150,279,16827,11,39664,
+radix_time5 greedy=1156,6587,449,15673,303,40790,314,1204,310,9150,279,16827,11,39664,
+radix decode_tokens=14 ms=64.908,64.525,64.906,65.041,65.031, median_ms=64.908 tok_s=215.690 repeat_drift=0 vs_cold=EXACT
+accept7 committed=8 expected=8
+radix accept7 vs_serial=EXACT
+reject2 committed=3 expected=3
+radix reject2 vs_serial=EXACT
+case=json stop_check=1
+K8V5 ctx=2064 chunk=128 prefix=2050 full_layers=10 greedy verifier_width=8
+dense_prefix_ms=1380.815 pending=71093
+example cold len=2052 layer=3 score0=10.8686352 cutoff=1.07537842 tied=1 take=1 same_set=1
+cold greedy=2164,198,58,198,220,5046,306,763,220,15,11,328,19542,763,
+QSA cold rows=140 scored=130 cutoff_ties=0 set_diff=0 order_only=0 bf16_rows=0 bf16_elements=0 max_abs=0 vs_cold_scores=0 vs_cold_ids=0 vs_cold_bf16=0
+example restored len=2052 layer=3 score0=10.8686352 cutoff=1.07537842 tied=1 take=1 same_set=1
+restored greedy=2164,198,58,198,220,5046,306,763,220,15,11,328,19542,763,
+QSA restored rows=140 scored=130 cutoff_ties=0 set_diff=0 order_only=0 bf16_rows=0 bf16_elements=0 max_abs=0 vs_cold_scores=0 vs_cold_ids=0 vs_cold_bf16=0
+accept7 committed=8 expected=8
+example accept7 len=2052 layer=3 score0=10.8686352 cutoff=1.07537842 tied=1 take=1 same_set=1
+accept7 greedy=2164,198,58,198,220,5046,306,763,220,15,11,328,19542,763,
+QSA accept7 rows=140 scored=130 cutoff_ties=0 set_diff=0 order_only=0 bf16_rows=0 bf16_elements=0 max_abs=0 vs_cold_scores=0 vs_cold_ids=0 vs_cold_bf16=0
+reject2 committed=3 expected=3
+example reject2 len=2052 layer=3 score0=10.8686352 cutoff=1.07537842 tied=1 take=1 same_set=1
+reject2 greedy=2164,198,58,198,220,5046,306,763,220,15,11,328,19542,763,
+QSA reject2 rows=140 scored=130 cutoff_ties=0 set_diff=0 order_only=0 bf16_rows=0 bf16_elements=0 max_abs=0 vs_cold_scores=0 vs_cold_ids=0 vs_cold_bf16=0
+binary greedy=2164,198,58,198,220,5046,306,763,220,15,11,328,19542,763,
+binary_time1 greedy=2164,198,58,198,220,5046,306,763,220,15,11,328,19542,763,
+binary_time2 greedy=2164,198,58,198,220,5046,306,763,220,15,11,328,19542,763,
+binary_time3 greedy=2164,198,58,198,220,5046,306,763,220,15,11,328,19542,763,
+binary_time4 greedy=2164,198,58,198,220,5046,306,763,220,15,11,328,19542,763,
+binary_time5 greedy=2164,198,58,198,220,5046,306,763,220,15,11,328,19542,763,
+binary decode_tokens=14 ms=65.787,65.593,65.824,65.626,65.380, median_ms=65.626 tok_s=213.330 repeat_drift=0 vs_cold=EXACT
+accept7 committed=8 expected=8
+binary accept7 vs_serial=EXACT
+reject2 committed=3 expected=3
+binary reject2 vs_serial=EXACT
+radix greedy=2164,198,58,198,220,5046,306,763,220,15,11,328,19542,763,
+radix_time1 greedy=2164,198,58,198,220,5046,306,763,220,15,11,328,19542,763,
+radix_time2 greedy=2164,198,58,198,220,5046,306,763,220,15,11,328,19542,763,
+radix_time3 greedy=2164,198,58,198,220,5046,306,763,220,15,11,328,19542,763,
+radix_time4 greedy=2164,198,58,198,220,5046,306,763,220,15,11,328,19542,763,
+radix_time5 greedy=2164,198,58,198,220,5046,306,763,220,15,11,328,19542,763,
+radix decode_tokens=14 ms=65.015,65.082,64.586,64.801,65.191, median_ms=65.015 tok_s=215.335 repeat_drift=0 vs_cold=EXACT
+accept7 committed=8 expected=8
+radix accept7 vs_serial=EXACT
+reject2 committed=3 expected=3
+radix reject2 vs_serial=EXACT
+sparse_replay=EXACT

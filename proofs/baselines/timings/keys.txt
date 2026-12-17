@@ -1,0 +1,4 @@
+DFlash 2 draft keys, all BF16 encodings and 16-bit offsets EXACT
+vocab=98304 median us reference=10.066 integer=9.508
+vocab=248320 median us reference=13.478 integer=11.890
+DFlash 2 draft top-16 vs CPU, shortlist, full, ragged, ties and nonfinite EXACT

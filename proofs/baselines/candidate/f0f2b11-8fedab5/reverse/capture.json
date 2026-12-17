@@ -1,0 +1,40 @@
+{
+  "commits": {
+    "after": "8fedab5ea6905ce9336279557a6e37246971b796",
+    "before": "f0f2b11f23b4cbcce7dd2016f82ea9fa5f12703b"
+  },
+  "engine": "qwen4",
+  "gpu": {
+    "driver": "595.91.07",
+    "name": "NVIDIA GeForce RTX 3090",
+    "watts": "300.00"
+  },
+  "inputs": {
+    "after": "3231668d79a08cd4c3a40bd3531b343c882328b7b300206709bb52d2ed7d7d6c",
+    "before": "94f4ae91feb486037674e2fb2c5f23102f812029e1b101db26d7ba90b27abc6e",
+    "input_ids": "ea2f782651632ea1b1cab37dc920d3706713d8277cee08a8ba995fa7f803b744",
+    "pack": "93ffa0eac1cea864971ce0e35a248acddf1d06471cdf5b78ba68c80c0baca636"
+  },
+  "order": [
+    "after",
+    "before"
+  ],
+  "outputs": {
+    "after/bf16.f32": "bccbb608631466de471eaf8ee36fa850efcf1157b20a3ef78459a0587a2e9914",
+    "after/bf16.panel": "6ad92bb4482edea423d577b1c4d2f91a823e67ba0cb490b6bf39767c6f4058fe",
+    "after/bf16.prefix": "dca6430bf0573a18cf1c04be255ed655595d4f64fbe916217a26cc84e02b5d71",
+    "after/run.txt": "3243c1ef0704e36f0251ea9dbabe2892af2464ecce8c94b5e15d1ea59776e01c",
+    "after/tokens.i32": "14f81889f3414992e8da9fa3fedd64a1050dcec4b5b9d784853ca327da56cb99",
+    "after/wht4.f32": "26e6ea889614f82cefe77f622e33d6dbd7de8766e3f40174096ba3e85ce309f9",
+    "after/wht4.panel": "aca341c30f301e3f023b8d3b7cc27ff286491a46099e3939e4003b1bdd87ce13",
+    "after/wht4.prefix": "45c79c70be4ab9ef546f79994989ffb142f4f56921f0c4135076802f4554dd69",
+    "before/bf16.f32": "bccbb608631466de471eaf8ee36fa850efcf1157b20a3ef78459a0587a2e9914",
+    "before/bf16.panel": "6ad92bb4482edea423d577b1c4d2f91a823e67ba0cb490b6bf39767c6f4058fe",
+    "before/bf16.prefix": "dca6430bf0573a18cf1c04be255ed655595d4f64fbe916217a26cc84e02b5d71",
+    "before/run.txt": "aaf4be267acf86b133bc6b9346ab1466757c9080b6242e3563b6d50a71e759ff",
+    "before/tokens.i32": "14f81889f3414992e8da9fa3fedd64a1050dcec4b5b9d784853ca327da56cb99",
+    "before/wht4.f32": "26e6ea889614f82cefe77f622e33d6dbd7de8766e3f40174096ba3e85ce309f9",
+    "before/wht4.panel": "aca341c30f301e3f023b8d3b7cc27ff286491a46099e3939e4003b1bdd87ce13",
+    "before/wht4.prefix": "45c79c70be4ab9ef546f79994989ffb142f4f56921f0c4135076802f4554dd69"
+  }
+}
