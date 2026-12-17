@@ -38,6 +38,9 @@ check: check-static tests
 	./qwen4/build/test_vision_linear
 	./qwen4/build/test_kernels
 	./qwen4/build/test_decode_reductions
+	./qwen4/build/test_router
+	./qwen4/build/test_moe_decode
+	./qwen4/build/test_gdn_m1
 	./qwen4/build/test_qsa_selection
 	./qwen4/build/test_sample_host
 	./qwen4/build/qwen4-cuda --self-test
@@ -58,13 +61,13 @@ SANITIZER ?= compute-sanitizer
 check-racecheck:
 	@set -eu; log=$$(mktemp); trap 'rm -f "$$log"' EXIT; \
 	$(MAKE) -C qwen build/test_reduction_reuse build/test_decode_exact build/test_dflash2; \
-	$(MAKE) -C qwen4 build/test_qsa_selection; \
+	$(MAKE) -C qwen4 build/test_qsa_selection build/test_gdn_m1 build/test_router; \
 	$(MAKE) -C inkling build/test_reduction_reuse build/test_norm_reuse build/test_sampling build/test_attn_res build/test_route; \
 	for test in qwen/build/test_reduction_reuse inkling/build/test_reduction_reuse \
 		inkling/build/test_norm_reuse inkling/build/test_sampling inkling/build/test_attn_res inkling/build/test_route qwen/build/test_decode_exact \
-		qwen/build/test_dflash2 qwen4/build/test_qsa_selection; do \
+		qwen/build/test_dflash2 qwen4/build/test_qsa_selection qwen4/build/test_gdn_m1 qwen4/build/test_router; do \
 		set -- "$$test"; if [ "$$test" = qwen/build/test_decode_exact ]; then set -- "$$test" --cdf; fi; \
-		case "$$test" in qwen4/build/test_qsa_selection|inkling/build/test_attn_res) set -- "$$test" --racecheck;; esac; \
+		case "$$test" in qwen4/build/test_qsa_selection|qwen4/build/test_gdn_m1|inkling/build/test_attn_res) set -- "$$test" --racecheck;; esac; \
 		"$(SANITIZER)" --tool racecheck --error-exitcode 1 --print-limit 20 \
 			"$$@" >"$$log" 2>&1 || { cat "$$log"; exit 1; }; \
 		cat "$$log"; grep -Eq 'RACECHECK SUMMARY: 0 hazards.*0 errors, 0 warnings' "$$log"; \

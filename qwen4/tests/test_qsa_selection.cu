@@ -157,11 +157,74 @@ static bool probe(int len, Pattern pattern, int runs = 24) {
     return ok;
 }
 
+// Put the cutoff at both ends of every 32-digit group, with strict
+// winners interleaved with ties across warp spans. Rows 16..23 exercise
+// the reachable high bytes of nonnegative binary32 scores.
+static bool group_boundaries() {
+    constexpr int rows = 28, stride = 16384, pos = 4 * 4096 - 1;
+    std::vector<float> scores(rows * stride);
+    std::vector<int> expected(rows * S + 1, -1), sizes(rows);
+    for (int t = 0; t < rows; ++t) {
+        int len = pos + t + 1, n = len / 4;
+        unsigned digit = (t % 16) / 2 * 32 + (t % 2 ? 31 : 0);
+        unsigned key = t < 16 ? 0x3f000000u | digit * 0x010101u : (digit << 24) | 0x12345u;
+        std::vector<float> row(n);
+        int strict = t % 2 ? K - 1 : K / 2;
+        for (int i = 0; i < n; ++i) {
+            // The production key is one greater than the raw bits.
+            unsigned bits = i % 8 == 0 && i / 8 < strict ? key : i % 8 == 1 ? key - 1 : key - 2;
+            if (t >= 24) {
+                // Isolate the cutoff after exactly 1, 2, 3 or 4 bytes.
+                // Block zero has nonzero suffix bits and must appear last.
+                unsigned step = 1u << (8 * (27 - t));
+                bits = 0x40515554u;
+                if (i != 0) bits += i % 8 == 1 && i / 8 < K - 1 ? step : -step;
+            }
+            std::memcpy(&row[i], &bits, sizeof(bits));
+        }
+        std::copy(row.begin(), row.end(), scores.begin() + t * stride);
+        auto dst = expected.begin() + t * S;
+        for (int id : reference(row)) for (int j = 0; j < 4; ++j) *dst++ = 4 * id + j;
+        for (int i = 4 * n; i < len; ++i) *dst++ = i;
+        sizes[t] = 4 * K + len % 4;
+    }
+    Buffer<float> keys(scores.size());
+    Buffer<int> d_pos(1), dst(expected.size()), counts(rows);
+    CHECK(cudaMemcpy(keys.p, scores.data(), scores.size() * sizeof(float), cudaMemcpyHostToDevice));
+    CHECK(cudaMemcpy(d_pos.p, &pos, sizeof(int), cudaMemcpyHostToDevice));
+    // Host position dispatches 256 threads, device position uses the
+    // allocated capacity (65536 tokens) and dispatches 1024 threads.
+    for (int mode = 0; mode < 3; ++mode) {
+        CHECK(cudaMemset(dst.p, 0xff, expected.size() * sizeof(int)));
+        CHECK(cudaMemset(counts.p, 0xff, rows * sizeof(int)));
+        if (!mode)
+            qwen4::qsa_indexer_topk_select_kernel<<<rows,256>>>(
+                keys.p, nullptr, pos, rows, K, stride, dst.p, counts.p);
+        else
+            qwen4::launch_qsa_indexer_radix(keys.p, mode == 1 ? nullptr : d_pos.p, mode == 1 ? pos : 0,
+                                            rows, K, stride, dst.p, counts.p, nullptr);
+        CHECK(cudaGetLastError());
+        std::vector<int> actual(expected.size()), lengths(rows);
+        CHECK(cudaMemcpy(actual.data(), dst.p, actual.size() * sizeof(int), cudaMemcpyDeviceToHost));
+        CHECK(cudaMemcpy(lengths.data(), counts.p, rows * sizeof(int), cudaMemcpyDeviceToHost));
+        if (actual != expected || lengths != sizes) {
+            std::fprintf(stderr, "QSA digit boundary mismatch mode=%d\n", mode);
+            return false;
+        }
+    }
+    std::printf("QSA digit boundaries: %d rows, binary and both radix block sizes EXACT\n", rows);
+    return true;
+}
+
 int main(int argc, char** argv) {
-    if (argc == 2 && std::strcmp(argv[1], "--racecheck") == 0)
-        return probe(4098, Mixed, 1) && probe(16387, Plateau, 1) ? 0 : 1;
+    if (argc == 2 && std::strcmp(argv[1], "--racecheck") == 0) {
+        // Exercise a tied cutoff and a singleton early exit at both block sizes.
+        return probe(4098, Mixed, 1) && probe(4098, Distinct, 1) &&
+               probe(16387, Plateau, 1) && probe(16387, Distinct, 1) ? 0 : 1;
+    }
     if (argc != 1) return 2;
-    bool ok = probe(2051, Zero);
+    bool ok = group_boundaries();
+    ok &= probe(2051, Zero);
     ok &= probe(2052, Zero);
     ok &= probe(8193, Distinct);
     ok &= probe(8194, Zero);

@@ -61,7 +61,7 @@ struct VerifierTest {
         return row;
     }
 
-    void run(const Tokens& prompt, const std::string& mode) {
+    void run(const Tokens& prompt, const std::string& mode, std::ofstream& trace) {
         require(m.radix_qsa_ && !m.fast_verify_ && !m.state().has_mtp, "Wrong verification policy");
         m.reset_state();
         Tokens seq{m.forward_tokens(prompt.data(), prefix)};
@@ -101,6 +101,42 @@ struct VerifierTest {
         };
         restore();
         for (int i = 0; i < steps; ++i) serial(i, mode + " restored");
+
+        // Cross the first sparse row in both directions using the sampled
+        // graphs, too. Force the same inputs as the greedy path so that
+        // every raw logit is comparable even when sampling chooses another ID.
+        Tokens sampled;
+        uint64_t final_rng = 0;
+        for (int pass = 0; pass < 2; ++pass) {
+            restore();
+            m.reset_sampling_seen();
+            uint64_t rng = 42;
+            Tokens history;
+            for (int i = 0; i < steps; ++i) {
+                SamplingParams sp;
+                sp.temperature = 1.0f;
+                sp.top_p = 0.95f;
+                sp.top_k = i % 2 ? 20 : 40;
+                sp.presence_penalty = i % 3 ? 0.1f : 0.0f;
+                history.push_back(seq[i]);
+                m.mark_sampling_seen(seq[i]);
+                int id = m.forward_token_and_sample(seq[i], sp, history, rng);
+                require(id >= 0 && id < vocab && m.state().cur_pos == prefix + i + 1,
+                        "Sampled decode failed " + mode);
+                compare(i, 0, mode + " sampled");
+                if (!pass) sampled.push_back(id);
+                else require(id == sampled.at(i), "Sampled ID changed after restore " + mode);
+            }
+            if (!pass) final_rng = rng;
+            else require(final_rng == rng, "Sampled RNG changed after restore " + mode);
+        }
+        if (trace.is_open()) {
+            for (const auto& row : cold)
+                trace.write(reinterpret_cast<const char*>(row.data()), row.size() * sizeof(row[0]));
+            trace.write(reinterpret_cast<const char*>(sampled.data()), sampled.size() * sizeof(sampled[0]));
+            trace.write(reinterpret_cast<const char*>(&final_rng), sizeof(final_rng));
+            require(bool(trace), "Failed to record sparse control");
+        }
 
         int cases = 0, rejected = 0, verified = 0, resumed = 0;
         for (int width = 2; width <= 8; ++width) {
@@ -143,7 +179,14 @@ int main(int argc, char** argv) try {
     using namespace qwen4;
     using K = KvCacheMode;
     std::setvbuf(stdout, nullptr, _IOLBF, 0);
-    require(argc == 3 || argc == 4, "Usage: test_sparse_verifier PACK.qbin PROMPT.i32 [dense.w8]");
+    std::ofstream trace;
+    if (argc >= 5 && std::string(argv[argc-2]) == "--record") {
+        require(!std::filesystem::exists(argv[argc-1]), "Need a fresh sparse trace path");
+        trace.open(argv[argc-1], std::ios::binary);
+        require(bool(trace), "Cannot create sparse trace");
+        argc -= 2;
+    }
+    require(argc == 3 || argc == 4, "Usage: test_sparse_verifier PACK.qbin PROMPT.i32 [dense.w8] [--record FILE]");
     auto prompt = chat(argv[2]);
     ModelWeights w;
     require(w.load_from_qbin(argv[1], false, argc == 4 ? argv[3] : "") && w.vocab_size == vocab,
@@ -153,7 +196,11 @@ int main(int argc, char** argv) try {
     for (auto [kv, name] : modes) {
         Qwen4Model m;
         require(m.init(w, 4096, 128, kv, true), "Model init failed");
-        VerifierTest{m}.run(prompt, name);
+        VerifierTest{m}.run(prompt, name, trace);
+    }
+    if (trace.is_open()) {
+        trace.close();
+        require(bool(trace), "Sparse trace close failed");
     }
     return 0;
 } catch (const std::exception& e) {

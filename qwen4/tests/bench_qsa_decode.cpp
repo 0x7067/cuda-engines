@@ -104,15 +104,16 @@ static void compare(const Trace& a, const Trace& b) {
 struct VerifierTest {
     Qwen4Model& m;
     // The model owns the selected pair of handles and destroys it at teardown.
-    cudaGraph_t parked = nullptr;
-    cudaGraphExec_t parked_exec = nullptr;
+    // Every prompt starts beyond the dense prefix and uses greedy decoding.
+    Qwen4Model::DecodeGraph& active;
+    Qwen4Model::DecodeGraph parked;
 
-    explicit VerifierTest(Qwen4Model& model) : m(model) {}
+    explicit VerifierTest(Qwen4Model& model) : m(model), active(m.decode_graphs_[false][false]) {}
     VerifierTest(const VerifierTest&) = delete;
     ~VerifierTest() {
         cudaStreamSynchronize(m.stream_);
-        if (parked_exec) cudaGraphExecDestroy(parked_exec);
-        if (parked) cudaGraphDestroy(parked);
+        if (parked.exec) cudaGraphExecDestroy(parked.exec);
+        if (parked.graph) cudaGraphDestroy(parked.graph);
     }
 
     void sync() const {
@@ -123,8 +124,7 @@ struct VerifierTest {
     void select(bool radix) {
         sync();
         if (m.radix_qsa_ == radix) return;
-        std::swap(parked, m.decode_graph_);
-        std::swap(parked_exec, m.decode_graph_exec_);
+        std::swap(parked, active);
         m.radix_qsa_ = radix;
     }
 
@@ -132,11 +132,11 @@ struct VerifierTest {
     // same selector. Exactly one kernel per QSA layer must be substituted.
     void check_graphs() const {
         sync();
-        require(parked && parked_exec && m.decode_graph_ && m.decode_graph_exec_ &&
-                parked != m.decode_graph_ && parked_exec != m.decode_graph_exec_,
+        require(parked.graph && parked.exec && active.graph && active.exec &&
+                parked.graph != active.graph && parked.exec != active.exec,
                 "Missing or aliased selector graphs");
         std::map<void*, int> diff;
-        for (auto graph : {parked, m.decode_graph_}) {
+        for (auto graph : {parked.graph, active.graph}) {
             size_t count = 0;
             check(cudaGraphGetNodes(graph, nullptr, &count));
             std::vector<cudaGraphNode_t> nodes(count);
@@ -147,7 +147,7 @@ struct VerifierTest {
                 if (type != cudaGraphNodeTypeKernel) continue;
                 cudaKernelNodeParams params{};
                 check(cudaGraphKernelNodeGetParams(node, &params));
-                diff[params.func] += graph == parked ? -1 : 1;
+                diff[params.func] += graph == parked.graph ? -1 : 1;
             }
         }
         int removed = 0, added = 0;
@@ -162,7 +162,7 @@ struct VerifierTest {
 
     Trace capture(bool radix, const Tokens& prompt) {
         select(radix);
-        require(!m.decode_graph_ && !m.decode_graph_exec_, "Expected an uncaptured decode graph");
+        require(!active.graph && !active.exec, "Expected an uncaptured decode graph");
         Trace result;
         result.scores.reserve(score_count);
         std::vector<float> logits;
@@ -179,7 +179,7 @@ struct VerifierTest {
             sync();
             result.record(radix, row, id, logits);
         }
-        require(m.state_.cur_pos == n + steps && m.decode_graph_ && m.decode_graph_exec_,
+        require(m.state_.cur_pos == n + steps && active.graph && active.exec,
                 "Incomplete greedy decode");
         return result;
     }
@@ -187,7 +187,7 @@ struct VerifierTest {
     void time(const Trace& reference, int pair, int order) {
         const int radix = (pair + order) % 2;
         select(radix);
-        const auto exec = m.decode_graph_exec_;
+        const auto exec = active.exec;
         require(exec && m.restore_state_snapshot(reference.prefix), "Decode restore failed");
         Ids ids{reference.ids[0]};
         sync();
@@ -199,7 +199,7 @@ struct VerifierTest {
         sync();
         const auto ns = std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - begin).count();
         const int n = reference.prefix.cur_pos;
-        require(ns > 0 && m.state_.cur_pos == n + steps && m.decode_graph_exec_ == exec,
+        require(ns > 0 && m.state_.cur_pos == n + steps && active.exec == exec,
                 "Timed path changed graph or decode length");
         if (ids != reference.ids) {
             const auto row = std::mismatch(ids.begin(), ids.end(), reference.ids.begin()).first - ids.begin();

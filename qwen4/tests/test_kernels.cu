@@ -536,6 +536,93 @@ static void test_gdn_sigmoid_gate() {
     cudaFree(d_Alog); cudaFree(d_dt); cudaFree(d_ssm1); cudaFree(d_ssm2);
 }
 
+// Compare every byte, including speculative blocks outside the accepted
+// prefix, inherited image positions, dead tail slots and an extra MTP layer.
+static void test_qsa_verifier_tail() {
+    using C = ModelConfig;
+    using B = __nv_bfloat16;
+    constexpr int layers = 3, stride = 8, width = C::IDX_HEAD_DIM, ratio = C::IDX_COMPRESS_RATIO;
+    constexpr int base = C::IDX_BUDGET_TOKENS, blocks = (base + stride) / ratio + 1;
+    struct Cache {
+        B tail[(layers + 1) * ratio * width];
+        int3 pos[(layers + 1) * ratio];
+        B keys[(layers + 1) * blocks * width];
+    };
+    std::mt19937 rng(426);
+    std::vector<uint16_t> raw(layers * stride * C::IDX_QK_DIM), norm(width);
+    fill_rand_bf16(raw, rng);
+    fill_rand_bf16(norm, rng);
+    B *qk, *query;
+    uint16_t* ln;
+    int32_t* delta;
+    Cache *reference, *deferred;
+    CUDA_CHECK(cudaMalloc(&qk, raw.size() * sizeof(B)));
+    CUDA_CHECK(cudaMalloc(&query, stride * C::IDX_Q_HEADS * width * sizeof(B)));
+    CUDA_CHECK(cudaMalloc(&ln, width * sizeof(uint16_t)));
+    CUDA_CHECK(cudaMalloc(&delta, sizeof(int32_t)));
+    CUDA_CHECK(cudaMalloc(&reference, sizeof(Cache)));
+    CUDA_CHECK(cudaMalloc(&deferred, sizeof(Cache)));
+    CUDA_CHECK(cudaMemcpy(qk, raw.data(), raw.size() * sizeof(B), cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(ln, norm.data(), width * sizeof(uint16_t), cudaMemcpyHostToDevice));
+
+    // A nonuniform pre-existing tail catches overwrites when the old and
+    // accepted rows share a group. The delta applies only to new rows.
+    std::vector<Cache> initial(1);
+    for (auto& k : initial[0].keys) k = __float2bfloat16(0.375f);
+    for (auto& k : initial[0].tail) k = __float2bfloat16(float(rng() % 251));
+    int p = 0;
+    for (auto& pos : initial[0].pos) {
+        pos = make_int3(73 + p, 11 + p, 31 + p);
+        ++p;
+    }
+    std::vector<uint8_t> expected(sizeof(Cache)), got(sizeof(Cache));
+    for (int32_t d : {0, -24}) {
+        CUDA_CHECK(cudaMemcpy(delta, &d, sizeof(d), cudaMemcpyHostToDevice));
+        for (int start = base; start < base + ratio; ++start) {
+            auto compress = [&](Cache* cache, int rows, bool commit) {
+                for (int i = 0; i < layers; ++i)
+                    launch_qsa_indexer_qk_and_compress(
+                        qk + i * stride * C::IDX_QK_DIM, ln, ln, nullptr, start, rows,
+                        query, cache->keys + i * blocks * width, cache->tail + i * ratio * width,
+                        cache->pos + i * ratio, C::ROPE_THETA, C::RMS_EPS, commit, 0, nullptr, delta);
+            };
+            for (int tested = 2; tested <= stride; ++tested) {
+                for (int n = 1; n <= tested; ++n) {
+                    CUDA_CHECK(cudaMemcpy(reference, initial.data(), sizeof(Cache), cudaMemcpyHostToDevice));
+                    CUDA_CHECK(cudaMemcpy(deferred, reference, sizeof(Cache), cudaMemcpyDeviceToDevice));
+                    compress(reference, tested, true);
+                    if (n < tested) {
+                        CUDA_CHECK(cudaMemcpy(reference->tail, initial[0].tail,
+                                              sizeof(reference->tail), cudaMemcpyHostToDevice));
+                        CUDA_CHECK(cudaMemcpy(reference->pos, initial[0].pos,
+                                              sizeof(reference->pos), cudaMemcpyHostToDevice));
+                        compress(reference, n, true);
+                    }
+                    compress(deferred, tested, false);
+                    launch_commit_qsa_indexer_tail(qk, deferred->tail, deferred->pos, layers,
+                                                   stride, start, n, delta, 0);
+                    CUDA_CHECK(cudaGetLastError());
+                    CUDA_CHECK(cudaMemcpy(expected.data(), reference, sizeof(Cache), cudaMemcpyDeviceToHost));
+                    CUDA_CHECK(cudaMemcpy(got.data(), deferred, sizeof(Cache), cudaMemcpyDeviceToHost));
+                    if (got != expected) {
+                        fprintf(stderr, "QSA commit start=%d tested=%d accepted=%d delta=%d differs at byte %td\n",
+                                start, tested, n, d,
+                                std::mismatch(expected.begin(), expected.end(), got.begin()).first - expected.begin());
+                        exit(1);
+                    }
+                }
+            }
+        }
+    }
+    CUDA_CHECK(cudaFree(reference));
+    CUDA_CHECK(cudaFree(deferred));
+    CUDA_CHECK(cudaFree(qk));
+    CUDA_CHECK(cudaFree(query));
+    CUDA_CHECK(cudaFree(ln));
+    CUDA_CHECK(cudaFree(delta));
+    puts("QSA deferred tail vs restore and replay, all verifier lengths and alignments EXACT");
+}
+
 // ============================================================================
 // 4. Test QSA Indexer (>2048 budget!) + Sparse GQA (BF16, INT8, WHT-KV4)
 // ============================================================================
@@ -1033,7 +1120,7 @@ static void test_swift_decode_fusion() {
         CUDA_CHECK(cudaMemcpy(ref.data(), a, n * 2, cudaMemcpyDeviceToHost));
         CUDA_CHECK(cudaMemcpy(fused.data(), b, n * 2, cudaMemcpyDeviceToHost));
         if (ref != fused) {
-            fprintf(stderr, "Swift W8 %s differs at %td\n", what,
+            fprintf(stderr, "Decode fusion %s differs at %td\n", what,
                     std::mismatch(ref.begin(), ref.end(), fused.begin()).first - ref.begin());
             exit(1);
         }
@@ -1061,6 +1148,32 @@ static void test_swift_decode_fusion() {
         a, out+2*N, 32, b, out+2*N+32, 32, 1, H, 0, state2, conv, false, true);
     exact(ref, out, 2*N+64, "GDN");
     exact(state, state2, 3*N, "convolution state");
+
+    // Reuse the final 640 W8 rows as the real [512 Q | 128 K] indexer.
+    // Only the attention projections change precision with the overlay.
+    // Leave NaNs in the skipped query slots and a guard past the last key.
+    constexpr int idx = 3 * N, queries = ModelConfig::IDX_Q_HEADS * ModelConfig::IDX_HEAD_DIM;
+    constexpr int end = idx + ModelConfig::IDX_QK_DIM;
+    static_assert(H == ModelConfig::HIDDEN_SIZE && end == 2 * I && end < H);
+    for (bool w8 : {false, true}) {
+        const int words = H / (w8 ? 4 : 8);
+        auto project = [&](B* dst, int skip) {
+            launch_qsa_qkv_idx_fused(x, w, sc, dst, N,
+                w + N * words, sc + N * H/128, dst + N, N,
+                w + 2*N * words, sc + 2*N * H/128, dst + 2*N, N,
+                w + (idx + skip) * H/4, sc + (idx + skip) * H/128, dst + idx + skip,
+                ModelConfig::IDX_QK_DIM - skip, 1, H, 0, false, w8);
+            CUDA_CHECK(cudaGetLastError());
+        };
+        CUDA_CHECK(cudaMemset(ref, 0, end * sizeof(B)));
+        CUDA_CHECK(cudaMemset(ref + end, 0xff, (H - end) * sizeof(B)));
+        project(ref, 0);
+        CUDA_CHECK(cudaMemset(ref + idx, 0xff, queries * sizeof(B)));
+        CUDA_CHECK(cudaMemset(out, 0xff, H * sizeof(B)));
+        project(out, queries);
+        exact(ref, out, H, w8 ? "W8 QSA keys only" : "W4 QSA keys only");
+    }
+    puts("QSA T=1 full vs keys-only indexer, W4 and W8 attention, skipped Q untouched EXACT");
 
     auto *ids = upload(std::vector<int32_t>{7,2,6,3,0,5,1,4});
     auto *wt = upload(std::vector<float>{.27f,.21f,.16f,.13f,.09f,.08f,.04f,.02f});
@@ -1287,9 +1400,10 @@ int main(int argc, char** argv) {
     test_hyper_connections();
     test_ple_ngram_and_conv();
     test_gdn_sigmoid_gate();
+    test_qsa_verifier_tail();
     test_qsa_indexer_and_sparse_gqa();
     test_moe_router_and_experts();
     test_mtp_hc_fuse();
-    printf("ALL 9 QWEN4 KERNEL TESTS PASSED!\n");
+    puts("ALL QWEN4 KERNEL TESTS PASSED!");
     return 0;
 }

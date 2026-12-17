@@ -102,10 +102,11 @@ struct VerifierTest {
     Qwen4Model& m;
     Layer* device;
     std::vector<Layer> host;
-    int visits[width + 1] = {};
+    int visits[width + 1][2] = {}; // graph width, dense prefix
 
     explicit VerifierTest(Qwen4Model& model) : m(model), host(m.state_.num_full) {
-        require(!active && !m.radix_qsa_ && !m.decode_graph_ && !m.verify_graph_[width] &&
+        require(!active && !m.radix_qsa_ && !m.decode_graphs_[false][false].graph &&
+                !m.decode_graphs_[false][true].graph && !m.verify_graph_[width] &&
                 m.state_.max_blocks == stride && !host.empty(), "Expected fresh binary graphs");
         device = static_cast<Layer*>(m.alloc_scratch(host.size() * sizeof(Layer)));
         require(device != nullptr, "No capture space");
@@ -118,7 +119,7 @@ struct VerifierTest {
                   int rows, const int* ids, const int* counts, __nv_bfloat16* out, cudaStream_t stream) {
         const auto& state = m.state_;
         require(rows == 1 || rows == width, "Unexpected graph shape");
-        int i = visits[rows]++;
+        int i = visits[rows][rows == 1 && state.cur_pos < S]++;
         require(i < state.num_full && stream == m.stream_ &&
                 k == static_cast<uint8_t*>(state.k_cache) + i * state.kv_layer_bytes_k &&
                 v == static_cast<uint8_t*>(state.v_cache) + i * state.kv_layer_bytes_v &&
@@ -142,7 +143,7 @@ struct VerifierTest {
 
     void read(int rows, int pos) {
         check(cudaGetLastError());
-        require(visits[rows] == int(host.size()), "Missing QSA hook in test model object");
+        require(visits[rows][rows == 1 && pos < S] == int(host.size()), "Missing QSA hook in test model object");
         check(cudaMemcpyAsync(host.data(), device, host.size() * sizeof(Layer),
                               cudaMemcpyDeviceToHost, m.stream_));
         check(cudaStreamSynchronize(m.stream_));
@@ -365,7 +366,9 @@ static bool control(ModelWeights& w, const Qwen4StateSnapshot& snap, bool radix,
     auto serial = replay(m, first, 1, {}, ok);
     print_ids(name, serial);
     ok &= serial == reference;
-    require(VerifierTest::plain_calls == calls + m.state().num_full, "Expected one plain decode graph");
+    static_assert(prefix < S && S < ctx);
+    require(VerifierTest::plain_calls == calls + 2 * m.state().num_full,
+            "Expected one dense and one sparse decode graph");
     std::vector<double> times;
     Tokens actual(steps);
     int drift = 0;
@@ -397,7 +400,7 @@ static bool control(ModelWeights& w, const Qwen4StateSnapshot& snap, bool radix,
         if (verified != serial) print_ids(phases[phase], verified);
         ok &= verified == serial;
     }
-    require(VerifierTest::plain_calls == calls + 2 * m.state().num_full, "Unexpected graph recapture");
+    require(VerifierTest::plain_calls == calls + 3 * m.state().num_full, "Unexpected graph recapture");
     return ok;
 }
 

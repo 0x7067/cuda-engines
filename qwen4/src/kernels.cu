@@ -1675,53 +1675,67 @@ void launch_hc_inject_and_gemma_rmsnorm(
     }
 }
 
+__device__ __forceinline__ uint32_t float_to_ordered_u32(float v);
+
 // Normalize just the selected logits in both single-token and batched
 // verification paths. A full softmax followed by renormalization rounds twice.
 __device__ __forceinline__ void decode_topk_256(
     const float* router_logits, int* router_topk_ids, float* router_topk_weights, int router_top_k) {
-    int lane = threadIdx.x & 31;
+    const int lane = threadIdx.x & 31;
     float v[8];
 #pragma unroll
     for (int i = 0; i < 8; ++i) v[i] = router_logits[i * 32 + lane];
-    float max_top = -FLT_MAX;
-    float w_sum = 0.0f;
+    float max_top = -FLT_MAX, w_sum = 0.0f;
+    int id = 256;
+    float weight = 0.0f;
     for (int k = 0; k < router_top_k; ++k) {
+        // A reverse scan replaces ties with the lower ID. NaN and -inf
+        // cannot beat the (-FLT_MAX, 256) sentinel. -FLT_MAX itself can.
         float best_l = -FLT_MAX;
         int best_e = 256;
 #pragma unroll
-        for (int i = 0; i < 8; ++i) {
-            int idx_e = i * 32 + lane;
-            if (v[i] > best_l || (v[i] == best_l && idx_e < best_e)) {
+        for (int i = 7; i >= 0; --i) {
+            if (v[i] >= best_l) {
                 best_l = v[i];
-                best_e = idx_e;
+                best_e = i * 32 + lane;
             }
         }
-        for (int off = 16; off > 0; off >>= 1) {
-            float ol = __shfl_xor_sync(0xffffffffu, best_l, off);
-            int oe = __shfl_xor_sync(0xffffffffu, best_e, off);
-            if (ol > best_l || (ol == best_l && oe < best_e)) {
-                best_l = ol;
-                best_e = oe;
-            }
+        // The ordered key merges signed zeros. Recover the winning lane's
+        // original float, including its sign. All-invalid rows read lane 0.
+        unsigned key = float_to_ordered_u32(best_l);
+        unsigned max_key = __reduce_max_sync(0xffffffffu, key);
+        best_e = __reduce_min_sync(0xffffffffu, key == max_key ? best_e : 256);
+        best_l = __shfl_sync(0xffffffffu, best_l, best_e & 31);
+
+        // Same ordered FP32 accumulation in every lane. Lane k owns the
+        // kth result until normalization, avoiding a global read after write.
+        if (k == 0) max_top = best_l;
+        float w = __expf(best_l - max_top);
+        w_sum += w;
+        if (k == lane) {
+            id = best_e;
+            weight = w;
         }
-        if (lane == 0) {
-            if (k == 0) max_top = best_l;
-            float w = __expf(best_l - max_top);
+        if (k >= 32 && lane == 0) {
             router_topk_ids[k] = best_e;
             router_topk_weights[k] = w;
-            w_sum += w;
         }
-        if ((best_e & 31) == lane) {
-            int slot = best_e >> 5;
 #pragma unroll
-            for (int i = 0; i < 8; ++i) {
-                if (i == slot) v[i] = -FLT_MAX;
-            }
+        for (int i = 0; i < 8; ++i) {
+            if (i * 32 + lane == best_e) v[i] = -FLT_MAX;
         }
     }
-    if (lane == 0 && w_sum > 0.0f) {
-        float inv_w = 1.0f / w_sum;
-        for (int k = 0; k < router_top_k; ++k) router_topk_weights[k] *= inv_w;
+    if (lane < router_top_k) {
+        router_topk_ids[lane] = id;
+        if (w_sum > 0.0f) {
+            float inv_w = 1.0f / w_sum;
+            weight *= inv_w;
+            // Only nonstandard k > 32 needs the original in-place tail.
+            if (lane == 0) {
+                for (int k = 32; k < router_top_k; ++k) router_topk_weights[k] *= inv_w;
+            }
+        }
+        router_topk_weights[lane] = weight;
     }
 }
 
@@ -3805,13 +3819,9 @@ __global__ void gated_deltanet_recurrent_m1_norm_kernel(
     norm_out[hv * 128 + tid] = __float2bfloat16(wv * gv);
 }
 
-
-
-// High-bandwidth bit-exact T==1 GDN recurrence + gated sigmoid RMSNorm:
-// 128 blocks (4/head x 32 heads) x 128 threads, staging the 128x32 FP32 state slice in 16 KB smem.
-// Reads ssm_state ONCE (coalesced 128B/warp) + writes ONCE, saturates all 82 SMs, and keeps
-// exact sequential k=0..127 FP32 accumulation order (0.00000 bit-exact to T>1 reference).
-__global__ void __launch_bounds__(128, 4) gated_deltanet_recurrent_m1_norm_fast_kernel(
+// One CTA owns a complete value head. One thread keeps one column
+// of 128 FP32 state values in registers through both ordered dots.
+__global__ void __launch_bounds__(128) gated_deltanet_recurrent_m1_norm_fast_kernel(
     const __nv_bfloat16* __restrict__ qkv_conv,
     const __nv_bfloat16* __restrict__ z_in,
     const __nv_bfloat16* __restrict__ a_in,
@@ -3821,33 +3831,17 @@ __global__ void __launch_bounds__(128, 4) gated_deltanet_recurrent_m1_norm_fast_
     const uint16_t* __restrict__ norm_w,
     float* __restrict__ ssm_state,
     __nv_bfloat16* __restrict__ norm_out,
-    int32_t* completion,
-    int n_k_heads, int n_v_heads, int head_dim, float rms_eps) {
-    int sub = blockIdx.x;       // 0..3
-    int hv = blockIdx.y;        // 0..31
-    int group = n_v_heads / n_k_heads;
-    int hk = hv / group;
-    int key_dim = n_k_heads * 128;
-    int tid = threadIdx.x;      // 0..127
-    int warp = tid >> 5;        // 0..3
-    int lane = tid & 31;        // 0..31
-    int v_idx = sub * 32 + lane;
-
-    __shared__ float s_tile[128][32];  // 16 KB, 32-way bank-conflict-free on [k][lane]
-    __shared__ float q_sh[128], k_sh[128], red_q[4], red_k[4], delta_sh[32];
-
-    float qv = __bfloat162float(qkv_conv[hk * 128 + tid]);
-    float kv = __bfloat162float(qkv_conv[key_dim + hk * 128 + tid]);
-    float qsq = warp_reduce_sum(qv * qv);
-    float ksq = warp_reduce_sum(kv * kv);
-    if (lane == 0) { red_q[warp] = qsq; red_k[warp] = ksq; }
-    __syncthreads();
-    float q_tot = red_q[0] + red_q[1] + red_q[2] + red_q[3];
-    float k_tot = red_k[0] + red_k[1] + red_k[2] + red_k[3];
-    float q_scale = rsqrtf(static_cast<float>(head_dim));
-    q_sh[tid] = qv * rsqrtf(q_tot + 1e-6f) * q_scale;
-    k_sh[tid] = kv * rsqrtf(k_tot + 1e-6f);
-    __syncthreads();
+    int key_dim, int heads_per_key, int head_dim, float rms_eps) {
+    const int hv = blockIdx.x;
+    const int hk = hv / heads_per_key;
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5, lane = tid & 31;
+    float* st = ssm_state + static_cast<int64_t>(hv) * 16384 + tid;
+    // Overlap half the state loads with the gate and Q/K reductions.
+    constexpr int half_rows = 64;
+    float column[128];
+#pragma unroll
+    for (int k = 0; k < half_rows; ++k) column[k] = st[k * 128];
 
     float A_val = expf(A_log[hv]);
     float x_sp = __bfloat162float(a_in[hv]) + dt_bias[hv];
@@ -3855,74 +3849,64 @@ __global__ void __launch_bounds__(128, 4) gated_deltanet_recurrent_m1_norm_fast_
     float decay = expf(-A_val * sp);
     float beta = sigmoidf_fast(__bfloat162float(b_in[hv]));
 
-    float* st = ssm_state + static_cast<int64_t>(hv) * 16384 + v_idx;
-    // SM86: issue eight state loads at a time and fully unroll the two
-    // dependent dot products to schedule shared loads ahead of each FMA.
-    // Pass 1: 4 warps cooperatively load all 128 rows (coalesced 128B/warp) into smem
-#pragma unroll 8
-    for (int k = warp; k < 128; k += 4) {
-        s_tile[k][lane] = __fmul_rn(st[k * 128], decay);
-    }
+    __shared__ float q_sh[128], k_sh[128], red_q[4], red_k[4];
+    float qv = __bfloat162float(qkv_conv[hk * 128 + tid]);
+    float kv = __bfloat162float(qkv_conv[key_dim + hk * 128 + tid]);
+    float vv = __bfloat162float(qkv_conv[2 * key_dim + hv * 128 + tid]);
+    float qsq = warp_reduce_sum(qv * qv);
+    float ksq = warp_reduce_sum(kv * kv);
+    if (lane == 0) { red_q[warp] = qsq; red_k[warp] = ksq; }
+    __syncthreads();
+    float q_tot = red_q[0] + red_q[1] + red_q[2] + red_q[3];
+    float k_tot = red_k[0] + red_k[1] + red_k[2] + red_k[3];
+    q_sh[tid] = qv * rsqrtf(q_tot + 1e-6f) * rsqrtf(static_cast<float>(head_dim));
+    k_sh[tid] = kv * rsqrtf(k_tot + 1e-6f);
     __syncthreads();
 
-    // Exact sequential k=0..127 dot in smem (zero DRAM reads!)
-    if (warp == 0) {
-        float kv_mem = 0.0f;
-#pragma unroll 128
-        for (int k = 0; k < 128; ++k) {
-            kv_mem += s_tile[k][lane] * k_sh[k];
-        }
-        float vv = __bfloat162float(qkv_conv[2 * key_dim + hv * 128 + v_idx]);
-        delta_sh[lane] = (vv - kv_mem) * beta;
+    // Keep the separate decay rounding and both k=0..127 FMA chains.
+    // Warp syncs limit load hoisting and avoid SM86 register spills.
+    float kv_mem = 0.f;
+#pragma unroll
+    for (int k = 0; k < 128; ++k) {
+        if (k >= half_rows) column[k] = st[k * 128];
+        column[k] = __fmul_rn(column[k], decay);
+        kv_mem += column[k] * k_sh[k];
+        if (k % 32 == 31) __syncwarp();
     }
-    __syncthreads();
+    float delta = (vv - kv_mem) * beta;
+    float out_v = 0.f;
+#pragma unroll
+    for (int k = 0; k < 128; ++k) {
+        float s = column[k] + k_sh[k] * delta;
+        if (k < half_rows) st[k * 128] = s;
+        else column[k] = s;
+        out_v += s * q_sh[k];
+        if (k % 32 == 31) __syncwarp();
+    }
 
-    // Pass 2: 4 warps cooperatively update smem & write coalesced 128B/warp to DRAM
-    float delta = delta_sh[lane];
-#pragma unroll 8
-    for (int k = warp; k < 128; k += 4) {
-        float s = s_tile[k][lane] + k_sh[k] * delta;
-        s_tile[k][lane] = s;
-        st[k * 128] = s;
-    }
-    __syncthreads();
-
-    __shared__ int is_last;
-    if (warp == 0) {
-        float out_v = 0.0f;
-#pragma unroll 128
-        for (int k = 0; k < 128; ++k) {
-            out_v += s_tile[k][lane] * q_sh[k];
-        }
-        norm_out[hv * 128 + v_idx] = __float2bfloat16(out_v);
-        __threadfence();
-        __syncwarp();
-        if (lane == 0) {
-            is_last = (atomicAdd(&completion[hv], 1) == 3) ? 1 : 0;
-        }
-    }
-    __syncthreads();
-    if (!is_last) return;
-    if (tid == 0) completion[hv] = 0;
-    uint16_t raw_u = __ldcg(reinterpret_cast<const uint16_t*>(norm_out + hv * 128 + tid));
-    float x_bf = bf16_to_f32(raw_u);
-    q_sh[tid] = x_bf;
+    // Preserve the BF16 round-trip and the four-term RMS sum per lane.
+    __shared__ float values[128], inv_rms;
+    float x_bf = __bfloat162float(__float2bfloat16(out_v));
+    values[tid] = x_bf;
     __syncthreads();
     if (warp == 0) {
-        float sq = 0.0f;
+        float sq = 0.f;
 #pragma unroll
         for (int j = 0; j < 4; ++j) {
-            float v = q_sh[j * 32 + lane];
+            float v = values[j * 32 + lane];
             sq += v * v;
         }
         sq = warp_reduce_sum(sq);
-        if (lane == 0) red_q[0] = rsqrtf(sq / 128.0f + rms_eps);
+        if (lane == 0) inv_rms = rsqrtf(sq / 128.f + rms_eps);
     }
     __syncthreads();
-    float inv_rms = red_q[0];
     float wv = bf16_to_f32(norm_w[tid]) * __bfloat162float(__float2bfloat16(x_bf * inv_rms));
     float gv = sigmoidf_fast(__bfloat162float(z_in[hv * 128 + tid]));
     norm_out[hv * 128 + tid] = __float2bfloat16(wv * gv);
+    // State is private to this column until the next launch. Issue the
+    // remaining stores after the RMS barriers to shorten their wait.
+#pragma unroll
+    for (int k = half_rows; k < 128; ++k) st[k * 128] = column[k];
 }
 
 void launch_gated_deltanet_recurrent_m1_norm(
@@ -3930,14 +3914,14 @@ void launch_gated_deltanet_recurrent_m1_norm(
     const __nv_bfloat16* a, const __nv_bfloat16* b,
     const float* A_log, const float* dt_bias, const uint16_t* norm_w,
     float* ssm_state, __nv_bfloat16* norm_out,
-    int32_t* completion,
+    int32_t* /*completion*/,
     int n_k_heads, int n_v_heads, int head_dim, float rms_eps,
     cudaStream_t s, int qkv_stride) {
     if (head_dim != 128) return;
     if (n_v_heads <= 32 && (n_v_heads % n_k_heads) == 0 && qkv_stride == (2 * n_k_heads + n_v_heads) * 128) {
-        gated_deltanet_recurrent_m1_norm_fast_kernel<<<dim3(4, n_v_heads), 128, 0, s>>>(
+        gated_deltanet_recurrent_m1_norm_fast_kernel<<<n_v_heads, 128, 0, s>>>(
             qkv_conv, z_in, a, b, A_log, dt_bias, norm_w, ssm_state, norm_out,
-            completion, n_k_heads, n_v_heads, head_dim, rms_eps);
+            n_k_heads * 128, n_v_heads / n_k_heads, head_dim, rms_eps);
         return;
     }
     gated_deltanet_recurrent_m1_norm_kernel<<<n_v_heads, 128, 0, s>>>(
@@ -4464,12 +4448,43 @@ void launch_qsa_indexer_qk_and_compress(
     float rope_theta, float eps, bool commit_tail, cudaStream_t s,
     const int3* positions, const int32_t* d_rope_delta) {
     if (T <= 0) return;
-    dim3 qgrid(ModelConfig::IDX_Q_HEADS, T);
-    qsa_indexer_q_kernel<<<qgrid, 32, 0, s>>>(
-        qk_in, q_ln_w, d_pos_arr, host_pos_start, T, q_idx_out, rope_theta, eps, positions, d_rope_delta);
+    if (q_idx_out) {
+        dim3 qgrid(ModelConfig::IDX_Q_HEADS, T);
+        qsa_indexer_q_kernel<<<qgrid, 32, 0, s>>>(
+            qk_in, q_ln_w, d_pos_arr, host_pos_start, T, q_idx_out, rope_theta, eps, positions, d_rope_delta);
+    }
     qsa_indexer_k_compress_kernel<<<(T + 3) / 4, 32, 0, s>>>(
         qk_in, k_ln_w, d_pos_arr, host_pos_start, T, compressed_k_cache, tail_k_buf, tail_pos_buf,
         rope_theta, eps, commit_tail, positions, d_rope_delta);
+}
+
+// One warp copies one new tail slot of one full-attention layer. The old
+// slots can carry arbitrary 3D image coordinates and must stay untouched.
+__global__ void commit_qsa_indexer_tail_kernel(
+    const __nv_bfloat16* __restrict__ qk, __nv_bfloat16* __restrict__ tail_k,
+    int3* __restrict__ tail_pos, int row_stride, int pos_start,
+    int first_row, int first_slot, const int32_t* d_rope_delta) {
+    using C = ModelConfig;
+    static_assert(C::IDX_HEAD_DIM == 32 * 4 && C::IDX_KV_HEADS == 1);
+    const int t = first_row + blockIdx.y;
+    const int slot = blockIdx.x * C::IDX_COMPRESS_RATIO + first_slot + blockIdx.y;
+    const auto* src = qk + (blockIdx.x * row_stride + t) * C::IDX_QK_DIM
+                         + C::IDX_Q_HEADS * C::IDX_HEAD_DIM;
+    auto* dst = tail_k + slot * C::IDX_HEAD_DIM;
+    reinterpret_cast<uint2*>(dst)[threadIdx.x] = reinterpret_cast<const uint2*>(src)[threadIdx.x];
+    if (threadIdx.x == 0)
+        tail_pos[slot] = resolve_token_pos(t, nullptr, pos_start, nullptr, d_rope_delta);
+}
+
+void launch_commit_qsa_indexer_tail(
+    const __nv_bfloat16* qk, __nv_bfloat16* tail_k, int3* tail_pos,
+    int layers, int row_stride, int pos_start, int accepted,
+    const int32_t* d_rope_delta, cudaStream_t s) {
+    const int tail = (pos_start + accepted) % ModelConfig::IDX_COMPRESS_RATIO;
+    const int count = std::min(tail, accepted);
+    if (layers <= 0 || !count) return;
+    commit_qsa_indexer_tail_kernel<<<dim3(layers, count), 32, 0, s>>>(
+        qk, tail_k, tail_pos, row_stride, pos_start, accepted - count, tail - count, d_rope_delta);
 }
 
 // Each lane owns four consecutive BF16 elements from an aligned 128-wide
@@ -4642,7 +4657,8 @@ __device__ __forceinline__ unsigned qsa_score_key(float value) {
 template<int threads, bool radix>
 __device__ __forceinline__ void qsa_emit_ordered(
     const float* scores, unsigned threshold, int above, int n, int K, int len,
-    unsigned* high_counts, unsigned* tie_counts, int* dst, int* counts, int t) {
+    unsigned* high_counts, unsigned* tie_counts, int* dst, int* counts, int t,
+    unsigned skip_bits = 0) {
     constexpr int unroll_factor = threads == 1024 ? 4 : 1;
     const int tid = threadIdx.x, warp = tid / 32, lane = tid % 32;
     // Two ordered lists. Contiguous warp ranges give lower indices priority
@@ -4652,7 +4668,7 @@ __device__ __forceinline__ void qsa_emit_ordered(
     int gt = 0, eq = 0;
 #pragma unroll unroll_factor
     for (int i = start + lane; i < end; i += 32) {
-        unsigned key = qsa_score_key(scores[i]);
+        unsigned key = qsa_score_key(scores[i]) >> skip_bits;
         gt += key > threshold;
         eq += key == threshold;
     }
@@ -4660,17 +4676,17 @@ __device__ __forceinline__ void qsa_emit_ordered(
     eq = __reduce_add_sync(~0u, eq);
     if (!lane) { high_counts[warp] = gt; tie_counts[warp] = eq; }
     __syncthreads();
-    gt = 0;
-    // Radix already knows how many ties to keep. Binary search only
-    // determines the cutoff, so add up the eight per-warp counts.
-    eq = above;
-    if constexpr (!radix)
-        for (int w = 0; w < threads / 32; ++w) eq += high_counts[w];
-    for (int w = 0; w < warp; ++w) { gt += high_counts[w]; eq += tie_counts[w]; }
+    // One lane per span. Count only earlier warps for both lists.
+    // Binary search also needs the total number of strict winners.
+    static_assert(threads == 256 || threads == 1024);
+    unsigned high_span = lane < threads / 32 ? high_counts[lane] : 0u;
+    gt = __reduce_add_sync(~0u, lane < warp ? high_span : 0u);
+    eq = above + __reduce_add_sync(~0u, lane < warp ? tie_counts[lane] : 0u);
+    if constexpr (!radix) eq += __reduce_add_sync(~0u, high_span);
 #pragma unroll unroll_factor
     for (int i = start; i < end; i += 32) {
         int b = i + lane;
-        unsigned key = b < end ? qsa_score_key(scores[b]) : 0;
+        unsigned key = b < end ? (qsa_score_key(scores[b]) >> skip_bits) : 0;
         unsigned high = __ballot_sync(~0u, b < end && key > threshold);
         unsigned ties = __ballot_sync(~0u, b < end && key == threshold);
         unsigned lower = (1u << lane) - 1;
@@ -4762,8 +4778,8 @@ __global__ void qsa_indexer_radix_kernel(const float* scores, const int32_t* d_p
         return;
     }
     scores += static_cast<int64_t>(t) * stride;
-    __shared__ unsigned hist[8][256], prefix, rank;
-    if (!tid) { prefix = 0; rank = K; }
+    __shared__ unsigned hist[8][256], prefix, rank, group_counts[8], skip_bits;
+    if (!tid) { prefix = 0; rank = K; skip_bits = 0; }
     for (int shift = 24; shift >= 0; shift -= 8) {
         for (int i = tid; i < 8 * 256; i += threads) hist[i / 256][i % 256] = 0;
         __syncthreads();
@@ -4776,35 +4792,39 @@ __global__ void qsa_indexer_radix_kernel(const float* scores, const int32_t* d_p
             atomicAdd(&hist[warp % 8][digit], 1u);
         }
         __syncthreads();
-        if (warp == 0) {
-            unsigned left = rank;
-            // Every lane must have the old rank before the winning lane
-            // writes the next one. Shuffles do not order shared memory.
-            __syncwarp();
-            for (int base = 255; base >= 0; base -= 32) {
-                int digit = base - lane;
-                unsigned sum = 0;
-                for (int w = 0; w < 8; ++w) sum += hist[w][digit];
+        // The first eight warps cover the byte in descending digit order.
+        // Read the old rank before the barrier that publishes their totals.
+        unsigned old_rank = rank, sum = 0, total = 0;
+        if (warp < 8) {
+#pragma unroll
+            for (int w = 0; w < 8; ++w) sum += hist[w][255 - tid];
+            total = __reduce_add_sync(~0u, sum);
+            if (!lane) group_counts[warp] = total;
+        }
+        __syncthreads();
+        if (warp < 8) {
+            unsigned before = __reduce_add_sync(~0u, lane < warp ? group_counts[lane] : 0u);
+            if (before < old_rank && old_rank <= before + total) {
+                unsigned left = old_rank - before;
                 unsigned inclusive = sum;
                 for (int d = 1; d < 32; d *= 2) {
                     unsigned v = __shfl_up_sync(~0u, inclusive, d);
                     if (lane >= d) inclusive += v;
                 }
-                unsigned total = __shfl_sync(~0u, inclusive, 31);
-                if (left <= total) {
-                    if (inclusive >= left && inclusive - sum < left) {
-                        prefix |= unsigned(digit) << shift;
-                        rank = left - (inclusive - sum);
-                    }
-                    break;
+                if (inclusive >= left && inclusive - sum < left) {
+                    prefix |= unsigned(255 - tid) << shift;
+                    rank = left - (inclusive - sum);
+                    // A singleton prefix fixes the exact cutoff. Compare
+                    // both sides at that width so it stays in the tie list.
+                    if (sum == 1) skip_bits = shift;
                 }
-                left -= total;
             }
         }
         __syncthreads();
+        if (skip_bits) break;
     }
-    qsa_emit_ordered<threads, true>(scores, prefix, K - int(rank), n, K, len,
-                                    hist[0], hist[1], dst, counts, t);
+    qsa_emit_ordered<threads, true>(scores, prefix >> skip_bits, K - int(rank), n, K, len,
+                                    hist[0], hist[1], dst, counts, t, skip_bits);
 }
 
 // Large blocks expose more independent loads on long rows. Short
@@ -7090,8 +7110,26 @@ void launch_commit_compact_gdn(
 // Fused T==1 Routed + Shared MoE (W4A16, interm <= 512)
 // ============================================================================
 
-template<bool SharedW8 = false>
-__global__ void moe_gate_up_routed_shared_w4a16_m1_kernel(
+// Each 0x4300 | nibble denotes exactly 128..143. The centered -8..7
+// integers fit in BF16, so widening after the packed subtraction preserves
+// every FP32 operand. Keep the original multiply and seven ordered FMAs.
+__device__ __forceinline__ float2 moe_center_pair(uint32_t pw) {
+    uint32_t bits = (pw & 0x000F000Fu) | 0x43004300u;
+    return __bfloat1622float2(__hsub2(*reinterpret_cast<const __nv_bfloat162*>(&bits),
+                                     __float2bfloat162_rn(136.f)));
+}
+
+template<bool Packed>
+__device__ __forceinline__ float moe_dot8(uint4 xv, uint32_t pw) {
+    if constexpr (!Packed) return dot8_bf16_u4_q4(xv, pw);
+    float2 a = moe_center_pair(pw), b = moe_center_pair(pw >> 4);
+    float2 c = moe_center_pair(pw >> 8), d = moe_center_pair(pw >> 12);
+    return dot8_bf16_u4_pre(xv, Deq8{{a.x, b.x, c.x, d.x, a.y, b.y, c.y, d.y}});
+}
+
+template<bool SharedW8, bool Fixed>
+__global__ void __launch_bounds__(SharedW8 ? 256 : 128, SharedW8 ? 3 : 8)
+moe_gate_up_routed_shared_w4a16_m1_kernel(
     const __nv_bfloat16* __restrict__ x,
     const int32_t* __restrict__ topk_ids,
     const uint32_t* __restrict__ gate_up_packed,
@@ -7105,6 +7143,7 @@ __global__ void moe_gate_up_routed_shared_w4a16_m1_kernel(
     __nv_bfloat16* __restrict__ sh_act,
     float* __restrict__ sh_gate_scalar,
     int hidden, int interm, int top_k) {
+    if constexpr (Fixed) { hidden = 2048; interm = 512; top_k = 8; }
     x += blockIdx.y * hidden;
     topk_ids += blockIdx.y * top_k;
     interm_buf += blockIdx.y * top_k * interm;
@@ -7192,6 +7231,8 @@ __global__ void moe_gate_up_routed_shared_w4a16_m1_kernel(
     }
 
     float acc_g = 0.0f, acc_u = 0.0f;
+    // Unrolling both 1024-element halves increases register pressure on SM86.
+#pragma unroll 1
     for (int idx = lane; idx < n_u4; idx += 32) {
         int wbase = idx << 2;
         uint4 pg = __ldg(&wp_g4[idx]);
@@ -7199,10 +7240,10 @@ __global__ void moe_gate_up_routed_shared_w4a16_m1_kernel(
         float sg = f16_to_f32(__ldg(&ws_g[idx >> 2]));
         float su = f16_to_f32(__ldg(&ws_u[idx >> 2]));
         uint4 x0 = __ldg(&x4[wbase + 0]), x1 = __ldg(&x4[wbase + 1]), x2 = __ldg(&x4[wbase + 2]), x3 = __ldg(&x4[wbase + 3]);
-        acc_g += (dot8_bf16_u4_q4(x0, pg.x) + dot8_bf16_u4_q4(x1, pg.y)
-                + dot8_bf16_u4_q4(x2, pg.z) + dot8_bf16_u4_q4(x3, pg.w)) * sg;
-        acc_u += (dot8_bf16_u4_q4(x0, pu.x) + dot8_bf16_u4_q4(x1, pu.y)
-                + dot8_bf16_u4_q4(x2, pu.z) + dot8_bf16_u4_q4(x3, pu.w)) * su;
+        acc_g += (moe_dot8<Fixed>(x0, pg.x) + moe_dot8<Fixed>(x1, pg.y)
+                + moe_dot8<Fixed>(x2, pg.z) + moe_dot8<Fixed>(x3, pg.w)) * sg;
+        acc_u += (moe_dot8<Fixed>(x0, pu.x) + moe_dot8<Fixed>(x1, pu.y)
+                + moe_dot8<Fixed>(x2, pu.z) + moe_dot8<Fixed>(x3, pu.w)) * su;
     }
     acc_g = warp_reduce_sum(acc_g);
     acc_u = warp_reduce_sum(acc_u);
@@ -7211,7 +7252,7 @@ __global__ void moe_gate_up_routed_shared_w4a16_m1_kernel(
     }
 }
 
-template<bool SharedW8 = false>
+template<bool SharedW8, bool Tuned>
 __global__ void __launch_bounds__(SharedW8 ? 320 : 288) moe_down_top8_kernel(
     const __nv_bfloat16* __restrict__ interm_buf,
     const int32_t* __restrict__ topk_ids,
@@ -7224,6 +7265,7 @@ __global__ void __launch_bounds__(SharedW8 ? 320 : 288) moe_down_top8_kernel(
     const float* __restrict__ sh_gate_scalar,
     __nv_bfloat16* __restrict__ out,
     int hidden, int interm, int top_k) {
+    if constexpr (Tuned) { hidden = 2048; interm = 512; top_k = 8; }
     interm_buf += blockIdx.y * top_k * interm;
     topk_ids += blockIdx.y * top_k;
     topk_weights += blockIdx.y * top_k;
@@ -7231,32 +7273,39 @@ __global__ void __launch_bounds__(SharedW8 ? 320 : 288) moe_down_top8_kernel(
     sh_gate_scalar += blockIdx.y;
     out += blockIdx.y * hidden;
 
-    // Nine half-warps per output channel. Keep the same half-warp dot
-    // reduction and accumulate routed experts in the original top-k order.
-    constexpr int rows = 2;
-    const int k = threadIdx.x / (16 * rows);
-    const int row = (threadIdx.x / 16) % rows;
+    // Swift reuses one activation slice for two pairs of output channels.
+    // The half-warp dot and top-k accumulation order stay per channel.
+    constexpr int rows = SharedW8 && Tuned ? 4 : 2;
+    constexpr bool packed = Tuned && !SharedW8;
+    const int k = threadIdx.x / 32;
+    const int half = (threadIdx.x / 16) % 2;
     const int lane = threadIdx.x & 15;
-    const int n = blockIdx.x * rows + row;
     __shared__ float partial[9][rows];
-    // W8 uses a full warp for each of the two shared rows.
+    // W8 uses a full warp per shared channel in each pair.
     if (SharedW8 && k >= 8) {
-        int r = k - 8;
-        float v = __bfloat162float(w8_decode_row<512>(sh_act, shared_down_packed, shared_down_scale,
-                                                      blockIdx.x * rows + r));
-        if (!(threadIdx.x & 31)) partial[8][r] = v;
+#pragma unroll
+        for (int i = 0; i < rows / 2; ++i) {
+            int r = k - 8 + 2 * i;
+            float v = __bfloat162float(w8_decode_row<512>(sh_act, shared_down_packed, shared_down_scale,
+                                                          blockIdx.x * rows + r));
+            if (!(threadIdx.x & 31)) partial[8][r] = v;
+        }
     } else {
         const int e = k == 8 ? 0 : topk_ids[k];
-        const int off = e * hidden + n;
         const uint4* x = reinterpret_cast<const uint4*>(k == 8 ? sh_act : interm_buf + k * interm) + lane * 4;
         const uint4* w = reinterpret_cast<const uint4*>(k == 8 ? shared_down_packed : down_packed);
         const uint16_t* sc = k == 8 ? shared_down_scale : down_scale;
-        uint4 pw = w[off * 16 + lane];
-        float scale = f16_to_f32(sc[off * 4 + lane / 4]);
-        float acc = (dot8_bf16_u4_q4(x[0],pw.x) + dot8_bf16_u4_q4(x[1],pw.y)
-                   + dot8_bf16_u4_q4(x[2],pw.z) + dot8_bf16_u4_q4(x[3],pw.w)) * scale;
-        acc = half_warp_reduce_sum(acc);
-        if (!lane) partial[k][row] = acc;
+#pragma unroll
+        for (int i = 0; i < rows / 2; ++i) {
+            const int row = half + 2 * i;
+            const int off = e * hidden + blockIdx.x * rows + row;
+            uint4 pw = w[off * 16 + lane];
+            float scale = f16_to_f32(sc[off * 4 + lane / 4]);
+            float acc = (moe_dot8<packed>(x[0],pw.x) + moe_dot8<packed>(x[1],pw.y)
+                       + moe_dot8<packed>(x[2],pw.z) + moe_dot8<packed>(x[3],pw.w)) * scale;
+            acc = half_warp_reduce_sum(acc);
+            if (!lane) partial[k][row] = acc;
+        }
     }
     __syncthreads();
     if (threadIdx.x < rows) {
@@ -7366,11 +7415,11 @@ void launch_moe_routed_and_shared_w4a16_m1(
     int hidden, int interm, int top_k, cudaStream_t s, int rows, bool shared_w8) {
     if (shared_w8) {
         assert(hidden == 2048 && interm == 512 && top_k == 8);
-        moe_gate_up_routed_shared_w4a16_m1_kernel<true><<<dim3(1 + (top_k + 1) * (interm / 8), rows), 256, 0, s>>>(
+        moe_gate_up_routed_shared_w4a16_m1_kernel<true, true><<<dim3(1 + (top_k + 1) * (interm / 8), rows), 256, 0, s>>>(
             x, topk_ids, gate_up_packed, gate_up_scale, shared_gate_packed, shared_gate_scale,
             nullptr, nullptr, shared_gate_w, d_interm_buf, d_sh_act, d_sh_gate_scalar,
             hidden, interm, top_k);
-        moe_down_top8_kernel<true><<<dim3(hidden / 2, rows), 320, 0, s>>>(
+        moe_down_top8_kernel<true, true><<<dim3(hidden / 4, rows), 320, 0, s>>>(
             d_interm_buf, topk_ids, topk_weights, down_packed, down_scale,
             d_sh_act, shared_down_packed, shared_down_scale, d_sh_gate_scalar,
             out, hidden, interm, top_k);
@@ -7378,13 +7427,18 @@ void launch_moe_routed_and_shared_w4a16_m1(
     }
     int blocks_per_exp = (interm + 3) >> 2;
     int grid_gu = (top_k + 1) * blocks_per_exp;
-    moe_gate_up_routed_shared_w4a16_m1_kernel<<<dim3(grid_gu, rows), 128, 0, s>>>(
+    const bool fixed = top_k == 8 && interm == 512 && hidden == 2048;
+    auto gate_up = fixed ? moe_gate_up_routed_shared_w4a16_m1_kernel<false, true>
+                         : moe_gate_up_routed_shared_w4a16_m1_kernel<false, false>;
+    gate_up<<<dim3(grid_gu, rows), 128, 0, s>>>(
         x, topk_ids, gate_up_packed, gate_up_scale,
         shared_gate_packed, shared_gate_scale, shared_up_packed, shared_up_scale,
         shared_gate_w, d_interm_buf, d_sh_act, d_sh_gate_scalar,
         hidden, interm, top_k);
-    if (top_k == 8 && interm == 512 && hidden == 2048) {
-        moe_down_top8_kernel<<<dim3(hidden / 2, rows), 288, 0, s>>>(
+    if (fixed) {
+        // The scalar conversion wins on batched W4 verification.
+        auto down = rows == 1 ? moe_down_top8_kernel<false, true> : moe_down_top8_kernel<false, false>;
+        down<<<dim3(hidden / 2, rows), 288, 0, s>>>(
             d_interm_buf, topk_ids, topk_weights, down_packed, down_scale,
             d_sh_act, shared_down_packed, shared_down_scale, d_sh_gate_scalar,
             out, hidden, interm, top_k);

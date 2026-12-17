@@ -89,7 +89,7 @@ struct VerifierTest {
                 require(winner == ref.id, "Standalone greedy ID disagrees with lowest-index maximum");
             }
         }
-        require(serial.decode_graph_exec_, "Missing standalone decode graph");
+        require(serial.decode_graphs_[false][true].exec, "Missing standalone decode graph");
     }
 
     void compare(int width, int w, int r, int32_t id, bool logits) {
@@ -137,7 +137,7 @@ struct VerifierTest {
         };
         if (!batch) {
             for (int w = 0; w < width; ++w)
-                verify(serial_graph[w], bank[w].decode_graph_exec_);
+                verify(serial_graph[w], bank[w].decode_graphs_[false][true].exec);
             return;
         }
         for (const auto& g : bank[0].batch_graphs_) {

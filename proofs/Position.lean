@@ -154,9 +154,9 @@ theorem kernel_valid (h : Valid f prior s c) (d : Int) (same : ∀ i, i < n → 
       congr 1
       omega
 
--- verify_draft_tokens_impl backs up only the tail keys and their int3
--- positions. Speculative compressed writes remain in memory. Their
--- indices start at s/4, so the original complete groups are still live.
+-- The old verifier restored the saved tail before replay. Compressing
+-- with commit_tail=false produces exactly this intermediate state.
+-- Writes start at s/4, so the original complete groups are still live.
 def restore (compress : Block K → V) (c : Cache K V) (s tested : Nat)
     (raw : Nat → K) (d : Int) : Cache K V :=
   { kernel compress c s tested raw d with tail := c.tail }
@@ -168,6 +168,96 @@ theorem restore_valid (h : Valid f prior s c) (tested : Nat) (captured : Nat →
   simp only [restore, kernel, if_neg (by omega : ¬ (s/4 ≤ b ∧ b < (s+tested)/4))]
   exact h.1 b hb
 
+-- launch_commit_qsa_indexer_tail dispatches one warp per new live slot.
+-- Warp y writes slot tail-count+y from row n-count+y. The accepted length
+-- n includes the anchor. Each layer uses an independent fixed-stride slice.
+def commitTail (saved : Cache K V) (s n : Nat) (raw : Nat → K) (d : Int) : Cache K V :=
+  let tail := (s+n)%4
+  let count := min tail n
+  { saved with tail := fun j =>
+      if tail-count ≤ j ∧ j < tail then
+        let t := n-count + (j-(tail-count))
+        (raw t, resolve s t d)
+      else saved.tail j }
+
+theorem commit_slot (s n j : Nat) :
+    let tail := (s+n)%4
+    let count := min tail n
+    let p := 4*((s+n)/4) + j
+    let y := j-(tail-count)
+    (tail-count ≤ j ∧ j < tail ↔ j < tail ∧ s ≤ p) ∧
+    (j < tail ∧ s ≤ p → y < count ∧ tail-count+y = j ∧ n-count+y = p-s ∧ p-s < n) := by
+  dsimp only
+  omega
+
+-- Each launched lane copies a uint2 (four BF16 values) from the last
+-- 128 elements of a 640-wide row. Check the actual stride of eight rows
+-- per layer, including short verifications, in both flattened addresses.
+theorem commit_access (s n tested layer y lane : Nat) (le : n ≤ tested)
+    (limit : tested ≤ 8) (warp : y < min ((s+n)%4) n) (thread : lane < 32) :
+    let tail := (s+n)%4
+    let count := min tail n
+    let t := n-count + y
+    let j := tail-count + y
+    let src := (layer*8 + t)*640 + 512 + 4*lane
+    let dst := (layer*4 + j)*128 + 4*lane
+    t < n ∧ t < 8 ∧ j < tail ∧ j < 4 ∧ s+t = 4*((s+n)/4)+j ∧
+      src/640 = layer*8+t ∧ (src+3)/640 = layer*8+t ∧
+      dst/128 = layer*4+j ∧ (dst+3)/128 = layer*4+j := by
+  dsimp only
+  omega
+
+theorem commit_tail_eq (compress : Block K → V) (saved : Cache K V)
+    (s n : Nat) (raw : Nat → K) (d : Int) :
+    (commitTail saved s n raw d).tail = (kernel compress saved s n raw d).tail := by
+  funext j
+  simp only [commitTail, kernel, (commit_slot s n j).1]
+  split
+  · next h =>
+    rw [((commit_slot s n j).2 h).2.2.1]
+    simp only [load, if_neg (Nat.not_lt.mpr h.2)]
+  · rfl
+
+-- The same block inputs (old tail, raw keys and M-RoPE coordinates)
+-- were compressed during verification. Even the unused slots and stale
+-- later blocks match the old restore-and-replay path, without assuming
+-- anything about the values of the rejected rows.
+theorem commit_eq_replay (compress : Block K → V) (cache : Cache K V)
+    (s n tested : Nat) (le : n ≤ tested) (raw : Nat → K) (d : Int) :
+    let saved := restore compress cache s tested raw d
+    commitTail saved s n raw d = kernel compress saved s n raw d := by
+  simp only [commitTail, kernel, Cache.mk.injEq]
+  constructor
+  · funext b
+    by_cases hit : s/4 ≤ b ∧ b < (s+n)/4
+    · have larger : s/4 ≤ b ∧ b < (s+tested)/4 := by omega
+      simp only [commitTail, restore, kernel, if_pos hit, if_pos larger]
+      rfl
+    · simp only [commitTail, kernel, if_neg hit]
+  · exact commit_tail_eq compress _ s n raw d
+
+-- When every row is accepted the old verifier skipped replay entirely.
+theorem commit_eq_full (compress : Block K → V) (cache : Cache K V)
+    (s n : Nat) (raw : Nat → K) (d : Int) :
+    commitTail (restore compress cache s n raw d) s n raw d =
+      kernel compress cache s n raw d := by
+  exact congrArg (Cache.mk (kernel compress cache s n raw d).compressed)
+    (commit_tail_eq compress cache s n raw d)
+
+-- Ten full layers. Count only changed CUDA copies and kernel launches,
+-- including graph nodes. Previously: two backups, ten raw QK copies,
+-- plus two restores and two replay kernels per layer on rejection.
+-- Bound the new payload even against the raw QK copies alone, excluding
+-- old tail writes and restore traffic. Neither count measures elapsed time.
+theorem commit_work (s n tested : Nat) (pos : 0 < n) (le : n ≤ tested) :
+    let count := min ((s+n)%4) n
+    let before := 2 + 10 + if n < tested then 10*(2+2) else 0
+    let after := if count = 0 then 0 else 1
+    (if n < tested then 51 else 11) ≤ before - after ∧
+    10*count*(128*2+3*4) < 10*tested*(640*2) := by
+  dsimp only
+  split <;> split <;> omega
+
 def LiveEq (n : Nat) (a b : Cache K V) : Prop :=
   (∀ i, i < n/4 → a.compressed i = b.compressed i) ∧
   (∀ j, j < n%4 → a.tail j = b.tail j)
@@ -176,6 +266,19 @@ theorem live_eq {other : Cache K V} (h : Valid f prior s c) (g : Valid f prior s
     LiveEq s c other :=
   ⟨fun i hi => (h.1 i hi).trans (g.1 i hi).symm,
    fun j hj => (h.2 j hj).trans (g.2 j hj).symm⟩
+
+theorem commit_serial (h : Valid f prior s c) (d : Int)
+    (same : ∀ i, i < n → raw i = keys i) (tested more : Nat) (le : n ≤ tested) :
+    let rows := extend prior s keys d
+    let saved := restore f c s tested raw d
+    LiveEq (s+n+more)
+      (serial f rows (s+n) (commitTail saved s n raw d) more)
+      (serial f rows s c (n+more)) := by
+  dsimp only
+  rw [commit_eq_replay f c s n tested le raw d]
+  apply live_eq (serial_valid (kernel_valid (restore_valid h tested raw d) d same) more)
+  rw [Nat.add_assoc]
+  exact serial_valid (extend_valid h keys d) (n+more)
 
 -- Verify n accepted inputs plus one or more rejected inputs, restore
 -- the saved tail, replay n raw rows and continue serially. The sole key

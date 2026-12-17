@@ -346,10 +346,13 @@ private:
     int32_t* d_cur_pos_ = nullptr;
     int3* d_pos_3d_ = nullptr;
     int32_t* d_rope_delta_ = nullptr;
-    cudaGraph_t decode_graph_ = nullptr;
-    cudaGraphExec_t decode_graph_exec_ = nullptr;
-    cudaGraph_t decode_sample_graph_ = nullptr;
-    cudaGraphExec_t decode_sample_graph_exec_ = nullptr;
+    struct DecodeGraph {
+        cudaGraph_t graph = nullptr;
+        cudaGraphExec_t exec = nullptr;
+    };
+    // Each combination captures once. Positions and sampling parameters
+    // still come from device memory on every replay.
+    DecodeGraph decode_graphs_[2][2];  // [sampled][all keys fit]
     cudaGraph_t verify_graph_[MAX_MTP_VERIFY + 1] = {};
     cudaGraphExec_t verify_graph_exec_[MAX_MTP_VERIFY + 1] = {};
     // Batch graphs can outlive another worker's allocations. A new init
@@ -405,7 +408,8 @@ private:
     __nv_bfloat16* d_idx_qk_ = nullptr;        // [max_chunk, 640]
     __nv_bfloat16* d_idx_q_ = nullptr;         // [max_chunk, 512]
     size_t workspace_floats_ = 0;
-    void select_qsa(const __nv_bfloat16* keys, const int32_t* device_pos, int pos, int rows);
+    void select_qsa(const __nv_bfloat16* keys, const int32_t* device_pos, int pos, int rows,
+                    bool dense_qsa = false);
     int32_t* d_idx_sel_ = nullptr;             // [max_chunk, IDX_MAX_SELECTED]
     int32_t* d_idx_nsel_ = nullptr;            // [max_chunk]
     float* d_qsa_split_ = nullptr;             // [MAX_MTP_VERIFY, 16, 32, 260] split-K GQA scratch
@@ -447,12 +451,9 @@ private:
     float* d_gdn_c_delta_ = nullptr;           // [num_linear, MAX_MTP_VERIFY, 32, 128]
     __nv_bfloat16* d_ple_conv_bak_ = nullptr;  // [8192, 9]
     __nv_bfloat16* d_ple_conv_raw_ = nullptr;  // [MAX_MTP_VERIFY, 8192]
-    __nv_bfloat16* d_idx_tk_bak_ = nullptr;    // [num_full + 1, 4, 128]
-    int3* d_idx_tp_bak_ = nullptr;             // [num_full + 1, 4]
     __nv_bfloat16* d_idx_qk_raw_ = nullptr;    // [num_full, MAX_MTP_VERIFY, 640]
 
     std::vector<void*> scratch_allocs_;
-    int32_t* gdn_completion_ = nullptr;
     struct ResidentState {
         uint8_t* data = nullptr;  // owned by scratch_allocs_
         std::vector<int32_t> ids;
@@ -465,7 +466,8 @@ private:
     int32_t prompt_greedy_ = 0;
 
     void* alloc_scratch(size_t bytes);
-    void enqueue_decode_m1_body();
+    bool launch_decode_m1(bool sampled);
+    void enqueue_decode_m1_body(bool dense_qsa);
     bool enqueue_prefill(const int32_t* tokens, int count, const int3* pos_3d,
                          const std::vector<PreprocessedImage>* images,
                          const std::vector<int>* image_starts, const VisionEncoder* vision,
@@ -482,7 +484,8 @@ private:
     void decode_experts(const LayerWeights& lw, int rows);
     void run_layer(const LayerWeights& lw, int layer_idx, int lin_idx, int full_idx,
                    int T, int pos_start, bool capture_verify = false, const int3* d_pos_3d = nullptr,
-                   const int32_t* d_pos_start = nullptr, bool collect_taps = true);
+                   const int32_t* d_pos_start = nullptr, bool collect_taps = true,
+                   bool dense_qsa = false);
 };
 
 }  // namespace qwen4

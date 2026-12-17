@@ -102,7 +102,7 @@ struct VerifierTest {
                                       + " pos=" + std::to_string(end));
                 start = end;
             }
-            require(m.decode_graph_exec_ != nullptr, "Reference decode graph missing");
+            require(m.decode_graphs_[false][true].exec != nullptr, "Reference decode graph missing");
         }
         return expected;
     }

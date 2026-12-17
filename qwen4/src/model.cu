@@ -336,10 +336,11 @@ void* Qwen4Model::alloc_scratch(size_t bytes) {
 }
 
 void Qwen4Model::free_all() {
-    if (decode_graph_exec_) { cudaGraphExecDestroy(decode_graph_exec_); decode_graph_exec_ = nullptr; }
-    if (decode_graph_) { cudaGraphDestroy(decode_graph_); decode_graph_ = nullptr; }
-    if (decode_sample_graph_exec_) { cudaGraphExecDestroy(decode_sample_graph_exec_); decode_sample_graph_exec_ = nullptr; }
-    if (decode_sample_graph_) { cudaGraphDestroy(decode_sample_graph_); decode_sample_graph_ = nullptr; }
+    for (auto& mode : decode_graphs_) for (auto& entry : mode) {
+        if (entry.exec) cudaGraphExecDestroy(entry.exec);
+        if (entry.graph) cudaGraphDestroy(entry.graph);
+        entry = {};
+    }
     for (int i = 0; i <= MAX_MTP_VERIFY; ++i) {
         if (verify_graph_exec_[i]) { cudaGraphExecDestroy(verify_graph_exec_[i]); verify_graph_exec_[i] = nullptr; }
         if (verify_graph_[i]) { cudaGraphDestroy(verify_graph_[i]); verify_graph_[i] = nullptr; }
@@ -419,9 +420,6 @@ bool Qwen4Model::init(const ModelWeights& weights, int max_seq_len, int max_chun
     }
 
     size_t C = static_cast<size_t>(max_chunk_);
-    gdn_completion_ = static_cast<int32_t*>(alloc_scratch(32 * sizeof(int32_t)));
-    if (!gdn_completion_) return false;
-    cudaMemsetAsync(gdn_completion_, 0, 32 * sizeof(int32_t), stream_);
     d_tok_ids_    = reinterpret_cast<int32_t*>(alloc_scratch(C * sizeof(int32_t)));
     d_cur_pos_    = reinterpret_cast<int32_t*>(alloc_scratch(sizeof(int32_t)));
     d_pos_3d_     = reinterpret_cast<int3*>(alloc_scratch(C * sizeof(int3)));
@@ -520,11 +518,6 @@ bool Qwen4Model::init(const ModelWeights& weights, int max_seq_len, int max_chun
     }
     d_ple_conv_bak_ = reinterpret_cast<__nv_bfloat16*>(alloc_scratch(static_cast<size_t>(ModelConfig::HC_HIDDEN_SIZE) * ModelConfig::PLE_CONV_STATE_LEN * 2));
     d_ple_conv_raw_ = reinterpret_cast<__nv_bfloat16*>(alloc_scratch(static_cast<size_t>(MAX_MTP_VERIFY) * ModelConfig::HC_HIDDEN_SIZE * 2));
-    int total_full = n_full + (w_->mtp.loaded ? 1 : 0);
-    if (total_full > 0) {
-        d_idx_tk_bak_ = reinterpret_cast<__nv_bfloat16*>(alloc_scratch(static_cast<size_t>(total_full) * ModelConfig::IDX_COMPRESS_RATIO * ModelConfig::IDX_HEAD_DIM * 2));
-        d_idx_tp_bak_ = reinterpret_cast<int3*>(alloc_scratch(static_cast<size_t>(total_full) * ModelConfig::IDX_COMPRESS_RATIO * sizeof(int3)));
-    }
     if (n_full > 0) {
         d_idx_qk_raw_ = reinterpret_cast<__nv_bfloat16*>(alloc_scratch(static_cast<size_t>(n_full) * MAX_MTP_VERIFY * ModelConfig::IDX_QK_DIM * 2));
     }
@@ -543,8 +536,9 @@ bool Qwen4Model::attach_dflash2(DFlash2Drafter* df) {
     if (!capture_id_) return false;
     // Only an attached drafter consumes target-layer taps. Allocate them
     // before any graph captures the address, using its actual layer count.
-    if (!df || !df->loaded() || df->num_taps() <= 0 || dflash2_ || decode_graph_ || decode_sample_graph_)
-        return false;
+    if (!df || !df->loaded() || df->num_taps() <= 0 || dflash2_) return false;
+    for (const auto& mode : decode_graphs_) for (const auto& entry : mode)
+        if (entry.graph) return false;
     if (state_.cur_pos || prompt_.data || chunk_.data) return false;
     for (auto graph : verify_graph_) if (graph) return false;
     size_t elements = size_t(max_chunk_) * df->num_taps() * ModelConfig::HIDDEN_SIZE;
@@ -555,10 +549,15 @@ bool Qwen4Model::attach_dflash2(DFlash2Drafter* df) {
     return true;
 }
 
-void Qwen4Model::select_qsa(const __nv_bfloat16* keys, const int32_t* device_pos, int pos, int rows) {
+void Qwen4Model::select_qsa(const __nv_bfloat16* keys, const int32_t* device_pos,
+                            int pos, int rows, bool dense_qsa) {
+    // Within this graph's position range the complete block count is
+    // bounded by the budget. The selector emits [0..pos] without scores.
+    int blocks = dense_qsa ? std::min(state_.max_blocks, ModelConfig::IDX_BUDGET_BLOCKS)
+                           : state_.max_blocks;
     launch_qsa_indexer_score_topk(d_idx_q_, keys, device_pos, pos, rows,
         ModelConfig::IDX_BUDGET_BLOCKS, d_moe_accum_, d_idx_sel_, d_idx_nsel_,
-        state_.max_blocks, stream_, radix_qsa_, workspace_floats_);
+        blocks, stream_, radix_qsa_, workspace_floats_);
 }
 
 void Qwen4Model::reset_state() {
@@ -823,7 +822,7 @@ void Qwen4Model::decode_experts(const LayerWeights& lw, int rows) {
 
 void Qwen4Model::run_layer(const LayerWeights& lw, int layer_idx, int lin_idx, int full_idx,
                            int T, int pos_start, bool capture_verify, const int3* d_pos_3d,
-                           const int32_t* d_pos_start, bool collect_taps) {
+                           const int32_t* d_pos_start, bool collect_taps, bool dense_qsa) {
     const bool match_dec = capture_verify && !fast_verify_;
     // 1. Optional PLE n-gram injection (layer 1 only)
     if (lw.ple.present) {
@@ -909,7 +908,7 @@ void Qwen4Model::run_layer(const LayerWeights& lw, int layer_idx, int lin_idx, i
         if (single) {
             launch_gated_deltanet_recurrent_m1_norm(
                 d_gdn_qkv_, d_gdn_z_, d_gdn_a_, d_gdn_b_, lw.lin.A_log, lw.lin.dt_bias, lw.lin.norm_w,
-                ssm_st, d_gdn_norm_, gdn_completion_,
+                ssm_st, d_gdn_norm_, nullptr,
                 ModelConfig::LIN_K_HEADS, ModelConfig::LIN_V_HEADS, ModelConfig::LIN_HEAD_DIM,
                 ModelConfig::RMS_EPS, stream_);
         } else {
@@ -941,12 +940,23 @@ void Qwen4Model::run_layer(const LayerWeights& lw, int layer_idx, int lin_idx, i
         else launch_w4a16_linear(d_gdn_norm_, lw.lin.out_proj.packed, lw.lin.out_proj.scale,
                             d_blk_out_, T, ModelConfig::HIDDEN_SIZE, ModelConfig::LIN_VAL_DIM, stream_, match_dec);
     } else {
+        // Verifier rows stay available until the accepted length is known.
+        auto* idx_qk = capture_verify
+            ? d_idx_qk_raw_ + static_cast<size_t>(full_idx) * MAX_MTP_VERIFY * ModelConfig::IDX_QK_DIM
+            : d_idx_qk_;
+        // At T=1 there is no cross-row stride. Point the fused W8
+        // projection directly at the K rows, leaving their output in
+        // the original [Q | K] layout for compression and later sparse use.
+        using C = ModelConfig;
+        const int skip = dense_qsa && T == 1 ? C::IDX_Q_HEADS * C::IDX_HEAD_DIM : 0;
+        const auto& idx = lw.full.indexer.index_qk_proj;
         launch_qsa_qkv_idx_fused(
             d_x_in_,
             lw.full.q_proj.packed, lw.full.q_proj.scale, d_q_gate_, ModelConfig::ATTN_Q_GATE_DIM,
             lw.full.k_proj.packed, lw.full.k_proj.scale, d_k_in_, ModelConfig::ATTN_KV_DIM,
             lw.full.v_proj.packed, lw.full.v_proj.scale, d_v_in_, ModelConfig::ATTN_KV_DIM,
-            lw.full.indexer.index_qk_proj.packed, lw.full.indexer.index_qk_proj.scale, d_idx_qk_, ModelConfig::IDX_QK_DIM,
+            idx.packed + skip * (C::HIDDEN_SIZE / 4), idx.scale + skip * (C::HIDDEN_SIZE / 128),
+            idx_qk + skip, C::IDX_QK_DIM - skip,
             T, ModelConfig::HIDDEN_SIZE, stream_, match_dec, lw.attention_w8);
 
         uint8_t* kc_base = reinterpret_cast<uint8_t*>(state_.k_cache) + static_cast<size_t>(full_idx) * state_.kv_layer_bytes_k;
@@ -979,15 +989,14 @@ void Qwen4Model::run_layer(const LayerWeights& lw, int layer_idx, int lin_idx, i
         __nv_bfloat16* idx_tk = state_.idx_tail_k + static_cast<size_t>(full_idx) * ModelConfig::IDX_COMPRESS_RATIO * ModelConfig::IDX_HEAD_DIM;
         int3* idx_tp = state_.idx_tail_pos + static_cast<size_t>(full_idx) * ModelConfig::IDX_COMPRESS_RATIO;
 
-        if (capture_verify && full_idx < state_.num_full) {
-            cudaMemcpyAsync(d_idx_qk_raw_ + static_cast<size_t>(full_idx) * MAX_MTP_VERIFY * ModelConfig::IDX_QK_DIM,
-                            d_idx_qk_, static_cast<size_t>(T) * ModelConfig::IDX_QK_DIM * 2, cudaMemcpyDeviceToDevice, stream_);
-        }
         launch_qsa_indexer_qk_and_compress(
-            d_idx_qk_, lw.full.indexer.q_layernorm, lw.full.indexer.k_layernorm,
-            d_pos_start, pos_start, T, d_idx_q_, idx_ck, idx_tk, idx_tp,
-            ModelConfig::ROPE_THETA, ModelConfig::RMS_EPS, true, stream_, d_pos_3d, delta_ptr);
-        select_qsa(idx_ck, d_pos_start, pos_start, T);
+            idx_qk, lw.full.indexer.q_layernorm, lw.full.indexer.k_layernorm,
+            d_pos_start, pos_start, T, dense_qsa ? nullptr : d_idx_q_, idx_ck, idx_tk, idx_tp,
+            ModelConfig::ROPE_THETA, ModelConfig::RMS_EPS, !capture_verify, stream_, d_pos_3d, delta_ptr);
+        // These two scratch arrays are private to QSA. All full layers
+        // read the very same ordered prefix until the first sparse row.
+        if (!dense_qsa || full_idx == 0)
+            select_qsa(idx_ck, d_pos_start, pos_start, T, dense_qsa);
 
         if (state_.kv_mode == KvCacheMode::BF16) {
             launch_qsa_sparse_gqa_bf16(
@@ -1100,13 +1109,41 @@ void Qwen4Model::mark_sampling_seen(int32_t token_id) {
     }
 }
 
-void Qwen4Model::enqueue_decode_m1_body() {
+bool Qwen4Model::launch_decode_m1(bool sampled) {
+    // Re-evaluate after every prefix restore, verification or reset. Both
+    // the first sparse row and the last dense row can occur on replay.
+    const bool dense = state_.cur_pos < ModelConfig::IDX_MAX_SELECTED;
+    auto& entry = decode_graphs_[sampled][dense];
+    if (!entry.exec) {
+        if (cudaStreamBeginCapture(stream_, cudaStreamCaptureModeThreadLocal) != cudaSuccess)
+            return false;
+        enqueue_decode_m1_body(dense);
+        if (sampled) {
+            launch_sample_candidates_bf16_dyn(
+                d_logits_, d_seen_mask_, w_->vocab_size, d_sample_params_,
+                d_sample_hist_, d_sample_meta_, d_sample_buf_, stream_);
+            cudaMemcpyAsync(h_sample_buf_, d_sample_buf_, sizeof(GpuSampleCandBuf),
+                            cudaMemcpyDeviceToHost, stream_);
+        } else {
+            launch_argmax_bf16(d_logits_, w_->vocab_size, d_argmax_, stream_);
+        }
+        if (cudaStreamEndCapture(stream_, &entry.graph) != cudaSuccess) return false;
+        if (cudaGraphInstantiate(&entry.exec, entry.graph, nullptr, nullptr, 0) != cudaSuccess) {
+            cudaGraphDestroy(entry.graph);
+            entry = {};
+            return false;
+        }
+    }
+    return cudaGraphLaunch(entry.exec, stream_) == cudaSuccess;
+}
+
+void Qwen4Model::enqueue_decode_m1_body(bool dense_qsa) {
     launch_embed_lookup_w8(d_tok_ids_, 1, w_->embed_tokens.packed, w_->embed_tokens.scale,
                            d_embed_, ModelConfig::HIDDEN_SIZE, stream_);
     launch_hc_expand(d_embed_, d_H_, 1, ModelConfig::HC_COUNT, ModelConfig::HIDDEN_SIZE, stream_);
     int lin_idx = 0, full_idx = 0;
     for (int l = 0; l < w_->num_layers; ++l) {
-        run_layer(w_->layers[l], l, lin_idx, full_idx, 1, 0, false, nullptr, d_cur_pos_);
+        run_layer(w_->layers[l], l, lin_idx, full_idx, 1, 0, false, nullptr, d_cur_pos_, true, dense_qsa);
         if (w_->layers[l].is_full) ++full_idx;
         else ++lin_idx;
     }
@@ -1189,19 +1226,7 @@ int32_t Qwen4Model::forward_token_and_sample(
     cudaMemcpyAsync(d_cur_pos_, &cur_pos_val, sizeof(int32_t), cudaMemcpyHostToDevice, stream_);
     cudaMemcpyAsync(d_sample_params_, &gsp, sizeof(GpuSampleParams), cudaMemcpyHostToDevice, stream_);
 
-    if (!decode_sample_graph_exec_) {
-        cudaStreamBeginCapture(stream_, cudaStreamCaptureModeThreadLocal);
-        enqueue_decode_m1_body();
-        launch_sample_candidates_bf16_dyn(
-            d_logits_, d_seen_mask_, V, d_sample_params_,
-            d_sample_hist_, d_sample_meta_, d_sample_buf_, stream_);
-        cudaMemcpyAsync(h_sample_buf_, d_sample_buf_, sizeof(GpuSampleCandBuf),
-                        cudaMemcpyDeviceToHost, stream_);
-        cudaStreamEndCapture(stream_, &decode_sample_graph_);
-        cudaGraphInstantiate(&decode_sample_graph_exec_, decode_sample_graph_, nullptr, nullptr, 0);
-    }
-
-    cudaGraphLaunch(decode_sample_graph_exec_, stream_);
+    if (!launch_decode_m1(true)) return -1;
     if (dflash2_ && dflash2_->loaded()) {
         dflash2_->commit_taps(d_df_taps_, 1, state_.cur_pos, stream_);
     }
@@ -1237,15 +1262,7 @@ int32_t Qwen4Model::forward_multimodal(
         int32_t cur_pos_val = state_.cur_pos;
         cudaMemcpyAsync(d_cur_pos_, &cur_pos_val, sizeof(int32_t), cudaMemcpyHostToDevice, stream_);
 
-        if (!decode_graph_exec_) {
-            cudaStreamBeginCapture(stream_, cudaStreamCaptureModeThreadLocal);
-            enqueue_decode_m1_body();
-            launch_argmax_bf16(d_logits_, w_->vocab_size, d_argmax_, stream_);
-            cudaStreamEndCapture(stream_, &decode_graph_);
-            cudaGraphInstantiate(&decode_graph_exec_, decode_graph_, nullptr, nullptr, 0);
-        }
-
-        cudaGraphLaunch(decode_graph_exec_, stream_);
+        if (!launch_decode_m1(false)) return -1;
         if (dflash2_ && dflash2_->loaded()) {
             dflash2_->commit_taps(d_df_taps_, 1, state_.cur_pos, stream_);
         }
@@ -1453,7 +1470,7 @@ bool Qwen4Model::forward_batch_decode(
                     launch_causal_conv1d_silu(qkv_b, conv_st, lw.lin.conv1d_w, 1, M::LIN_QKV_DIM, nullptr, s);
                     launch_gated_deltanet_recurrent_m1_norm(
                         qkv_b, z_b, a_b, b_b, lw.lin.A_log, lw.lin.dt_bias, lw.lin.norm_w,
-                        ssm_st, norm_b, h.gdn_completion_,
+                        ssm_st, norm_b, nullptr,
                         M::LIN_K_HEADS, M::LIN_V_HEADS, M::LIN_HEAD_DIM, M::RMS_EPS, s);
                 }
 
@@ -1703,7 +1720,7 @@ bool Qwen4Model::enqueue_prefill(
         int lin_idx = 0, full_idx = 0;
         for (int l = 0; l < w_->num_layers; ++l) {
             run_layer(w_->layers[l], l, lin_idx, full_idx, chunk, state_.cur_pos, false,
-                      chunk_pos3d, nullptr, taps);
+                      chunk_pos3d, nullptr, taps, state_.cur_pos + chunk <= ModelConfig::IDX_MAX_SELECTED);
             if (w_->layers[l].is_full) ++full_idx;
             else ++lin_idx;
         }
@@ -1874,14 +1891,6 @@ std::vector<int32_t> Qwen4Model::verify_draft_tokens_impl(
         cudaMemcpyAsync(d_ple_conv_bak_, state_.ple_conv_state,
                         static_cast<size_t>(ModelConfig::HC_HIDDEN_SIZE) * ModelConfig::PLE_CONV_STATE_LEN * 2,
                         cudaMemcpyDeviceToDevice, stream_);
-        if (state_.num_full > 0) {
-            cudaMemcpyAsync(d_idx_tk_bak_, state_.idx_tail_k,
-                            static_cast<size_t>(state_.num_full) * ModelConfig::IDX_COMPRESS_RATIO * ModelConfig::IDX_HEAD_DIM * 2,
-                            cudaMemcpyDeviceToDevice, stream_);
-            cudaMemcpyAsync(d_idx_tp_bak_, state_.idx_tail_pos,
-                            static_cast<size_t>(state_.num_full) * ModelConfig::IDX_COMPRESS_RATIO * sizeof(int3),
-                            cudaMemcpyDeviceToDevice, stream_);
-        }
         launch_embed_lookup_w8(d_tok_ids_, T, w_->embed_tokens.packed, w_->embed_tokens.scale,
                                d_embed_, ModelConfig::HIDDEN_SIZE, stream_);
         launch_hc_expand(d_embed_, d_H_, T, ModelConfig::HC_COUNT, ModelConfig::HIDDEN_SIZE, stream_);
@@ -1985,7 +1994,7 @@ std::vector<int32_t> Qwen4Model::verify_draft_tokens_impl(
         }
     }
 
-    // Commit every layer in two grids. Input captures have a fixed
+    // Commit GDN in two grids. Input captures have a fixed
     // MAX_MTP_VERIFY stride, regardless of the number of accepted rows.
     launch_commit_compact_conv(state_.gdn_conv_state, d_gdn_conv_raw_, state_.gdn_conv_state,
                                ModelConfig::LIN_QKV_DIM, 3, n_accept, stream_,
@@ -1995,31 +2004,16 @@ std::vector<int32_t> Qwen4Model::verify_draft_tokens_impl(
                               ModelConfig::LIN_V_HEADS, ModelConfig::LIN_HEAD_DIM,
                               n_accept, stream_, state_.num_linear, MAX_MTP_VERIFY);
 
+    // Verification already compressed every complete accepted group using
+    // the original tail. Later groups remain outside the causal range.
+    launch_commit_qsa_indexer_tail(d_idx_qk_raw_, state_.idx_tail_k, state_.idx_tail_pos,
+                                   state_.num_full, MAX_MTP_VERIFY, pos_start, n_accept,
+                                   d_rope_delta_, stream_);
+
     if (n_accept < T) {
         cudaMemcpyAsync(state_.ple_ctx_ids, ple_ctx_host_, 2 * sizeof(int32_t), cudaMemcpyHostToDevice, stream_);
         launch_commit_compact_conv(d_ple_conv_bak_, d_ple_conv_raw_, state_.ple_conv_state,
                                    ModelConfig::HC_HIDDEN_SIZE, ModelConfig::PLE_CONV_STATE_LEN, n_accept, stream_);
-
-        int fi = 0;
-        for (int l = 0; l < w_->num_layers; ++l) {
-            const auto& lw = w_->layers[l];
-            if (lw.is_full) {
-                __nv_bfloat16* idx_ck = state_.idx_compressed_k + static_cast<size_t>(fi) * state_.max_blocks * ModelConfig::IDX_HEAD_DIM;
-                __nv_bfloat16* idx_tk = state_.idx_tail_k + static_cast<size_t>(fi) * ModelConfig::IDX_COMPRESS_RATIO * ModelConfig::IDX_HEAD_DIM;
-                int3* idx_tp = state_.idx_tail_pos + static_cast<size_t>(fi) * ModelConfig::IDX_COMPRESS_RATIO;
-                const __nv_bfloat16* tk_bak = d_idx_tk_bak_ + static_cast<size_t>(fi) * ModelConfig::IDX_COMPRESS_RATIO * ModelConfig::IDX_HEAD_DIM;
-                const int3* tp_bak = d_idx_tp_bak_ + static_cast<size_t>(fi) * ModelConfig::IDX_COMPRESS_RATIO;
-                const __nv_bfloat16* qk_raw = d_idx_qk_raw_ + static_cast<size_t>(fi) * MAX_MTP_VERIFY * ModelConfig::IDX_QK_DIM;
-
-                cudaMemcpyAsync(idx_tk, tk_bak, ModelConfig::IDX_COMPRESS_RATIO * ModelConfig::IDX_HEAD_DIM * 2, cudaMemcpyDeviceToDevice, stream_);
-                cudaMemcpyAsync(idx_tp, tp_bak, ModelConfig::IDX_COMPRESS_RATIO * sizeof(int3), cudaMemcpyDeviceToDevice, stream_);
-                launch_qsa_indexer_qk_and_compress(
-                    qk_raw, lw.full.indexer.q_layernorm, lw.full.indexer.k_layernorm,
-                    nullptr, pos_start, n_accept, d_idx_q_, idx_ck, idx_tk, idx_tp,
-                    ModelConfig::ROPE_THETA, ModelConfig::RMS_EPS, true, stream_, nullptr, d_rope_delta_);
-                ++fi;
-            }
-        }
     }
 
     // 6. Commit accepted target taps [0 .. n_accept-1] into DFlash 2 KV rings if loaded
@@ -2134,7 +2128,7 @@ void Qwen4Model::profile_breakdown(int long_ctx_pos) {
                     t_gdn_rec += timed([&] {
                         launch_gated_deltanet_recurrent_m1_norm(
                             d_gdn_qkv_, d_gdn_z_, d_gdn_a_, d_gdn_b_, lw.lin.A_log, lw.lin.dt_bias, lw.lin.norm_w,
-                            ssm_st, d_gdn_norm_, gdn_completion_,
+                            ssm_st, d_gdn_norm_, nullptr,
                             ModelConfig::LIN_K_HEADS, ModelConfig::LIN_V_HEADS, ModelConfig::LIN_HEAD_DIM,
                             ModelConfig::RMS_EPS, stream_);
                     });

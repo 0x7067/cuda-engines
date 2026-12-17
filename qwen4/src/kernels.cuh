@@ -279,7 +279,7 @@ void launch_gated_deltanet_recurrent_m1_norm(
     const uint16_t* norm_w,              // [128]
     float* ssm_state,                    // [32, 128, 128] FP32
     __nv_bfloat16* norm_out,             // [1, 32, 128]
-    int32_t* completion,
+    int32_t* completion,                // legacy ABI, one CTA per head needs no counters
     int n_k_heads, int n_v_heads, int head_dim, float rms_eps,
     cudaStream_t s, int qkv_stride = 8192);
 // Qwen4 GDN output norm uses SIGMOID(z) (NOT SiLU!), with bare weight (NO +1).
@@ -351,13 +351,20 @@ void launch_qsa_indexer_qk_and_compress(
     const uint16_t* k_ln_w,              // [128] (+1)
     const int32_t* d_pos_arr,            // [1] or nullptr
     int host_pos_start, int T,
-    __nv_bfloat16* q_idx_out,            // [T, 4, 128]
+    __nv_bfloat16* q_idx_out,            // [T, 4, 128] or null for keys only
     __nv_bfloat16* compressed_k_cache,   // [max_blocks, 128]
     __nv_bfloat16* tail_k_buf,           // [4, 128] (incomplete group buffer)
     int3* tail_pos_buf,                  // [4] (M-RoPE positions of tail tokens)
     float rope_theta, float eps, bool commit_tail, cudaStream_t s,
     const int3* positions = nullptr,
     const int32_t* d_rope_delta = nullptr);
+
+// After speculative compression with commit_tail=false, retain the accepted
+// prefix of qk [layers, row_stride, 640]. Complete blocks are already in KV.
+void launch_commit_qsa_indexer_tail(
+    const __nv_bfloat16* qk, __nv_bfloat16* tail_k, int3* tail_pos,
+    int layers, int row_stride, int pos_start, int accepted,
+    const int32_t* d_rope_delta, cudaStream_t s);
 
 // QSA Indexer Step 2:
 //   For each query token t (at causal position pos_t = pos_start + t):
