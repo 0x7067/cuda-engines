@@ -4509,6 +4509,141 @@ __global__ void w8a16_marlin_prefill_kernel(
     }
 }
 
+// Decode: prepare the exact A fragments and correction sums once, instead
+// of computing them again in every 64-column CTA. Read the scratch on the
+// same stream. The 136-group capacity covers the 17,408-column down input.
+struct MarlinW4Input {
+    float sum[136][8];
+    uint4 frag[136][4][32];
+};
+static_assert(sizeof(MarlinW4Input) == MARLIN_W4_WORKSPACE_FLOATS * sizeof(float));
+
+__global__ void prepare_w4_input(const __nv_bfloat16* __restrict__ x, int M, int K,
+                                 MarlinW4Input* __restrict__ input) {
+    // Two 128-thread blocks per group. A warp owns one row, including
+    // zero padding. Lane 4*cp+j handles iteration j of load_sA_and_sum.
+    int row = (blockIdx.x & 1) * 4 + (threadIdx.x >> 5);
+    int g = blockIdx.x >> 1;
+    int cp = (threadIdx.x >> 2) & 7;
+    int j = threadIdx.x & 3;
+    uint32_t lo = 0, hi = 0;
+    if (row < M) {
+        const auto* p = reinterpret_cast<const uint32_t*>(x + row * K + g * 128 + cp * 16 + j * 2);
+        lo = p[0];
+        hi = p[4];
+    }
+    uint32_t lo2 = __shfl_xor_sync(0xffffffffu, lo, 4);
+    uint32_t hi2 = __shfl_xor_sync(0xffffffffu, hi, 4);
+    if ((cp & 1) == 0)
+        input->frag[g][cp >> 1][row * 4 + j] = make_uint4(lo, hi, lo2, hi2);
+
+    float2 f0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&lo));
+    float2 f1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&hi));
+    float part = f0.x + f0.y + f1.x + f1.y;
+    float sum = 0.0f;
+#pragma unroll
+    for (int i = 0; i < 4; ++i) sum += __shfl_sync(0xffffffffu, part, i, 4);
+    // The former XOR 4,2,1 across cp becomes XOR 16,8,4 across 4*cp+j.
+#pragma unroll
+    for (int d = 16; d >= 4; d >>= 1) sum += __shfl_xor_sync(0xffffffffu, sum, d);
+    if ((threadIdx.x & 31) == 0) input->sum[g][row] = sum;
+}
+
+struct MarlinW4Group {
+    uint4 a[4], w0, w1;
+    __half2 s0, s1;
+    float sum;
+};
+
+__device__ __forceinline__ MarlinW4Group read_w4_group(
+    const MarlinW4Input* input, const uint4* w, const __half2* s, int g, int lane) {
+    MarlinW4Group group;
+    // Weights are streamed once. The same activation fragments are read
+    // by every output tile.
+    group.w0 = __ldcs(w + g * 64);
+    group.w1 = __ldcs(w + g * 64 + 32);
+    group.s0 = s[g * 8];
+    group.s1 = s[g * 8 + 4];
+#pragma unroll
+    for (int i = 0; i < 4; ++i) group.a[i] = input->frag[g][i][lane];
+    group.sum = input->sum[g][lane >> 2];
+    return group;
+}
+
+__device__ __forceinline__ void accumulate_w4_group(float acc[4], const MarlinW4Group& group) {
+    uint32_t ws[2][4] = {
+        {group.w0.x, group.w0.y, group.w1.x, group.w1.y},
+        {group.w0.z, group.w0.w, group.w1.z, group.w1.w},
+    };
+    float ga[2][4] = {};
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        uint4 f = group.a[i];
+#pragma unroll
+        for (int k = 0; k < 2; ++k) {
+            uint32_t a[4] = {k ? f.z : f.x, 0, k ? f.w : f.y, 0};
+#pragma unroll
+            for (int st = 0; st < 2; ++st) {
+                uint32_t b[2] = {
+                    ((ws[st][i] >> (k * 8)) & 0x000F000Fu) | 0x43004300u,
+                    ((ws[st][i] >> (k * 8 + 4)) & 0x000F000Fu) | 0x43004300u,
+                };
+                mma_m16n8k16_bf16(ga[st], a, b);
+            }
+        }
+    }
+    float2 s0 = __half22float2(group.s0), s1 = __half22float2(group.s1);
+    float correction = group.sum * 136.0f;
+    acc[0] = fmaf(ga[0][0] - correction, s0.x, acc[0]);
+    acc[1] = fmaf(ga[0][1] - correction, s0.y, acc[1]);
+    acc[2] = fmaf(ga[1][0] - correction, s1.x, acc[2]);
+    acc[3] = fmaf(ga[1][1] - correction, s1.y, acc[3]);
+}
+
+template<bool Split>
+__global__ void w4a16_marlin_decode_kernel(
+    const MarlinW4Input* __restrict__ input,
+    const uint4* __restrict__ weights, const __half2* __restrict__ scales,
+    __nv_bfloat16* __restrict__ out, float* __restrict__ split_buf,
+    int M, int N, int K, int split_k) {
+    int lane = threadIdx.x & 31;
+    int row = lane >> 2;
+    int tile = blockIdx.x * 4 + (threadIdx.x >> 5);
+    int sk = blockIdx.y;
+    int groups = K >> 7;
+    // The five supported shapes divide exactly into equal K ranges.
+    int width = Split ? groups / split_k : groups;
+    int start = sk * width, end = start + width;
+    const uint4* w = weights + tile * (groups * 64) + lane;
+    const __half2* s = scales + tile * (groups * 8) + (lane & 3);
+    float acc[4] = {};
+    // The full gate-up projection has a 40-group loop. Overlap one
+    // read with the preceding MMA. Shorter split ranges use fewer registers.
+    MarlinW4Group next;
+    if constexpr (!Split) next = read_w4_group(input, w, s, start, lane);
+#pragma unroll 1
+    for (int g = start; g < end; ++g) {
+        if constexpr (Split) {
+            accumulate_w4_group(acc, read_w4_group(input, w, s, g, lane));
+        } else {
+            MarlinW4Group current = next;
+            if (g + 1 < end) next = read_w4_group(input, w, s, g + 1, lane);
+            accumulate_w4_group(acc, current);
+        }
+    }
+    if (row >= M) return;
+    int col = tile * 16 + (lane & 3) * 2;
+    if constexpr (Split) {
+        float* p = split_buf + (sk * M + row) * N + col;
+        *reinterpret_cast<float2*>(p) = make_float2(acc[0], acc[1]);
+        *reinterpret_cast<float2*>(p + 8) = make_float2(acc[2], acc[3]);
+    } else {
+        __nv_bfloat16* p = out + row * N + col;
+        *reinterpret_cast<__nv_bfloat162*>(p) = __floats2bfloat162_rn(acc[0], acc[1]);
+        *reinterpret_cast<__nv_bfloat162*>(p + 8) = __floats2bfloat162_rn(acc[2], acc[3]);
+    }
+}
+
 template <int BM, bool M_LE8, bool SPLIT_K>
 __global__ void w4a16_marlin_kernel(
     const __nv_bfloat16* __restrict__ x,
@@ -4662,7 +4797,7 @@ __global__ void w4a16_marlin_kernel(
     }
 }
 
-template <int BM, bool M_LE8, bool SPLIT_K>
+template <int BM, bool M_LE8, bool SPLIT_K, bool ASYNC8 = false>
 __global__ void w8a16_marlin_kernel(
     const __nv_bfloat16* __restrict__ x,
     const uint32_t* __restrict__ W_marlin,
@@ -4673,7 +4808,8 @@ __global__ void w8a16_marlin_kernel(
     constexpr int MTILES = (BM == 16) ? 1 : 2;
     constexpr int ACC_REGS = M_LE8 ? 2 : 4;
 
-    __shared__ __nv_bfloat16 s_A[BM][136];
+    static_assert(!ASYNC8 || (BM == 16 && M_LE8 && !SPLIT_K));
+    __shared__ __align__(16) __nv_bfloat16 s_A[ASYNC8 ? 8 : BM][136];
 
     int tid = threadIdx.x;
     int warp = tid >> 5;
@@ -4706,7 +4842,19 @@ __global__ void w8a16_marlin_kernel(
                           static_cast<int64_t>(n_tile) * n_groups * 8 + t;
 
     for (int g = g_start; g < g_end; ++g) {
-        load_sA_and_sum<BM>(x, M, K, m0, g << 7, tid, s_A, nullptr);
+        if constexpr (ASYNC8) {
+            // Only MMA rows 0..7 read shared memory. One 16-byte copy per
+            // thread supplies the same tile, including zeroes for absent rows.
+            // Keep the source pointer valid even when the copy length is zero.
+            const int row = tid >> 4;
+            const int col = (tid & 15) * 8;
+            const auto* src = x + static_cast<int64_t>(row < M ? row : 0) * K + (g << 7) + col;
+            cp_async_cg_16_zero(&s_A[row][col], src, row < M);
+            cp_async_commit();
+            cp_async_wait_group<0>();
+        } else {
+            load_sA_and_sum<BM>(x, M, K, m0, g << 7, tid, s_A, nullptr);
+        }
         __syncthreads();
 
         if (n_tile * 16 < N) {
@@ -4824,7 +4972,7 @@ int compute_marlin_split_k(int M, int N, int K) {
 
 void launch_w4a16_marlin(
     const __nv_bfloat16* x, const uint32_t* W_marlin, const uint16_t* scales_marlin,
-    __nv_bfloat16* out, int M, int N, int K, cudaStream_t s) {
+    __nv_bfloat16* out, int M, int N, int K, cudaStream_t s, float* workspace) {
     if (M <= 0) return;
     int n_blocks = (N + 63) / 64;
     int split_k = compute_marlin_split_k(M, N, K);
@@ -4832,16 +4980,35 @@ void launch_w4a16_marlin(
     if (split_k > 1 && sb == nullptr) split_k = 1;
 
     if (M <= 8) {
-        if (split_k > 1) {
+        bool prepared = workspace && (reinterpret_cast<uintptr_t>(workspace) & 15) == 0 &&
+            ((K == 5120 && N == 34816 && split_k == 1) ||
+             (K == 5120 && (N == 16384 || N == 14336) && split_k == 2) ||
+             (K == 6144 && N == 5120 && split_k == 6) ||
+             (K == 17408 && N == 5120 && split_k == 8));
+        if (prepared) {
+            auto* input = reinterpret_cast<MarlinW4Input*>(workspace);
+            const auto* weights = reinterpret_cast<const uint4*>(W_marlin);
+            const auto* scales = reinterpret_cast<const __half2*>(scales_marlin);
+            prepare_w4_input<<<K / 64, 128, 0, s>>>(x, M, K, input);
+            dim3 grid(n_blocks, split_k);
+            if (split_k > 1)
+                w4a16_marlin_decode_kernel<true><<<grid, 128, 0, s>>>(
+                    input, weights, scales, out, sb, M, N, K, split_k);
+            else
+                w4a16_marlin_decode_kernel<false><<<grid, 128, 0, s>>>(
+                    input, weights, scales, out, nullptr, M, N, K, 1);
+        } else if (split_k > 1) {
             dim3 grid(n_blocks, split_k);
             w4a16_marlin_kernel<16, true, true><<<grid, 128, 0, s>>>(
                 x, W_marlin, scales_marlin, out, sb, M, N, K, split_k);
-            dim3 rgrid((N / 2 + 255) / 256, M);
-            split_k_reduce_bf16_kernel<<<rgrid, 256, 0, s>>>(sb, out, M, N, split_k);
         } else {
             dim3 grid(n_blocks, 1);
             w4a16_marlin_kernel<16, true, false><<<grid, 128, 0, s>>>(
                 x, W_marlin, scales_marlin, out, nullptr, M, N, K, 1);
+        }
+        if (split_k > 1) {
+            dim3 rgrid((N / 2 + 255) / 256, M);
+            split_k_reduce_bf16_kernel<<<rgrid, 256, 0, s>>>(sb, out, M, N, split_k);
         }
         return;
     }
@@ -4896,8 +5063,13 @@ void launch_w8a16_marlin(
             split_k_reduce_bf16_kernel<<<rgrid, 256, 0, s>>>(sb, out, M, N, split_k);
         } else {
             dim3 grid(n_blocks, 1);
-            w8a16_marlin_kernel<16, true, false><<<grid, 128, 0, s>>>(
-                x, W_marlin, scales_marlin, out, nullptr, M, N, K, 1);
+            if ((reinterpret_cast<uintptr_t>(x) & 15) == 0 && K % 128 == 0) {
+                w8a16_marlin_kernel<16, true, false, true><<<grid, 128, 0, s>>>(
+                    x, W_marlin, scales_marlin, out, nullptr, M, N, K, 1);
+            } else {
+                w8a16_marlin_kernel<16, true, false><<<grid, 128, 0, s>>>(
+                    x, W_marlin, scales_marlin, out, nullptr, M, N, K, 1);
+            }
         }
         return;
     }

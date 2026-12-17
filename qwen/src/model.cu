@@ -25,15 +25,20 @@ namespace {
         }                                                                       \
     } while (0)
 
-inline void dispatch_w4a16(const ModelWeights& w, const QuantLinear& ql,
-                           const __nv_bfloat16* x, __nv_bfloat16* out,
-                           int M, cudaStream_t s) {
-    if (w.is_marlin) {
-        launch_w4a16_marlin(x, ql.packed, ql.scale, out, M, ql.N, ql.K, s);
-    } else {
-        launch_w4a16_linear(x, ql.packed, ql.scale, out, M, ql.N, ql.K, s);
+// W4 projections and GQA finish on the same model stream before the
+// next user of the workspace. Captured graphs retain the device pointer.
+struct W4Dispatch {
+    float* workspace;
+
+    void operator()(const ModelWeights& w, const QuantLinear& ql,
+                    const __nv_bfloat16* x, __nv_bfloat16* out, int M, cudaStream_t s) const {
+        if (w.is_marlin) {
+            launch_w4a16_marlin(x, ql.packed, ql.scale, out, M, ql.N, ql.K, s, workspace);
+        } else {
+            launch_w4a16_linear(x, ql.packed, ql.scale, out, M, ql.N, ql.K, s);
+        }
     }
-}
+};
 
 inline void dispatch_w8a16(const ModelWeights& w, const QuantLinear& ql,
                            const __nv_bfloat16* x, __nv_bfloat16* out,
@@ -527,7 +532,9 @@ bool QwenEngine::alloc_runtime_buffers(bool need_mtp_buffers) {
     }
     d_q_rot_ = static_cast<__nv_bfloat16*>(alloc_dev(MAX_CHUNK * 6144ULL * sizeof(__nv_bfloat16)));
     d_gate_rot_ = static_cast<__nv_bfloat16*>(alloc_dev(MAX_CHUNK * 6144ULL * sizeof(__nv_bfloat16)));
-    d_gqa_split_ = static_cast<float*>(alloc_dev(static_cast<size_t>(MAX_T_VER) * 24 * 32 * 258 * sizeof(float)));
+    constexpr size_t gqa_floats = MAX_T_VER * 24 * 32 * 258;
+    static_assert(gqa_floats >= MARLIN_W4_WORKSPACE_FLOATS);
+    d_gqa_split_ = static_cast<float*>(alloc_dev(gqa_floats * sizeof(float)));
 
     // Short GDN batches prepare 4,192 floats per step before the MLP.
     static_assert(MAX_T_VER * 4192 * sizeof(float) <= MAX_CHUNK * 34816 * sizeof(__nv_bfloat16));
@@ -1303,6 +1310,7 @@ void QwenEngine::restore_prefix_checkpoint(uint64_t ckpt_id) try {
 }
 
 void QwenEngine::run_target_layers(int T, int pos_start, bool use_d_pos, bool save_compact, const int3* positions) {
+    const W4Dispatch dispatch_w4a16{d_gqa_split_};
     const int32_t* d_pos_arg = use_d_pos ? d_pos_ : nullptr;
     int kv_hint = use_d_pos ? max_ctx_ : (pos_start + T);
 
@@ -2911,6 +2919,7 @@ void QwenEngine::save_prefix_from_slot(int slot, const std::vector<int32_t>& tok
 }
 
 void QwenEngine::run_target_layers_slot(int slot, int T, int pos_start) {
+    const W4Dispatch dispatch_w4a16{d_gqa_split_};
     const auto& sa = batch_slots_[slot];
     int kv_hint = pos_start + T;
     int lin_idx = 0;
@@ -3047,6 +3056,7 @@ void QwenEngine::run_target_layers_slot(int slot, int T, int pos_start) {
 }
 
 void QwenEngine::run_target_layers_batch(const int* slot_ids, const int* positions, int B, bool use_d_pos) {
+    const W4Dispatch dispatch_w4a16{d_gqa_split_};
     int lin_idx = 0;
     int full_idx = 0;
 
@@ -3227,6 +3237,7 @@ void QwenEngine::run_target_batch_graph(const int* slot_ids, const int* position
 }
 
 void QwenEngine::run_target_layers_batch_spec(const int* slot_ids, int B, int T_ver, int kv_hint) {
+    const W4Dispatch dispatch_w4a16{d_gqa_split_};
     const int M = B * T_ver;
     // Marlin uses the same split tree up to 16 rows. Legacy packed
     // weights switch from GEMV to a different MMA sum above eight rows.

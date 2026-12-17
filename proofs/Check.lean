@@ -22,6 +22,8 @@ import FirstChoice
 import Generation
 import Graph
 import Marlin
+import MarlinW4
+import MarlinW8
 import Memory
 import Midpoint
 import MoeDecode

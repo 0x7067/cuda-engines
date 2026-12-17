@@ -30,9 +30,12 @@ void launch_w4a16_linear(
     const __nv_bfloat16* x, const uint32_t* W_packed, const uint16_t* scales_f16,
     __nv_bfloat16* out, int M, int N, int K, cudaStream_t s);
 
+// Optional per-stream scratch for 1..8 rows. Provide at least this many
+// floats, 16-byte aligned and disjoint from inputs, output and split sums.
+inline constexpr int MARLIN_W4_WORKSPACE_FLOATS = 136 * (8 + 4 * 32 * 4);
 void launch_w4a16_marlin(
     const __nv_bfloat16* x, const uint32_t* W_marlin, const uint16_t* scales_marlin,
-    __nv_bfloat16* out, int M, int N, int K, cudaStream_t s);
+    __nv_bfloat16* out, int M, int N, int K, cudaStream_t s, float* workspace = nullptr);
 
 // W8A16 (INT8 packed 4/u32, offset 128, group_size 128, F16 scales)
 void launch_w8a16_linear(

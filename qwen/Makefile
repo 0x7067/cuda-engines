@@ -13,7 +13,7 @@ LDFLAGS   := -ldl -lpthread -lrt
 
 all: $(BUILD_DIR)/qwen-cuda
 
-tests: $(BUILD_DIR)/test_golden $(BUILD_DIR)/test_tokenizer $(BUILD_DIR)/test_loader $(BUILD_DIR)/test_gemm $(BUILD_DIR)/test_parsers $(BUILD_DIR)/test_kernels $(BUILD_DIR)/test_vision $(BUILD_DIR)/test_dflash2 $(BUILD_DIR)/test_decode_exact $(BUILD_DIR)/test_batch_retirement
+tests: $(BUILD_DIR)/test_golden $(BUILD_DIR)/test_tokenizer $(BUILD_DIR)/test_loader $(BUILD_DIR)/test_gemm $(BUILD_DIR)/test_parsers $(BUILD_DIR)/test_kernels $(BUILD_DIR)/test_vision $(BUILD_DIR)/test_dflash2 $(BUILD_DIR)/test_decode_exact $(BUILD_DIR)/test_marlin_w4 $(BUILD_DIR)/test_marlin_w8 $(BUILD_DIR)/test_batch_retirement
 
 $(BUILD_DIR):
 	mkdir -p $(BUILD_DIR)
@@ -77,7 +77,7 @@ $(BUILD_DIR)/test_kernels: tests/test_kernels.cu $(BUILD_DIR)/kernels.o $(WEIGHT
 $(BUILD_DIR)/test_reduction_reuse: ../common/test_reduction_reuse.cu src/kernels.cu src/kernels.cuh ../common/wht4.cuh ../common/paired_sum.cuh | $(BUILD_DIR)
 	$(NVCC) $(NVCCFLAGS) -lineinfo -DTEST_QWEN $< -o $@ $(LDFLAGS)
 
-$(BUILD_DIR)/test_decode_exact: tests/test_decode_exact.cu src/kernels.cu src/kernels.cuh ../common/wht4.cuh ../common/paired_sum.cuh | $(BUILD_DIR)
+$(BUILD_DIR)/test_decode_exact $(BUILD_DIR)/test_marlin_w4 $(BUILD_DIR)/test_marlin_w8: $(BUILD_DIR)/%: tests/%.cu src/kernels.cu src/kernels.cuh ../common/wht4.cuh ../common/paired_sum.cuh | $(BUILD_DIR)
 	$(NVCC) $(NVCCFLAGS) -Isrc $< -o $@ $(LDFLAGS)
 
 $(BUILD_DIR)/test_parsers: tests/test_parsers.cpp $(BUILD_DIR)/tokenizer.o src/parsers.hpp ../common/qwen_parsers.hpp src/json.hpp ../common/json.hpp | $(BUILD_DIR)
