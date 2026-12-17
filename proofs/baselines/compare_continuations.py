@@ -1,6 +1,7 @@
 """Record and audit the full-score replays of Qwen4 and Inkling generations."""
 
 import argparse
+from contextlib import ExitStack
 from hashlib import sha256
 from pathlib import Path
 
@@ -55,6 +56,48 @@ def methods(name):
     return ("bf16", "reconstructed-dense" if name == "swift" else "reconstructed")
 
 
+def scan_scores(path, methods, rows, vocab, output):
+    """Hash, compare and select from the same bytes, one block per input."""
+    modes = ("serial", *methods)
+    digests = {m: sha256() for m in modes}
+    picks = {m: [] for m in modes}
+    identical, first = {}, {}
+    with ExitStack() as stack:
+        files = {m: stack.enter_context((path / f"{m}.decode").open("rb")) for m in modes}
+        for i, (_, generated) in enumerate(rows):
+            for m in methods:
+                identical[m, i] = 0
+            for start in range(0, len(generated), 8):
+                expected = generated[start:start+8]
+                n = len(expected)
+                size = n * vocab * 4
+                for m, f in files.items():
+                    raw = f.read(size)
+                    if len(raw) != size:
+                        raise ValueError(f"Truncated scores in {f.name}")
+                    digests[m].update(raw)
+                    scores = np.frombuffer(raw, "<f4").reshape(n, vocab)
+                    ids = proposals(scores, n, vocab)
+                    picks[m].extend(ids)
+                    if m == "serial":
+                        if ids != list(expected):
+                            raise ValueError(f"Instrumented serial choices differ in {path.name}")
+                        serial = scores
+                        continue
+                    # Compare the bits, including the sign of a zero.
+                    same = np.all(scores.view("<u4") == serial.view("<u4"), axis=1)
+                    identical[m, i] += int(same.sum())
+                    if (m, i) not in first:
+                        j = shared(ids, expected)
+                        if j < n:
+                            file = f"{path.name}/{m}-{i}-{start+j}.first"
+                            first[m, i] = save_pair(file, vocab, scores[j], serial[j], output)
+        for f in files.values():
+            if f.read(1):
+                raise ValueError(f"Trailing data in {f.name}")
+    return picks, digests, identical, first
+
+
 def capture(root, output=None):
     table = [HEADER]
     runs, winners, hashes, pairs, pins = [], [], [], [], []
@@ -71,16 +114,12 @@ def capture(root, output=None):
         vocab = width(name)
         if output:
             (output / name).mkdir()
-        for mode in ("serial", *methods(name)):
+        choices, digests, same, differences = scan_scores(path, methods(name), rows, vocab, output)
+        for mode, picks in choices.items():
             file = f"{name}/{mode}.decode"
-            data = np.memmap(root / file, "<f4", "r").reshape(-1, vocab)
-            picks = proposals(data, len(ids), vocab)
-            hashes.append(f"{sha256(data).hexdigest()}  {file}\n")
+            hashes.append(f"{digests[mode].hexdigest()}  {file}\n")
             winners.append("\t".join(map(str, (file, vocab, *picks))) + "\n")
             if mode == "serial":
-                if ids != picks:
-                    raise ValueError(f"Greedy choices differ from the instrumented serial run for {name}")
-                serial = data
                 continue
             start = 0
             for i, (trial, (_, generated)) in enumerate(zip(trials, rows, strict=True)):
@@ -88,13 +127,12 @@ def capture(root, output=None):
                 ix = slice(start, start + size)
                 common = shared(picks[ix], generated)
                 hits = sum(a == b for a, b in zip(picks[ix], generated, strict=True))
-                identical = sum(a.tobytes() == b.tobytes() for a, b in zip(data[ix], serial[ix], strict=True))
+                identical = same[mode, i]
                 first = "—"
                 if common < size:
                     at = start + common
                     first = f"{picks[at]} / {ids[at]}"
-                    entry, pin = save_pair(f"{name}/{mode}-{i}-{common}.first", vocab,
-                                           data[at], serial[at], output)
+                    entry, pin = differences[mode, i]
                     pairs.append(entry)
                     pins.append(pin)
                 table.append(f"| {name} | {mode} | {trial} | {common}/{size} | {first} | "

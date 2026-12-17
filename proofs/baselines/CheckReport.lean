@@ -1,4 +1,5 @@
 import Generation
+import Timing
 
 -- All labels come from the fixed lists of control and prompt names below.
 -- Only integer literals are inserted into the proof statement.
@@ -144,7 +145,8 @@ def generation (dir : System.FilePath) : IO Unit := do
         let n := (a.zip b).findIdx fun (x,y) => x != y
         let observed := (List.range 10).map fun j =>
           ((runs[4*j+i]!.splitOn " ").drop 5).filterMap String.toNat?
-        certifyGeneration s!"{pack} {method} {prompt}" a b observed 248320 10 64 n
+        let note := if method == "bf16" then Timing.sourceNote pack else ""
+        certifyGeneration s!"{pack} {method}{note} {prompt}" a b observed 248320 10 64 n
         let diff := if n == 64 then "—" else s!"{a[n]!} / {b[n]!}"
         if n < 64 then
           evidence := evidence.push s!"{pack}-{method}-{i}-{n}.first\t248320\t{a[n]!}\t{b[n]!}"

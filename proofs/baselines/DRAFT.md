@@ -36,6 +36,8 @@ Each process also generates four untimed continuations with temperature
 0.6 and top-k 1. This exercises sampling while forcing the target to
 assign all probability to its first choice. No stochastic parity or
 throughput guarantee for larger top-k follows. Across the three packs,
-12,288 timed greedy IDs, 6,144 warm-up IDs and 3,072 sampled IDs match
-the serial target. See the [sampling contracts](../COVERAGE.md#sampling)
+all 12,288 greedy IDs from the measured trials, 6,144 warm-up IDs and
+3,072 sampled IDs match the serial target. Of the 12,288 greedy IDs,
+192 came from prefill and 12,096 entered the decode timers.
+See the [sampling contracts](../COVERAGE.md#sampling)
 for the strict rejection comparison and the role of rounding.

@@ -65,6 +65,7 @@ def main (args : List String) : IO Unit := do
     unless (System.FilePath.mk file).withExtension "tokens" == System.FilePath.mk tokens do
       throw <| IO.userError "Mismatched timing and token files"
     let (runs, source) ← generations tokens serial
-    Timing.compare label old new n d 5 1 runs (some source)
+    let some pack := (System.FilePath.mk tokens).fileStem | throw <| IO.userError "Missing pack name"
+    Timing.compare (label ++ Timing.sourceNote pack) old new n d 5 1 runs (some source)
   | _ => throw <| IO.userError "Expected both timed tokens and reference"
   IO.println s!"{file} every measured MTP4 run beats every serial run by a factor > {n}/{d} ({work} tokens)"

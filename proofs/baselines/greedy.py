@@ -1,4 +1,4 @@
-"""Audit serial greedy logits, actual timed IDs and matched-prefix CPU replays."""
+"""Audit serial logits, IDs from benchmark trials and matched-prefix CPU replays."""
 
 import argparse
 from hashlib import sha256
@@ -180,4 +180,4 @@ if __name__ == "__main__":
                 stream.write(content)
     else:
         verify(result, HERE)
-        print("Checked 2304 full-vocabulary rows and 7680 timed token choices")
+        print("Checked 2304 full-vocabulary rows and 7680 token choices from measured trials")

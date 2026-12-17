@@ -6,6 +6,8 @@
 #include <bit>
 #include <chrono>
 #include <iostream>
+#include <string>
+#include <type_traits>
 
 namespace {
 using namespace verifier_test;
@@ -21,11 +23,26 @@ struct Target {
     qwen::QwenEngine model;
     static constexpr int vocab = qwen::ModelConfig::VOCAB_SIZE;
     static constexpr const char* mode = "bf16";
+    template<class Engine>
+    static bool load_qbin(Engine& engine, const std::string& path) {
+        if constexpr (requires { engine.kv_type(); }) {
+            using KV = decltype(engine.kv_type());
+            return engine.init_from_qbin(path, 4096, false, false, KV::BF16);
+        } else {
+            // 8ac3c87 only supports BF16. Reject a new optional argument here.
+            using Legacy = bool (Engine::*)(const std::string&, int, bool, bool);
+            static_assert(std::is_same_v<decltype(&Engine::init_from_qbin), Legacy>);
+            return engine.init_from_qbin(path, 4096, false, false);
+        }
+    }
     void load(const char* path, const char*) {
 #ifdef ORIGINAL_LAYOUT
+        // 0a349f0 also predates configurable KV.
+        using Legacy = bool (qwen::QwenEngine::*)(const std::string&, int, bool, bool);
+        static_assert(std::is_same_v<decltype(&qwen::QwenEngine::init_from_safetensors), Legacy>);
         require(model.init_from_safetensors(path, 4096, false, false), "Source load failed");
 #else
-        require(model.init_from_qbin(path, 4096, false, false), "QBIN load failed");
+        require(load_qbin(model, path), "QBIN load failed");
 #endif
     }
     void reset(int) { model.reset_state(); }

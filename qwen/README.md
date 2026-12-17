@@ -111,8 +111,9 @@ On 2026-12-16 we compared MTP depth 0 and 4 on the same pack and process. The RT
 
 The [repeat measurements](../proofs/baselines/PERFORMANCE.md) gave
 49.06 → 102.20 tok/s on Pi, 48.87 → 120.62 on Terminal and 49.08 → 121.11
-on Cyber v3. Every one of the 7,680 timed IDs across the three packs
-also matched the winner of a separate full-score serial replay.
+on Cyber v3. A separate full-score serial replay matched all 7,680 IDs
+from those trials, including the 120 prefill predictions. The decode
+timers covered 7,560 tokens.
 
 For each pack the verifier graphs and compact state commits also matched serial BF16 logits in 56 cases (364 full rows). We forced a mismatch at each proposal position and checked two more steps after each commit. Run `make -C qwen build/test_reference` from the repository root, then `qwen/build/test_reference "$PACK" --audit proofs/baselines/panel.i32.txt` after `make check` on an exclusive GPU.
 

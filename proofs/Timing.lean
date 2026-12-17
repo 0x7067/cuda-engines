@@ -103,6 +103,11 @@ def bound (label : String) (old new : List Nat) (num den count addends : Nat) : 
     throw <| IO.userError s!"Duration bound failed for {label}"
   emit label s!"Bound {old} {new} {num} {den} {count} {addends} := Timing.certify (by decide) rfl"
 
+-- Only the base and adapter were available for Pi. Never imply that
+-- this CPU run used the historical materialized BF16 checkpoint.
+def sourceNote (pack : String) : String :=
+  if pack == "pi" then " (reconstructed BF16 adapter merge)" else ""
+
 def greedySource (index : Array String) (pack : String) : IO (List Nat) := do
   let #[row] := index.filter (·.startsWith s!"{pack}/bf16.greedy\t248320\t")
     | throw <| IO.userError s!"Expected one source checkpoint reference for {pack}"

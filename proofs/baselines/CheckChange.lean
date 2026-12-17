@@ -417,7 +417,7 @@ def check (dir forward reverse : System.FilePath) (engine mode stage policy : St
       if side == before then left := (xs ++ panel) :: left else right := (xs ++ panel) :: right
   let ref := left.headD []
   let hits := Trace.matchCount ref source
-  let label := s!"{pack} {mode} forced decode vs {cpu}"
+  let label := s!"{pack} {mode} forced decode vs {cpu}{Timing.sourceNote pack}"
   if history.isNone then
     IO.println s!"{label}: {hits}/{source.length} matches in each build and order (prefill excluded)"
   if policy == "top1" && hits != source.length then
@@ -627,7 +627,7 @@ def check (dir : System.FilePath) : IO Unit := do
         let ratio := nearestEven (1000*(x[1]!+x[2]!)) (y[1]!+y[2]!)
         let lo := (1000*(x[0]! - 2) - 1) / (y[3]! + 2)
         let hi := 1000*(x[3]! + 2) / (y[0]! - 2) + 1
-        interval s!"Qwen {pack} {labels[i]!}" runs[0]!.times run.times lo hi 4 4
+        interval s!"Qwen {pack} {labels[i]!}{Timing.sourceNote pack}" runs[0]!.times run.times lo hi 4 4
           (some ⟨ids.filterMap String.toNat?, runs[0]!.outputs, run.outputs, 248320, 256, 1⟩)
           (some source)
         let range := s!"({(Repeats.decimal lo).dropRight 1}, {(Repeats.decimal hi).dropRight 1})"

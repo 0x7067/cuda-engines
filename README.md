@@ -41,7 +41,9 @@ aggregate. See [timings and reproduction steps](proofs/baselines/README.md).
 The [generation comparisons](proofs/baselines/GREEDY.md) give the
 first disagreement with a checkpoint on those exact histories. In the
 Qwen3.8 run the CPU controls agreed on **733 of 768** next-token choices.
-Every prompt had at least one difference. The [Qwen4 and Inkling
+Every prompt had at least one difference. Pi's original merged BF16 file
+was unavailable, so its control reconstructs the merge from the pinned
+base and adapter. The [Qwen4 and Inkling
 results](proofs/baselines/CONTINUATIONS.md) use the same method.
 
 Qwen4 now uses serial arithmetic in [worker batches](proofs/baselines/WORKERS.md),

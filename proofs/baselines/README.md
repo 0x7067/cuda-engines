@@ -230,7 +230,7 @@ make check-continuations CONTINUATION_DIR="$RUN/archive/post"
 | [Paired reductions](PAIRED.md) | 1,056 | Both orders, 4 prefill and 128 decode rows per capture, 8 bounds |
 | [Swift history](SWIFT-HISTORY.md) | 3,060 | 6 builds, 2 KV modes, 28 comparisons |
 | [Swift prefill](PREFILL.md) | 40 | 30 bounds and 16 trace and panel file hashes in addition to the portable checks |
-| [Greedy generation](GREEDY.md) | 2,304 | 9 files, 24 CPU comparisons and 7,680 timed token choices |
+| [Greedy generation](GREEDY.md) | 2,304 | 9 files, 24 CPU comparisons and 7,680 IDs from measured trials, including 120 prefill predictions |
 | [Qwen4 and Inkling continuations](CONTINUATIONS.md) | 6,261 | 12 files, 30 CPU comparisons and 8,966 generated IDs |
 
 To recover the portable disagreement rows, choose a new `FRESH_ROWS`
@@ -963,7 +963,12 @@ run_exclusive python3 "$P/record_change.py" "$RUN/reverse" "${inputs[@]}" --reve
 ```
 
 For Qwen3.8, build with `engine=qwen` and substitute `"$TERM_BIN"` for
-`"$BASE_BIN"`. For Inkling use `engine=inkling`, `"$INK_BIN"` and append
+`"$BASE_BIN"`. The [observer](panel_target.hpp) requests BF16 KV
+explicitly on versions with a cache selector. For the two older loaders
+it checks the BF16-only signatures at compile time. The observer object
+remained byte-identical across the 16 recorded Qwen3.8 revisions when
+this selection was made explicit.
+For Inkling use `engine=inkling`, `"$INK_BIN"` and append
 `--tokenizer "$INK/tokenizer.json"` to `inputs`.
 
 Each recording needs a fresh directory and one unloaded RTX 3090 with
@@ -1013,7 +1018,9 @@ prefill predictions. The serial and candidate scores still have to pass
 the requested `PARITY` contract.
 
 Use `SOURCE_PARITY=top1` to require every one of those decode choices
-to agree with the original checkpoint as well. This also rejects an
+to agree with the checkpoint control as well. For Pi the control is a
+[reconstructed BF16 adapter merge](#weight-audit). The original merged
+file was unavailable and may have rounded differently. The rule also rejects an
 unknown pack. The default `SOURCE_PARITY=report` prints disagreements or
 reports a missing baseline, so you can test a rewrite on weights already
 known to have changed predictions. Neither setting measures the GPU
