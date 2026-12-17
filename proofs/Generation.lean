@@ -65,4 +65,27 @@ theorem score {cpu serial : List Nat} {runs : List (List Nat)}
   obtain ⟨_, _, _, _, _, _, _, _, results⟩ := h
   exact congrArg evaluate (results out mem).1
 
+-- Qwen4 finish_candidates stores the xorshift state before multiplying
+-- it to obtain a draw. A rejected suffix must not consume further draws.
+def nextState (seed : Nat) : Nat :=
+  let x := if seed == 0 then 0x9E3779B97F4A7C15 else seed
+  let y := x ^^^ (x >>> 12)
+  let z := y ^^^ ((y <<< 25) % 2^64)
+  z ^^^ (z >>> 27)
+
+def draws : Nat → Nat → Nat
+  | 0, x => x
+  | n+1, x => draws n (nextState x)
+
+def Seeded (xs ys : List Nat) (vocab n seed serialFinal otherFinal : Nat) : Prop :=
+  0 < n ∧ xs.length = n ∧ (∀ i ∈ xs, i < vocab) ∧ xs = ys ∧ seed < 2^64 ∧
+    serialFinal = draws n seed ∧ otherFinal = serialFinal
+
+theorem sampled {xs ys : List Nat} {vocab n seed serialFinal otherFinal : Nat}
+    (ok : 0 < n && xs.length == n && xs.all (· < vocab) && xs == ys &&
+      seed < 2^64 && serialFinal == draws n seed && otherFinal == serialFinal) :
+    Seeded xs ys vocab n seed serialFinal otherFinal := by
+  simpa only [Bool.and_eq_true, beq_iff_eq, List.all_eq_true, decide_eq_true_eq,
+    and_assoc, Seeded] using ok
+
 end Generation

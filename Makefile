@@ -78,9 +78,10 @@ LEAN_MODULES := $(filter-out Check.lean $(LEAN_DEPS),$(notdir $(wildcard proofs/
 begin_timings = export CUDA_TIMING_LEAN="$$build/Measurements.lean"; \
 	printf '%s\n' 'import Timing' $(if $(filter check-proofs,$@),'import Generation') 'set_option maxRecDepth 8192' >"$$CUDA_TIMING_LEAN"
 verify_timings = count=$$(grep -c '^example : Timing\.' "$$CUDA_TIMING_LEAN"); \
-	$(if $(filter check-proofs,$@),test "$$(grep -c '^example : Generation\.' "$$CUDA_TIMING_LEAN")" = 54;) \
+	$(if $(filter check-proofs,$@),test "$$(grep -c '^example : Generation\.Verified ' "$$CUDA_TIMING_LEAN")" = 54; \
+	test "$$(grep -c '^example : Generation\.Seeded ' "$$CUDA_TIMING_LEAN")" = 3;) \
 	$(LEAN) -DwarningAsError=true "$$CUDA_TIMING_LEAN"; \
-	echo "Lean kernel checked $$count numerical bounds$(if $(filter check-proofs,$@), and 54 generation comparisons)"; \
+	echo "Lean kernel checked $$count numerical bounds$(if $(filter check-proofs,$@), and 54 generation comparisons plus 3 seeded replays)"; \
 	if test -n "$(PROOF_OUT)"; then (cd ..; set -C; cat "$$CUDA_TIMING_LEAN" > "$(PROOF_OUT)"); fi
 
 .PHONY: check-proofs
@@ -95,6 +96,7 @@ check-proofs:
 	$(LEAN) -DwarningAsError=true baselines/CheckNegative.lean; \
 	$(begin_timings); \
 	$(LEAN) -DwarningAsError=true --run baselines/CheckReport.lean baselines; \
+	$(LEAN) -DwarningAsError=true --run baselines/CheckSuffix.lean baselines; \
 	$(LEAN) -DwarningAsError=true --run baselines/CheckChange.lean history baselines; \
 	$(LEAN) -DwarningAsError=true --run baselines/CheckHistoryResults.lean baselines; \
 	$(LEAN) -DwarningAsError=true --run baselines/CheckChange.lean repeats baselines; \
@@ -329,6 +331,7 @@ check-baselines:
 	$(PYTHON) -B proofs/baselines/timing.py --check-report
 	$(PYTHON) -B proofs/baselines/sparse.py
 	$(PYTHON) -B proofs/baselines/continuations.py
+	$(PYTHON) -B proofs/baselines/unbound_suffix.py
 	$(PYTHON) -B proofs/baselines/fast_verify.py
 	$(PYTHON) -B proofs/baselines/workers.py
 	$(PYTHON) -B proofs/baselines/history_results.py

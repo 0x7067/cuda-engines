@@ -55,6 +55,17 @@ to decode 127 transitions. All 15 hashes per pack match the corresponding
 For these inputs use `--mtp 0`. The extra work for drafting and verifying
 outweighs the reduction in target calls on both packs.
 
+### Unbound v1.4 suffix lookup
+
+The [suffix replay](../proofs/baselines/UNBOUND-SUFFIX.md) used K8V5,
+two static 262,144-position workers, one active request and no MTP or
+DFlash. For these short prompts the serial median was 223.73 tokens/s.
+Suffix lookup reached 219.82 tokens/s, or 0.982×. All 36 timing ratios
+were below 0.988. Each trial timed 381 decode transitions, excluding
+the first ID on each prompt. The greedy and seed-42 sampled IDs matched
+their respective controls. With other workloads, especially long repeated
+passages, measure acceptance and elapsed time again.
+
 ### Fixed-input controls
 
 The [two-order replay](../proofs/baselines/README.md#checking-a-new-change)

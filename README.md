@@ -35,8 +35,11 @@ serial baseline. The gains below use median decode times.
 | Cyber v3 | 2.468× | 3.023× | 49.22 → 148.80 | >2.992× |
 
 The lower bounds cover the recorded runs in both process orders.
-Other paths slowed down, including Qwen4 Unbound MTP on the three-prompt
-aggregate. See [timings and reproduction steps](proofs/baselines/README.md).
+Qwen4 Unbound MTP slowed down on the three-prompt aggregate.
+In a separate [Unbound v1.4 K8V5 suffix test](proofs/baselines/UNBOUND-SUFFIX.md),
+serial decode reached 223.73 tokens/s and suffix lookup reached 219.82.
+All greedy IDs, sampled IDs and final RNG states matched their controls.
+See [timings and reproduction steps](proofs/baselines/README.md).
 
 The [generation comparisons](proofs/baselines/GREEDY.md) give the
 first disagreement with a checkpoint on those exact histories. In the

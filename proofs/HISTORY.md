@@ -135,3 +135,7 @@ The work that followed used separate controls.
   required an initialized target before attaching Qwen4 DFlash workers.
   See [DFlash and suffix](baselines/DRAFT.md) and the
   [worker controls](baselines/WORKERS.md).
+- `6541cc2` added [checkpoint replay and timing certificates](baselines/README.md).
+  `d3bafcc` pinned the Qwen3.8 BF16 observer and reduced replay memory.
+  The [Unbound suffix test](baselines/UNBOUND-SUFFIX.md) separately
+  checks feedback, generated IDs and final sampling state.

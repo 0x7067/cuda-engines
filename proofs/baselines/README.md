@@ -119,7 +119,8 @@ For captures with saved IDs, `Timing.Compared` combines a bound with
 equality of the recorded prediction vectors to one reference. Its last
 field, `perVector`, says how many timing samples share each vector.
 It is one for the [Qwen3.8 generation rechecks](timings/recheck/),
-[draft trials](DRAFT.md), [Terminal dispatch tests](TARGET.md) and the
+[draft trials](DRAFT.md), [Unbound suffix replay](UNBOUND-SUFFIX.md),
+[Terminal dispatch tests](TARGET.md) and the
 final Inkling sweep. The historical observers print one vector per
 build and order, checking five timed repeats internally. The second
 statement on each [historical repeat](REPEATS.md) uses one archived
@@ -420,7 +421,7 @@ make -C qwen build/test_reference build/test_dflash_integration build/bench_draf
 make -C qwen4 build/sweep_swift build/test_verifier build/test_sparse_replay \
     build/test_sparse_verifier build/bench_qsa_decode build/test_mtp_state \
     build/test_paged_replay build/bench_batch_decode build/test_fast_verify build/bench_qsa_select \
-    build/test_worker_dflash
+    build/test_worker_dflash build/bench_suffix
 make -C inkling build/test_greedy
 qwen4/build/sweep_swift --panel-ids "$Q4/tokenizer.json" | diff -u "$PANEL" -
 nvidia-smi
@@ -522,6 +523,16 @@ run_exclusive inkling/build/test_greedy "$INK_BIN" "$INK/tokenizer.json" --bound
 ```
 
 ### Qwen4
+
+The [Unbound suffix probe](UNBOUND-SUFFIX.md) uses two static workers
+and one active request. The final pass compares seeded sampling with
+and without suffix lookup. Retain the raw records even for a slowdown.
+
+```bash
+run_exclusive qwen4/build/bench_suffix "$UNBOUND_BIN" "$P/continuations.tokens" \
+    | grep -E '^(suffix_trial |suffix_parity )' > "$LOG/unbound-suffix.txt"
+python3 "$P/unbound_suffix.py" --data "$LOG/unbound-suffix.txt"
+```
 
 The sweep records K8V5 and BF16 scores. The verifier adds INT8, WHT4
 and K8V4. Run Swift with and without its extra W8 dense weights.

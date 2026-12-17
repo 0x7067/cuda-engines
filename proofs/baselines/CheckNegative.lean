@@ -26,6 +26,17 @@ example : generation [[0,1,1]] 3 1 3 0 2 = false := rfl
 example : generation [[0,1,1]] 3 1 3 1 3 = false := rfl
 example : generation [[0,1,2]] 3 1 3 1 2 = false := rfl
 
+-- A pair of matching but stale RNG states must still fail. Check the
+-- xorshift state, before the output multiplier, on known first steps.
+example : Generation.Seeded [2] [2] 3 1 42 1409286176 1409286176 :=
+  Generation.sampled rfl
+example : ¬ Generation.Seeded [2] [2] 3 1 42 42 42 := by
+  intro h
+  exact (by decide : 42 ≠ Generation.draws 1 42) h.2.2.2.2.2.1
+example : ¬ Generation.Seeded [2] [1] 3 1 42 1409286176 1409286176 := by
+  intro h
+  exact (by decide : ([2] : List Nat) ≠ [1]) h.2.2.2.1
+
 -- Little endian, token zero at the low end. Negative peaks in magnitude,
 -- tied winners, infinities and NaNs exercise separate bit tests.
 def scores (a b c : Nat) := a + (b <<< 32) + (c <<< 64)

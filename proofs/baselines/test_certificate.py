@@ -29,6 +29,14 @@ class Certificate(unittest.TestCase):
         _, counts = extract(text.replace("import Timing", "import Timing\nimport Generation"))
         self.assertEqual(counts, {"Generation.Verified": 1})
 
+    def test_seeded_replay_requires_the_import(self):
+        proof = "example : Generation.Seeded [2] [2] 3 1 42 1409286176 1409286176 := Generation.sampled rfl\n"
+        text = CLAIM.replace(STATEMENT, proof)
+        with self.assertRaises(ValueError):
+            extract(text)
+        _, counts = extract(text.replace("import Timing", "import Timing\nimport Generation"))
+        self.assertEqual(counts, {"Generation.Seeded": 1})
+
     def test_rejects_other_syntax(self):
         for text in [HEADER, CLAIM + "-- missing\n", CLAIM.replace("import Timing", "import Other"),
                      CLAIM.replace("202", "someFunction 202"), CLAIM.replace("rfl", "by sorry"),

@@ -16,6 +16,7 @@ Three different baselines answer three different questions.
 See the [source and runtime comparisons](baselines/COMPARISONS.md),
 [Qwen3.8 generations](baselines/GREEDY.md), [Qwen4 and Inkling generations](baselines/CONTINUATIONS.md),
 [Qwen3.8 DFlash and suffix](baselines/DRAFT.md),
+[Unbound suffix lookup](baselines/UNBOUND-SUFFIX.md),
 [sparse attention](baselines/SPARSE.md), [paired timings](baselines/PERFORMANCE.md),
 [repeated comparisons](baselines/REPEATS.md), [Terminal kernel controls](baselines/TARGET.md),
 [worker throughput and cache isolation](baselines/WORKERS.md),
@@ -213,6 +214,9 @@ attest to the clocks, integrity of the build machine or source of the files.
   prompt and answer key held fixed. This result applies only to the runs
   included in those 54 statements. After the first changed decision,
   the control's later predictions still use the serial history.
+  Three additional [seeded comparisons](baselines/CheckSuffix.lean)
+  check the sampled sequences and final 64-bit xorshift states against
+  128 iterations from seed 42. They make no claim about other seeds.
 
 ## Speculation and rollback
 
@@ -231,6 +235,13 @@ the fix. This tests position handling independently of image quality.
   the next emitted token pending. A draft may change without changing the
   verified output if the target rows, commit and stop rules agree. This is
   why MTP, DFlash, DSpark and suffix heuristics share one proof.
+- [Adaptive](Adaptive.lean) allows a controller to update private state
+  from the proposals and the verified block after each step. Replacing
+  the controller preserves tokens and final target state under the same
+  causal verification and commit assumptions. It proves the call count
+  plus accepted tokens equals the number emitted, even through early
+  stopping. It also models the Qwen4 suffix cooldown. In the [Unbound
+  replay](baselines/UNBOUND-SUFFIX.md) fewer target calls took more time.
 - [DraftState](DraftState.lean) covers Qwen4 MTP scratch. The old proposal
   layer could read an unwritten prompt and an unallocated next page.
   The [cache test](../qwen4/tests/test_mtp_state.cpp) varies stale contents
@@ -447,7 +458,7 @@ logs. Run `make check-proofs PROOF_OUT=/tmp/Measurements.lean` with a new
 path to keep a copy of the kernel-checked statements. They quantify over
 all measured run pairs or a specified aggregate, under the stated
 assumptions about clock rounding and work. The same file includes the
-54 generation comparisons.
+54 generation comparisons and three seeded replays.
 [Recorded measurements](baselines/timings/) include slower cases.
 The [worker comparisons](baselines/WORKERS.md) measure aggregate
 throughput against serialized requests. The [long-prompt comparison](baselines/PERFORMANCE.md#qwen4-qsa-selection)

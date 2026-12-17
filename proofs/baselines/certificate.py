@@ -13,6 +13,7 @@ PROOFS = {
     "Timing.Compared": "Timing.compareRuns (by decide) rfl rfl",
     "Timing.AgainstSource": "Timing.compareSource (Timing.compareRuns (by decide) rfl rfl) rfl rfl rfl",
     "Generation.Verified": "Generation.sound rfl",
+    "Generation.Seeded": "Generation.sampled rfl",
 }
 DEPTH = "set_option maxRecDepth 8192"
 
@@ -34,7 +35,7 @@ def extract(text):
         if not body[i].startswith("-- ") or not match:
             raise ValueError(f"Malformed statement at line {len(header) + i + 2}")
         name, values, proof = match.groups()
-        if PROOFS.get(name) != proof or (name == "Generation.Verified" and not has_generation):
+        if PROOFS.get(name) != proof or (name.startswith("Generation.") and not has_generation):
             raise ValueError(f"Unknown proof at line {len(header) + i + 2}")
         out.append(f"example : {name} {values} := {PROOFS[name]}")
         counts[name] += 1
