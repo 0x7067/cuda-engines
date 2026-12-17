@@ -1,0 +1,49 @@
+router k=1 rows=1024 eager + 2 changed-input graph replays IDs and FP32 weights EXACT
+router k=4 rows=1024 eager + 2 changed-input graph replays IDs and FP32 weights EXACT
+router k=8 rows=1024 eager + 2 changed-input graph replays IDs and FP32 weights EXACT
+router k=16 rows=1024 eager + 2 changed-input graph replays IDs and FP32 weights EXACT
+router k=31 rows=1024 eager + 2 changed-input graph replays IDs and FP32 weights EXACT
+router k=32 rows=1024 eager + 2 changed-input graph replays IDs and FP32 weights EXACT
+router k=33 rows=1024 eager + 2 changed-input graph replays IDs and FP32 weights EXACT
+router k=65 rows=1024 eager + 2 changed-input graph replays IDs and FP32 weights EXACT
+router k=256 rows=1024 eager + 2 changed-input graph replays IDs and FP32 weights EXACT
+router rows=1 pair=0 order=0 tuned=0 calls=128 us=3.896000
+router rows=1 pair=0 order=1 tuned=1 calls=128 us=2.408000
+router rows=1 pair=1 order=0 tuned=1 calls=128 us=2.399500
+router rows=1 pair=1 order=1 tuned=0 calls=128 us=3.894000
+router rows=1 pair=2 order=0 tuned=0 calls=128 us=3.896000
+router rows=1 pair=2 order=1 tuned=1 calls=128 us=2.400000
+router rows=1 pair=3 order=0 tuned=1 calls=128 us=2.408000
+router rows=1 pair=3 order=1 tuned=0 calls=128 us=3.902750
+router rows=1 pair=4 order=0 tuned=0 calls=128 us=3.893250
+router rows=1 pair=4 order=1 tuned=1 calls=128 us=2.406750
+router rows=1 pair=5 order=0 tuned=1 calls=128 us=2.392000
+router rows=1 pair=5 order=1 tuned=0 calls=128 us=3.893750
+router rows=1 pair=6 order=0 tuned=0 calls=128 us=3.896000
+router rows=1 pair=6 order=1 tuned=1 calls=128 us=2.408000
+router rows=1 pair=7 order=0 tuned=1 calls=128 us=2.400000
+router rows=1 pair=7 order=1 tuned=0 calls=128 us=3.896000
+router rows=1 pair=8 order=0 tuned=0 calls=128 us=3.896000
+router rows=1 pair=8 order=1 tuned=1 calls=128 us=2.408000
+router rows=1 pair=9 order=0 tuned=1 calls=128 us=2.398500
+router rows=1 pair=9 order=1 tuned=0 calls=128 us=3.912000
+router rows=8 pair=0 order=0 tuned=0 calls=128 us=3.912000
+router rows=8 pair=0 order=1 tuned=1 calls=128 us=2.416000
+router rows=8 pair=1 order=0 tuned=1 calls=128 us=2.408000
+router rows=8 pair=1 order=1 tuned=0 calls=128 us=3.918500
+router rows=8 pair=2 order=0 tuned=0 calls=128 us=3.911250
+router rows=8 pair=2 order=1 tuned=1 calls=128 us=2.431250
+router rows=8 pair=3 order=0 tuned=1 calls=128 us=2.408000
+router rows=8 pair=3 order=1 tuned=0 calls=128 us=3.912000
+router rows=8 pair=4 order=0 tuned=0 calls=128 us=3.917000
+router rows=8 pair=4 order=1 tuned=1 calls=128 us=2.416000
+router rows=8 pair=5 order=0 tuned=1 calls=128 us=2.421750
+router rows=8 pair=5 order=1 tuned=0 calls=128 us=3.912000
+router rows=8 pair=6 order=0 tuned=0 calls=128 us=3.912000
+router rows=8 pair=6 order=1 tuned=1 calls=128 us=2.432000
+router rows=8 pair=7 order=0 tuned=1 calls=128 us=2.414250
+router rows=8 pair=7 order=1 tuned=0 calls=128 us=3.935250
+router rows=8 pair=8 order=0 tuned=0 calls=128 us=3.910500
+router rows=8 pair=8 order=1 tuned=1 calls=128 us=2.424000
+router rows=8 pair=9 order=0 tuned=1 calls=128 us=2.408000
+router rows=8 pair=9 order=1 tuned=0 calls=128 us=3.910750

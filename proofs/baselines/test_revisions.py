@@ -36,6 +36,30 @@ def capture_fixture(root, engine, side, files):
 
 
 class RevisionTests(unittest.TestCase):
+    def test_score_index_matches_the_archived_winners(self):
+        base = Path(__file__).resolve().parent / "speedups" / "panels"
+        for pack, engine, mode in (("pi", "qwen", "bf16"), ("terminal", "qwen", "bf16"),
+                                   ("inkling", "inkling", "wht4-swa-bf16")):
+            for order in ("forward", "reverse"):
+                with self.subTest(pack=pack, order=order):
+                    saved = (base / pack / (order + ".tsv")).read_text()
+                    index = record_change.score_index(base / pack / order, engine, mode)
+                    self.assertCountEqual(index.splitlines(), saved.splitlines())
+        self.assertRaises(ValueError, record_change.score_index, base, "qwen", "wht4")
+        self.assertRaises(ValueError, record_change.score_index, base, "qwen4", "fp8")
+
+    def test_qwen4_score_index_selects_both_prefixes_for_its_mode(self):
+        base = Path(__file__).resolve().parent / "speedups" / "panels" / "unbound"
+        for order in ("forward", "reverse"):
+            rows = (base / (order + ".tsv")).read_text().splitlines()
+            runs = {s: parse((base / order / s / "run.txt").read_text()) for s in record_change.SIDES}
+            records = {"revisions.tsv": "\n".join(rows[:8]) + "\n"}
+            with mock.patch.object(record_change, "audit", return_value=(records, runs)):
+                for mode in MODES:
+                    expected = [s for s in rows if ".prefix\t" not in s or f"/{mode}.prefix\t" in s]
+                    index = record_change.score_index(base / order, "qwen4", mode)
+                    self.assertEqual(index.splitlines(), expected)
+
     def test_first_pair(self):
         cpu = np.zeros(greedy.WIDTH, "<f4")
         serial = cpu.copy()

@@ -1,0 +1,30 @@
+{
+  "commits": {
+    "after": "0e42715ab2fac86729485cc6e3eb1172788a4908",
+    "before": "e6c575fb59e2a63986263a00e9e8d0b4da6731cf"
+  },
+  "engine": "qwen",
+  "gpu": {
+    "driver": "595.91.07",
+    "name": "NVIDIA GeForce RTX 3090",
+    "watts": "300.00"
+  },
+  "inputs": {
+    "after": "9c5a837061dedb36ebcc5bf6535d9944f36f602273ba868aeb284ad05b1142ea",
+    "before": "2b4048e6c6b78315b93ecee59b18c0ad8482f85d2a0e1601b1746cfe68bdfcba",
+    "input_ids": "ea2f782651632ea1b1cab37dc920d3706713d8277cee08a8ba995fa7f803b744",
+    "pack": "bf33a55fe784d0a608c55d809da991846f0e97ce3af0471e487a11002673dd13"
+  },
+  "order": [
+    "before",
+    "after"
+  ],
+  "outputs": {
+    "qwen/after.panel": "2288419d15bafb7d081c86cc8612ea3fa60bd4f76e58a8fdff244fc5bfdf3c2a",
+    "qwen/after.prefix": "3e2289e7f873640fbd22fdaa39830cdd31db5b7a64b918e5de7b5fa079b3ed9d",
+    "qwen/after.txt": "328bd3e2ecd8d20c38bc75a331f9a5b2dd229dc6331f90ac97a96c08b8d08b47",
+    "qwen/before.panel": "2288419d15bafb7d081c86cc8612ea3fa60bd4f76e58a8fdff244fc5bfdf3c2a",
+    "qwen/before.prefix": "3e2289e7f873640fbd22fdaa39830cdd31db5b7a64b918e5de7b5fa079b3ed9d",
+    "qwen/before.txt": "c7482d701569bc6e2960fadb9186c0472e97fdbf503e1c9d5e1606aa0adaac5a"
+  }
+}

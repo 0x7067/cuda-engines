@@ -1,8 +1,11 @@
 #!/usr/bin/env bash
 # Compile the Lean checker for full-size logits, sparse attention or image embeddings.
 set -euo pipefail
+modules=(Reference Trace Binary32 FastScores baselines/CheckRows)
 if [[ ${1:-} == --self-test ]]; then
-    modules=(Reference Trace baselines/CheckRows)
+    args=()
+elif [[ ${1:-} == --speedups ]]; then
+    root=$(realpath -e -- "${2:?expected score capture root}")
 elif [[ ${1:-} == --vision ]]; then
     root=$(realpath -e -- "${2:?expected vision root}")
     modules=(Algebra Reference Trace Vision baselines/CheckVision)
@@ -14,7 +17,6 @@ elif [[ ${1:-} == --sparse ]]; then
 else
     root=$(realpath -e -- "${1:?expected logit root}")
     index=$(realpath "${2:?expected TSV index}")
-    modules=(Reference Trace baselines/CheckRows)
     args=("$root" "$index" "${@:3}")
 fi
 cd "$(dirname "$0")/.."
@@ -27,9 +29,15 @@ for name in "${modules[@]}"; do
     module=${name##*/}
     "$lean" -DwarningAsError=true -o "$build/$module.olean" -c "$build/$module.c" "$name.lean"
 done
-"$leanc" -O3 -o "$build/check-rows" "$build/"*.c
+# On the score path Lean proves the bounds of every machine-indexed
+# load. Compile without redundant C runtime assertions for those scans.
+flags=(-O3)
+if [[ -f "$build/FastScores.c" ]]; then flags+=(-DNDEBUG); fi
+"$leanc" "${flags[@]}" -o "$build/check-rows" "$build/"*.c
 if [[ $1 == --self-test ]]; then
     "${PYTHON:-python3}" -B baselines/check_stream.py "$build/check-rows"
+elif [[ $1 == --speedups ]]; then
+    "${PYTHON:-python3}" -B baselines/speedups.py --scores "$root" "$build/check-rows"
 elif [[ $1 == --sparse ]]; then
     for name in repeat code portuguese json; do
         echo "Sparse replay for $name"

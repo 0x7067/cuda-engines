@@ -8,6 +8,20 @@ sampled outputs. See [the tie controls](../proofs/COVERAGE.md#sampling).
 
 ## Optimization checks
 
+The [matched-build tests](../proofs/baselines/SPEEDUPS.md) compare
+`e6c575f` and `0e42715` on a 300 W RTX 3090 with CUDA 13.2, BF16 KV
+and context 4,096. On Pi, MTP-4 rose from **101.81 to 106.84 tokens/s**
+with identical greedy choices and acceptance counts. Terminal MTP-4
+rose from 119.84 to 126.38. With DFlash enabled, Pi rose from 134.28
+to **143.59** and Terminal from 148.83 to **159.74 tokens/s**. Serial
+timings overlapped. Each comparison holds the draft policy fixed across
+builds.
+
+The new [GDN](../proofs/GdnDot.lean) vectors keep the original FP32
+reduction order. [W4 Marlin](../proofs/MarlinW4.lean) prepares activation
+fragments once per group in the existing GQA workspace. [W8 Marlin](../proofs/MarlinW8.lean)
+stages only the used half-tile for eligible short projections.
+
 The [fixed-input comparison](../proofs/baselines/COMPARISONS.md)
 separates changes in precision from changes in execution.
 [Generation timings](../proofs/baselines/PERFORMANCE.md) compare MTP-4

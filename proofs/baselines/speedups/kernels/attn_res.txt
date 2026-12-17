@@ -1,0 +1,40 @@
+Inkling AttnRes T=2 H=513 raw FP32 and normalized BF16 EXACT
+Inkling AttnRes T=1 H=2304 raw FP32 and normalized BF16 EXACT
+T=1 pair=1 order=0 cached=0 launches=119 us=1344.032049
+T=1 pair=1 order=1 cached=1 launches=119 us=450.560004
+T=1 pair=2 order=0 cached=1 launches=119 us=449.247986
+T=1 pair=2 order=1 cached=0 launches=119 us=1343.487978
+T=1 pair=3 order=0 cached=0 launches=119 us=1341.920018
+T=1 pair=3 order=1 cached=1 launches=119 us=450.560004
+T=1 pair=4 order=0 cached=1 launches=119 us=448.224008
+T=1 pair=4 order=1 cached=0 launches=119 us=1342.463970
+T=1 pair=5 order=0 cached=0 launches=119 us=1342.784047
+T=1 pair=5 order=1 cached=1 launches=119 us=450.560004
+T=1 pair=6 order=0 cached=1 launches=119 us=449.535996
+T=1 pair=6 order=1 cached=0 launches=119 us=1343.263984
+Inkling AttnRes T=8 H=2304 raw FP32 and normalized BF16 EXACT
+T=8 pair=1 order=0 cached=0 launches=119 us=1356.191993
+T=8 pair=1 order=1 cached=1 launches=119 us=458.752006
+T=8 pair=2 order=0 cached=1 launches=119 us=455.327988
+T=8 pair=2 order=1 cached=0 launches=119 us=1353.728056
+T=8 pair=3 order=0 cached=0 launches=119 us=1352.959991
+T=8 pair=3 order=1 cached=1 launches=119 us=456.703991
+T=8 pair=4 order=0 cached=1 launches=119 us=454.975992
+T=8 pair=4 order=1 cached=0 launches=119 us=1354.751945
+T=8 pair=5 order=0 cached=0 launches=119 us=1355.039954
+T=8 pair=5 order=1 cached=1 launches=119 us=457.727998
+T=8 pair=6 order=0 cached=1 launches=119 us=454.176009
+T=8 pair=6 order=1 cached=0 launches=119 us=1352.704048
+Inkling AttnRes T=512 H=2304 raw FP32 and normalized BF16 EXACT
+T=512 pair=1 order=0 cached=0 launches=119 us=5616.191864
+T=512 pair=1 order=1 cached=1 launches=119 us=2531.327963
+T=512 pair=2 order=0 cached=1 launches=119 us=2533.888102
+T=512 pair=2 order=1 cached=0 launches=119 us=5628.863811
+T=512 pair=3 order=0 cached=0 launches=119 us=6088.575840
+T=512 pair=3 order=1 cached=1 launches=119 us=2643.935919
+T=512 pair=4 order=0 cached=1 launches=119 us=2644.927979
+T=512 pair=4 order=1 cached=0 launches=119 us=6107.135773
+T=512 pair=5 order=0 cached=0 launches=119 us=6123.839855
+T=512 pair=5 order=1 cached=1 launches=119 us=2643.968105
+T=512 pair=6 order=0 cached=1 launches=119 us=2640.608072
+T=512 pair=6 order=1 cached=0 launches=119 us=6103.040218

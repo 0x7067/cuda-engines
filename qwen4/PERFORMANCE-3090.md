@@ -2,6 +2,31 @@
 
 ## Checking optimization claims
 
+On Unbound v1.4 W4 with W8 PLE and K8V5, serial greedy decode reached
+**231.80 tokens/s**, up from 221.86 at `e6c575f`. Suffix generation
+rose from 217.83 to 226.97. The [matched-build comparison](../proofs/baselines/SPEEDUPS.md)
+uses three short prompts, two static workers with one active, context
+capacity 262,144, binary selection, a 300 W RTX 3090 and CUDA 13.2. These are decode rates
+at short prefixes. A separate test crossing the first sparse row at
+position 2,051 matched full BF16 logits, sampled IDs and final RNG state
+across five KV formats.
+
+The [longer prompts](../proofs/baselines/SPEEDUPS.md#longer-unbound-prompts)
+use one sequence, the same pack and K8V5, with radix selection enabled
+in both builds. Greedy decode rose from 206.48 to **215.87 tokens/s**
+after 4,096 input tokens and from 206.43 to **215.14** after 16,384.
+With the default binary selector, it rose from 202.48 to **210.15**
+and from 195.13 to **201.88** respectively.
+Both build orders reproduced the archived 65 full score rows per
+prompt. The 64 timed steps start from a restored prefix.
+
+The changes share one dense selection while every block fits, retain the
+indexer keys for future sparse steps, and commit only the accepted live
+tail after verification. The sparse path selects the cutoff with eight
+warps. Single-token GDN uses one block per head. Warp routing and paired
+MoE coefficients preserve the order of arithmetic. See the [kernel
+results](../proofs/baselines/KERNEL_SPEEDUPS.md) and [proof scope](../proofs/COVERAGE.md).
+
 The [revision replay](../proofs/baselines/REVISIONS.md) holds the base
 pack, token sequence and cache mode fixed across builds. The
 [checkpoint comparisons](../proofs/baselines/COMPARISONS.md) vary the

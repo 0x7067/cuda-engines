@@ -1,0 +1,39 @@
+Inkling route T=1 direct + graph IDs and FP32 weight bits EXACT
+T=1 pair=1 order=0 warp=0 launches=256 us=5.890500 EXACT
+T=1 pair=1 order=1 warp=1 launches=256 us=2.081375 EXACT
+T=1 pair=2 order=0 warp=1 launches=256 us=2.075875 EXACT
+T=1 pair=2 order=1 warp=0 launches=256 us=5.886000 EXACT
+T=1 pair=3 order=0 warp=0 launches=256 us=5.885250 EXACT
+T=1 pair=3 order=1 warp=1 launches=256 us=2.081250 EXACT
+T=1 pair=4 order=0 warp=1 launches=256 us=2.074250 EXACT
+T=1 pair=4 order=1 warp=0 launches=256 us=5.887875 EXACT
+T=1 pair=5 order=0 warp=0 launches=256 us=5.886875 EXACT
+T=1 pair=5 order=1 warp=1 launches=256 us=2.089500 EXACT
+T=1 pair=6 order=0 warp=1 launches=256 us=2.071250 EXACT
+T=1 pair=6 order=1 warp=0 launches=256 us=5.888125 EXACT
+Inkling route T=8 direct + graph IDs and FP32 weight bits EXACT
+T=8 pair=1 order=0 warp=0 launches=256 us=5.905500 EXACT
+T=8 pair=1 order=1 warp=1 launches=256 us=2.083500 EXACT
+T=8 pair=2 order=0 warp=1 launches=256 us=2.077750 EXACT
+T=8 pair=2 order=1 warp=0 launches=256 us=5.892125 EXACT
+T=8 pair=3 order=0 warp=0 launches=256 us=5.894125 EXACT
+T=8 pair=3 order=1 warp=1 launches=256 us=2.088375 EXACT
+T=8 pair=4 order=0 warp=1 launches=256 us=2.083000 EXACT
+T=8 pair=4 order=1 warp=0 launches=256 us=5.902875 EXACT
+T=8 pair=5 order=0 warp=0 launches=256 us=5.899125 EXACT
+T=8 pair=5 order=1 warp=1 launches=256 us=2.091375 EXACT
+T=8 pair=6 order=0 warp=1 launches=256 us=2.081500 EXACT
+T=8 pair=6 order=1 warp=0 launches=256 us=5.903250 EXACT
+Inkling route T=512 direct + graph IDs and FP32 weight bits EXACT
+T=512 pair=1 order=0 warp=0 launches=256 us=8.729000 EXACT
+T=512 pair=1 order=1 warp=1 launches=256 us=2.616500 EXACT
+T=512 pair=2 order=0 warp=1 launches=256 us=2.603625 EXACT
+T=512 pair=2 order=1 warp=0 launches=256 us=8.722750 EXACT
+T=512 pair=3 order=0 warp=0 launches=256 us=8.732125 EXACT
+T=512 pair=3 order=1 warp=1 launches=256 us=2.615375 EXACT
+T=512 pair=4 order=0 warp=1 launches=256 us=2.603250 EXACT
+T=512 pair=4 order=1 warp=0 launches=256 us=8.721375 EXACT
+T=512 pair=5 order=0 warp=0 launches=256 us=8.722250 EXACT
+T=512 pair=5 order=1 warp=1 launches=256 us=2.615875 EXACT
+T=512 pair=6 order=0 warp=1 launches=256 us=2.605625 EXACT
+T=512 pair=6 order=1 warp=0 launches=256 us=9.755375 EXACT

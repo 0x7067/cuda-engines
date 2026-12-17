@@ -2,6 +2,19 @@
 
 Zero-dependency native C++/CUDA inference engine for **Inkling-2-Mini-Unbound** (v3, `Inkling2LoopForConditionalGeneration`, 24 physical layers / 48 looped visits, 128-expert NVFP4/MXFP8 MoE, Block Attention Residuals, relative-bias FP8-KV GQA-3 attention with static/dynamic short convolutions, and DSpark 3-layer dense + folded Markov RNN speculative decoding) targeting **NVIDIA Ampere SM86 (RTX 3090)**.
 
+## Decode on the v3 pack
+
+Reusing each FP32 attention residual mixture and selecting eight experts
+in a warp raised serial greedy decode from **88.90 to 101.61 tokens/s**
+on a 300 W RTX 3090 with CUDA 13.2, context 4,096, WHT4 global KV and
+BF16 sliding attention. DSpark rose from 76.29 to 79.17 in the same
+three-prompt test. Serial remained faster. Both orders reproduced the
+same 167 IDs per pass, including the arithmetic stop. The [matched
+builds](../proofs/baselines/SPEEDUPS.md) also reproduced all 132
+full-vocabulary rows from the separate forced-history test.
+See [AttnRes](../proofs/AttnRes.lean) and [routing](../proofs/WarpRoute.lean)
+for the assumptions behind the transformations.
+
 ## Vision and prefill kernels
 
 The 23-layer vision encoder runs bidirectional attention in tiles of 64 queries and 32 keys per head. On an RTX 3090 (300 W, CUDA 13.2), median synchronized encode time over five runs fell from 83.57 ms to 23.03 ms with resident BF16 weights and a 640×640 RGB gradient (1,024 patches plus CLS). Minimum cosine similarity across the 256 output rows was 0.99695 against the previous encoder. These measurements exclude preprocessing, weight loading and text generation. The live Qwen4 worker remained resident.

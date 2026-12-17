@@ -13,6 +13,12 @@ checks mathematical properties of the algorithms, the recorded winners
 and inequalities on the recorded times. The actual CUDA instructions,
 compiler, device, timer and capture code remain outside the proof.
 
+The [SM86 comparison](SPEEDUPS.md) holds the generation policy fixed
+across builds. It includes fresh generations, forced-history logit
+comparisons and the original checkpoint decisions. The [kernel measurements](KERNEL_SPEEDUPS.md)
+cover the smaller synthetic cases. Both sets of logs are pinned in
+[speedups.sha256](speedups.sha256) and enter `make check-proofs`.
+
 ## What matched the source
 
 The inputs are the exact files in the linked SHA-256 manifests. Original
@@ -94,6 +100,19 @@ Lean. It compiles the [score reader](CheckRows.lean) and tests it on
 per input and compares the same bytes it used to check each winner.
 It rejects a missing or extra byte, a nonfinite logit and a changed
 losing score under the byte contract, even a change from +0 to −0.
+The [fast score reader](../FastScores.lean) orders finite binary32
+words using unsigned integers. Lean proves the result agrees with
+the [exact reference](../Trace.lean) on every input. Byte-identical
+pairs with equal proposed indices need only one winner scan.
+`make check-speedup-rows SPEEDUP_DIR=/path/to/scores` replays both
+orders of the fixed histories, the four serial continuations, the
+two long prompts and the sparse verifier traces from the separate
+[score archive](SPEEDUPS.md#reproduce-the-checks). The sparse trace
+stores 11 rows of 248,320 little-endian BF16 words, 11 sampled
+little-endian i32 IDs and one little-endian u64 RNG state per mode.
+The order is K8V5, BF16, INT8, WHT4 and K8V4. The [observer](../../qwen4/tests/test_sparse_verifier.cpp)
+writes it with `--record FILE` after the usual positional arguments.
+
 `check-history` needs Git history through `3b511d3`. It maps all
 80 commits in the [inventory](../HISTORY.md) and checks the distinct
 versions of `model.cu`, `kernels.cu` and `weights.cu` against Git blobs.
@@ -996,6 +1015,14 @@ make check-pair CHANGE_DIR="$RUN/forward" REVERSE_DIR="$RUN/reverse" \
 
 Change `PACK` and `MODE` to match the recorded engine.
 For Inkling also pass `TOKENIZER="$INK/tokenizer.json"`.
+For a [generation experiment](SPEEDUPS.md#checking-another-build),
+`make check-score-pair` takes the same paths, engine and mode. It checks
+every prefix and decode score byte for that mode in both orders with
+the compiled Lean reader. Omit the threshold, certificate and source
+options. This target makes no timing claim. Use `make check-generation-pair`
+to test the actual decoding policy from the four generation logs.
+
+For the fixed-history throughput claim, use `make check-pair` as above.
 This target runs `--verify-pair` to check both manifests against the pack, tokenizer if
 needed, panel pins, executables and recorded outputs. It checks that
 the GPU configurations agree and that each build reproduced its own

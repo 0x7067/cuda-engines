@@ -68,8 +68,8 @@ check-racecheck:
 	for test in qwen/build/test_reduction_reuse inkling/build/test_reduction_reuse \
 		inkling/build/test_norm_reuse inkling/build/test_sampling inkling/build/test_attn_res inkling/build/test_route qwen/build/test_decode_exact \
 		qwen/build/test_marlin_w4 qwen/build/test_marlin_w8 qwen/build/test_dflash2 qwen4/build/test_qsa_selection qwen4/build/test_gdn_m1 qwen4/build/test_router; do \
-		set -- "$$test"; if [ "$$test" = qwen/build/test_decode_exact ]; then set -- "$$test" --cdf; fi; \
-		case "$$test" in qwen/build/test_marlin_w[48]|qwen4/build/test_qsa_selection|qwen4/build/test_gdn_m1|inkling/build/test_attn_res) set -- "$$test" --racecheck;; esac; \
+		set -- "$$test"; \
+		case "$$test" in qwen/build/test_decode_exact|qwen/build/test_marlin_w[48]|qwen4/build/test_qsa_selection|qwen4/build/test_gdn_m1|inkling/build/test_attn_res) set -- "$$test" --racecheck;; esac; \
 		"$(SANITIZER)" --tool racecheck --error-exitcode 1 --print-limit 20 \
 			"$$@" >"$$log" 2>&1 || { cat "$$log"; exit 1; }; \
 		cat "$$log"; grep -Eq 'RACECHECK SUMMARY: 0 hazards.*0 errors, 0 warnings' "$$log"; \
@@ -83,16 +83,18 @@ LEAN_MODULES := $(filter-out Check.lean $(LEAN_DEPS),$(notdir $(wildcard proofs/
 # Every executable timing checker contributes literal examples to this
 # private file. Keep it only on request, after the Lean kernel has checked it.
 begin_timings = export CUDA_TIMING_LEAN="$$build/Measurements.lean"; \
-	printf '%s\n' 'import Timing' $(if $(filter check-proofs,$@),'import Generation') 'set_option maxRecDepth 8192' >"$$CUDA_TIMING_LEAN"
+	printf '%s\n' 'import Timing' $(if $(filter check-proofs check-generation-pair,$@),'import Generation') 'set_option maxRecDepth 8192' >"$$CUDA_TIMING_LEAN"
 verify_timings = count=$$(grep -c '^example : Timing\.' "$$CUDA_TIMING_LEAN"); \
 	$(if $(filter check-proofs,$@),test "$$(grep -c '^example : Generation\.Verified ' "$$CUDA_TIMING_LEAN")" = 54; \
-	test "$$(grep -c '^example : Generation\.Seeded ' "$$CUDA_TIMING_LEAN")" = 3;) \
+	test "$$(grep -c '^example : Timing\.MedianRates ' "$$CUDA_TIMING_LEAN")" = 64; \
+	test "$$(grep -c '^example : Generation\.Seeded ' "$$CUDA_TIMING_LEAN")" = 25;) \
 	$(LEAN) -DwarningAsError=true "$$CUDA_TIMING_LEAN"; \
-	echo "Lean kernel checked $$count numerical bounds$(if $(filter check-proofs,$@), and 54 generation comparisons plus 3 seeded replays)"; \
+	echo "Lean kernel checked $$count timing claims$(if $(filter check-proofs,$@), and 54 generation comparisons plus 25 seeded replays)"; \
 	if test -n "$(PROOF_OUT)"; then (cd ..; set -C; cat "$$CUDA_TIMING_LEAN" > "$(PROOF_OUT)"); fi
 
 .PHONY: check-proofs
 check-proofs:
+	$(PYTHON) -B proofs/baselines/check_pins.py speedups proofs/baselines/speedups
 	@set -eu; cd proofs; \
 	build=$$(mktemp -d); trap 'rm -rf "$$build"' EXIT; \
 	export LC_ALL=C LEAN_PATH="$$build"; \
@@ -104,6 +106,9 @@ check-proofs:
 	$(begin_timings); \
 	$(LEAN) -DwarningAsError=true --run baselines/CheckReport.lean baselines; \
 	$(LEAN) -DwarningAsError=true --run baselines/CheckSuffix.lean baselines; \
+	$(LEAN) -DwarningAsError=true --run baselines/CheckSpeedups.lean baselines; \
+	$(LEAN) -DwarningAsError=true --run baselines/CheckKernelSpeedups.lean baselines; \
+	$(LEAN) -DwarningAsError=true --run baselines/CheckChange.lean speedups baselines; \
 	$(LEAN) -DwarningAsError=true --run baselines/CheckChange.lean history baselines; \
 	$(LEAN) -DwarningAsError=true --run baselines/CheckHistoryResults.lean baselines; \
 	$(LEAN) -DwarningAsError=true --run baselines/CheckChange.lean repeats baselines; \
@@ -189,6 +194,11 @@ check-repeat-rows:
 	@test -n "$(REPEAT_DIR)" || { echo "Set REPEAT_DIR to the repeat prefill scores"; exit 2; }
 	$(PYTHON) -B proofs/baselines/check_pins.py repeats "$(REPEAT_DIR)"
 	LEAN="$(LEAN)" bash proofs/baselines/check_rows.sh "$(REPEAT_DIR)" proofs/baselines/repeats.tsv
+
+.PHONY: check-speedup-rows
+check-speedup-rows:
+	@test -n "$(SPEEDUP_DIR)" || { echo "Set SPEEDUP_DIR to the matched score captures"; exit 2; }
+	LEAN="$(LEAN)" PYTHON="$(PYTHON)" bash proofs/baselines/check_rows.sh --speedups "$(SPEEDUP_DIR)"
 
 .PHONY: check-controls check-baselines check-disagreements check-first check-continuation-first check-sparse check-qsa-decode check-fast
 check-fast:
@@ -278,14 +288,35 @@ check-paired:
 	LEAN="$(LEAN)" bash proofs/baselines/check_rows.sh "$(PAIRED_DIR)" proofs/baselines/paired.tsv --paired
 
 ENGINE ?= qwen4
-PARITY ?= bytes
+PARITY ?= $(if $(filter check-generation-pair,$@),top1,bytes)
 SOURCE_PARITY ?= report
 MODE ?= $(if $(filter inkling,$(ENGINE)),wht4-swa-bf16,bf16)
 STAGE ?= decode
 NUM ?= 1
 DEN ?= 1
-.PHONY: check-pair
-check-pair:
+# Gate one generation policy on all observed pairs. The caller records
+# the four process logs and owns the identity of both builds and weights.
+.PHONY: check-generation-pair
+check-generation-pair:
+	@set -eu; \
+	test "$(PARITY)/$(SOURCE_PARITY)/$(STAGE)" = top1/report/decode || \
+		{ echo "Generation logs support PARITY=top1 SOURCE_PARITY=report STAGE=decode only"; exit 2; }; \
+	for arg in "$(CHANGE_DIR)" "$(EXPERIMENT)" "$(POLICY)"; do \
+		test -n "$$arg" || { echo "Set CHANGE_DIR, EXPERIMENT and POLICY"; exit 2; }; \
+	done; \
+	root=$$(realpath -e -- "$(CHANGE_DIR)"); \
+	build=$$(realpath -e "$$(mktemp -d)"); trap 'rm -rf "$$build"' EXIT; \
+	cd proofs; export LEAN_PATH="$$build"; \
+	for file in Reference Trace Speculative Work Rates Timing Generation; do \
+		$(LEAN) -DwarningAsError=true -o "$$build/$$file.olean" "$$file.lean"; \
+	done; \
+	$(begin_timings); \
+	$(LEAN) -DwarningAsError=true --run baselines/CheckSpeedups.lean baselines "$$root" \
+		"$(EXPERIMENT)" "$(POLICY)" "$(NUM)" "$(DEN)"; \
+	$(verify_timings)
+
+.PHONY: check-pair check-score-pair
+check-pair check-score-pair:
 	@set -eu; \
 	case "$(SOURCE_PARITY)" in report|top1) ;; *) echo "Use SOURCE_PARITY=report or top1"; exit 2;; esac; \
 	for arg in "$(CHANGE_DIR)" "$(REVERSE_DIR)" "$(PACK)" "$(BEFORE_BUILD)" "$(AFTER_BUILD)"; do \
@@ -293,8 +324,15 @@ check-pair:
 	done; \
 	forward=$$(realpath -e -- "$(CHANGE_DIR)"); reverse=$$(realpath -e -- "$(REVERSE_DIR)"); \
 	set --; if test -n "$(TOKENIZER)"; then set -- --tokenizer "$(TOKENIZER)"; fi; \
+	if test "$@" = check-score-pair; then \
+		test "$(PARITY)/$(SOURCE_PARITY)/$(NUM)/$(DEN)" = bytes/report/1/1 && test -z "$(PROOF_OUT)" || \
+			{ echo "Use check-pair for timing, top-1, source or certificate options"; exit 2; }; \
+		set -- "$$@" --check-scores "$(MODE)"; \
+	fi; \
+	export LEAN="$(LEAN)"; \
 	$(PYTHON) -B proofs/baselines/record_change.py "$$forward" "$(ENGINE)" "$(PACK)" \
 		"$(BEFORE_BUILD)" "$(AFTER_BUILD)" "$$@" --verify-pair "$$reverse"; \
+	if test "$@" = check-score-pair; then exit 0; fi; \
 	build=$$(realpath -e "$$(mktemp -d)"); trap 'rm -rf "$$build"' EXIT; \
 	$(MAKE) --no-print-directory check-candidate CHANGE_DIR="$$forward" PROOF_OUT= PAIR_INDEX="$$build/forward.tsv" SOURCE_PARITY=report; \
 	$(MAKE) --no-print-directory check-candidate CHANGE_DIR="$$reverse" PROOF_OUT= PAIR_INDEX="$$build/reverse.tsv" SOURCE_PARITY=report; \
@@ -339,6 +377,8 @@ check-baselines:
 	$(PYTHON) -B proofs/baselines/sparse.py
 	$(PYTHON) -B proofs/baselines/continuations.py
 	$(PYTHON) -B proofs/baselines/unbound_suffix.py
+	$(PYTHON) -B proofs/baselines/speedups.py --check
+	$(PYTHON) -B proofs/baselines/kernel_speedups.py --check
 	$(PYTHON) -B proofs/baselines/fast_verify.py
 	$(PYTHON) -B proofs/baselines/workers.py
 	$(PYTHON) -B proofs/baselines/history_results.py

@@ -88,4 +88,14 @@ theorem sampled {xs ys : List Nat} {vocab n seed serialFinal otherFinal : Nat}
   simpa only [Bool.and_eq_true, beq_iff_eq, List.all_eq_true, decide_eq_true_eq,
     and_assoc, Seeded] using ok
 
+-- Qwen4 uses seed 42 for both the 128-choice suffix runs and the 11
+-- sampled steps across the sparse boundary. Only literals enter the proof.
+def recordSeeded (label : String) (xs ys : List Nat) (a b n : Nat) : IO Unit := do
+  unless n > 0 && xs.length == n && xs.all (· < 248320) && xs == ys && a == b && a == draws n 42 do
+    throw <| IO.userError "Seeded token or RNG drift"
+  let some path ← IO.getEnv "CUDA_TIMING_LEAN" | return
+  IO.FS.withFile path .append fun out => do
+    out.putStrLn s!"-- {label} sampled IDs and final RNG"
+    out.putStrLn s!"example : Generation.Seeded {xs} {ys} 248320 {n} 42 {a} {b} := Generation.sampled rfl"
+
 end Generation

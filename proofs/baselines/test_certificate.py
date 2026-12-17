@@ -21,6 +21,14 @@ class Certificate(unittest.TestCase):
         self.assertEqual(source, HEADER + STATEMENT)
         self.assertEqual(counts, {"Timing.Bound": 1})
 
+    def test_median_allows_only_kernel_reduction(self):
+        term = "example : Timing.MedianRates [1000000000] [500000000] 1 100 200 2000 := by decide\n"
+        source, counts = extract(CLAIM.replace(STATEMENT, term))
+        self.assertEqual(source, HEADER + term)
+        self.assertEqual(counts, {"Timing.MedianRates": 1})
+        with self.assertRaises(ValueError):
+            extract(CLAIM.replace(STATEMENT, term.replace("by decide", "by native_decide")))
+
     def test_generation_requires_the_import(self):
         proof = "example : Generation.Verified [2] [2] [[2]] 3 1 1 1 1 := Generation.sound rfl\n"
         text = CLAIM.replace(STATEMENT, proof)

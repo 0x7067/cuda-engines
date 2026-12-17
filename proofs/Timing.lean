@@ -88,6 +88,76 @@ def Aggregate (old new : List Nat) (num den : Nat) : Prop :=
 theorem group {old new : List Nat} {num den : Nat} (h : Rates.beats old new num den) :
     Aggregate old new num den := fun _ _ _ => Rates.aggregate h
 
+-- These vectors have at most twelve readings. Structural insertion sort
+-- lets the kernel reduce the closed examples without a native evaluator.
+private def insertNs (x : Nat) : List Nat → List Nat
+  | [] => [x]
+  | y :: ys => if x ≤ y then x :: y :: ys else y :: insertNs x ys
+
+private theorem insert_perm (x : Nat) (xs : List Nat) :
+    (insertNs x xs).Perm (x :: xs) := by
+  induction xs with
+  | nil => exact .refl _
+  | cons y ys ih =>
+    simp only [insertNs]
+    split
+    · exact .refl _
+    · exact (ih.cons y).trans (.swap _ _ _)
+
+private theorem insert_sorted (x : Nat) (xs : List Nat) (h : xs.Pairwise (· ≤ ·)) :
+    (insertNs x xs).Pairwise (· ≤ ·) := by
+  induction xs with
+  | nil => simp [insertNs]
+  | cons y ys ih =>
+    obtain ⟨small, tail⟩ := List.pairwise_cons.mp h
+    simp only [insertNs]
+    split
+    · rename_i le
+      refine List.pairwise_cons.mpr ⟨?_, h⟩
+      intro z hz
+      rcases List.mem_cons.mp hz with rfl | hz
+      · exact le
+      · exact Nat.le_trans le (small z hz)
+    · refine List.pairwise_cons.mpr ⟨?_, ih tail⟩
+      intro z hz
+      rcases List.mem_cons.mp ((insert_perm x ys).mem_iff.mp hz) with rfl | hz
+      · omega
+      · exact small z hz
+
+def sortedNs (xs : List Nat) := xs.foldr insertNs []
+
+theorem sortedNs_spec (xs : List Nat) :
+    (sortedNs xs).Perm xs ∧ (sortedNs xs).Pairwise (· ≤ ·) := by
+  induction xs with
+  | nil => exact ⟨.refl _, .nil⟩
+  | cons x xs ih =>
+    exact ⟨(insert_perm x (sortedNs xs)).trans (ih.1.cons x), insert_sorted x _ ih.2⟩
+
+-- Twice the median keeps both middle observations for an even sample.
+-- Rates use the median duration of equal-work trials. They are rounded
+-- only for display, never used to compute the ratio or the extrema.
+def twiceMedian (xs : List Nat) : Nat :=
+  let sorted := sortedNs xs
+  sorted[(xs.length-1)/2]?.getD 0 + sorted[xs.length/2]?.getD 0
+
+def rounded (n d : Nat) : Nat := (2*n + d) / (2*d)
+
+abbrev MedianRates (a b : List Nat) (work before after ratio : Nat) : Prop :=
+  a.length = b.length ∧ 0 < work ∧ 0 < twiceMedian a ∧ 0 < twiceMedian b ∧
+  before = rounded (200 * work * 10^9) (twiceMedian a) ∧
+  after = rounded (200 * work * 10^9) (twiceMedian b) ∧
+  ratio = rounded (1000 * twiceMedian a) (twiceMedian b)
+
+theorem nearest {n d : Nat} (h : 0 < d) :
+    2 * rounded n d * d ≤ 2*n + d ∧ 2*n < 2 * rounded n d * d + d := by
+  have a := Nat.div_mul_le_self (2*n+d) (2*d)
+  have b := Nat.mod_lt (2*n+d) (by omega : 0 < 2*d)
+  have c := Nat.mod_add_div (2*n+d) (2*d)
+  rw [Nat.mul_comm (2*d)] at c
+  rw [Nat.mul_comm 2 (rounded _ _), Nat.mul_assoc]
+  unfold rounded
+  omega
+
 -- A standalone script still checks its input without requesting a file.
 -- During a Make run the sink is a new file in its private build directory.
 private def emit (name term : String) : IO Unit := do
@@ -102,6 +172,27 @@ def bound (label : String) (old new : List Nat) (num den count addends : Nat) : 
   unless count > 0 && Work.timingCheck old new num den count addends do
     throw <| IO.userError s!"Duration bound failed for {label}"
   emit label s!"Bound {old} {new} {num} {den} {count} {addends} := Timing.certify (by decide) rfl"
+
+-- Outward rounding in thousandths. Strict bounds must also cover the
+-- case where an attainable ratio is exactly a multiple of 1/1000.
+def extrema (old new : List Nat) (addends : Nat) : IO (Nat × Nat) := do
+  let some smallA := old.min? | throw <| IO.userError "No baseline trials"
+  let some bigA := old.max? | throw <| IO.userError "No baseline trials"
+  let some smallB := new.min? | throw <| IO.userError "No candidate trials"
+  let some bigB := new.max? | throw <| IO.userError "No candidate trials"
+  unless 2*smallA > addends && 2*smallB > addends do throw <| IO.userError "Bad clock bounds"
+  return (((2*smallA-addends)*1000-1)/(2*bigB+addends),
+          ((2*bigA+addends)*1000)/(2*smallB-addends)+1)
+
+def medians (label : String) (old new : List Nat) (work : Nat) : IO Unit := do
+  let a := twiceMedian old
+  let b := twiceMedian new
+  unless old.length == new.length && work > 0 && a > 0 && b > 0 do
+    throw <| IO.userError "Missing duration or work"
+  let x := rounded (200 * work * 10^9) a
+  let y := rounded (200 * work * 10^9) b
+  let r := rounded (1000 * a) b
+  emit label s!"MedianRates {old} {new} {work} {x} {y} {r} := by decide"
 
 -- Only the base and adapter were available for Pi. Never imply that
 -- this CPU run used the historical materialized BF16 checkpoint.

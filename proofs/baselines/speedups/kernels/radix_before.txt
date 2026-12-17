@@ -1,0 +1,110 @@
+qsa rows=1 ctx=2563 pair=1 order=0 radix=1 calls=50 us=8.314880 EXACT
+qsa rows=1 ctx=2563 pair=1 order=1 radix=0 calls=50 us=14.008321 EXACT
+qsa rows=1 ctx=2563 pair=2 order=0 radix=0 calls=50 us=14.028800 EXACT
+qsa rows=1 ctx=2563 pair=2 order=1 radix=1 calls=50 us=8.337920 EXACT
+qsa rows=1 ctx=2563 pair=3 order=0 radix=1 calls=50 us=8.355840 EXACT
+qsa rows=1 ctx=2563 pair=3 order=1 radix=0 calls=50 us=14.090240 EXACT
+qsa rows=1 ctx=2563 pair=4 order=0 radix=0 calls=50 us=14.067841 EXACT
+qsa rows=1 ctx=2563 pair=4 order=1 radix=1 calls=50 us=8.376320 EXACT
+qsa rows=1 ctx=2563 pair=5 order=0 radix=1 calls=50 us=8.396800 EXACT
+qsa rows=1 ctx=2563 pair=5 order=1 radix=0 calls=50 us=13.987840 EXACT
+rows=1 ctx=2563 median us binary=14.028800 radix=8.355840 CPU exact
+qsa rows=1 ctx=4096 pair=1 order=0 radix=1 calls=50 us=8.478720 EXACT
+qsa rows=1 ctx=4096 pair=1 order=1 radix=0 calls=50 us=15.851520 EXACT
+qsa rows=1 ctx=4096 pair=2 order=0 radix=0 calls=50 us=15.838720 EXACT
+qsa rows=1 ctx=4096 pair=2 order=1 radix=1 calls=50 us=8.499200 EXACT
+qsa rows=1 ctx=4096 pair=3 order=0 radix=1 calls=50 us=8.532480 EXACT
+qsa rows=1 ctx=4096 pair=3 order=1 radix=0 calls=50 us=15.884800 EXACT
+qsa rows=1 ctx=4096 pair=4 order=0 radix=0 calls=50 us=15.851520 EXACT
+qsa rows=1 ctx=4096 pair=4 order=1 radix=1 calls=50 us=8.515840 EXACT
+qsa rows=1 ctx=4096 pair=5 order=0 radix=1 calls=50 us=8.478720 EXACT
+qsa rows=1 ctx=4096 pair=5 order=1 radix=0 calls=50 us=15.831040 EXACT
+rows=1 ctx=4096 median us binary=15.851520 radix=8.499200 CPU exact
+qsa rows=1 ctx=16384 pair=1 order=0 radix=1 calls=50 us=11.325440 EXACT
+qsa rows=1 ctx=16384 pair=1 order=1 radix=0 calls=50 us=37.257600 EXACT
+qsa rows=1 ctx=16384 pair=2 order=0 radix=0 calls=50 us=37.216640 EXACT
+qsa rows=1 ctx=16384 pair=2 order=1 radix=1 calls=50 us=11.345921 EXACT
+qsa rows=1 ctx=16384 pair=3 order=0 radix=1 calls=50 us=11.284480 EXACT
+qsa rows=1 ctx=16384 pair=3 order=1 radix=0 calls=50 us=37.253120 EXACT
+qsa rows=1 ctx=16384 pair=4 order=0 radix=0 calls=50 us=37.235839 EXACT
+qsa rows=1 ctx=16384 pair=4 order=1 radix=1 calls=50 us=11.325440 EXACT
+qsa rows=1 ctx=16384 pair=5 order=0 radix=1 calls=50 us=11.304960 EXACT
+qsa rows=1 ctx=16384 pair=5 order=1 radix=0 calls=50 us=37.273600 EXACT
+rows=1 ctx=16384 median us binary=37.253120 radix=11.325440 CPU exact
+qsa rows=1 ctx=65536 pair=1 order=0 radix=1 calls=50 us=18.595840 EXACT
+qsa rows=1 ctx=65536 pair=1 order=1 radix=0 calls=50 us=122.368002 EXACT
+qsa rows=1 ctx=65536 pair=2 order=0 radix=0 calls=50 us=122.408962 EXACT
+qsa rows=1 ctx=65536 pair=2 order=1 radix=1 calls=50 us=18.692480 EXACT
+qsa rows=1 ctx=65536 pair=3 order=0 radix=1 calls=50 us=18.616320 EXACT
+qsa rows=1 ctx=65536 pair=3 order=1 radix=0 calls=50 us=122.368002 EXACT
+qsa rows=1 ctx=65536 pair=4 order=0 radix=0 calls=50 us=122.483845 EXACT
+qsa rows=1 ctx=65536 pair=4 order=1 radix=1 calls=50 us=18.718719 EXACT
+qsa rows=1 ctx=65536 pair=5 order=0 radix=1 calls=50 us=18.595840 EXACT
+qsa rows=1 ctx=65536 pair=5 order=1 radix=0 calls=50 us=122.388477 EXACT
+rows=1 ctx=65536 median us binary=122.388477 radix=18.616320 CPU exact
+qsa rows=1 ctx=262144 pair=1 order=0 radix=1 calls=50 us=56.197119 EXACT
+qsa rows=1 ctx=262144 pair=1 order=1 radix=0 calls=50 us=1357.864990 EXACT
+qsa rows=1 ctx=262144 pair=2 order=0 radix=0 calls=50 us=1357.982025 EXACT
+qsa rows=1 ctx=262144 pair=2 order=1 radix=1 calls=50 us=56.463361 EXACT
+qsa rows=1 ctx=262144 pair=3 order=0 radix=1 calls=50 us=56.232319 EXACT
+qsa rows=1 ctx=262144 pair=3 order=1 radix=0 calls=50 us=1357.946930 EXACT
+qsa rows=1 ctx=262144 pair=4 order=0 radix=0 calls=50 us=1357.926331 EXACT
+qsa rows=1 ctx=262144 pair=4 order=1 radix=1 calls=50 us=56.176639 EXACT
+qsa rows=1 ctx=262144 pair=5 order=0 radix=1 calls=50 us=56.156158 EXACT
+qsa rows=1 ctx=262144 pair=5 order=1 radix=0 calls=50 us=1357.844543 EXACT
+rows=1 ctx=262144 median us binary=1357.926331 radix=56.197119 CPU exact
+qsa rows=512 ctx=2563 pair=1 order=0 radix=1 calls=5 us=19.302399 EXACT
+qsa rows=512 ctx=2563 pair=1 order=1 radix=0 calls=5 us=34.406400 EXACT
+qsa rows=512 ctx=2563 pair=2 order=0 radix=0 calls=5 us=34.406400 EXACT
+qsa rows=512 ctx=2563 pair=2 order=1 radix=1 calls=5 us=19.251201 EXACT
+qsa rows=512 ctx=2563 pair=3 order=0 radix=1 calls=5 us=19.251201 EXACT
+qsa rows=512 ctx=2563 pair=3 order=1 radix=0 calls=5 us=34.201601 EXACT
+qsa rows=512 ctx=2563 pair=4 order=0 radix=0 calls=5 us=34.406400 EXACT
+qsa rows=512 ctx=2563 pair=4 order=1 radix=1 calls=5 us=19.046400 EXACT
+qsa rows=512 ctx=2563 pair=5 order=0 radix=1 calls=5 us=18.880001 EXACT
+qsa rows=512 ctx=2563 pair=5 order=1 radix=0 calls=5 us=34.611201 EXACT
+rows=512 ctx=2563 median us binary=34.406400 radix=19.251201 CPU exact
+qsa rows=512 ctx=4096 pair=1 order=0 radix=1 calls=5 us=21.753600 EXACT
+qsa rows=512 ctx=4096 pair=1 order=1 radix=0 calls=5 us=41.984001 EXACT
+qsa rows=512 ctx=4096 pair=2 order=0 radix=0 calls=5 us=41.984001 EXACT
+qsa rows=512 ctx=4096 pair=2 order=1 radix=1 calls=5 us=21.299200 EXACT
+qsa rows=512 ctx=4096 pair=3 order=0 radix=1 calls=5 us=21.299200 EXACT
+qsa rows=512 ctx=4096 pair=3 order=1 radix=0 calls=5 us=41.984001 EXACT
+qsa rows=512 ctx=4096 pair=4 order=0 radix=0 calls=5 us=41.779199 EXACT
+qsa rows=512 ctx=4096 pair=4 order=1 radix=1 calls=5 us=21.542400 EXACT
+qsa rows=512 ctx=4096 pair=5 order=0 radix=1 calls=5 us=21.504000 EXACT
+qsa rows=512 ctx=4096 pair=5 order=1 radix=0 calls=5 us=41.984001 EXACT
+rows=512 ctx=4096 median us binary=41.984001 radix=21.504000 CPU exact
+qsa rows=512 ctx=16384 pair=1 order=0 radix=1 calls=5 us=60.620803 EXACT
+qsa rows=512 ctx=16384 pair=1 order=1 radix=0 calls=5 us=127.616000 EXACT
+qsa rows=512 ctx=16384 pair=2 order=0 radix=0 calls=5 us=127.385604 EXACT
+qsa rows=512 ctx=16384 pair=2 order=1 radix=1 calls=5 us=59.801602 EXACT
+qsa rows=512 ctx=16384 pair=3 order=0 radix=1 calls=5 us=60.620803 EXACT
+qsa rows=512 ctx=16384 pair=3 order=1 radix=0 calls=5 us=127.999997 EXACT
+qsa rows=512 ctx=16384 pair=4 order=0 radix=0 calls=5 us=127.999997 EXACT
+qsa rows=512 ctx=16384 pair=4 order=1 radix=1 calls=5 us=61.056000 EXACT
+qsa rows=512 ctx=16384 pair=5 order=0 radix=1 calls=5 us=60.620803 EXACT
+qsa rows=512 ctx=16384 pair=5 order=1 radix=0 calls=5 us=127.999997 EXACT
+rows=512 ctx=16384 median us binary=127.999997 radix=60.620803 CPU exact
+qsa rows=512 ctx=65536 pair=1 order=0 radix=1 calls=5 us=147.046399 EXACT
+qsa rows=512 ctx=65536 pair=1 order=1 radix=0 calls=5 us=1442.406368 EXACT
+qsa rows=512 ctx=65536 pair=2 order=0 radix=0 calls=5 us=1442.201614 EXACT
+qsa rows=512 ctx=65536 pair=2 order=1 radix=1 calls=5 us=149.504006 EXACT
+qsa rows=512 ctx=65536 pair=3 order=0 radix=1 calls=5 us=148.889601 EXACT
+qsa rows=512 ctx=65536 pair=3 order=1 radix=0 calls=5 us=1443.635178 EXACT
+qsa rows=512 ctx=65536 pair=4 order=0 radix=0 calls=5 us=1444.454384 EXACT
+qsa rows=512 ctx=65536 pair=4 order=1 radix=1 calls=5 us=149.094403 EXACT
+qsa rows=512 ctx=65536 pair=5 order=0 radix=1 calls=5 us=149.094403 EXACT
+qsa rows=512 ctx=65536 pair=5 order=1 radix=0 calls=5 us=1436.672020 EXACT
+rows=512 ctx=65536 median us binary=1442.406368 radix=149.094403 CPU exact
+qsa rows=512 ctx=262144 pair=1 order=0 radix=1 calls=5 us=854.835224 EXACT
+qsa rows=512 ctx=262144 pair=1 order=1 radix=0 calls=5 us=5881.856155 EXACT
+qsa rows=512 ctx=262144 pair=2 order=0 radix=0 calls=5 us=5897.830582 EXACT
+qsa rows=512 ctx=262144 pair=2 order=1 radix=1 calls=5 us=869.375992 EXACT
+qsa rows=512 ctx=262144 pair=3 order=0 radix=1 calls=5 us=869.580841 EXACT
+qsa rows=512 ctx=262144 pair=3 order=1 radix=0 calls=5 us=5942.476654 EXACT
+qsa rows=512 ctx=262144 pair=4 order=0 radix=0 calls=5 us=5900.697708 EXACT
+qsa rows=512 ctx=262144 pair=4 order=1 radix=1 calls=5 us=864.460754 EXACT
+qsa rows=512 ctx=262144 pair=5 order=0 radix=1 calls=5 us=866.508770 EXACT
+qsa rows=512 ctx=262144 pair=5 order=1 radix=0 calls=5 us=5886.361694 EXACT
+rows=512 ctx=262144 median us binary=5897.830582 radix=866.508770 CPU exact

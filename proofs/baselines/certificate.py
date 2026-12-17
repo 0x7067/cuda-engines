@@ -9,6 +9,7 @@ import re
 
 PROOFS = {
     "Timing.Bound": "Timing.certify (by decide) rfl",
+    "Timing.MedianRates": "by decide",
     "Timing.Aggregate": "Timing.group rfl",
     "Timing.Compared": "Timing.compareRuns (by decide) rfl rfl",
     "Timing.AgainstSource": "Timing.compareSource (Timing.compareRuns (by decide) rfl rfl) rfl rfl rfl",

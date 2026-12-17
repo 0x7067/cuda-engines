@@ -14,6 +14,18 @@ Use a fixed checkpoint, tokenizer, prompt and cache precision to test a
 kernel change. Compare the packed weights to the original checkpoint in a
 separate run. Those comparisons can give different answers.
 
+The [new matched builds](proofs/baselines/SPEEDUPS.md) keep the generation
+policy fixed across revisions. On the 300 W RTX 3090, greedy Inkling
+serial decode rose from **88.90 to 101.61 tokens/s**, Unbound v1.4 serial
+from **221.86 to 231.80** and Pi MTP-4 from **101.81 to 106.84**.
+With DFlash enabled on both builds, Pi rose from 134.28 to 143.59 and
+Terminal from 148.83 to 159.74 tokens/s. Each improved in both run
+orders with identical generated IDs. Pi and Terminal serial timings
+overlapped. The report includes every timing, the checkpoint
+disagreements and [individual kernel results](proofs/baselines/KERNEL_SPEEDUPS.md).
+Lean checks the transformation contracts and arithmetic on those readings.
+The GPU comparisons check the compiled implementations on the stated inputs.
+
 Of [81 historical comparisons](proofs/baselines/HISTORY-RESULTS.md),
 58 kept stable, identical top choices and matching decode score digests at
 the same KV precision. Fourteen were faster across all 25 original timing

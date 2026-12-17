@@ -468,18 +468,7 @@ static void benchmark_gdn() {
     check(cudaStreamDestroy(stream));
 }
 
-int main(int argc, char** argv) {
-    if (argc == 2 && !std::strcmp(argv[1], "--bench-gdn")) { benchmark_gdn(); return 0; }
-    if (argc == 2 && !std::strcmp(argv[1], "--cdf")) { check_cdf(); return 0; }
-    const bool bench = argc == 2 && !std::strcmp(argv[1], "--bench-pairs");
-    if (argc > 1 && !bench) return 2;
-    check_pair<128>(bench);
-    check_pair<256>(bench);
-    if (bench) return 0;
-    check_sampling();
-    check_fallback();
-    check_cdf();
-    check_gdn_trees();
+static void check_projections() {
     Buffer<__nv_bfloat16> input(16 * 5120), weight(5120), residual(8 * 5120), reference_residual(8 * 5120);
     Buffer<__nv_bfloat16> output(8 * 5120), reference_output(8 * 5120), projection_weight(48 * 5120);
     Buffer<__nv_bfloat16> paired_weight(48 * 5120), paired_output(16 * 48);
@@ -517,6 +506,9 @@ int main(int argc, char** argv) {
         }
     }
     std::puts("Batch GDN projections M=12,15,16 vs T=1 EXACT");
+}
+
+static void check_gdn_recurrent(bool racecheck) {
     Buffer<__nv_bfloat16> qkv(8 * 16384), gate_a(8 * 48), gate_b(8 * 48), core(8 * 6144), reference_core(8 * 6144);
     constexpr int cells = 48 * 128 * 128;
     Buffer<float> decay_weight(48), bias(48), state(cells + 1), reference_state(cells + 1);
@@ -544,6 +536,15 @@ int main(int argc, char** argv) {
             reference_delta.equal(delta, rows * 6144, "GDN delta");
         }
     };
+    if (racecheck) {
+        // Cover the single-token path and both consumers of prepared rows.
+        verify(1, 10240, false, 0, 0, 0);
+        verify(2, 16384, false, 0, 0, 0);
+        verify(8, 16384, true, 0, 0, 0);
+        check(cudaDeviceSynchronize());
+        std::puts("GDN single, prepared state and compact rows EXACT");
+        return;
+    }
     for (int stride : {10240, 16384}) {
         for (int rows = 1; rows <= 8; ++rows)
             for (bool compact : {false, true}) verify(rows, stride, compact, 0, 0, 0);
@@ -554,6 +555,27 @@ int main(int argc, char** argv) {
         verify(8, stride, true, 0, 0, 1);
     }
     check(cudaDeviceSynchronize());
+}
+
+int main(int argc, char** argv) {
+    if (argc == 2 && !std::strcmp(argv[1], "--bench-gdn")) { benchmark_gdn(); return 0; }
+    if (argc == 2 && !std::strcmp(argv[1], "--cdf")) { check_cdf(); return 0; }
+    if (argc == 2 && !std::strcmp(argv[1], "--racecheck")) {
+        check_cdf();
+        check_gdn_recurrent(true);
+        return 0;
+    }
+    const bool bench = argc == 2 && !std::strcmp(argv[1], "--bench-pairs");
+    if (argc > 1 && !bench) return 2;
+    check_pair<128>(bench);
+    check_pair<256>(bench);
+    if (bench) return 0;
+    check_sampling();
+    check_fallback();
+    check_cdf();
+    check_gdn_trees();
+    check_projections();
+    check_gdn_recurrent(false);
     std::puts("Decode norms, projections, GDN outputs/state/compact T=1..8: bit-exact PASS");
     return 0;
 }

@@ -13,14 +13,6 @@ def control (rows : Array String) (name : String) : IO (List Nat) := do
   unless ids.length == 384 && ids.all (· < 248320) do throw <| IO.userError "Invalid shape"
   return ids
 
-def seeded (name : String) (xs ys : List Nat) (a b : Nat) : IO Unit := do
-  unless xs == ys && a == b && a == Generation.draws 128 42 do
-    throw <| IO.userError "Seeded token or RNG drift"
-  let some path ← IO.getEnv "CUDA_TIMING_LEAN" | return
-  IO.FS.withFile path .append fun out => do
-    out.putStrLn s!"-- Unbound v1.4 suffix {name} sampled IDs and final RNG"
-    out.putStrLn s!"example : Generation.Seeded {xs} {ys} 248320 128 42 {a} {b} := Generation.sampled rfl"
-
 def check (dir : System.FilePath) : IO Unit := do
   let refs ← IO.FS.lines (dir / "continuations.tsv")
   let serial ← control refs "serial"
@@ -50,7 +42,7 @@ def check (dir : System.FilePath) : IO Unit := do
           throw <| IO.userError "Wrong suffix configuration or shape"
         if pass == 7 then
           if mode == 0 then sampled := sampled.push (ids, rng)
-          else seeded name sampled[i]!.1 ids sampled[i]!.2 rng
+          else Generation.recordSeeded s!"Unbound v1.4 suffix {name}" sampled[i]!.1 ids sampled[i]!.2 rng 128
         total := total + ns
         allIds := allIds ++ ids
       if pass < 7 && allIds != serial then throw <| IO.userError "Greedy drift"

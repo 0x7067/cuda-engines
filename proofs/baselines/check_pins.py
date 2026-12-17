@@ -7,7 +7,29 @@ import re
 
 HERE = Path(__file__).resolve().parent
 SWIFT = ("bf16", "dense8-k8v5", "reconstructed-dense")
+ORDERS = ("forward", "reverse")
+EXPERIMENTS = ("inkling", "unbound", "pi-gdn", "pi", "terminal", "pi-draft", "terminal-draft")
+KERNELS = ("attn_res", "gdn", "gdn_m1", "inkling_route", "marlin_w4", "marlin_w8", "moe",
+           "qwen4_route", "radix_after", "radix_before")
+PANEL_LOGS = {
+    "inkling": ("inkling/before.txt", "inkling/after.txt"),
+    "pi": ("qwen/before.txt", "qwen/after.txt"),
+    "terminal": ("qwen/before.txt", "qwen/after.txt"),
+    "unbound": ("before/run.txt", "after/run.txt"),
+}
 FIXED = {
+    "speedups": {
+        "observers.sha256", "boundary.tsv", "boundary.sha256",
+        *(f"long/{order}-{side}.txt" for order in ORDERS for side in ("before", "after")),
+        *(f"{case}/{order}-{side}.txt" for case in EXPERIMENTS
+          for order in ORDERS for side in ("before", "after")),
+        *(f"panels/{pack}/{order}/{file}" for pack, logs in PANEL_LOGS.items()
+          for order in ORDERS for file in ("capture.json", *logs)),
+        *(f"panels/{pack}/{order}.tsv" for pack in PANEL_LOGS for order in ORDERS),
+        *(f"kernels/{name}.txt" for name in KERNELS), "kernels/w4expanded.log",
+    },
+    "speedups/boundary": {"prompt.i32", *(f"{pack}/{side}.bin" for pack in ("unbound", "dense8")
+                                         for side in ("before", "after"))},
     "swift-row52": {s + ".row52" for s in SWIFT},
     "swift-witness": {"tokens.i32", *(s + ".f32" for s in SWIFT)},
     "target/sample": {"0.prefix", "0.panel"},

@@ -1,0 +1,47 @@
+GDN M1 K=16 V=32 eager and 7 graph replays, FP32 state and BF16 output EXACT
+GDN M1 K=1 V=1 eager and 7 graph replays, FP32 state and BF16 output EXACT
+GDN M1 K=1 V=32 eager and 7 graph replays, FP32 state and BF16 output EXACT
+GDN M1 K=2 V=6 eager and 7 graph replays, FP32 state and BF16 output EXACT
+GDN M1 K=4 V=4 eager and 7 graph replays, FP32 state and BF16 output EXACT
+gdn_m1 mode=sweep pair=0 order=0 tuned=0 calls=1200 us=7.994026
+gdn_m1 mode=sweep pair=0 order=1 tuned=1 calls=1200 us=6.051840
+gdn_m1 mode=sweep pair=1 order=0 tuned=1 calls=1200 us=6.044106
+gdn_m1 mode=sweep pair=1 order=1 tuned=0 calls=1200 us=8.050346
+gdn_m1 mode=sweep pair=2 order=0 tuned=0 calls=1200 us=8.197760
+gdn_m1 mode=sweep pair=2 order=1 tuned=1 calls=1200 us=6.168587
+gdn_m1 mode=sweep pair=3 order=0 tuned=1 calls=1200 us=6.163440
+gdn_m1 mode=sweep pair=3 order=1 tuned=0 calls=1200 us=8.196266
+gdn_m1 mode=sweep pair=4 order=0 tuned=0 calls=1200 us=8.190293
+gdn_m1 mode=sweep pair=4 order=1 tuned=1 calls=1200 us=6.160080
+gdn_m1 mode=sweep pair=5 order=0 tuned=1 calls=1200 us=6.136267
+gdn_m1 mode=sweep pair=5 order=1 tuned=0 calls=1200 us=8.171227
+gdn_m1 mode=sweep pair=6 order=0 tuned=0 calls=1200 us=8.169653
+gdn_m1 mode=sweep pair=6 order=1 tuned=1 calls=1200 us=6.138027
+gdn_m1 mode=sweep pair=7 order=0 tuned=1 calls=1200 us=6.138027
+gdn_m1 mode=sweep pair=7 order=1 tuned=0 calls=1200 us=8.168960
+gdn_m1 mode=sweep pair=8 order=0 tuned=0 calls=1200 us=8.165547
+gdn_m1 mode=sweep pair=8 order=1 tuned=1 calls=1200 us=6.149120
+gdn_m1 mode=sweep pair=9 order=0 tuned=1 calls=1200 us=6.140587
+gdn_m1 mode=sweep pair=9 order=1 tuned=0 calls=1200 us=8.169600
+GDN M1 sweep graph warm-up and final state and outputs EXACT
+gdn_m1 mode=reuse pair=0 order=0 tuned=0 calls=1200 us=5.669547
+gdn_m1 mode=reuse pair=0 order=1 tuned=1 calls=1200 us=4.245280
+gdn_m1 mode=reuse pair=1 order=0 tuned=1 calls=1200 us=4.244480
+gdn_m1 mode=reuse pair=1 order=1 tuned=0 calls=1200 us=5.670400
+gdn_m1 mode=reuse pair=2 order=0 tuned=0 calls=1200 us=5.668667
+gdn_m1 mode=reuse pair=2 order=1 tuned=1 calls=1200 us=4.243467
+gdn_m1 mode=reuse pair=3 order=0 tuned=1 calls=1200 us=4.242773
+gdn_m1 mode=reuse pair=3 order=1 tuned=0 calls=1200 us=5.670400
+gdn_m1 mode=reuse pair=4 order=0 tuned=0 calls=1200 us=5.668693
+gdn_m1 mode=reuse pair=4 order=1 tuned=1 calls=1200 us=4.243600
+gdn_m1 mode=reuse pair=5 order=0 tuned=1 calls=1200 us=4.240213
+gdn_m1 mode=reuse pair=5 order=1 tuned=0 calls=1200 us=5.666133
+gdn_m1 mode=reuse pair=6 order=0 tuned=0 calls=1200 us=5.673813
+gdn_m1 mode=reuse pair=6 order=1 tuned=1 calls=1200 us=4.246187
+gdn_m1 mode=reuse pair=7 order=0 tuned=1 calls=1200 us=4.244480
+gdn_m1 mode=reuse pair=7 order=1 tuned=0 calls=1200 us=5.671253
+gdn_m1 mode=reuse pair=8 order=0 tuned=0 calls=1200 us=5.669280
+gdn_m1 mode=reuse pair=8 order=1 tuned=1 calls=1200 us=4.244480
+gdn_m1 mode=reuse pair=9 order=0 tuned=1 calls=1200 us=4.242773
+gdn_m1 mode=reuse pair=9 order=1 tuned=0 calls=1200 us=5.671253
+GDN M1 reuse graph warm-up and final state and outputs EXACT

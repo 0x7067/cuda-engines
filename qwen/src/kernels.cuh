@@ -30,7 +30,9 @@ void launch_w4a16_linear(
     const __nv_bfloat16* x, const uint32_t* W_packed, const uint16_t* scales_f16,
     __nv_bfloat16* out, int M, int N, int K, cudaStream_t s);
 
-// Optional per-stream scratch for 1..8 rows. Provide at least this many
+// Both Marlin loaders require 16-byte aligned input rows. Serialize
+// projections that reuse the shared split-K buffer on the model stream.
+// Optional W4 scratch for 1..8 rows. Provide at least this many
 // floats, 16-byte aligned and disjoint from inputs, output and split sums.
 inline constexpr int MARLIN_W4_WORKSPACE_FLOATS = 136 * (8 + 4 * 32 * 4);
 void launch_w4a16_marlin(
@@ -67,6 +69,9 @@ void launch_conv_commit_compact(
     int keep_steps,
     cudaStream_t s);
 
+// Optional workspace for 2..8 rows. Provide 4192 * T floats aligned to
+// 8 bytes, disjoint from inputs, state and outputs until the stream has
+// consumed them. A null pointer selects the scalar path for these rows.
 void launch_gated_deltanet_recurrent(
     const __nv_bfloat16* qkv_conv,  // [T, qkv_stride]
     const __nv_bfloat16* a,         // [T, 48]

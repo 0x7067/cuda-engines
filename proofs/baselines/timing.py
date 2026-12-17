@@ -222,7 +222,7 @@ def qsa(lines):
         yield Rate(f"QSA rows={rows} ctx={ctx}", *map(positive, times), "us")
 
 
-def qsa_decode(lines):
+def qsa_trials(lines):
     require(len(lines) == 24, "Expected two long QSA prompts")
     for n, start in ((4096, 0), (16384, 12)):
         reference = None
@@ -244,6 +244,11 @@ def qsa_decode(lines):
             ns, = parse(rf"qsa_decode prefix={n} steps=64 pair={pair} order={order} "
                         rf"radix={variant} ns=([1-9][0-9]*) EXACT", lines[start + 2 + j])
             durations[variant].append(int(ns))
+        yield n, reference, durations
+
+
+def qsa_decode(lines):
+    for n, _, durations in qsa_trials(lines):
         yield Rate(f"Unbound radix QSA decode after {n} tokens",
                    *(64e9 / median(times) for times in durations))
 

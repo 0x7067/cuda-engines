@@ -7,7 +7,7 @@ proof relates the Boolean executed by the runner to a unique winner.
 -/
 namespace Trace
 
-def allBelow (p : Nat → Bool) : Nat → Bool
+@[specialize] def allBelow (p : Nat → Bool) : Nat → Bool
   | 0 => true
   | n+1 => if p n then allBelow p n else false
 
@@ -151,5 +151,14 @@ theorem same_winner {x y : ByteArray} {width a b : Nat} (h : sameBytes x y)
     (hx : check x width a) (hy : check y width b) : a = b := by
   cases bytes_sound x y h
   exact unique (checked _ _ _ hx).2.2 (checked _ _ _ hy).2.2
+
+-- Once the two proposed IDs agree, scanning both identical rows for the
+-- winner and scanning just the first one accept precisely the same pairs.
+theorem paired_check (x y : ByteArray) (width id : Nat) :
+    (check x width id && sameBytes x y) =
+    (check x width id && check y width id && sameBytes x y) := by
+  cases h : sameBytes x y with
+  | false => simp
+  | true => rw [bytes_sound x y h]; simp
 
 end Trace

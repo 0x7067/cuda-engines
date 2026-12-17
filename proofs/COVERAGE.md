@@ -14,6 +14,7 @@ Three different baselines answer three different questions.
    as wins. A proof of fewer target calls cannot determine GPU elapsed time.
 
 See the [source and runtime comparisons](baselines/COMPARISONS.md),
+[matched builds](baselines/SPEEDUPS.md), [kernel measurements](baselines/KERNEL_SPEEDUPS.md),
 [Qwen3.8 generations](baselines/GREEDY.md), [Qwen4 and Inkling generations](baselines/CONTINUATIONS.md),
 [Qwen3.8 DFlash and suffix](baselines/DRAFT.md),
 [Unbound suffix lookup](baselines/UNBOUND-SUFFIX.md),
@@ -87,6 +88,30 @@ attest to the clocks, integrity of the build machine or source of the files.
 
 ## Arithmetic
 
+- [Inkling AttnRes](AttnRes.lean) proves that storing each thread's nine
+  FP32 mixtures through the RMS reduction returns the same raw FP32 and
+  normalized BF16 results for the 2,304-wide kernel. The 119-call target
+  schedule avoids 451,584 mixture FMAs and 1,921,536 BF16 source reads
+  per token. Those are source operations. The [test](../inkling/tests/test_attn_res.cu)
+  covers the fallback width as well.
+- [GdnDot](GdnDot.lean) maps Qwen3.8 state cells to pairs, preserving the
+  order of operations in normalization, both dot products and recurrent
+  updates. The short path uses the MLP workspace before the MLP runs.
+  [GdnM1](GdnM1.lean) proves Qwen4's one-block head returns the same
+  state and normalized output as the four-block schedule. Across 30
+  layers this drops 3,840 completion atomics per single-token step.
+  See the [Qwen3.8](../qwen/tests/test_decode_exact.cu) and
+  [Qwen4](../qwen4/tests/test_gdn_m1.cu) byte comparisons.
+- [Marlin W4](MarlinW4.lean) proves input-fragment and correction-sum
+  equality for five shapes, including padding, split boundaries and
+  stream-ordered reuse. [Marlin W8](MarlinW8.lean) proves the short
+  unsplit path copies every consumed operand, including zeros, while
+  halving scheduled shared writes. Both contracts require identical
+  weight bits and MMA, scale, conversion and reduction operations.
+  Marlin input rows require 16-byte alignment even on the original
+  loader. Projections sharing the split-K buffer must be serialized.
+  The [W4](../qwen/tests/test_marlin_w4.cu) and
+  [W8](../qwen/tests/test_marlin_w8.cu) tests include fallback paths.
 - [Algebra](Algebra.lean) proves adapter fusion by exchanging finite
   contractions. [Gated](Gated.lean) proves the triangular Gated DeltaNet
   chunk solution, uniqueness, final state and composition under exact
@@ -156,6 +181,24 @@ attest to the clocks, integrity of the build machine or source of the files.
 
 ## Selection
 
+- [WarpRoute](WarpRoute.lean) relates the warp winner and repeated
+  masking to the original scans on binary32 score bits, including equal
+  values, signed zeros, infinities and NaNs. Weight arithmetic remains
+  ordered. [MoeDecode](MoeDecode.lean) covers paired W4 coefficients,
+  gate slices and ownership of W8 shared channels. The MoE contract
+  requires valid expert IDs. The original Qwen4 selector can produce
+  sentinel 256 when no eligible score remains, outside the 0–255 input
+  range of the downstream kernels. This work preserves that behavior.
+  See [Inkling](../inkling/tests/test_route.cu) and
+  [Qwen4](../qwen4/tests/test_router.cu) routing and the
+  [MoE test](../qwen4/tests/test_moe_decode.cu).
+- [DensePrefix](DensePrefix.lean) proves that through length 2,051 the
+  complete blocks plus the tail select the entire prefix in order.
+  All ten QSA layers can reuse that selection and skip query projection,
+  normalization and scoring. The key path must still run. The graph
+  selection proof allows arbitrary jumps across the boundary. The
+  [sparse verifier](../qwen4/tests/test_sparse_verifier.cpp) checks
+  restored, sampled, verified and resumed rows with five cache formats.
 - [Draft](Qwen4DraftKey.lean) models the reference, direct and bounded BF16
   key expressions, including signed zero, the negative sentinel, infinities,
   NaNs, index complement and the second-stage slot. Integer identities
@@ -178,17 +221,26 @@ attest to the clocks, integrity of the build machine or source of the files.
   tie. Even without ties its emission order could change the GQA sum.
   [Actual Unbound replays](baselines/SPARSE.md) show the effect on a chat
   completion. The proof assumes the same input scores and properly
-  synchronized histogram counts and scans. The rank proof covers one
-  ordered epoch and a hypothetical late reader. CUDA race checking found
-  a shared rank read/write warning at both launch sizes. A warp barrier
-  separated all reads from the next update. The [test](../qwen4/tests/test_qsa_selection.cu)
+  synchronized histogram counts and scans. [RadixRank](RadixRank.lean)
+  covers the eight-warp histogram scan, rank selection, shortened
+  comparisons after a singleton prefix and ordered tie output. The
+  block barrier that publishes warp totals also separates rank reads
+  from the next update. The [test](../qwen4/tests/test_qsa_selection.cu)
   exercises the ordered results through actual sparse GQA.
 - [Trace](Trace.lean) checks little-endian finite binary32 rows exactly
   in units of 2⁻¹⁴⁹, including negative scores, subnormals and both signed
   zeros. It proves uniqueness with lowest-index ties, agreement counts and
   strict disagreements including the attained runner-up. Its raw byte
-  test proves exact array equality, distinguishing signed zeros. These are claims
-  about the recorded arrays. They do not establish correct model semantics.
+  test proves exact array equality, distinguishing signed zeros.
+  `Trace.paired_check` allows one winner scan when both the bytes and
+  proposed indices match. [FastScores](FastScores.lean) proves its
+  unsigned 32-bit rank and bounded byte loads return exactly the same
+  decision as `Trace.check` for every byte array, width and index. The
+  comparison rejects nonfinite challengers as well as nonfinite winners.
+  `FastScores.sameBytes_eq` also proves that the machine-indexed byte
+  scan gives the same decision for any two arrays as `Trace.sameBytes`.
+  These claims concern the recorded arrays. They do not establish
+  correct model semantics.
 - [WordCap](WordCap.lean) packs a whole row into one integer and tests
   32-bit fields with a masked addition. Two 31-bit operands cannot carry
   into the next field. [Captured](Captured.lean) and the [Swift
@@ -214,7 +266,8 @@ attest to the clocks, integrity of the build machine or source of the files.
   prompt and answer key held fixed. This result applies only to the runs
   included in those 54 statements. After the first changed decision,
   the control's later predictions still use the serial history.
-  Three additional [seeded comparisons](baselines/CheckSuffix.lean)
+  Three [archived](baselines/CheckSuffix.lean) and twelve
+  [matched-build](baselines/CheckSpeedups.lean) seeded comparisons
   check the sampled sequences and final 64-bit xorshift states against
   128 iterations from seed 42. They make no claim about other seeds.
 
@@ -228,6 +281,13 @@ assumes identical raw keys, deterministic compression and no integer
 overflow. With stand-in image embeddings, the GPU regression at logical
 position 2,052 and offset −24 caught four wrong compressed keys before
 the fix. This tests position handling independently of image quality.
+
+For full and partial acceptance, `commit_serial` relates copying at
+most three accepted keys and their positions into the live tail to
+serial replay. It permits stale values in unreachable slots. For ten
+layers, `commit_work` counts at least 51 fewer copy or kernel operations
+on rejection and 11 fewer on full acceptance. The C++ caller must supply
+the same accepted prefix and keep the verification rows alive until commit.
 
 - [Speculative](Speculative.lean) proves equality with serial greedy decode
   for arbitrary proposals, including a short draft, first mismatch, bonus,
@@ -458,7 +518,11 @@ logs. Run `make check-proofs PROOF_OUT=/tmp/Measurements.lean` with a new
 path to keep a copy of the kernel-checked statements. They quantify over
 all measured run pairs or a specified aggregate, under the stated
 assumptions about clock rounding and work. The same file includes the
-54 generation comparisons and three seeded replays.
+54 generation comparisons and 25 seeded replays, including ten across
+the first sparse position. For the matched builds,
+Lean also checks the sorted permutation, median duration, rounded rates
+and ratios. The timing proof covers the recorded numbers. The source
+work counts make no assumption about cache hits or clock speed.
 [Recorded measurements](baselines/timings/) include slower cases.
 The [worker comparisons](baselines/WORKERS.md) measure aggregate
 throughput against serialized requests. The [long-prompt comparison](baselines/PERFORMANCE.md#qwen4-qsa-selection)

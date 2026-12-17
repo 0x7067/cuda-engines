@@ -207,12 +207,17 @@ def qsa (file : System.FilePath) (recheck := false) : IO Unit := do
     bound s!"QSA rows={rows} ctx={ctx} radix / binary" binary radix lower 5
     offset := offset + 11
 
--- The reported steady_clock durations are integer nanoseconds. Apply
--- a conservative unit of slack on each side and keep the paired order.
-def longDecode (file : System.FilePath) : IO Unit := do
+structure LongPrompt where
+  ids : List Nat
+  binary : List Nat
+  radix : List Nat
+  deriving Inhabited
+
+def readLong (file : System.FilePath) : IO (Array LongPrompt) := do
   let lines ← IO.FS.lines file
   unless lines.size == 24 do throw <| IO.userError "Incomplete QSA generation capture"
-  for (n, ratio, lower) in [(4096, 1017, 1011), (16384, 1053, 1050)], i in [:2] do
+  let mut prompts := #[]
+  for n in [4096, 16384], i in [:2] do
     let start := 12*i
     let mut ref := []
     for mode in [:2] do
@@ -237,6 +242,21 @@ def longDecode (file : System.FilePath) : IO Unit := do
       unless ctx == s!"prefix={n}" && p == s!"pair={pair}" && o == s!"order={order}" &&
           variant == s!"radix={mode}" && 0 < t do throw <| IO.userError "QSA workload mismatch"
       if mode == 0 then binary := t :: binary else radix := t :: radix
+    prompts := prompts.push (LongPrompt.mk (← ref.mapM (digits "")) binary radix)
+  return prompts
+
+-- The original experiment compares selectors within a build. Compare the
+-- same selector across builds separately. One ID vector covers five calls
+-- to the timing loop, which checks all 65 predictions on every pass.
+def longDecode (dir : System.FilePath) : IO Unit := do
+  let original ← readLong (dir / "qsa-decode.txt")
+  let root := dir / ".." / "speedups" / "long"
+  let mut runs := #[]
+  for order in ["forward", "reverse"] do
+    for side in ["before", "after"] do
+      runs := runs.push (← readLong (root / s!"{order}-{side}.txt"))
+  for (n, ratio, lower) in [(4096, 1017, 1011), (16384, 1053, 1050)], i in [:2] do
+    let ⟨ids, binary, radix⟩ := original[i]!
     let a := binary.mergeSort[2]!
     let b := radix.mergeSort[2]!
     unless Work.timingCheck [a] [b] (2*ratio-1) 2000 1 2 &&
@@ -244,6 +264,24 @@ def longDecode (file : System.FilePath) : IO Unit := do
       throw <| IO.userError "Wrong or ambiguous rounded QSA ratio"
     Timing.bound s!"Unbound QSA {n}" binary radix lower 1000 5 2
     IO.println s!"QSA {n}: median {a} to {b} ns, ratio rounds to {ratio}/1000, all 25 > {lower}/1000"
+    for selector in ["binary", "radix"] do
+      let times := fun j => if selector == "radix" then runs[j]![i]!.radix.reverse
+                            else runs[j]![i]!.binary.reverse
+      if times 0 == times 2 || times 1 == times 3 then
+        throw <| IO.userError "Duplicate QSA trial vector across orders"
+      let before := times 0 ++ times 2
+      let after := times 1 ++ times 3
+      let name := s!"Unbound K8V5 {n} {selector} across builds"
+      -- steady_clock durations were truncated to ns. Allow one ns per side.
+      let (lo, hi) ← Timing.extrema before after 2
+      Timing.compare name before after lo 1000 10 2
+        ⟨ids, [runs[0]![i]!.ids, runs[2]![i]!.ids],
+         [runs[1]![i]!.ids, runs[3]![i]!.ids], 248320, 65, 5⟩
+      Timing.bound (name ++ " inverse") after before 1000 hi 10 2
+      Timing.medians (name ++ " forward") (times 0) (times 1) 64
+      Timing.medians (name ++ " reverse") (times 2) (times 3) 64
+      Timing.medians (name ++ " pooled") before after 64
+      IO.println s!"{name} all 100 ratios in ({lo}/1000, {hi}/1000)"
 
 -- The fast verifier is a counterexample to parity. Link each shared
 -- history to the two score rows checked independently by CheckRows.
@@ -364,7 +402,7 @@ def main (args : List String) : IO Unit := do
   keySamples (dir / "recheck" / "keys.txt")
   qsa (dir / "qsa.txt")
   qsa (dir / "recheck" / "qsa.txt") true
-  longDecode (dir / "qsa-decode.txt")
+  longDecode dir
   fastVerify dir
   workers (dir / "..")
   paired (dir / "paired.txt")

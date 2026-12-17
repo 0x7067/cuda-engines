@@ -11,11 +11,12 @@ from pathlib import Path
 import re
 import shutil
 import subprocess
+from tempfile import TemporaryDirectory
 import time
 
 from controls import HERE, prepare_trace, verify_inputs
-from revisions import MODES, timings
-from panels import ENGINES, parse
+from revisions import MODES, WIDTH, audit, timings
+from panels import ENGINES, parse, predictions
 
 PROJECT = HERE.parents[1]
 SIDES = ("before", "after")
@@ -202,6 +203,40 @@ def verify(root, engine, files, commits, *, reverse=False, pair=None):
     print(f"Matching {engine} capture files and inputs for {commits['before']} to {commits['after']}")
 
 
+def score_index(root, engine, mode):
+    """Propose winners from the timed IDs, including each prefill prediction."""
+    if engine == "qwen4":
+        if mode not in MODES:
+            raise ValueError("Unknown Qwen4 cache mode")
+        # The Qwen4 timed log covers the trace. audit() also proposes the
+        # panel winners and validates the fixed input for each build.
+        files, runs = audit(root, SIDES)
+        return files["revisions.tsv"] + "".join(
+            f"{side}/{mode}.prefix\t{WIDTH}\t{runs[side][mode].predictions[-1]}\n" for side in SIDES)
+    if mode not in (("bf16",) if engine == "qwen" else ("fp8", "wht4-swa-bf16")):
+        raise ValueError("Unknown panel cache mode")
+    width = ENGINES[engine][1]
+    rows = []
+    for side in SIDES:
+        lines = (root / engine / f"{side}.txt").read_text().splitlines()
+        trial = parse(lines, engine, mode)
+        for ext, ids in (("panel", predictions(trial)), ("prefix", trial.predictions[::33])):
+            rows.append("\t".join(map(str, (f"{engine}/{side}.{ext}", width, *ids))) + "\n")
+    return "".join(rows)
+
+
+def check_scores(orders, engine, mode):
+    """Check full rows even when serial timings overlap across builds."""
+    with TemporaryDirectory() as tmp:
+        index = Path(tmp) / "scores.tsv"
+        for root in orders:
+            index.write_text(score_index(root, engine, mode))
+            # Prefill requires the prefix files in addition to every decode row.
+            subprocess.run(["bash", HERE / "check_rows.sh", root, index,
+                            "--candidate", engine, mode, "prefill", "bytes"], check=True)
+    print(f"Both orders passed {engine} {mode} score parity. No timing claim.")
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("root", type=Path)
@@ -214,10 +249,16 @@ def main():
     order.add_argument("--reverse", action="store_true", help="Record or check a candidate-first run")
     order.add_argument("--verify-pair", type=Path, metavar="REVERSE",
                        help="Verify both orders offline, using the forward run as root")
+    p.add_argument("--check-scores", metavar="MODE",
+                   help="With --verify-pair, check exact score bytes independently of timing")
     args = p.parse_args()
+    if args.check_scores is not None and args.verify_pair is None:
+        p.error("--check-scores requires --verify-pair")
     files, commits = inputs(args.engine, args.pack, args.tokenizer, args.builds)
     if args.verify or args.verify_pair is not None:
         verify(args.root, args.engine, files, commits, reverse=args.reverse, pair=args.verify_pair)
+        if args.check_scores is not None:
+            check_scores((args.root, args.verify_pair), args.engine, args.check_scores)
     else:
         prepared = fingerprint(files)
         device()

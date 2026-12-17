@@ -12,6 +12,16 @@ example : Work.timingCheck [200] [100] 2 1 1 1 = false := rfl
 example : Work.timingCheck [202, 199] [99, 100] 2 1 2 1 = false := rfl
 example : Work.timingCheck [202] [99] 2 1 2 1 = false := rfl
 
+-- The middle pair, including duplicates, must be averaged before
+-- dividing. Computing the ratio from rounded rates gives 1.999 instead.
+def earlier := [4000000000, 1000000000, 2000000000, 1000000000]
+def later := [1000000000, 500000000, 500000000, 2000000000]
+example : Timing.twiceMedian [12, 1, 4] = 8 := by decide
+example : Timing.rounded 5 2 = 3 := by decide
+example : Timing.MedianRates earlier later 10 667 1333 2000 := by decide
+example : ¬ Timing.MedianRates earlier later 10 667 1333 1999 := by decide
+example : ¬ Timing.MedianRates [] [] 10 0 0 0 := by decide
+
 def trial : Timing.Outputs := ⟨[4,7], [[4,7],[4,7]], [[4,7],[4,7]], 8, 2, 5⟩
 example : trial.check 10 = true := rfl
 example : trial.check 5 = false := rfl

@@ -428,6 +428,30 @@ def check (dir forward reverse : System.FilePath) (engine mode stage policy : St
 
 end Source
 
+-- Describe *all* measured outcomes, including slowdowns. This offline
+-- comparison reads archived logs and the independently checked row indices.
+-- The candidate gate below still requires a strict speedup in every pair.
+def speedups (dir : System.FilePath) : IO Unit := do
+  for (pack, engine, mode, pp, td) in
+      [("unbound","qwen4","bf16",128,127), ("unbound","qwen4","wht4",128,127),
+       ("inkling","inkling","wht4-swa-bf16",64,128), ("pi","qwen","bf16",144,128),
+       ("terminal","qwen","bf16",144,128)] do
+    let root := dir / "speedups" / "panels" / pack
+    let f := root / "forward"
+    let r := root / "reverse"
+    unless (← Source.lookup engine (← Source.packHash f)) == some pack do
+      throw <| IO.userError "Wrong forced-history pack"
+    for (stage, work) in [("prefill",pp), ("decode",td)] do
+      let (a, b, ids) ← matchedTimes [f,r] engine mode stage
+      let addends := if engine == "qwen4" then 1 else 4
+      let (lo, hi) ← Timing.extrema a b addends
+      let label := s!"{pack} {mode} forced {stage}"
+      interval label a b lo hi addends 10 (some ids)
+      Timing.medians label a b work
+      if stage == "decode" then
+        discard <| Source.check root f r engine mode stage "report" a b lo 1000 ids
+      IO.println s!"{label} all 100 ratios in ({lo}/1000, {hi}/1000)"
+
 namespace Repeats
 
 def revision (raw : String) : IO String := do
@@ -643,6 +667,7 @@ def check (dir : System.FilePath) : IO Unit := do
 end DraftTrials
 
 def main (args : List String) : IO Unit := do
+  if let ["speedups", path] := args then return ← speedups path
   if let ["draft", path] := args then return ← DraftTrials.check path
   if let ["dispatch", path] := args then return ← Dispatch.check path
   if let ["prefill", path] := args then return ← prefill path
