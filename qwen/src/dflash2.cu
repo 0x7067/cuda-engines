@@ -382,7 +382,7 @@ __global__ void dflash2_topk16_stage1_kernel(
     __shared__ int32_t win_i;
 
     for (int k = 0; k < TOPK_K; ++k) {
-        float best_v = -1e30f;
+        float best_v = -INFINITY;
         int32_t best_i = -1;
         for (int c = 0; c < cnt; ++c) {
             if (lv[c] > best_v) { best_v = lv[c]; best_i = li[c]; }
@@ -395,7 +395,7 @@ __global__ void dflash2_topk16_stage1_kernel(
         __syncthreads();
         if (tid < 32) {
             int nw = blockDim.x >> 5;
-            float v = (tid < nw) ? sm_v[tid] : -1e30f;
+            float v = (tid < nw) ? sm_v[tid] : -INFINITY;
             int32_t idx = (tid < nw) ? sm_i[tid] : -1;
             warp_max_idx(v, idx);
             if (tid == 0) {
@@ -408,7 +408,7 @@ __global__ void dflash2_topk16_stage1_kernel(
         __syncthreads();
         int32_t w = win_i;
         for (int c = 0; c < cnt; ++c) {
-            if (li[c] == w) lv[c] = -1e30f;
+            if (li[c] == w) lv[c] = -INFINITY;
         }
     }
 }
@@ -436,7 +436,7 @@ __global__ void dflash2_topk16_stage2_kernel(
     __shared__ int32_t sm_pos[8];
 
     for (int k = 0; k < TOPK_K; ++k) {
-        float best_v = -1e30f;
+        float best_v = -INFINITY;
         int32_t best_pos = -1;
         for (int i = tid; i < M; i += blockDim.x) {
             float v = s_val[i];
@@ -450,13 +450,16 @@ __global__ void dflash2_topk16_stage2_kernel(
         __syncthreads();
         if (tid < 32) {
             int nw = blockDim.x >> 5;
-            float v = (tid < nw) ? sm_v[tid] : -1e30f;
+            float v = (tid < nw) ? sm_v[tid] : -INFINITY;
             int32_t pos = (tid < nw) ? sm_pos[tid] : -1;
             warp_max_idx(v, pos);
             if (tid == 0) {
-                out_ids[static_cast<size_t>(row) * TOPK_K + k] = (pos >= 0) ? s_id[pos] : 0;
+                // Sparse rejection needs one entry per real token. Padding
+                // must not shadow q(0). Reserve token 0 for an empty row.
+                out_ids[static_cast<size_t>(row) * TOPK_K + k] =
+                    (pos >= 0) ? s_id[pos] : (k == 0 ? 0 : -1);
                 out_vals[static_cast<size_t>(row) * TOPK_K + k] = v;
-                if (pos >= 0) s_val[pos] = -1e30f;
+                if (pos >= 0) s_val[pos] = -INFINITY;
             }
         }
         __syncthreads();
@@ -506,7 +509,8 @@ __global__ void dflash2_candidate_path_kernel(
             }
             v = warp_sum(v);
             if (lane == 0) {
-                scores[k] = (cand >= 0) ? (row_vals[k] + v) : -1e30f;
+                float score = (cand >= 0) ? row_vals[k] + v : -INFINITY;
+                scores[k] = isnan(score) ? -INFINITY : score;
             }
         }
         __syncthreads();
@@ -518,22 +522,30 @@ __global__ void dflash2_candidate_path_kernel(
                 if (scores[k] > best_s) { best_s = scores[k]; best_k = k; }
             }
             int32_t chosen = row_ids[best_k];
-            if (*temperature > 0.0f) {
+            const float temp = *temperature;
+            if (temp > 0.0f) {
                 float total = 0.0f;
                 for (int candidate = 0; candidate < top_k; ++candidate) {
-                    scores[candidate] = expf((scores[candidate] - best_s) / *temperature);
+                    // Split mass across positive infinities. If no usable
+                    // score survives reranking, take the first head candidate.
+                    if (best_s == -INFINITY) scores[candidate] = float(candidate == 0);
+                    else if (best_s == INFINITY) scores[candidate] = float(scores[candidate] == best_s);
+                    else if (temp == INFINITY) scores[candidate] = float(scores[candidate] > -INFINITY);
+                    else scores[candidate] = expf((scores[candidate] - best_s) / temp);
                     total += scores[candidate];
                 }
                 float cumulative = 0.0f;
-                int selected = top_k - 1;
+                int selected = 0;
                 bool found = false;
                 for (int candidate = 0; candidate < top_k; ++candidate) {
                     float probability = scores[candidate] / total;
                     candidate_probs[p * top_k + candidate] = probability;
                     cumulative += probability;
-                    if (!found && uniforms[p] < cumulative) {
+                    // Track the last positive mass until the first crossing.
+                    // Rounded normalized probabilities can sum to less than u.
+                    if (!found && probability > 0.0f) {
                         selected = candidate;
-                        found = true;
+                        found = cumulative >= uniforms[p];
                     }
                 }
                 chosen = row_ids[selected];
@@ -557,7 +569,9 @@ __global__ void dflash_accept_kernel(const float* target, const int32_t* drafts,
             if (candidates[keep * 16 + candidate] == drafts[keep])
                 proposal = probabilities[keep * 16 + candidate];
         float probability = target[size_t(keep) * 248320 + drafts[keep]];
-        if (!(uniforms[keep] * proposal < probability)) break;
+        // Binary64 holds the exact product of two finite binary32 values.
+        if (!(static_cast<double>(uniforms[keep]) * static_cast<double>(proposal) <
+              static_cast<double>(probability))) break;
     }
     *accepted = keep;
 }

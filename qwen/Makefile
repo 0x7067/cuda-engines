@@ -86,9 +86,9 @@ $(BUILD_DIR)/test_parsers: tests/test_parsers.cpp $(BUILD_DIR)/tokenizer.o src/p
 $(BUILD_DIR)/test_dflash2: tests/test_dflash2.cu src/dflash2.cu src/dflash2.hpp $(BUILD_DIR)/kernels.o $(WEIGHT_OBJECTS) $(BUILD_DIR)/safetensors.o | $(BUILD_DIR)
 	$(NVCC) $(NVCCFLAGS) -Isrc $< $(BUILD_DIR)/kernels.o $(WEIGHT_OBJECTS) $(BUILD_DIR)/safetensors.o -o $@ $(LDFLAGS)
 
-$(BUILD_DIR)/test_reference $(BUILD_DIR)/test_batch_retirement: ../common/test_verifier.hpp
+$(BUILD_DIR)/test_reference $(BUILD_DIR)/test_batch_retirement $(BUILD_DIR)/bench_draft: ../common/test_verifier.hpp
 $(BUILD_DIR)/test_batch_retirement: tests/cache_lifetime.hpp tests/penalty_history.hpp
-$(BUILD_DIR)/test_dflash_integration $(BUILD_DIR)/test_reference $(BUILD_DIR)/test_batch_retirement: $(BUILD_DIR)/%: tests/%.cpp $(BUILD_DIR)/model.o $(BUILD_DIR)/dflash2.o $(WEIGHT_OBJECTS) $(BUILD_DIR)/kernels.o $(BUILD_DIR)/vision.o $(BUILD_DIR)/safetensors.o $(BUILD_DIR)/tokenizer.o | $(BUILD_DIR)
+$(BUILD_DIR)/test_dflash_integration $(BUILD_DIR)/test_reference $(BUILD_DIR)/test_batch_retirement $(BUILD_DIR)/bench_draft: $(BUILD_DIR)/%: tests/%.cpp $(BUILD_DIR)/model.o $(BUILD_DIR)/dflash2.o $(WEIGHT_OBJECTS) $(BUILD_DIR)/kernels.o $(BUILD_DIR)/vision.o $(BUILD_DIR)/safetensors.o $(BUILD_DIR)/tokenizer.o | $(BUILD_DIR)
 	$(NVCC) $(NVCCFLAGS) -Isrc $(filter %.cpp %.o,$^) -o $@ $(LDFLAGS)
 
 clean:
