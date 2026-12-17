@@ -213,7 +213,8 @@ public:
     // matches serial decode. --fast-verify can change logits and tokens.
     std::vector<int32_t> decode_step_mtp_greedy(int32_t cur_token, int num_draft);
 
-    // Attach an initialized DFlash 2 drafter (non-owning pointer)
+    // Attach after target init and before first use. Both must be
+    // initialized. The target does not own the drafter.
     bool attach_dflash2(DFlash2Drafter* df);
     DFlash2Drafter* dflash2() const { return dflash2_; }
 

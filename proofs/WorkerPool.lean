@@ -119,6 +119,56 @@ theorem pointer_only :
 -- The no-wrap assumption is essential, even if zero is rejected.
 theorem wrap : ticket (2^64) = ticket 0 := by decide
 
+/- Initialization is a separate requirement from freshness. free_all
+   clears the ID before every init attempt. An unsuccessful init leaves
+   it clear. Attaching a drafter only changes a live target's bindings.
+   Model successful CUDA operations, plus reset or failure. A rejected
+   attachment leaves the state unchanged. Even wrapping to zero cannot
+   admit an uninitialized worker. -/
+namespace AdmissionId
+
+structure Slot where
+  initialized : Bool
+  id : UInt64
+  deriving DecidableEq
+
+inductive Change where
+  | clear
+  | init (id : UInt64)
+  | attach (id : UInt64)
+
+def empty : Slot := ⟨false, 0⟩
+
+def update (guarded : Bool) (s : Slot) : Change → Slot
+  | .clear => empty
+  | .init id => ⟨true, id⟩
+  | .attach id =>
+    if guarded && s.id == 0 then s else {s with id}
+
+def valid (s : Slot) := s.id ≠ 0 → s.initialized = true
+
+theorem step {s : Slot} (h : valid s) (c : Change) : valid (update true s c) := by
+  cases c with
+  | clear => simp [valid, update, empty]
+  | init => simp [valid, update]
+  | attach id =>
+    by_cases zero : s.id = 0
+    · simpa [update, zero] using h
+    · simp [valid, update, zero, h zero]
+
+theorem admitted (events : List Change) :
+    valid (events.foldl (update true) empty) := by
+  suffices ∀ s : Slot, valid s → valid (events.foldl (update true) s) from
+    this empty (by simp [valid, empty])
+  induction events with
+  | nil => exact fun _ h => h
+  | cons c _ ih => exact fun _ h => ih _ (step h c)
+
+theorem former_attachment : ¬ valid (update false empty (.attach 1)) := by
+  simp [valid, update, empty]
+
+end AdmissionId
+
 open Admission (pages)
 
 -- Focus on one paged requester and the other HTTP workers. Represent

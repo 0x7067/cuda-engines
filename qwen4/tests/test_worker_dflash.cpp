@@ -55,6 +55,16 @@ struct Sampler {
 };
 
 struct VerifierTest {
+    static void check_uninitialized(DFlash2Drafter& draft) {
+        Model m;
+        require(!m.attach_dflash2(&draft) && m.capture_id_ == 0 && !m.dflash2() &&
+                !m.d_df_taps_, "DFlash admitted an uninitialized target");
+        Model* slots[] = {&m};
+        int32_t token = 1, next = -1;
+        require(!Model::forward_batch_decode(slots, &token, 1, &next) && next == -1,
+                "Batch accepted an uninitialized target");
+    }
+
     static void init(Model& m, const ModelWeights& weights, PagedKvPool* pool) {
         require(m.init(weights, ctx, chunk, KvCacheMode::K8V5, true, false, pool) &&
                 m.state_.owns_kv == !pool && m.state_.num_full == ModelConfig::NUM_FULL &&
@@ -272,6 +282,7 @@ int main(int argc, char** argv) try {
     DFlash2Drafter draft[2];
     require(draft[0].load(argv[4], chunk, true) && draft[0].max_drafts() >= depth &&
             draft[0].config().block_size <= post, "DFlash load failed or unsupported block size");
+    VerifierTest::check_uninitialized(draft[0]);
     const auto reference = VerifierTest::reference(weights, draft[0], panel);
     require(draft[1].init_worker(draft[0]), "DFlash worker init failed");
     PagedKvPool pool;

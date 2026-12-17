@@ -538,6 +538,9 @@ bool Qwen4Model::init(const ModelWeights& weights, int max_seq_len, int max_chun
 }
 
 bool Qwen4Model::attach_dflash2(DFlash2Drafter* df) {
+    // Batch admission treats a nonzero ID as a successfully initialized
+    // target. Attaching taps can refresh this ID but cannot create it.
+    if (!capture_id_) return false;
     // Only an attached drafter consumes target-layer taps. Allocate them
     // before any graph captures the address, using its actual layer count.
     if (!df || !df->loaded() || df->num_taps() <= 0 || dflash2_ || decode_graph_ || decode_sample_graph_)
