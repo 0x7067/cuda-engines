@@ -529,6 +529,8 @@ bool QwenEngine::alloc_runtime_buffers(bool need_mtp_buffers) {
     d_gate_rot_ = static_cast<__nv_bfloat16*>(alloc_dev(MAX_CHUNK * 6144ULL * sizeof(__nv_bfloat16)));
     d_gqa_split_ = static_cast<float*>(alloc_dev(static_cast<size_t>(MAX_T_VER) * 24 * 32 * 258 * sizeof(float)));
 
+    // Short GDN batches prepare 4,192 floats per step before the MLP.
+    static_assert(MAX_T_VER * 4192 * sizeof(float) <= MAX_CHUNK * 34816 * sizeof(__nv_bfloat16));
     d_mlp_gate_up_ = static_cast<__nv_bfloat16*>(alloc_dev(MAX_CHUNK * 34816ULL * sizeof(__nv_bfloat16)));
     if (need_unfused_attn_mlp) {
         d_mlp_gate_ = static_cast<__nv_bfloat16*>(alloc_dev(MAX_CHUNK * 17408ULL * sizeof(__nv_bfloat16)));
@@ -2954,7 +2956,7 @@ void QwenEngine::run_target_layers_slot(int slot, int T, int pos_start) {
                 launch_gated_deltanet_recurrent(
                     qkv_ptr, d_lin_a_, d_lin_b_, lin.A_log, lin.dt_bias,
                     sa.ssm_state[lin_idx], d_lin_core_, T, nullptr, nullptr, nullptr,
-                    stream_, qkv_stride);
+                    stream_, qkv_stride, reinterpret_cast<float*>(d_mlp_gate_up_));
             }
             launch_rmsnorm_gated_silu(d_lin_core_, z_ptr, lin.norm_w, d_attn_out_,
                                       T, 48, 128, ModelConfig::RMS_EPS, stream_, z_stride);
@@ -3277,13 +3279,16 @@ void QwenEngine::run_target_layers_batch_spec(const int* slot_ids, int B, int T_
                 launch_causal_conv1d_silu(qkv_ptr + row_off * qkv_stride,
                                           sa.conv_state[lin_idx], lin.conv1d_w,
                                           T_ver, raw_dst, stream_, qkv_stride);
+                // Each slot prepares and consumes its scratch on stream_ before
+                // the next slot reuses it. The MLP overwrites it after attention.
                 launch_gated_deltanet_recurrent(
                     qkv_ptr + row_off * qkv_stride,
                     d_lin_a_ + row_off * 48,
                     d_lin_b_ + row_off * 48,
                     lin.A_log, lin.dt_bias, sa.ssm_state[lin_idx],
                     d_lin_core_ + row_off * 6144,
-                    T_ver, dec_dst, kn_dst, dt_dst, stream_, qkv_stride);
+                    T_ver, dec_dst, kn_dst, dt_dst, stream_, qkv_stride,
+                    reinterpret_cast<float*>(d_mlp_gate_up_));
             }
             launch_rmsnorm_gated_silu(d_lin_core_, z_ptr, lin.norm_w, d_attn_out_,
                                       M, 48, 128, ModelConfig::RMS_EPS, stream_, z_stride);

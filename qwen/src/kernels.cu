@@ -1461,75 +1461,141 @@ __global__ void gdn_prepare_decode_kernel(
     }
 }
 
+// A half-warp owns two complete value rows. Within each 32-column group,
+// four lanes each load four float2s. The first two XORs (16 and 8) and
+// the last XOR (1) become local additions, preserving the original tree.
+// Products were rounded before the shuffles, so do not contract to FMA.
+__device__ __forceinline__ float gdn_group_dot(const float2 x[4], const float2 y[4]) {
+    float2 p[4];
+#pragma unroll
+    for (int j = 0; j < 4; ++j)
+        p[j] = make_float2(__fmul_rn(x[j].x, y[j].x), __fmul_rn(x[j].y, y[j].y));
+    float even = (p[0].x + p[2].x) + (p[1].x + p[3].x);
+    float odd = (p[0].y + p[2].y) + (p[1].y + p[3].y);
+#pragma unroll
+    for (int offset = 2; offset; offset >>= 1) {
+        even += __shfl_xor_sync(0xffffffffu, even, offset, 16);
+        odd += __shfl_xor_sync(0xffffffffu, odd, offset, 16);
+    }
+    return even + odd;
+}
+
+__device__ __forceinline__ float gdn_warp_dot(const float2 state[4], const float2 input[4]) {
+    float sum = gdn_group_dot(state, input);
+    // The recurrent state uses a left-to-right fold of the four results.
+    return __shfl_sync(0xffffffffu, sum, 0, 16) + __shfl_sync(0xffffffffu, sum, 4, 16)
+         + __shfl_sync(0xffffffffu, sum, 8, 16) + __shfl_sync(0xffffffffu, sum, 12, 16);
+}
+
+__device__ __forceinline__ float gdn_warp_inv_norm(const float2 x[4]) {
+    // block_sum_pair<128> pads the four results with zeros for XOR 16,
+    // 8 and 4, then combines them with XOR 2 and 1. See proofs/GdnDot.lean.
+    float sum = gdn_group_dot(x, x);
+#pragma unroll
+    for (int j = 0; j < 3; ++j) sum += 0.0f;
+    float even = __shfl_sync(0xffffffffu, sum, 0, 16) + __shfl_sync(0xffffffffu, sum, 8, 16);
+    float odd = __shfl_sync(0xffffffffu, sum, 4, 16) + __shfl_sync(0xffffffffu, sum, 12, 16);
+    return rsqrtf((even + odd) + 1e-6f);
+}
+
+template<bool Single>
 __global__ void gated_deltanet_recurrent_warp_kernel(
-    const __nv_bfloat16* __restrict__ qkv_conv,
-    const float* __restrict__ workspace,
-    float* __restrict__ ssm_state,
-    __nv_bfloat16* __restrict__ core_out,
-    int steps, int qkv_stride,
+    const __nv_bfloat16* __restrict__ qkv,
+    const __nv_bfloat16* __restrict__ a, const __nv_bfloat16* __restrict__ b,
+    const float* __restrict__ A_log, const float* __restrict__ dt_bias,
+    float* __restrict__ ssm_state, __nv_bfloat16* __restrict__ core_out,
+    const float* __restrict__ workspace, int steps, int qkv_stride,
     float* __restrict__ compact_decay,
     float* __restrict__ compact_knorm,
     float* __restrict__ compact_delta) {
-    int lane = threadIdx.x & 31;
-    int value_base = blockIdx.x * 16 + (threadIdx.x >> 5) * 4;
-    int head = blockIdx.y;
-    int key_head = head / 3;
-    int64_t state_base = (static_cast<int64_t>(head) * 128 + value_base) * 128 + lane;
-    float state[4][4];
+    const int lane = threadIdx.x & 15;
+    const int value_base = blockIdx.x * 16 + (threadIdx.x >> 4) * 2;
+    const int head = blockIdx.y;
+    const int key_head = head / 3;
+    const int column = (lane >> 2) * 32 + (lane & 3) * 2;
+    float* cells = ssm_state + (head * 128 + value_base) * 128 + column;
+    float2 state[2][4];
 #pragma unroll
-    for (int value = 0; value < 4; ++value) {
+    for (int v = 0; v < 2; ++v) {
 #pragma unroll
-        for (int part = 0; part < 4; ++part) state[value][part] = ssm_state[state_base + value * 128 + part * 32];
+        for (int j = 0; j < 4; ++j)
+            state[v][j] = *reinterpret_cast<const float2*>(cells + v * 128 + 8 * j);
     }
-    for (int step = 0; step < steps; ++step) {
-        const __nv_bfloat16* row = qkv_conv + static_cast<int64_t>(step) * qkv_stride;
-        float query[4], key[4];
+    for (int step = 0; step < (Single ? 1 : steps); ++step) {
+        const auto* row = qkv + static_cast<int64_t>(step) * qkv_stride;
+        float2 query[4], key[4];
+        float decay, beta;
+        if constexpr (Single) {
+            // Inline preparation for one token, without a scratch buffer.
 #pragma unroll
-        for (int part = 0; part < 4; ++part) {
-            query[part] = workspace[step * 4192 + key_head * 128 + part * 32 + lane];
-            key[part] = workspace[step * 4192 + 2048 + key_head * 128 + part * 32 + lane];
-        }
-        float decay = workspace[step * 4192 + 4096 + head];
-        float beta = workspace[step * 4192 + 4144 + head];
-        float partial[4][4];
-        float delta[4];
-#pragma unroll
-        for (int value = 0; value < 4; ++value) {
-#pragma unroll
-            for (int part = 0; part < 4; ++part) {
-                state[value][part] = __fmul_rn(state[value][part], decay);
-                partial[value][part] = warp_reduce_sum(state[value][part] * key[part]);
+            for (int j = 0; j < 4; ++j) {
+                int i = key_head * 128 + column + 8 * j;
+                query[j] = make_float2(bf16_to_f32(row[i]), bf16_to_f32(row[i + 1]));
+                key[j] = make_float2(bf16_to_f32(row[2048 + i]), bf16_to_f32(row[2048 + i + 1]));
             }
-            float memory = __shfl_sync(0xffffffffu, partial[value][0] + partial[value][1] + partial[value][2] + partial[value][3], 0);
-            delta[value] = (bf16_to_f32(row[4096 + head * 128 + value_base + value]) - memory) * beta;
+            float x_dt = bf16_to_f32(a[head]) + dt_bias[head];
+            float sp = (x_dt <= 20.0f) ? log1pf(expf(x_dt)) : x_dt;
+            decay = expf(-expf(A_log[head]) * sp);
+            beta = 1.0f / (1.0f + expf(-bf16_to_f32(b[head])));
+            float q_inv = gdn_warp_inv_norm(query);
+            float k_inv = gdn_warp_inv_norm(key);
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                query[j].x = query[j].x * q_inv * 0.08838834764831845f;
+                query[j].y = query[j].y * q_inv * 0.08838834764831845f;
+                key[j].x *= k_inv;
+                key[j].y *= k_inv;
+            }
+        } else {
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                int i = step * 4192 + key_head * 128 + column + 8 * j;
+                query[j] = *reinterpret_cast<const float2*>(workspace + i);
+                key[j] = *reinterpret_cast<const float2*>(workspace + 2048 + i);
+            }
+            decay = workspace[step * 4192 + 4096 + head];
+            beta = workspace[step * 4192 + 4144 + head];
+        }
+        float delta[2];
+#pragma unroll
+        for (int v = 0; v < 2; ++v) {
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                state[v][j].x = __fmul_rn(state[v][j].x, decay);
+                state[v][j].y = __fmul_rn(state[v][j].y, decay);
+            }
+            float memory = gdn_warp_dot(state[v], key);
+            delta[v] = (bf16_to_f32(row[4096 + head * 128 + value_base + v]) - memory) * beta;
         }
 #pragma unroll
-        for (int value = 0; value < 4; ++value) {
+        for (int v = 0; v < 2; ++v) {
 #pragma unroll
-            for (int part = 0; part < 4; ++part) {
-                state[value][part] = fmaf(delta[value], key[part], state[value][part]);
-                partial[value][part] = warp_reduce_sum(state[value][part] * query[part]);
+            for (int j = 0; j < 4; ++j) {
+                state[v][j].x = fmaf(delta[v], key[j].x, state[v][j].x);
+                state[v][j].y = fmaf(delta[v], key[j].y, state[v][j].y);
             }
+            float output = gdn_warp_dot(state[v], query);
             if (lane == 0) {
-                core_out[step * 6144 + head * 128 + value_base + value] =
-                    __float2bfloat16(partial[value][0] + partial[value][1] + partial[value][2] + partial[value][3]);
-                if (compact_decay) compact_delta[step * 6144 + head * 128 + value_base + value] = delta[value];
+                int i = step * 6144 + head * 128 + value_base + v;
+                core_out[i] = __float2bfloat16(output);
+                if (!Single && compact_decay) compact_delta[i] = delta[v];
             }
         }
-        if (compact_decay && value_base == 0) {
+        if (!Single && compact_decay && value_base == 0) {
             if (lane == 0) compact_decay[step * 48 + head] = decay;
             if (head % 3 == 0) {
+                float* dst = compact_knorm + (step * 16 + key_head) * 128 + column;
 #pragma unroll
-                for (int part = 0; part < 4; ++part)
-                    compact_knorm[(step * 16 + key_head) * 128 + part * 32 + lane] = key[part];
+                for (int j = 0; j < 4; ++j) *reinterpret_cast<float2*>(dst + 8 * j) = key[j];
             }
         }
     }
-    if (!compact_decay) {
+    if (Single || !compact_decay) {
 #pragma unroll
-        for (int value = 0; value < 4; ++value) {
+        for (int v = 0; v < 2; ++v) {
 #pragma unroll
-            for (int part = 0; part < 4; ++part) ssm_state[state_base + value * 128 + part * 32] = state[value][part];
+            for (int j = 0; j < 4; ++j)
+                *reinterpret_cast<float2*>(cells + v * 128 + 8 * j) = state[v][j];
         }
     }
 }
@@ -1540,12 +1606,22 @@ void launch_gated_deltanet_recurrent(
     __nv_bfloat16* core_out, int T,
     float* compact_decay, float* compact_knorm, float* compact_delta,
     cudaStream_t s, int qkv_stride, float* workspace) {
-    if (T > 1 && T <= 8 && workspace) {
+    // Engine allocations are aligned and all vector row strides are even.
+    // Keep the scalar CTA for callers supplying an odd FP32 slice.
+    auto aligned = [](const float* p) { return reinterpret_cast<uintptr_t>(p) % alignof(float2) == 0; };
+    if (T == 1 && !compact_decay && aligned(ssm_state)) {
+        gated_deltanet_recurrent_warp_kernel<true><<<dim3(8, 48), 128, 0, s>>>(
+            qkv_conv, a, b, A_log, dt_bias, ssm_state, core_out,
+            nullptr, T, qkv_stride, nullptr, nullptr, nullptr);
+        return;
+    }
+    if (T > 1 && T <= 8 && workspace && aligned(ssm_state) && aligned(workspace) &&
+        (!compact_decay || aligned(compact_knorm))) {
         gdn_prepare_decode_kernel<<<dim3(48, T), 128, 0, s>>>(
             qkv_conv, a, b, A_log, dt_bias, qkv_stride, workspace);
-        gated_deltanet_recurrent_warp_kernel<<<dim3(8, 48), 128, 0, s>>>(
-            qkv_conv, workspace, ssm_state, core_out, T, qkv_stride,
-            compact_decay, compact_knorm, compact_delta);
+        gated_deltanet_recurrent_warp_kernel<false><<<dim3(8, 48), 128, 0, s>>>(
+            qkv_conv, nullptr, nullptr, nullptr, nullptr, ssm_state, core_out,
+            workspace, T, qkv_stride, compact_decay, compact_knorm, compact_delta);
         return;
     }
     dim3 grid(8, 48);
