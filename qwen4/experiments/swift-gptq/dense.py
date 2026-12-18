@@ -30,6 +30,20 @@ def quantize(matrix):
     return (rounded.clip(-127, 127) + 128).astype("u1"), scales
 
 
+def layer_parts(i):
+    names = (
+        ["self_attn." + c + "_proj" for c in "qkvo"]
+        if i % 4 == 3
+        else [
+            "linear_attn." + c for c in ("in_proj_qkv", "in_proj_z", "out_proj")
+        ]
+    )
+    return [[n] for n in names] + [
+        ["mlp.shared_expert.gate_proj", "mlp.shared_expert.up_proj"],
+        ["mlp.shared_expert.down_proj"],
+    ]
+
+
 def build(root, out):
     import numpy as np
 
@@ -55,17 +69,7 @@ def build(root, out):
     with (out / "dense.tmp").open("wb") as f:
         f.write(b"SWIFTW8\x01")
         for i in range(40):
-            names = (
-                ["self_attn." + c + "_proj" for c in "qkvo"]
-                if i % 4 == 3
-                else [
-                    "linear_attn." + c for c in ("in_proj_qkv", "in_proj_z", "out_proj")
-                ]
-            )
-            for parts in [[n] for n in names] + [
-                ["mlp.shared_expert.gate_proj", "mlp.shared_expert.up_proj"],
-                ["mlp.shared_expert.down_proj"],
-            ]:
+            for parts in layer_parts(i):
                 weight = np.concatenate([read(n) for n in parts])
                 f.write(struct.pack("<I", weight.size))
                 packed, scale = quantize(weight)

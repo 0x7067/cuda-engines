@@ -544,24 +544,7 @@ void handle_chat_completions(int fd, Workers& pool, const std::string& body) {
     const std::string eff = Tokenizer::normalize_reasoning_effort(fmt);
     const bool start_in_thinking = (eff != "off");
 
-    // Official Qwen4 / Unsloth recommended sampling defaults:
-    //   Thinking (effort != off): temp=1.0, top_p=0.95, top_k=20, min_p=0.0, presence_penalty=0.0
-    //   Non-thinking (effort=off): temp=0.7, top_p=0.80, top_k=20, min_p=0.0, presence_penalty=1.5
-    SamplingParams sp;
-    if (start_in_thinking) {
-        sp.temperature = 1.0f;
-        sp.top_p = 0.95f;
-        sp.top_k = 20;
-        sp.min_p = 0.0f;
-        sp.presence_penalty = 0.0f;
-    } else {
-        sp.temperature = 0.7f;
-        sp.top_p = 0.80f;
-        sp.top_k = 20;
-        sp.min_p = 0.0f;
-        sp.presence_penalty = 1.5f;
-    }
-    sp.repetition_penalty = 1.0f;
+    SamplingParams sp = chat_sampling_defaults(start_in_thinking);
     bool has_seed = false;
     if (const auto* t = req.get("temperature"); t && t->is_number()) sp.temperature = static_cast<float>(t->as_double(sp.temperature));
     if (const auto* tp = req.get("top_p"); tp && tp->is_number()) sp.top_p = static_cast<float>(tp->as_double(sp.top_p));

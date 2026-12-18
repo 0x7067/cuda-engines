@@ -6,6 +6,7 @@
 #include "weights.hpp"
 
 #include <algorithm>
+#include <charconv>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -211,6 +212,8 @@ static void print_usage(const char* prog) {
            "  --served-model-name <name>  Model ID returned by HTTP endpoints\n"
            "  --port <port>               Server port (default: 8080)\n"
            "  --prompt <text>             Generate response for a user prompt (uses Qwen4 chat encoder)\n"
+           "  --sample                    Sample --prompt with chat defaults (otherwise greedy)\n"
+           "  --seed <N>                  Unsigned sampling seed (default: clock)\n"
            "  --effort <xhigh|high|low|off>  Reasoning effort (default: high)\n"
            "  --mtp <0..7>                Number of MTP speculative draft steps (default: 1)\n"
            "  --dflash2 <dir>             Load DFlash 2 drafter dir (config.json + model.safetensors)\n"
@@ -236,6 +239,8 @@ int main(int argc, char** argv) {
     bool self_test = false;
     bool ple_w4 = true;
     bool serve = false;
+    bool sample = false, has_seed = false;
+    uint64_t seed = 0;
     int parallel_workers = 1;
     int prefill_chunk = 512;
     int paged_kv_tokens = 0;
@@ -315,6 +320,17 @@ int main(int argc, char** argv) {
             tokenizer_path = argv[++i];
         } else if (arg == "--prompt" && i + 1 < argc) {
             prompt_text = argv[++i];
+        } else if (arg == "--sample") {
+            sample = true;
+        } else if (arg == "--seed" && i + 1 < argc) {
+            const char* value = argv[++i];
+            const char* end = value + std::strlen(value);
+            auto result = std::from_chars(value, end, seed);
+            if (result.ec != std::errc{} || result.ptr != end) {
+                fprintf(stderr, "--seed requires an unsigned integer\n");
+                return 1;
+            }
+            has_seed = true;
         } else if (arg == "--effort" && i + 1 < argc) {
             effort = argv[++i];
         } else if (arg == "--mtp" && i + 1 < argc) {
@@ -357,6 +373,15 @@ int main(int argc, char** argv) {
         }
     }
 
+    if (has_seed && !sample) {
+        fprintf(stderr, "--seed requires --sample\n");
+        return 1;
+    }
+    if (sample && (prompt_text.empty() || serve || self_test || do_bench_suite ||
+                   bench_steps || do_profile || !pack_out.empty() || !pack_vision_out.empty())) {
+        fprintf(stderr, "--sample is only for --prompt generation\n");
+        return 1;
+    }
     if (dflash2_drafts < 1 || dflash2_drafts > 7) {
         fprintf(stderr, "--dflash2-drafts must be between 1 and 7\n");
         return 1;
@@ -405,7 +430,7 @@ int main(int argc, char** argv) {
         }
         ModelWeights w;
         // Both CLI generation and HTTP serving use the process-wide draft depth.
-        const bool load_mtp = do_profile || do_bench_suite || (mtp_steps > 0 && (serve || !prompt_text.empty()));
+        const bool load_mtp = do_profile || do_bench_suite || (mtp_steps > 0 && !sample && (serve || !prompt_text.empty()));
         if (!w.load_from_qbin(qbin_path, load_mtp, dense_path)) return 1;
         PagedKvPool kv_pool;
         PagedKvPool* kv_pool_ptr = nullptr;
@@ -510,8 +535,14 @@ int main(int argc, char** argv) {
                 return 1;
             }
 
+            const auto sp = chat_sampling_defaults(Tokenizer::normalize_reasoning_effort(opts) != "off");
+            uint64_t rng = has_seed ? seed : static_cast<uint64_t>(
+                std::chrono::steady_clock::now().time_since_epoch().count());
+            std::vector<int32_t> history;
+            if (sample) model.reset_sampling_seen();
             auto t_prefill0 = std::chrono::steady_clock::now();
             int32_t cur = model.forward_tokens(prompt_ids.data(), static_cast<int>(prompt_ids.size()));
+            if (sample && cur >= 0) cur = model.sample_last_logits_gpu(sp, history, rng);
             auto t_prefill1 = std::chrono::steady_clock::now();
             if (cur < 0) return inference_error("Prompt prefill");
 
@@ -524,28 +555,40 @@ int main(int argc, char** argv) {
             int suffix_cooldown = 0;
             if (spec_suffix) suffix_matcher.reset(prompt_ids);
             auto t_gen0 = std::chrono::steady_clock::now();
-            while (generated < max_tokens && !tok.is_eos(cur)) {
-                std::string piece = utf8.push_token(tok, cur, /*skip_special=*/false);
+            auto emit_token = [&](int32_t id) {
+                std::string piece = utf8.push_token(tok, id, /*skip_special=*/false);
                 if (!piece.empty()) { fwrite(piece.data(), 1, piece.size(), stdout); fflush(stdout); }
-                if (spec_suffix) suffix_matcher.push(cur);
+                if (spec_suffix) suffix_matcher.push(id);
+                if (sample) {
+                    history.push_back(id);
+                    model.mark_sampling_seen(id);
+                }
                 ++generated;
+            };
+            while (generated < max_tokens && !tok.is_eos(cur)) {
+                emit_token(cur);
                 if (generated >= max_tokens) break;
                 const int depth = draft_limit(max_tokens - generated);
                 std::vector<int32_t> emitted;
                 ++steps;
                 if (spec_suffix && suffix_cooldown == 0 &&
                     suffix_matcher.propose(cur, depth, depth, suffix_drafts)) {
-                    emitted = model.verify_draft_tokens_greedy(cur, suffix_drafts);
+                    emitted = sample
+                        ? model.verify_draft_tokens_sampled(cur, suffix_drafts, sp, history, rng)
+                        : model.verify_draft_tokens_greedy(cur, suffix_drafts);
                     if (emitted.size() < 3) suffix_cooldown = 8;
                 } else {
                     if (suffix_cooldown > 0) --suffix_cooldown;
                     if (int drafts = schedule.next(depth)) {
-                        emitted = model.decode_step_dflash2_greedy(cur, drafts);
+                        emitted = sample
+                            ? model.decode_step_dflash2_sampled(cur, drafts, sp, history, rng)
+                            : model.decode_step_dflash2_greedy(cur, drafts);
                         schedule.observe(static_cast<int>(emitted.size()));
                     } else if (depth && !dflash2.loaded() && mtp_steps > 0 && w.mtp.loaded) {
                         emitted = model.decode_step_mtp_greedy(cur, std::min(depth, mtp_steps));
                     } else {
-                        cur = model.forward_tokens(&cur, 1);
+                        cur = sample ? model.forward_token_and_sample(cur, sp, history, rng)
+                                     : model.forward_tokens(&cur, 1);
                         if (cur < 0) return inference_error("Prompt decode");
                         continue;
                     }
@@ -554,10 +597,7 @@ int main(int argc, char** argv) {
                 cur = emitted.back();
                 for (size_t i = 0; i + 1 < emitted.size(); ++i) {
                     if (tok.is_eos(emitted[i])) { cur = emitted[i]; break; }
-                    std::string p2 = utf8.push_token(tok, emitted[i], /*skip_special=*/false);
-                    if (!p2.empty()) { fwrite(p2.data(), 1, p2.size(), stdout); fflush(stdout); }
-                    if (spec_suffix) suffix_matcher.push(emitted[i]);
-                    ++generated;
+                    emit_token(emitted[i]);
                 }
             }
             std::string tail = utf8.flush();

@@ -166,6 +166,42 @@ passed 22/24 local Python programming tasks in 122 seconds at xhigh.
 The rescaled variant passed 18/24 in 136 seconds and plain sixteen
 passed 23/24 in 153 seconds.
 
+### Selecting Swift or Swift Heretic
+
+Run `make all && make check` before loading either model. Reserve the GPU
+for one process at a time. Omit the profile name for original Swift.
+
+```sh
+qwen4/swift.sh heretic prepare  # prepares and verifies both overlays
+qwen4/swift.sh swift generate "Explain warp divergence" --seed 42
+qwen4/swift.sh heretic generate "Explain warp divergence" --effort off --seed 42
+qwen4/swift.sh heretic serve --port 18749
+```
+
+Restart with `swift serve` to return to original Swift. The server advertises
+the selected Hugging Face model ID. Each launch verifies its overlay's SHA-256.
+Preparation also verifies the shared pack, tokenizer and DFlash 2 files.
+The [Heretic edit list](https://huggingface.co/OS-Software/Swift-Qwen4-35B-A3B-Uncensored-Heretic/blob/957ef262b83d3512d6b193741c1046c667105d21/NOTICE.txt)
+covers attention output and shared expert down projections in layers 18–39.
+The builder uses curl range requests for those 44 BF16 matrices from five
+shards, requantizes them and atomically installs `swift-eval/heretic.w8`
+alongside `dense.w8`. Both use the pinned Swift W4 pack. Published Swift
+measurements above apply to the original overlay only.
+
+Both profiles inherit [Swift's xhigh default](https://huggingface.co/ukisai/Swift-Qwen4-35B-A3B).
+The [Heretic usage guide](https://huggingface.co/OS-Software/Swift-Qwen4-35B-A3B-Uncensored-Heretic-GGUF)
+gives separate settings for direct answers. Use `--effort off` or HTTP
+`"enable_thinking": false`. Explicit HTTP sampling parameters take priority.
+
+| Mode | Temperature | Top p | Top k | Min p | Presence penalty | Repetition penalty |
+|---|---:|---:|---:|---:|---:|---:|
+| Thinking | 1 | 0.95 | 20 | 0 | 0 | 1 |
+| Off | 0.7 | 0.8 | 20 | 0 | 1.5 | 1 |
+
+The launcher samples up to 32,768 new tokens by default. Override with
+`--max-tokens`. Raw `qwen4-cuda --prompt` remains greedy unless given
+`--sample`. The launcher keeps `bench` greedy.
+
 The development volume also holds k3s images. Fresh preparation needs
 148 GiB plus 20% of the volume kept free. It uses `hf`, `uv` and the built
 engine. A cached pack, tokenizer, verified overlay and verified drafter skip network

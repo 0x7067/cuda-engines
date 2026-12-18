@@ -25,6 +25,8 @@ check-static:
 	@echo "Static checks PASS (single WHT4 source of truth, zero direct constant-LUT indexing)"
 
 check: check-static tests
+	bash qwen4/tests/test_swift_profiles.sh
+	python3 -B qwen4/experiments/swift-gptq/test_heretic.py
 	./qwen/build/test_golden
 	./qwen/build/test_parsers
 	./qwen/build/test_kernels

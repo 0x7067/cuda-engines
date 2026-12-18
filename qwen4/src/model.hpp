@@ -26,6 +26,16 @@ struct SamplingParams {
     uint64_t seed = 42;
 };
 
+// Qwen4 and Swift chat defaults. Greedy callers still use SamplingParams{}.
+inline constexpr SamplingParams chat_sampling_defaults(bool thinking) {
+    return {.temperature = thinking ? 1.0f : 0.7f,
+            .top_p = thinking ? 0.95f : 0.80f,
+            .top_k = 20,
+            .min_p = 0.0f,
+            .repetition_penalty = 1.0f,
+            .presence_penalty = thinking ? 0.0f : 1.5f};
+}
+
 int32_t sample_logits_cpu(std::vector<float>& logits, const SamplingParams& p,
                           const std::vector<int32_t>& history, uint64_t& rng_state);
 

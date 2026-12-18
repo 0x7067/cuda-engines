@@ -311,14 +311,16 @@ static void check_sampled_verification(Qwen4Model& model) {
     model.remember_prompt(prompt, first);
     // Reuse the same verify graph across sampling settings. A rejection
     // must discard the speculative penalty mask and unused random draws.
-    for (int k : {20, 1, 64, 256, 300}) {
+    std::vector<SamplingParams> presets{chat_sampling_defaults(true), chat_sampling_defaults(false)};
+    for (int k : {1, 64, 256, 300}) {
         SamplingParams sp;
         sp.temperature = k == 1 ? 0.0f : 0.95f;
         sp.top_k = k;
-        if (k != 20) {
-            sp.presence_penalty = 0.75f;
-            sp.repetition_penalty = 1.1f;
-        }
+        sp.presence_penalty = 0.75f;
+        sp.repetition_penalty = 1.1f;
+        presets.push_back(sp);
+    }
+    for (const auto& sp : presets) {
         std::vector<int32_t> ref;
         uint64_t final_seed = 0;
         for (int reject : {-1, 0, 1, 2}) {

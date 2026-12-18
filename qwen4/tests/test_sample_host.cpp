@@ -8,6 +8,13 @@
 #include <stdexcept>
 
 namespace qwen4 {
+constexpr auto thinking = chat_sampling_defaults(true);
+constexpr auto direct = chat_sampling_defaults(false);
+static_assert(thinking.temperature == 1.f && thinking.top_p == .95f && thinking.top_k == 20 &&
+              thinking.min_p == 0.f && thinking.presence_penalty == 0.f && thinking.repetition_penalty == 1.f);
+static_assert(direct.temperature == .7f && direct.top_p == .8f && direct.top_k == 20 &&
+              direct.min_p == 0.f && direct.presence_penalty == 1.5f && direct.repetition_penalty == 1.f);
+
 static void check(cudaError_t status) {
     if (status != cudaSuccess) throw std::runtime_error(cudaGetErrorString(status));
 }
