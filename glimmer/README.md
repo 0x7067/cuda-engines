@@ -1,6 +1,6 @@
 # Muse Glimmer 1.5 30B on the RTX 3090
 
-This text server builds [llama.cpp at 075e6c75](https://github.com/ggml-org/llama.cpp/tree/075e6c75d97b12089026c8cfa78256ae3ba183da) for SM86 with static CUDA libraries, CUDA graphs, Flash Attention and one GPU slot. It uses [Meta’s matched QAT INT4 GGUFs](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-GGUF/tree/916bf4e6737f6e99751310a7d4c569f21da516aa). No vision projector is downloaded.
+This text server builds [llama.cpp at 075e6c75](https://github.com/ggml-org/llama.cpp/tree/075e6c75d97b12089026c8cfa78256ae3ba183da) for SM86 with static CUDA libraries, CUDA graphs, Flash Attention and up to eight shared slots. It uses [Meta’s matched QAT INT4 GGUFs](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-GGUF/tree/916bf4e6737f6e99751310a7d4c569f21da516aa). No vision projector is downloaded.
 
 From the repository root, use Linux x86-64 with Git, CMake, a C++ compiler, CUDA 13.2, curl, dpkg-deb, aria2c and Python 3. Set `CUDA_ROOT` to override the toolkit path from qwen/Makefile. Allow 18 GB on the model volume.
 
@@ -47,3 +47,34 @@ The second command used the delivered binary. Each cell shows decode tokens/s fr
 **All three DFlash-2 configurations failed greedy parity.** The chat benchmark correctly exits 1. Keep the default target-only profile for reproducible greedy work. For experimental throughput testing, use `python3 glimmer/engine.py serve --draft 7`. None of the divergent rates qualify as exact speedups. The table prompt took 9.49 seconds to prefill on the target alone (1,419 tokens/s).
 
 The server passed the serving container's dynamic symbol check and an OpenAI chat arithmetic smoke test with draft 15. The build pins two libm references to the x86-64 GLIBC_2.2.5 ABI to avoid a GLIBC_2.43 requirement from the host linker.
+
+## OpenUncensored on one SM86 GPU
+
+Run the [published edit](https://huggingface.co/OpenUncensored/Muse-Glimmer-1.5-30B-Uncensored/tree/c3dfca9ffb812d77a89ea5976565de8da79242dc) on Meta's INT4 target. This applies the 104 unit-strength directions before the attention and MLP post norms. Quantization means outputs can differ from the BF16 checkpoint. Leave out `--uncensored` for stock weights. After building and fetching as above, with the GPU free, run
+
+```bash
+python3 glimmer/edit.py
+python3 glimmer/engine.py serve --uncensored --slots 8 --ctx 1048576 --kv q4_0
+```
+
+The server reads GLIMMER_EDIT once during eager warmup. Use only the verified packed file with this model on CUDA0. GLIMMER_SPLIT=1 enables the two-kernel reference for comparison. Restart the process to change profiles. Stream long requests. All slots share the KV budget including output, and preemption may require recomputation.
+
+On denguinho-server, the original INT4 target with these shared settings and no edit retrieved three random codes exactly through CLIProxy at 1,046,248 prompt tokens (145 cached) with 136 generated tokens, greedy, no truncation, 362.48 prompt and 6.45 decode tokens/s. Eight shorter independent greedy requests returned their own codes at 234.33 aggregate output tokens/s including prefill. These are separate workloads.
+
+### Validating the fusion
+
+```bash
+lean -DwarningAsError=true proofs/Glimmer.lean  # Lean 4.19
+nvcc -arch=sm_86 -std=c++20 -use_fast_math -O3 --ptxas-options=-v -Xcompiler=-fno-math-errno -cudart static glimmer/test_writer.cu -o glimmer/build/test_writer
+glimmer/build/test_writer /data/development/model-cache/glimmer/edit-3dad515a57dd.f32
+```
+
+[Lean proof](../proofs/Glimmer.lean) checks the index mapping and the schedule under the same arithmetic and reduction order. A single-token forward pass saves 104 launches and 5,537,792 logical intermediate bytes. The proof does not verify the compiler or predict latency.
+
+RTX 3090, CUDA 13.2, no concurrent inference, FP32, median of seven CUDA event intervals over 104 writers after two warmups per variant. Split and fused outputs matched bitwise and agreed with FP64 within 1e-5. Fused uses 64 registers with zero spills. This microbenchmark excludes KV cache, sampling and other model operations.
+
+| Rows | Split ms | Fused ms | Speedup |
+|---:|---:|---:|---:|
+| 1 | 0.6533 | 0.3911 | 1.67× |
+| 8 | 0.6636 | 0.3994 | 1.66× |
+| 512 | 6.9253 | 3.3966 | 2.04× |

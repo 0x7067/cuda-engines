@@ -9,6 +9,12 @@ if [[ ! -d $src/.git ]]; then
     git -C "$src" checkout --detach FETCH_HEAD
 fi
 [[ $(git -C "$src" rev-parse HEAD) == "$rev" ]] || exit 1
+if git -C "$src" apply --check ../../writer.patch 2>/dev/null; then
+    git -C "$src" apply ../../writer.patch
+else
+    git -C "$src" apply --reverse --check ../../writer.patch
+fi
+cmp -s project.cuh "$src/ggml/src/ggml-cuda/glimmer-project.cuh" || cp project.cuh "$src/ggml/src/ggml-cuda/glimmer-project.cuh"
 export CUDA_HOME=${CUDA_ROOT:-$(awk '/^CUDA_ROOT *:=/{print $3;exit}' ../qwen/Makefile)}
 # Some runtime images ship nvcc without the NVIDIA management headers.
 if [[ ! -f $CUDA_HOME/include/nvml.h ]]; then
@@ -23,7 +29,7 @@ fi
 export PATH="$CUDA_HOME/bin:$PATH"
 cc -O3 -fno-math-errno -c libm_compat.c -o build/libm_compat.o
 cmake -S "$src" -B build/sm86 -DCMAKE_BUILD_TYPE=Release \
-  "-DCMAKE_EXE_LINKER_FLAGS=$PWD/build/libm_compat.o -Wl,--wrap=sqrtf,--wrap=atan2f" \
+  "-DCMAKE_EXE_LINKER_FLAGS=$PWD/build/libm_compat.o -Wl,--wrap=sqrtf,--wrap=atan2f -lm" \
   -DCMAKE_CUDA_ARCHITECTURES=86-real -DCUDAToolkit_ROOT="$CUDA_HOME" \
   -DCMAKE_CXX_FLAGS=-fno-math-errno -DCMAKE_CUDA_FLAGS=-Xcompiler=-fno-math-errno \
   -DGGML_CUDA=ON -DGGML_STATIC=ON -DBUILD_SHARED_LIBS=OFF -DGGML_OPENMP=OFF \

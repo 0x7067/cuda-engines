@@ -415,3 +415,4 @@ glimmer:
 
 check-glimmer:
 	python3 -B glimmer/test_engine.py
+	python3 -B glimmer/test_edit.py

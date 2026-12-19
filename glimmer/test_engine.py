@@ -21,6 +21,14 @@ class EngineTest(unittest.TestCase):
         self.assertEqual(draft[draft.index("--spec-draft-n-max")+1], "15")
         self.assertTrue(draft[draft.index("--model-draft")+1].endswith("dflash-" + engine.TARGET))
 
+    def test_shared(self):
+        self.args.slots, self.args.ctx, self.args.kv = 8, 1048576, "q4_0"
+        cmd = engine.command(self.args, 0)
+        for flag, value in [("-np", "8"), ("-c", "1048576"), ("-ctk", "q4_0"), ("-ctv", "q4_0")]:
+            self.assertEqual(cmd[cmd.index(flag)+1], value)
+        self.assertIn("--kv-unified", cmd)
+        self.assertIn("--cont-batching", cmd)
+
     def run_pair(self, last, drafted=16):
         regular = ([1, 2, 3], {"predicted_per_second": 20})
         spec = ([1, 2, 3], {"predicted_per_second": 50, "draft_n": drafted})
