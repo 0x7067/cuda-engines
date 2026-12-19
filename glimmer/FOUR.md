@@ -5,29 +5,13 @@ Four requests with two drafts each form a 12-row verifier step. Each sequence
 keeps its own history, draft acceptances and output. The 1,048,576 Q4_0 KV cells
 are a shared budget for prompts and generated tokens.
 
-## Run locally
+## Disposition
 
-Use the [pinned target and draft](README.md) and, for OpenUncensored, the verified
-edit. Start from the repository root with the 3090 free. Run one server at a time.
-The two invocations below are alternatives.
-
-```bash
-make all && make check
-GLIMMER_DIAGNOSTICS=1 make glimmer
-make check-glimmer
-bash glimmer/build_four_tests.sh
-glimmer/build/test_four_mmvq
-glimmer/build/test_four_tensor 12 --all
-glimmer/build/test_four_select
-glimmer/build/test_four_conv
-python3 -B glimmer/engine.py serve --four legacy
-# After stopping the first server
-python3 -B glimmer/engine.py serve --four tensor --uncensored
-```
-
-Both profiles use loopback port 18986. Omit `--uncensored` for the original
-model. Plain `make glimmer` restores the regular serving build. The deployed
-eight-slot model routes continue to run the original target-only binary.
+Neither four-session candidate ships as a serving profile. The compatible
+kernel missed the throughput target and the tensor kernel changed outputs.
+A cache regression probe expected one replay token but observed five, so
+the fallback qualification is incomplete. The code and commands below
+are benchmark fixtures. Both CLIProxy routes retain their target-only defaults.
 
 ## What changes
 
@@ -104,12 +88,8 @@ python3 -B glimmer/context_four.py --binary "$target" --slots 8 --full --uncenso
 
 ## Short-prompt verifier results
 
-The diagnostic server digest begins with `a5634e0e0ef6`. The fixed serving
-profiles `--four legacy` and `--four tensor` both use three drafts.
-`--four adaptive` uses the same tensor reduction with a 24-row ceiling. All
-three enable the QAT checks, interval masks, compact greedy selection,
-projection plan and convolution. They are experimental. Use the standard build
-for regular service.
+The benchmark binary digest begins with `a5634e0e0ef6`. Fixed depth three
+uses 16 rows and the adaptive tensor benchmark permits 24 rows.
 
 The following recipe loads each profile once per model. A suite directory can
 contain a `corpora.txt` listing prompt sets to include. The default is sort,

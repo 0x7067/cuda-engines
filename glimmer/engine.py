@@ -112,7 +112,7 @@ def four_flags(backend, *, draft, budget, rows=4, uniform=False, fixed=False,
 
 
 def configure_four(backend):
-    """Install one of the tested four-slot serving profiles. Return the draft limit."""
+    """Configure the isolated context benchmark only."""
     require_four()
     clear_experiments()
     if backend not in ("legacy", "tensor", "adaptive"):
@@ -219,35 +219,22 @@ def bench(args):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("mode", choices=["serve", "bench"])
-    parser.add_argument("--ctx", type=int)
+    parser.add_argument("--ctx", type=int, default=32768)
     parser.add_argument("--port", type=int, default=18986)
-    parser.add_argument("--kv", choices=["f16", "q8_0", "q4_0"])
-    parser.add_argument("--slots", type=int, choices=range(1, 9))
+    parser.add_argument("--kv", choices=["f16", "q8_0", "q4_0"], default="f16")
+    parser.add_argument("--slots", type=int, choices=range(1, 9), default=1)
     parser.add_argument("--uncensored", action="store_true", help="Load the verified OpenUncensored projection")
     parser.add_argument("--pair", action="store_true",
                         help="experimental two-token DFlash with solo greedy drafting (diagnostic build)")
-    parser.add_argument("--four", choices=["legacy", "tensor", "adaptive"],
-                        help="four shared slots, Q4_0 KV and 1M context. Tensor and adaptive change serial rounding.")
     parser.add_argument("--draft", type=int, choices=range(16), default=0)
     parser.add_argument("--sweep", nargs="+", type=int, choices=range(1, 16), default=[15])
     parser.add_argument("--chat", action="store_true", help="Use templated prompts including a long table")
     parser.add_argument("--tokens", type=int, default=128)
     parser.add_argument("--repeats", type=int, default=3)
     args = parser.parse_args()
-    if args.ctx is None:
-        args.ctx = 1048576 if args.four else 32768
-    if args.kv is None:
-        args.kv = "q4_0" if args.four else "f16"
-    if args.slots is None:
-        args.slots = 4 if args.four else 1
     if args.tokens < 2 or args.repeats < 1 or args.ctx < 512:
         parser.error("Need at least 2 tokens, 1 repeat and 512 context")
-    if args.four:
-        if (args.mode != "serve" or args.pair or args.draft or args.kv != "q4_0"
-                or args.slots != 4 or args.ctx != 1048576):
-            parser.error("--four requires serve with four slots, Q4_0 KV, 1048576 context and no --draft or --pair")
-        args.draft = configure_four(args.four)
-    elif args.pair:
+    if args.pair:
         if args.mode != "serve" or args.draft or args.kv != "q4_0" or args.slots != 8:
             parser.error("--pair requires serve --slots 8 --kv q4_0 without --draft")
         require_diagnostics()
@@ -267,11 +254,9 @@ def main():
     if args.mode == "bench":
         return bench(args)
     check_gpu()
-    if args.four in ("tensor", "adaptive"):
-        print("Four-session tensor mode uses a different serial reduction order from legacy.", file=sys.stderr)
-    elif args.pair:
+    if args.pair:
         print("Experimental DF2. Overlapping requests can differ from isolated output.", file=sys.stderr)
-    elif args.draft and not args.four:
+    elif args.draft:
         print("Experimental DFlash-2: greedy parity failed on longer chat prompts.",
               file=sys.stderr, flush=True)
     os.execv(BINARY, command(args, args.draft))

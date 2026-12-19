@@ -32,7 +32,7 @@ def options(argv=None):
     p.add_argument("--port", type=int, default=18986)
     p.add_argument("--timeout", type=int, default=14400, help="HTTP read timeout in seconds")
     p.add_argument("--uncensored", action="store_true")
-    p.add_argument("--four", choices=["legacy", "tensor"], help="use a four-session engine.py serving profile")
+    p.add_argument("--four", choices=["legacy", "tensor"], help="select an isolated benchmark backend")
     p.add_argument("--slots", type=int, choices=[4, 8], default=4, help="configured slots, always four active")
     p.add_argument("--binary", type=Path, help="use an existing llama-server, e.g. the deployed binary")
     p.add_argument("--compare-serial", action="store_true",

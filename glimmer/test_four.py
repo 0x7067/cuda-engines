@@ -12,29 +12,9 @@ import four
 
 
 class FourTest(unittest.TestCase):
-    @patch.dict(os.environ, {"GLIMMER_TRACE": "1", "GLIMMER_TENSOR": "1", "GLIMMER_POLICY": "fixed"})
-    def test_serve(self):
-        for backend in ["legacy", "tensor", "adaptive"]:
-            with patch("sys.argv", ["engine.py", "serve", "--four", backend]), \
-                 patch.object(engine, "require_four") as check, patch.object(engine, "check_gpu"), \
-                 patch.object(os, "execv") as start, redirect_stderr(io.StringIO()):
-                engine.main()
-            check.assert_called_once()
-            cmd = start.call_args.args[1]
-            for k, v in [("-np", "4"), ("-c", "1048576"), ("-ctk", "q4_0"), ("-ctv", "q4_0")]:
-                self.assertEqual(cmd[cmd.index(k) + 1], v)
-            self.assertIn("--kv-unified", cmd)
-            self.assertNotIn("GLIMMER_TRACE", os.environ)
-            self.assertEqual("GLIMMER_TENSOR" in os.environ, backend != "legacy")
-            self.assertEqual("GLIMMER_POLICY" in os.environ, backend != "adaptive")
-            self.assertEqual(os.environ["GLIMMER_ADAPTIVE"],
-                             "24" if backend == "adaptive" else "16")
-            for flag in ("SELECT", "MASK", "DF2_PLAN", "DF2_CONV"):
-                self.assertEqual(os.environ[f"GLIMMER_{flag}"], "1")
-            self.assertIn("--model-draft", cmd)
-            self.assertEqual("GLIMMER_IMMA" in os.environ, backend == "legacy")
-        for flags in [["--kv", "f16"], ["--pair"], ["--slots", "8"], ["--ctx", "512"], ["--draft", "1"]]:
-            with patch("sys.argv", ["engine.py", "serve", "--four", "tensor", *flags]), \
+    def test_no_four_serving_profiles(self):
+        for mode in ("legacy", "tensor", "adaptive"):
+            with patch("sys.argv", ["engine.py", "serve", "--four", mode]), \
                  redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
                 engine.main()
 
