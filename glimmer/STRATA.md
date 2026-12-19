@@ -2,9 +2,10 @@
 
 On 2026-12-19, Strata accelerated its own greedy decoder by **3.96× stock**
 and **3.62× with OpenUncensored** across seven prompts. It changed 13 of
-14 outputs compared with the deployed GGUF engine. Both CLIProxy routes
-retain the existing target-only binary `b16ba4329bc6`. No Strata serving
-profile was added.
+14 outputs compared with the original GGUF engine. The [resident
+server](strata/README.md) uses Strata for ordinary greedy requests and
+keeps the target-only binary `b16ba4329bc6` for extended context and
+sampling. The comparisons below predate that change.
 
 ## Single session
 
@@ -84,7 +85,7 @@ and decoded 93 output tokens at 179.88 tok/s. OpenUncensored used 30.23 s
 and decoded 104 tokens at 212.67 tok/s. Only the final answer was scored.
 The extended Strata trial did not fill a million positions or combine
 this allocation with four-way concurrency. The [full shared-context
-retrieval results](FOUR.md#full-shared-context-result) concern the deployed engine.
+retrieval results](FOUR.md#full-shared-context-result) concern the GGUF backend.
 
 The [input exporter](strata/inputs.py) pins the saved chat date. Its seven
 arrays matched the packed tokenizer using the same template and xhigh

@@ -1,0 +1,460 @@
+--- a/engine/src/glimmer15/runner/glimmer_runner.cu
++++ b/engine/src/glimmer15/runner/glimmer_runner.cu
+@@ -10,6 +10,7 @@
+ #include "glimmer-project.cuh"
+ #include <openssl/sha.h>
+ #include "request.hpp"
++#include "resident_input.hpp"
+ #include <iostream>
+ #include <cstring>
+ #include <algorithm>
+@@ -216,6 +217,7 @@
+     int head_rows=0;
+     bool skip_head=false,rsag=false,tune=false,canonical=true;
+     int batch=16,dp=1,allocation=0;
++    t::Partial* prefill_partial=nullptr;
+     bool fast_draft=env("GLIMMER_FAST_DRAFT",1);
+     int proposal=0;
+     bool fuse_sum=false;
+@@ -286,7 +288,7 @@
+         }
+     }
+     ~Rank(){cudaSetDevice(id);clear_trace();cudaStreamDestroy(stream);cudaFreeHost(host);}
+-    Rank(Mesh& mesh,int i,const Weights& wt,const Weights& dr,int capacity):id(i),n(mesh.nr),na(mesh.na){
++    Rank(Mesh& mesh,int i,const Weights& wt,const Weights& dr,int capacity,const Rank* owner=nullptr,bool resident=false):id(i),n(mesh.nr),na(mesh.na){
+         use();CU(cudaStreamCreateWithFlags(&stream,cudaStreamNonBlocking));
+         CU(cudaHostAlloc(&host,sizeof(*host),cudaHostAllocDefault));
+         subgroup=env("GLIMMER_SG",8);split=env("GLIMMER_SPLIT",1);tile=env("GLIMMER_TILE",0);
+@@ -299,6 +301,10 @@
+         link=mesh.large.links[id];
+         full=mesh.all[id];attn=na<n?mesh.pairs[id/2][id%2]:full;
+         batch=((teacher&&!env("GLIMMER_TF_WIDE",0))||sim||directed||getenv("GLIMMER_AUDIT"))?16:env("GLIMMER_PREFILL",512);
++        if(resident){
++            require(n==1&&!teacher&&!directed&&!save&&!sim&&!getenv("GLIMMER_AUDIT"),"resident mode requires uninstrumented single-device inference");
++            batch=128;
++        }
+         require(batch==16||batch==64||batch==128||batch==256||batch==512,"invalid prefill width");
+         if(batch>128){
+             string method=getenv("GLIMMER_PP_METHOD")?getenv("GLIMMER_PP_METHOD"):"exact";
+@@ -308,7 +314,10 @@
+         dp=n==1?1:env("GLIMMER_DRAFT_TP",1);
+         require(dp==1||dp==2,"invalid draft TP");
+         if(dp==2)draft_group=n==2?full:mesh.pairs[id/2][id%2];
+-        if(!edit.empty()){
++        if(owner){
++            require(n==1&&owner->n==1&&owner->id==id&&!sim&&dp==1,"invalid shared model");
++            directions=owner->directions;post_gain=owner->post_gain;
++        }else if(!edit.empty()){
+             require(n==1&&!sim,"GLIMMER_EDIT requires one GPU without TP simulation");
+             directions=mem.alloc<float>(edit.size(),edit.data());
+             vector<float> gains(edit.size());
+@@ -340,31 +349,42 @@
+         }
+         cfg.heads=32/na;cfg.ffn=ff;cfg.phase=(id*ff)%256;
+         allocation=cfg.bucket=capacity;cfg.chunk=env("GLIMMER_CHUNK",256);
+-        embedding=mem.weight(wt.matrices().at("model.language_model.embed_tokens"));
+-        head=mem.weight(wt.matrices().at("lm_head"),{id*(V/n),V/n,0,H});
+-        cfg.final=mem.tensor(wt,"model.language_model.norm.weight");
++        if(owner){
++            embedding=owner->embedding;
++            head=owner->head;
++            cfg.final=owner->cfg.final;
++            for(int j=0;j<52;++j){
++                layers[j]=owner->layers[j];cfg.layers[j]=owner->cfg.layers[j];
++            }
++        }else{
++            embedding=mem.weight(wt.matrices().at("model.language_model.embed_tokens"));
++            head=mem.weight(wt.matrices().at("lm_head"),{id*(V/n),V/n,0,H});
++            cfg.final=mem.tensor(wt,"model.language_model.norm.weight");
++            for(int j=0;j<52;++j){
++                string root="model.language_model.layers."+std::to_string(j)+".";
++                auto proj=[&](string p,int r,int rows,int col,int k){
++                    return mem.weight(wt.matrices().at(root+p+"_proj"),{r,rows,col,k});
++                };
++                int kr=ar*2/na;
++                auto& a=layers[j];
++                a.q=proj("self_attn.q",ar*q,q,0,H);
++                a.gate=proj("self_attn.gate",ar*q,q,0,H);
++                a.k=proj("self_attn.k",kr*128,kv,0,H);
++                a.v=proj("self_attn.v",kr*128,kv,0,H);
++                if(sim){
++                    for(int r=0;r<sim_attn;r++)simulated[j][0][r]=proj("self_attn.o",0,H,r*q/sim_attn,q/sim_attn);
++                    for(int r=0;r<sim;r++)simulated[j][1][r]=proj("mlp.down",0,H,r*ff/sim,ff/sim);
++                }else{
++                    a.o=proj("self_attn.o",0,H,ar*q,q);
++                    a.down=proj("mlp.down",0,H,id*ff,ff);
++                }
++                a.g=proj("mlp.gate",id*ff,ff,0,H);
++                a.u=proj("mlp.up",id*ff,ff,0,H);
++                auto norm=[&](string p){return mem.tensor(wt,root+p+"_layernorm.weight");};
++                cfg.layers[j]={norm("input"),norm("post_attention"),norm("pre_feedforward"),norm("post_feedforward")};
++            }
++        }
+         for(int j=0;j<52;++j){
+-            string root="model.language_model.layers."+std::to_string(j)+".";
+-            auto proj=[&](string p,int r,int rows,int col,int k){
+-                return mem.weight(wt.matrices().at(root+p+"_proj"),{r,rows,col,k});
+-            };
+-            int kr=ar*2/na;
+-            auto& a=layers[j];
+-            a.q=proj("self_attn.q",ar*q,q,0,H);
+-            a.gate=proj("self_attn.gate",ar*q,q,0,H);
+-            a.k=proj("self_attn.k",kr*128,kv,0,H);
+-            a.v=proj("self_attn.v",kr*128,kv,0,H);
+-            if(sim){
+-                for(int r=0;r<sim_attn;r++)simulated[j][0][r]=proj("self_attn.o",0,H,r*q/sim_attn,q/sim_attn);
+-                for(int r=0;r<sim;r++)simulated[j][1][r]=proj("mlp.down",0,H,r*ff/sim,ff/sim);
+-            }else{
+-                a.o=proj("self_attn.o",0,H,ar*q,q);
+-                a.down=proj("mlp.down",0,H,id*ff,ff);
+-            }
+-            a.g=proj("mlp.gate",id*ff,ff,0,H);
+-            a.u=proj("mlp.up",id*ff,ff,0,H);
+-            auto norm=[&](string p){return mem.tensor(wt,root+p+"_layernorm.weight");};
+-            cfg.layers[j]={norm("input"),norm("post_attention"),norm("pre_feedforward"),norm("post_feedforward")};
+             size_t bytes=(j%4==3?size_t(capacity)*80:t::ring*256)*kv/128;
+             w.keys[j]=mem.alloc<char>(bytes);w.values[j]=mem.alloc<char>(bytes);
+         }
+@@ -372,7 +392,12 @@
+         w.state=mem.alloc<t::State>(1);w.res=b(H);w.branch=b(H);w.x=b(std::max(ff,H));
+         w.q=b(q);w.k=b(kv);w.v=b(kv);w.gate=b(q);w.g=b(ff);w.up=b(ff);w.taps=b(5*H);
+         w.z={mem.alloc<signed char>(batch*I),mem.alloc<half>(batch),mem.alloc<int>(batch*80),mem.alloc<float>(batch),0};
+-        w.partial=mem.alloc<t::Partial>(size_t(batch)*cfg.heads*((std::max(capacity,t::ring+cfg.chunk)+cfg.chunk-1)/cfg.chunk));
++        require(cfg.chunk==256||cfg.chunk==512||cfg.chunk==1024,"invalid attention chunk");
++        const size_t partial_stride=size_t(cfg.heads)*((std::max(capacity,t::ring+cfg.chunk)+cfg.chunk-1)/cfg.chunk);
++        // Each stream can decode 16 rows independently. The scheduler grants
++        // exclusive use of one larger partial buffer to a single prefill.
++        w.partial=mem.alloc<t::Partial>((resident?16:batch)*partial_stride);
++        if(resident)prefill_partial=owner?owner->prefill_partial:mem.alloc<t::Partial>(batch*partial_stride);
+         concat=b(std::max({ff*2,q*2+kv*2,5*H}));
+         sum=mem.alloc<float>(batch*H);tmp=mem.alloc<float>(batch*H);
+         logits=mem.alloc<float>(((teacher||save)?16:2)*V/n);hits=mem.alloc<d::Candidate>(16);
+@@ -382,7 +407,12 @@
+         size=(batch>128?132ULL:80ULL)<<20;
+         scratch=mem.alloc<char>(size);
+         CU(cudaMemset(hits,0,sizeof(*hits)*16));CU(cudaMemset(w.z.amax,0,64));
+-        init_draft(dr);
++        if(owner){
++            // Draft matrices live in owner->draft_weights. Only the callback
++            // receiver is lane-specific. All writable buffers are independent.
++            model=owner->model;
++            ops=owner->ops;ops.user=this;
++        }else init_draft(dr);
+         cerr<<"rank "<<id<<" device bytes "<<mem.bytes<<"\n";
+     }
+     void select_method(string method,int width){
+@@ -702,6 +732,7 @@
+     }
+ };
+ #include "prefill_bench.cuh"
++#include "resident.cuh"
+ struct Case {
+     string topology,mode,precision,wire,path;
+     int tokens;
+@@ -957,6 +988,10 @@
+ }
+ int main(int argc,char** argv){
+     try{
++        if(argc==3&&string(argv[2])=="--resident"){
++            load_edit(getenv("GLIMMER_EDIT"));
++            return run_resident(argv[1]);
++        }
+         auto setting=[](const char* name,const char* fallback){
+             return string(getenv(name)?getenv(name):fallback);
+         };
+--- /dev/null
++++ b/engine/src/glimmer15/runner/resident_input.hpp
+@@ -0,0 +1,110 @@
++#pragma once
++#include <array>
++#include <cerrno>
++#include <charconv>
++#include <poll.h>
++#include <stdexcept>
++#include <string>
++#include <string_view>
++#include <unistd.h>
++#include <vector>
++
++namespace resident {
++constexpr int slots=8, capacity=65536, max_output=32768;
++constexpr size_t max_line=size_t(capacity)*16+256;
++
++// Strict, non-recursive grammar for the two fixed stdio fields. Reject
++// negative, overflowing or fractional IDs without narrowing conversions.
++class Request {
++    std::string_view rest;
++    void space(){
++        const auto p=rest.find_first_not_of(" \t\r");
++        rest.remove_prefix(p==rest.npos?rest.size():p);
++    }
++    bool take(std::string_view word){
++        space();
++        if(rest.substr(0,word.size())!=word)return false;
++        rest.remove_prefix(word.size());
++        return true;
++    }
++    bool number(int& dest){
++        space();
++        if(rest.empty()||rest.front()<'0'||rest.front()>'9')return false;
++        auto n=std::from_chars(rest.data(),rest.data()+rest.size(),dest);
++        if(n.ec!=std::errc{}||(rest.front()=='0'&&n.ptr!=rest.data()+1))return false;
++        rest.remove_prefix(n.ptr-rest.data());
++        return true;
++    }
++public:
++    int lane=-1,limit=0;
++    bool cancel=false;
++    std::vector<int> ids;
++    bool parse(std::string_view line,int vocab){
++        rest=line;
++        int index;
++        if(!number(index)||index>=slots||rest.empty()||rest.front()!=' ')return false;
++        lane=index;
++        if(line.size()>max_line)return false;
++        if(take("cancel")){
++            space();
++            cancel=rest.empty();
++            return cancel;
++        }
++        if(!take("{"))return false;
++        for(int i=0;i<2;i++){
++            if(i&&!take(","))return false;
++            if(take("\"ids\"")){
++                if(!ids.empty()||!take(":")||!take("["))return false;
++                do {
++                    int id;
++                    if(!number(id)||id>=vocab||ids.size()>=capacity-17)return false;
++                    ids.push_back(id);
++                }while(take(","));
++                if(!take("]"))return false;
++            }else if(take("\"max_tokens\"")){
++                if(limit||!take(":")||!number(limit)||limit<1||limit>max_output)return false;
++            }else return false;
++        }
++        if(!take("}"))return false;
++        space();
++        return rest.empty()&&!ids.empty()&&limit&&ids.size()+limit+16<=capacity;
++    }
++};
++
++// Polling from the scheduling thread makes the command order the lifetime
++// order for each lane. Never wait for the end of a partial line while any
++// lane is running. Keep even a malformed or unterminated frame bounded.
++struct Input {
++    std::string line;
++    bool eof=false;
++    template<class Dispatch> void pump(bool idle,Dispatch dispatch){
++        if(eof)return;
++        char buffer[16384];
++        size_t budget=max_line+sizeof(buffer);
++        while(budget>=sizeof(buffer)){
++            pollfd fd{STDIN_FILENO,POLLIN,0};
++            int status=poll(&fd,1,idle?-1:0);
++            if(!status)return;
++            if(status<0&&errno==EINTR)continue;
++            if(status<0||(fd.revents&(POLLERR|POLLNVAL)))throw std::runtime_error("stdio poll failed");
++            auto n=read(fd.fd,buffer,sizeof(buffer));
++            if(n<0&&errno==EINTR)continue;
++            if(n<0)throw std::runtime_error("stdio read failed");
++            if(!n){
++                eof=true;
++                if(!line.empty())dispatch(line);
++                line.clear();
++                return;
++            }
++            idle=false;
++            budget-=size_t(n);
++            for(ssize_t i=0;i<n;i++){
++                if(buffer[i]=='\n'){
++                    dispatch(line);
++                    line.clear();
++                }else if(line.size()<=max_line)line.push_back(buffer[i]);
++            }
++        }
++    }
++};
++}
+--- /dev/null
++++ b/engine/src/glimmer15/runner/resident.cuh
+@@ -0,0 +1,180 @@
++// Included in glimmer_runner.cu after Rank. Only this thread touches CUDA,
++// input and output. A slot can be recycled only at a synchronized boundary.
++struct ResidentLane {
++    std::unique_ptr<Rank> rank;
++    struct PrefillGraph {
++        int bucket=0;
++        std::unique_ptr<Graph> graph;
++    };
++    // One entry per prefill operation, independent of prompt length. Decode
++    // keeps the common short buckets and a bounded number of larger graphs.
++    PrefillGraph early,full,tail;
++    std::array<std::unique_ptr<Graph>,8> decode;
++    int id=0,prompt=0,cursor=0,generated=0,limit=0;
++
++    bool active() const{return limit>0;}
++    bool prefilling() const{return active()&&cursor<prompt;}
++    void clear(){prompt=cursor=generated=limit=0;}
++    static void fail(int lane,const char* reason){
++        cout<<"{\"lane\":"<<lane<<",\"ids\":[],\"done\":true,\"error\":\""<<reason<<"\"}"<<std::endl;
++    }
++    void start(const resident::Request& request){
++        Rank& r=*rank;
++        prompt=int(request.ids.size());
++        limit=request.limit;
++        d::State state{0,0,0,limit-1,0,0};
++        // Target KV reads are masked by pos. Clear the draft ring and both
++        // state records before replaying graphs from a previous request.
++        CU(cudaMemsetAsync(r.w.state,0,sizeof(t::State),r.stream));
++        CU(cudaMemsetAsync(r.cache,0,5*sizeof(d::Cache),r.stream));
++        CU(cudaMemcpyAsync(r.state,&state,sizeof(state),cudaMemcpyHostToDevice,r.stream));
++        CU(cudaMemcpyAsync(r.prompt,request.ids.data(),prompt*sizeof(int),cudaMemcpyHostToDevice,r.stream));
++        r.sync();
++    }
++    void emit(const int* ids,int count){
++        require(count>=1&&count<=16&&generated+count<=limit,"invalid resident output length");
++        for(int i=0;i<count;i++)require(unsigned(ids[i])<V,"invalid resident token");
++        generated+=count;
++        const int last=ids[count-1];
++        bool done=generated==limit||last==200001||last==200008;
++        if(done)rank->validate(prompt+generated-1);
++        cout<<"{\"lane\":"<<id<<",\"ids\":[";
++        for(int i=0;i<count;i++)cout<<(i?",":"")<<ids[i];
++        cout<<"],\"done\":"<<(done?"true":"false")<<"}"<<std::endl;
++        if(done)clear();
++    }
++    // Rounding up only adds masked empty partitions. Keep the native slab
++    // (<=512) and fused reduction (<=8192) dispatch boundaries.
++    static int bucket(int need){
++        require(need>0&&need<=resident::capacity,"resident capacity exceeded");
++        int width=512;
++        while(width<need)width*=2;
++        return width;
++    }
++    int live_bucket(int need) const{
++        // Upstream switches from incremental buckets to the full request
++        // bound after 2048. Match its attention algorithm even when a large
++        // generation budget crosses the 32-partition merge threshold.
++        const int bound=prompt+limit+16;
++        return bucket(need>2048&&bound>8192?std::max(need,8193):need);
++    }
++    void engine(int width,bool prefill){
++        Rank& r=*rank;
++        auto workspace=r.w;
++        if(prefill)workspace.partial=r.prefill_partial;
++        r.cfg.bucket=width;
++        r.engine=std::make_unique<t::Engine>(r.cfg,workspace,r);
++    }
++    void launch_prefill(){
++        Rank& r=*rank;
++        int left=prompt-cursor;
++        int rows=left>=128?128:std::min(left,16);
++        const bool last=rows==left;
++        const bool draft=cursor+rows>prompt-d::W;
++        int width=bucket(prompt+limit+16);
++        if(last){
++            // A ragged final block must preserve its real row count. Never
++            // push padding into the draft ring or the prompt's KV history.
++            engine(live_bucket(prompt+16),true);
++            r.prefill(rows,true,true);
++        }else{
++            PrefillGraph& cached=rows==16?tail:draft?full:early;
++            if(!cached.graph||cached.bucket!=width){
++                engine(width,true);
++                r.capture(cached.graph,[&]{r.prefill(rows,false,draft);});
++                cached.bucket=width;
++            }
++            CU(cached.graph->replay(r.stream));
++        }
++        cursor+=rows;
++    }
++    void collect_prefill(){
++        rank->sync();
++        if(cursor==prompt){
++            int anchor=rank->anchor();
++            emit(&anchor,1);
++        }
++    }
++    void launch_decode(){
++        Rank& r=*rank;
++        int width=live_bucket(prompt+generated-1+16);
++        size_t slot=0;
++        for(int n=512;n<width;n*=2)++slot;
++        auto& graph=decode.at(slot);
++        if(!graph){
++            engine(width,false);
++            r.capture(graph,[&]{r.round(false);});
++        }
++        CU(graph->replay(r.stream));
++    }
++    void collect_decode(){
++        rank->sync();
++        auto& out=*rank->host;
++        require(out.count>=1&&out.count<=16&&out.pos==prompt+generated-1+out.count,"resident commit mismatch");
++        const int last=out.emitted_ids[out.count-1];
++        require(bool(out.stop_flag)==(last==200001||last==200008||generated+out.count==limit),"resident stop mismatch");
++        emit(out.emitted_ids,out.count);
++    }
++};
++
++int run_resident(const string& root){
++    Weights wt(root+"/packed-int4",false),dr(root+"/packed-int4-assistant",true);
++    Mesh mesh(1,false);
++    // Array element zero owns the immutable model and prefill scratch. Its
++    // lifetime encloses the seven borrowers, including their graph instances.
++    std::array<ResidentLane,resident::slots> lanes;
++    for(int i=0;i<resident::slots;i++){
++        lanes[i].id=i;
++        lanes[i].rank=std::make_unique<Rank>(mesh,0,wt,dr,resident::capacity,
++                                            i?lanes[0].rank.get():nullptr,true);
++    }
++    CU(cudaDeviceSynchronize());
++    cout<<"{\"ready\":true,\"slots\":"<<resident::slots<<",\"capacity\":"<<resident::capacity<<"}"<<std::endl;
++
++    resident::Input input;
++    auto dispatch=[&](const string& line){
++        resident::Request req;
++        if(!req.parse(line,V)){
++            ResidentLane::fail(req.lane,"invalid request");
++            return;
++        }
++        auto& lane=lanes[req.lane];
++        if(req.cancel){
++            // Ignore cancellation received after the final output. No
++            // cancellation state survives reuse of the lane.
++            if(lane.active()){
++                lane.clear();
++                ResidentLane::fail(req.lane,"cancelled");
++            }
++        }else if(lane.active()){
++            ResidentLane::fail(req.lane,"lane busy");
++        }else lane.start(req);
++    };
++    int next=0;
++    while(true){
++        bool idle=std::none_of(lanes.begin(),lanes.end(),[](const auto& l){return l.active();});
++        if(idle&&input.eof)return 0;
++        input.pump(idle,dispatch);
++        // Launch every ready decode before collecting. Interleave one
++        // prefill block per round with the decodes, rotating even under a
++        // constant stream of short requests. The previous block has synced.
++        ResidentLane* prefill=nullptr;
++        std::array<ResidentLane*,resident::slots> decoding{};
++        int count=0;
++        for(int j=0;j<resident::slots;j++){
++            auto& lane=lanes[(next+j)%resident::slots];
++            if(!lane.active())continue;
++            if(lane.prefilling()){
++                if(!prefill)prefill=&lane;
++            }else{
++                lane.launch_decode();
++                decoding[count++]=&lane;
++            }
++        }
++        if(prefill)prefill->launch_prefill();
++        for(int i=0;i<count;i++)decoding[i]->collect_decode();
++        if(prefill)prefill->collect_prefill();
++        next=((prefill?prefill->id:next)+1)%resident::slots;
++        require(bool(cout),"stdio write failed");
++    }
++}

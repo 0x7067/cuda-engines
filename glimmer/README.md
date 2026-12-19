@@ -1,5 +1,9 @@
 # Muse Glimmer 1.5 30B on the RTX 3090
 
+[Resident Strata](strata/README.md) serves greedy text by default for both CLIProxy aliases on the RTX 3090. It shares one packed INT4 target and DFlash-2 assistant across eight streams. Longer requests, sampling, tools and other advanced options switch automatically to the shared 1,048,576-position GGUF server.
+
+## Standalone GGUF server
+
 This text server builds [llama.cpp at 075e6c75](https://github.com/ggml-org/llama.cpp/tree/075e6c75d97b12089026c8cfa78256ae3ba183da) for SM86 with static CUDA libraries, CUDA graphs, Flash Attention and up to eight shared slots. It uses [Meta’s matched QAT INT4 GGUFs](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-GGUF/tree/916bf4e6737f6e99751310a7d4c569f21da516aa). No vision projector is downloaded.
 
 From the repository root, use Linux x86-64 with Git, CMake, a C++ compiler, CUDA 13.2, curl, dpkg-deb, aria2c and Python 3. Set `CUDA_ROOT` to override the toolkit path from qwen/Makefile. Allow 18 GB on the model volume.
@@ -17,7 +21,7 @@ Use `http://127.0.0.1:18986/v1/chat/completions` with model `glimmer`. Stop the 
 
 See [four simultaneous sessions](FOUR.md) for experimental CUDA verifiers, adaptive drafting, shared-context tests and the two different greedy references.
 
-The [Strata comparison](STRATA.md) covers packed INT4 on the same card, including independent CUDA streams and a longer-context trial. The two targets differed in 13 of 14 token streams. Both answered all 20 short questions correctly on each profile. The [matched-prefix comparison](STRATA.md#what-the-token-differences-mean) separates numeric drift from speculative parity and final-answer quality. Both CLIProxy routes retain their existing engine.
+The [Strata comparison](STRATA.md) covers packed INT4 on the same card, including independent CUDA streams and a longer-context trial. The two targets differed in 13 of 14 token streams. Both answered all 20 short questions correctly on each profile. The [matched-prefix comparison](STRATA.md#what-the-token-differences-mean) separates numeric drift from speculative parity and final-answer quality.
 
 ## Comparing profiles
 
@@ -85,7 +89,7 @@ RTX 3090, CUDA 13.2, no concurrent inference, FP32, median of seven CUDA event i
 
 ## Decode profile comparisons
 
-Keep target-only serving for both profiles. On denguinho-server's RTX 3090
+The GGUF backend keeps target-only serving for both profiles. On denguinho-server's RTX 3090
 (300 W, SM86 build b16ba4329bc6), the runs below used Flash Attention,
 Q4_0 K and V, eight shared slots, 1,048,576 context and one active sequence.
 The benchmark warms each server, disables prompt reuse, ignores EOS and checks
@@ -194,7 +198,7 @@ DF2 outputs differed from the corresponding pooled controls. With
 pooled controls, and resumed drafting on the following isolated request.
 That run measured 249.4 versus 268.5 target-only. Three pooled controls
 differed from isolated greedy outputs in both trials, so both pool checks
-intentionally exit nonzero. Keep the production pool on target-only.
+intentionally exit nonzero. The GGUF pool keeps target-only decode.
 
 For a local experiment with the guard enabled, run the following after the
 diagnostic build with the GPU free. Omit `--uncensored` for stock. The guard
@@ -209,4 +213,4 @@ A separate uncensored Python run crossed the sliding-window boundary during
 generation. All 2,304 greedy IDs matched at 57.31 versus 41.48 tokens/s.
 The launcher also matched the saved 256-token Python control and proposed
 234 draft tokens. The original million-token retrieval result applies only
-to the production target-only configuration.
+to the target-only GGUF configuration.

@@ -45,4 +45,27 @@ theorem packedOffset (pos head group byte : Nat)
     ((pos * 2 + head) * 4 + group) * 20 + byte < 1048576 * 160 := by
   omega
 
+-- The production pool allocates eight 16-row decode buffers. A single
+-- 128-row prefill buffer is reused after the previous prefill synchronizes.
+-- These bounds assume the resident scheduler's launch sizes and 256-wide
+-- attention chunks. They do not prove CUDA stream ordering.
+theorem residentIndex (rows row head part parts limit : Nat)
+    (hr : row < rows) (hh : head < 32) (hp : part < parts)
+    (hs : parts = splits limit 256) (hl : limit ≤ 65536) :
+    (row * 32 + head) * parts + part < rows * 32 * 256 := by
+  unfold splits at hs
+  have h := Nat.mul_le_mul_left (row * 32 + head) (show parts ≤ 256 by omega)
+  omega
+
+theorem residentVerify (prompt limit generated : Nat)
+    (budget : prompt + limit + 16 ≤ 65536)
+    (active : 0 < generated ∧ generated < limit) :
+    prompt + generated - 1 + 16 ≤ 65536 := by
+  omega
+
+theorem residentKV (pos head group byte : Nat)
+    (ht : pos < 65536) (hh : head < 2) (hg : group < 4) (hb : byte < 20) :
+    ((pos * 2 + head) * 4 + group) * 20 + byte < 65536 * 160 := by
+  omega
+
 end StrataBounds

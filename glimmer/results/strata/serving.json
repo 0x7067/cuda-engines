@@ -1,0 +1,212 @@
+{
+  "date": "2026-12-19",
+  "gpu": "RTX 3090 SM86 24 GiB 300 W",
+  "release": "strata-6b4b610931186343",
+  "runner_sha256": "f746a7b35eaeb3a3c64460930e5bc66b4cda14e17ea962eb487e29f1d05874e5",
+  "adapter_checks": [
+    {
+      "model": "muse-glimmer-1.5-30b",
+      "peak_slots": 8,
+      "exact_chat_replays": 8,
+      "raw_tokens": 256,
+      "cancel_recovery": true,
+      "gguf_swap": true,
+      "long_prompt_tokens": 65567,
+      "final_backend": "strata"
+    },
+    {
+      "model": "muse-glimmer-1.5-30b-uncensored",
+      "peak_slots": 8,
+      "exact_chat_replays": 8,
+      "raw_tokens": 256,
+      "cancel_recovery": true,
+      "gguf_swap": true,
+      "long_prompt_tokens": 65567,
+      "final_backend": "strata"
+    }
+  ],
+  "cold_load_seconds": [
+    20.74,
+    17.42
+  ],
+  "raw_code_greedy": [
+    {
+      "model": "stock",
+      "prompt_n": 18,
+      "prompt_ms": 40.71937198750675,
+      "predicted_n": 256,
+      "predicted_ms": 571.3292530272156,
+      "predicted_per_second": 446.3275749471434
+    },
+    {
+      "model": "stock",
+      "prompt_n": 18,
+      "prompt_ms": 43.17577905021608,
+      "predicted_n": 256,
+      "predicted_ms": 593.223390984349,
+      "predicted_per_second": 429.85493133855147
+    },
+    {
+      "model": "open",
+      "prompt_n": 18,
+      "prompt_ms": 41.37507302220911,
+      "predicted_n": 256,
+      "predicted_ms": 772.1426850184798,
+      "predicted_per_second": 330.2498423512191
+    },
+    {
+      "model": "open",
+      "prompt_n": 18,
+      "prompt_ms": 64.63379901833832,
+      "predicted_n": 256,
+      "predicted_ms": 752.390791894868,
+      "predicted_per_second": 338.91961829808156
+    }
+  ],
+  "concurrent_replays": [
+    {
+      "model": "stock",
+      "prompt": "code.json",
+      "tokens": 18,
+      "output": 256,
+      "reference": "serial",
+      "first_diff": null,
+      "seconds": 3.4
+    },
+    {
+      "model": "stock",
+      "prompt": "copy.json",
+      "tokens": 72,
+      "output": 256,
+      "reference": "serial",
+      "first_diff": null,
+      "seconds": 5.85
+    },
+    {
+      "model": "stock",
+      "prompt": "edit.json",
+      "tokens": 439,
+      "output": 256,
+      "reference": "serial",
+      "first_diff": null,
+      "seconds": 10.24
+    },
+    {
+      "model": "stock",
+      "prompt": "prose.json",
+      "tokens": 14,
+      "output": 256,
+      "reference": "serial",
+      "first_diff": null,
+      "seconds": 12.85
+    },
+    {
+      "model": "stock",
+      "prompt": "python.json",
+      "tokens": 171,
+      "output": 256,
+      "reference": "serial",
+      "first_diff": null,
+      "seconds": 15.85
+    },
+    {
+      "model": "stock",
+      "prompt": "design.json",
+      "tokens": 171,
+      "output": 256,
+      "reference": "serial",
+      "first_diff": null,
+      "seconds": 17.03
+    },
+    {
+      "model": "stock",
+      "prompt": "long.json",
+      "tokens": 13468,
+      "output": 256,
+      "reference": "serial",
+      "first_diff": null,
+      "seconds": 32.31
+    },
+    {
+      "model": "stock",
+      "prompt": "ledger40960.json",
+      "tokens": 40960,
+      "output": 93,
+      "reference": "graph",
+      "first_diff": null,
+      "seconds": 52.58
+    },
+    {
+      "model": "open",
+      "prompt": "code.json",
+      "tokens": 18,
+      "output": 256,
+      "reference": "serial",
+      "first_diff": null,
+      "seconds": 4.85
+    },
+    {
+      "model": "open",
+      "prompt": "copy.json",
+      "tokens": 72,
+      "output": 256,
+      "reference": "serial",
+      "first_diff": null,
+      "seconds": 6.19
+    },
+    {
+      "model": "open",
+      "prompt": "edit.json",
+      "tokens": 439,
+      "output": 256,
+      "reference": "serial",
+      "first_diff": null,
+      "seconds": 12.19
+    },
+    {
+      "model": "open",
+      "prompt": "python.json",
+      "tokens": 171,
+      "output": 256,
+      "reference": "serial",
+      "first_diff": null,
+      "seconds": 16.01
+    },
+    {
+      "model": "open",
+      "prompt": "prose.json",
+      "tokens": 14,
+      "output": 256,
+      "reference": "serial",
+      "first_diff": null,
+      "seconds": 16.15
+    },
+    {
+      "model": "open",
+      "prompt": "design.json",
+      "tokens": 171,
+      "output": 256,
+      "reference": "serial",
+      "first_diff": null,
+      "seconds": 18.25
+    },
+    {
+      "model": "open",
+      "prompt": "long.json",
+      "tokens": 13468,
+      "output": 256,
+      "reference": "serial",
+      "first_diff": null,
+      "seconds": 35.29
+    },
+    {
+      "model": "open",
+      "prompt": "ledger40960.json",
+      "tokens": 40960,
+      "output": 104,
+      "reference": "graph",
+      "first_diff": null,
+      "seconds": 55.04
+    }
+  ]
+}

@@ -1,0 +1,139 @@
+from datetime import datetime, timezone
+from types import SimpleNamespace
+import unittest
+from unittest.mock import Mock, patch
+
+from messages import Codec, Unsupported
+
+
+BOS, EOS, EOM, EOT, START, MESSAGE = 200000, 200001, 200007, 200008, 200022, 200023
+
+
+class ByteTokens:
+    """Use a single byte per token to force all UTF-8 and header boundaries."""
+
+    def __init__(self):
+        visible = [*range(33, 127), *range(161, 173), *range(174, 256)]
+        self.alphabet = {i: chr(i) for i in visible}
+        for byte in range(256):
+            if byte not in self.alphabet:
+                self.alphabet[byte] = chr(256 + len(self.alphabet) - len(visible))
+        self.lookups = 0
+
+    def id_to_token(self, token):
+        self.lookups += 1
+        return self.alphabet[token]
+
+    def encode(self, text, add_special_tokens):
+        return SimpleNamespace(ids=([BOS] if add_special_tokens else []) + list(text.encode()))
+
+
+class MessageTests(unittest.TestCase):
+    def setUp(self):
+        self.codec = Codec.__new__(Codec)
+        self.codec.tok = ByteTokens()
+        self.codec.template = Mock()
+        self.codec.template.render.return_value = "rendered"
+        self.codec.bos = "<|begin_of_text|>"
+
+    def test_text_chat(self):
+        history = [
+            dict(role="system", content="system"),
+            dict(role="developer", content=[dict(type="text", text="dev")]),
+            dict(role="user", content=[dict(type="input_text", text="a<"),
+                                       dict(type="text", text="|eot|>")]),
+            dict(role="assistant", content=[dict(type="output_text", text="answer")],
+                 reasoning_content="earlier"),
+        ]
+        with patch("messages.datetime") as clock:
+            clock.now.return_value = datetime(2026, 12, 19, tzinfo=timezone.utc)
+            self.assertEqual(self.codec.prepare({"messages": history}, True), list(b"rendered"))
+            clock.now.assert_called_once_with(timezone.utc)
+        self.codec.template.render.assert_called_once_with(
+            messages=[history[0], dict(role="developer", content="dev"),
+                      dict(role="user", content="a<|eot|>"),
+                      dict(role="assistant", content="answer", reasoning_content="earlier")],
+            reasoning_effort="low", add_generation_prompt=True,
+            bos_token=self.codec.bos, current_date="2026-12-19")
+        for effort in ("low", "medium", "high", "xhigh"):
+            self.codec.prepare(dict(messages=history, reasoning_effort=effort), True)
+            self.assertEqual(self.codec.template.render.call_args.kwargs["reasoning_effort"], effort)
+
+    def test_completions(self):
+        self.assertEqual(self.codec.prepare(dict(prompt="Hi"), False), [BOS, *b"Hi"])
+        ids = [0, 123, 202047]
+        self.assertEqual(self.codec.prepare(dict(prompt=ids), False), ids)
+        for prompt in ([], -1, [True], [202048], [-1], [1, 2.5], None, "\ud800"):
+            with self.subTest(prompt=prompt), self.assertRaises(ValueError):
+                self.codec.prepare(dict(prompt=prompt), False)
+        for prompt in (["a", "b"], [[1], [2]]):
+            with self.assertRaises(Unsupported):
+                self.codec.prepare(dict(prompt=prompt), False)
+
+    def test_chat_validation_before_render(self):
+        user = dict(role="user", content="hello")
+        for body in ({}, {"messages": []}, {"messages": [None]},
+                     {"messages": [{"role": "user"}]},
+                     {"messages": [dict(user, content=[{"type": "text"}])]}):
+            with self.assertRaises(ValueError):
+                self.codec.prepare(body, True)
+        for body in (dict(messages=[user], tools=[{}]), dict(messages=[user], reasoning_effort="max"),
+                     dict(messages=[user], chat_template_kwargs={"current_date": "override"}),
+                     dict(messages=[user], add_generation_prompt=False),
+                     dict(messages=[user], response_format={"type": "json_schema"}),
+                     dict(messages=[dict(role="assistant", content=None, tool_calls=[{}])]),
+                     dict(messages=[dict(user, role="tool")]),
+                     dict(messages=[dict(user, content=[dict(type="image_url")])])):
+            with self.assertRaises(Unsupported):
+                self.codec.prepare(body, True)
+        self.codec.template.render.assert_not_called()
+
+    def test_incremental_channels_and_special_tokens(self):
+        ids = [BOS, *b" to=self", MESSAGE, *"  α🙂  ".encode(), EOM,
+               START, *b"assistant to=self", MESSAGE, *b"next", EOM,
+               START, *b"assistant to=unknown", MESSAGE, *b"hidden", EOM,
+               START, *b"assistant to=user", MESSAGE, *" \tnear  中\nfar \t".encode(),
+               EOT, *b"ignored"]
+        expected = [{"reasoning_content": "α🙂"}, {"reasoning_content": "next"},
+                    {"content": "near  中\nfar"}]
+        self.assertEqual(self.codec.stream(True).feed(ids, True), expected)
+        for width in (1, 2, 7, 16):
+            stream = self.codec.stream(True)
+            deltas = [d for i in range(0, len(ids), width)
+                      for d in stream.feed(ids[i:i + width], False)]
+            self.assertEqual(stream.feed([], True), [])
+            self.assertEqual("".join(d.get("reasoning_content", "") for d in deltas), "α🙂next")
+            self.assertEqual("".join(d.get("content", "") for d in deltas), "near  中\nfar")
+
+    def test_truncation_and_boundaries(self):
+        for partial in (b" to=se", b" to=user", b"unrecognized" * 80):
+            self.assertEqual(self.codec.stream(True).feed(list(partial), True), [])
+        stream = self.codec.stream(True)
+        self.assertEqual(stream.feed([*b" to=self", MESSAGE, *b"plan", 240], False),
+                         [{"reasoning_content": "plan"}])
+        self.assertEqual(stream.feed([EOM, START, *b"assistant to="], False),
+                         [{"reasoning_content": "\ufffd"}])
+        self.assertEqual(stream.feed([*b"user", MESSAGE, 240, 159], False), [])
+        self.assertEqual(stream.feed([], True), [{"content": "\ufffd"}])
+        self.assertEqual(self.codec.stream(True).feed([MESSAGE, *b"direct", EOS], False),
+                         [{"content": "direct"}])
+
+    def test_raw_utf8_and_invalid_sequences(self):
+        data = " \n\ufffd🌅 abc\t".encode() + bytes(range(256)) + b"\xf0\x9f"
+        stream = self.codec.stream(False)
+        ids = [BOS, *data, EOM, START, MESSAGE, 200024, EOS, *b"ignored"]
+        text = "".join(d["content"] for token in ids for d in stream.feed([token], False))
+        self.assertEqual(text, data.decode("utf8", "replace"))
+        self.assertEqual(self.codec.tok.lookups, len(data))
+
+    def test_one_lookup_per_token_with_pending_spaces(self):
+        stream = self.codec.stream(True)
+        self.assertEqual(stream.feed([MESSAGE, *b"ok"], False), [{"content": "ok"}])
+        for _ in range(2048):
+            self.assertEqual(stream.feed([32], False), [])
+        self.assertEqual(stream.feed([*b"done  "], True), [{"content": " " * 2048 + "done"}])
+        self.assertEqual(self.codec.tok.lookups, 2 + 2048 + 6)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -11,7 +11,8 @@ Neither four-session candidate ships as a serving profile. The compatible
 kernel missed the throughput target and the tensor kernel changed outputs.
 A cache regression probe expected one replay token but observed five, so
 the fallback qualification is incomplete. The code and commands below
-are benchmark fixtures. Both CLIProxy routes retain their target-only defaults.
+are GGUF benchmark fixtures. Both CLIProxy aliases use a separate
+[resident Strata server](strata/README.md) for greedy text.
 
 ## What changes
 
