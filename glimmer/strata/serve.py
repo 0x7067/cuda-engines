@@ -182,6 +182,15 @@ def application(alias, codec, pool):
                                       slots=SLOTS, context=CONTEXT, native_capacity=CAPACITY),
                                  status=200 if healthy else 503)
 
+    async def metrics(request):
+        # The sidecar scrapes every configured worker port even when Strata
+        # is serving. Acquiring a GGUF lease here would evict it every 15 s.
+        return web.Response(
+            text=("# HELP glimmer_slots_busy Number of slots leased by active requests.\n"
+                  "# TYPE glimmer_slots_busy gauge\n"
+                  f"glimmer_slots_busy {SLOTS - len(pool.free)}\n"),
+            headers={"Content-Type": "text/plain; version=0.0.4; charset=utf-8"})
+
     async def handle(request):
         nonlocal pending
         if pending >= 64:
@@ -216,8 +225,8 @@ def application(alias, codec, pool):
     for route in (CHAT, TEXT, "/v1/responses", "/v1/messages", "/v1/messages/count_tokens",
                   "/completion", "/completions", "/tokenize", "/detokenize", "/apply-template"):
         app.router.add_post(route, handle)
-    for route in ("/props", "/metrics"):
-        app.router.add_get(route, handle)
+    app.router.add_get("/metrics", metrics)
+    app.router.add_get("/props", handle)
     return app
 
 

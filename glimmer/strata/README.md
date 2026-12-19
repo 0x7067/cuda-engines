@@ -20,7 +20,10 @@ OpenUncensored projections. Switching profiles reloads the model.
   Alternating between backends or profiles pays that cost repeatedly.
   The adapter accepts up to 64 in-flight requests and returns HTTP 429 above
   that limit. The adapter listens only on loopback. Its `/health` reports
-  the backend and `/slots` reports lease occupancy.
+  the backend and `/slots` reports lease occupancy. The adapter serves
+  `glimmer_slots_busy` on `/metrics` without leasing a slot or switching
+  workers. Use that endpoint for monitoring. The llama.cpp-specific
+  `/props` endpoint loads GGUF to report its actual settings.
 * The [two targets](../STRATA.md#what-the-token-differences-mean) can make
   different greedy choices. Request options and output budgets can change
   which target runs. The native parity reference is serial Strata.
@@ -72,7 +75,7 @@ time in the serving container and run the check from the same network
 namespace. Replace the release path if a new build prints a new hash.
 
 ```bash
-release=/opt/glimmer-cuda/strata-6b4b610931186343
+release=/opt/glimmer-cuda/strata-046b33a9273e1c28
 /opt/sglang/bin/python3 -IBu "$release/serve.py" --port 5902 --model muse-glimmer-1.5-30b
 # In a second shell
 python3 -B glimmer/strata/check_serving.py http://127.0.0.1:5902 muse-glimmer-1.5-30b --long
@@ -82,11 +85,13 @@ The [serving check](check_serving.py) compares eight concurrent chat streams
 against isolated answers, checks UTF-8 and raw token accounting, cancels an
 active stream and checks lane reuse. It then requests sampling, a UTF-8 stop,
 a 65,567-token ledger and a short replay to verify both switch directions.
+It also checks that scraping metrics leaves each idle backend in place.
 The [earlier million-token retrieval](../README.md#openuncensored-on-one-sm86-gpu)
 used the same GGUF backend directly through CLIProxy.
 
-On 2026-12-19 the [staged release](../results/strata/serving.json) passed
-all checks above in the llama-swap container for each alias. On the 24 GiB
+On 2026-12-19 the [original release](../results/strata/serving.json) passed
+the inference checks in the llama-swap container for each alias. That run
+predates the passive metrics check. On the 24 GiB
 RTX 3090 at 300 W, two warm, isolated 256-token raw `merge_sorted` runs
 measured 446 and 430 decode tok/s for stock and 330 and 339 for the edit.
 Those server timings exclude the first token and proxy overhead. The

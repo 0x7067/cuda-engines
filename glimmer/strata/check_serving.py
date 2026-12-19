@@ -72,6 +72,15 @@ class Client:
         check(status["status"] == "ok" and status["model"] == self.model and
               status["backend"] == engine, f"expected healthy {engine} and requested alias")
 
+    def check_idle_metrics(self, engine):
+        self.idle()
+        self.health(engine)
+        with self.request("/metrics") as response:
+            check(response.headers.get_content_type() == "text/plain" and
+                  b"glimmer_slots_busy 0" in response.read().splitlines(),
+                  "monitoring scrape consumed a slot or returned invalid metrics")
+        self.health(engine)
+
     def busy(self):
         slots = self.get("/slots")
         check(sorted(s["id"] for s in slots) == list(range(8)) and
@@ -222,15 +231,14 @@ def long_retrieval(client):
 
 def run(args):
     client = Client(args.url, args.model)
-    client.health("strata")
-    client.idle()
+    client.check_idle_metrics("strata")
     peak = concurrent_replay(client)
     one = raw_and_cancel(client)
     count = 0
     if not args.skip_swaps:
         try:
             client.generate(engine="gguf", prompt=CODE, temperature=0.6, max_tokens=16)
-            client.health("gguf")
+            client.check_idle_metrics("gguf")
             stopped = client.generate(engine="gguf", prompt=UTF8 * 16, stop=[" 東京\nca"], max_tokens=24)
             check(stopped[0] == "café 🌐" and stopped[2] == "stop", "UTF-8 stop failed")
             if args.long:
