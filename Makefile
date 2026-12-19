@@ -416,3 +416,23 @@ glimmer:
 check-glimmer:
 	python3 -B glimmer/test_engine.py
 	python3 -B glimmer/test_edit.py
+	python3 -B glimmer/test_four.py
+	python3 -B glimmer/test_context_four.py
+	@set -e; testbin=$$(mktemp); trap 'rm -f "$$testbin"' EXIT; \
+	    for test in uniform greedy mask; do \
+	        $(CXX) -std=c++20 -O2 -Wall -Wextra -Werror "glimmer/test_$$test.cpp" -o "$$testbin"; "$$testbin"; \
+	    done
+
+.PHONY: check-glimmer-four
+GLIMMER_RESULTS := glimmer/results/four
+check-glimmer-four:
+	$(LEAN) -DwarningAsError=true proofs/GlimmerFour.lean
+	$(LEAN) -DwarningAsError=true proofs/GlimmerSelect.lean
+	$(LEAN) -DwarningAsError=true --run proofs/glimmer/CheckGlimmer.lean glimmer/results/window-stock.jsonl glimmer/results/window-open.jsonl
+	$(LEAN) -DwarningAsError=true --run proofs/glimmer/CheckGlimmerContext.lean \
+	    $(GLIMMER_RESULTS)/context-stock.json $(GLIMMER_RESULTS)/context-open.json
+	$(LEAN) -DwarningAsError=true --run proofs/glimmer/CheckGlimmerFour.lean $(GLIMMER_RESULTS)/*/*.jsonl
+	$(LEAN) -DwarningAsError=true --run proofs/glimmer/CheckGlimmerFour.lean \
+	    -- --require four3 60 --faster-than pool $(GLIMMER_RESULTS)/tensor/*-sort.jsonl $(GLIMMER_RESULTS)/tensor/*-chat.jsonl
+	$(LEAN) -DwarningAsError=true --run proofs/glimmer/CheckGlimmerFour.lean \
+	    -- --require four3 50 --faster-than aligned $(GLIMMER_RESULTS)/legacy/*-sort.jsonl

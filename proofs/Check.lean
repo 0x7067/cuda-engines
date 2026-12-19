@@ -18,6 +18,11 @@ import Experts
 import Fusion
 import Gated
 import GdnDot
+import Glimmer
+import GlimmerFour
+import GlimmerLookup
+import GlimmerRows
+import GlimmerSelect
 import GdnM1
 import FirstChoice
 import Generation

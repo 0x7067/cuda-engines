@@ -9,25 +9,48 @@ if [[ ! -d $src/.git ]]; then
     git -C "$src" checkout --detach FETCH_HEAD
 fi
 [[ $(git -C "$src" rev-parse HEAD) == "$rev" ]] || exit 1
-if git -C "$src" apply --check ../../writer.patch 2>/dev/null; then
-    git -C "$src" apply ../../writer.patch
-else
-    git -C "$src" apply --reverse --check ../../writer.patch
-fi
 # Keep experimental dispatch and token logging out of serving builds.
-for patch in ../../trace.patch ../../dispatch.patch; do
-    mode=()
-    if [[ ${GLIMMER_DIAGNOSTICS:-0} != 1 ]]; then
-        mode=(--reverse)
-    fi
-    if git -C "$src" apply "${mode[@]}" --check "$patch" 2>/dev/null; then
-        git -C "$src" apply "${mode[@]}" "$patch"
-    elif [[ ${GLIMMER_DIAGNOSTICS:-0} == 1 ]]; then
-        git -C "$src" apply --reverse --check "$patch"
+# four.patch extends both the writer and diagnostic patches. Remove it
+# first when switching back so the earlier hunks have the right context.
+apply_src() { git -C "$src" apply "$@"; }
+four_applied=0
+if apply_src --reverse --check ../../four.patch 2>/dev/null; then
+    if [[ ${GLIMMER_DIAGNOSTICS:-0} == 1 ]]; then
+        four_applied=1
     else
-        git -C "$src" apply --check "$patch"
+        apply_src --reverse ../../four.patch
     fi
-done
+fi
+if [[ $four_applied == 0 ]]; then
+    if apply_src --check ../../writer.patch 2>/dev/null; then
+        apply_src ../../writer.patch
+    else
+        apply_src --reverse --check ../../writer.patch
+    fi
+fi
+if [[ ${GLIMMER_DIAGNOSTICS:-0} == 1 ]]; then
+    for header in four.cuh legacy.cuh tensor.cuh conv.cuh select.h select.cuh; do
+        file="$src/ggml/src/ggml-cuda/glimmer-$header"
+        cmp -s "$header" "$file" || cp "$header" "$file"
+    done
+    cmp -s uniform.h "$src/src/glimmer-uniform.h" || cp uniform.h "$src/src/glimmer-uniform.h"
+    cmp -s mask.h "$src/src/glimmer-mask.h" || cp mask.h "$src/src/glimmer-mask.h"
+    cmp -s greedy.h "$src/common/glimmer-greedy.h" || cp greedy.h "$src/common/glimmer-greedy.h"
+    if [[ $four_applied == 0 ]]; then
+        for patch in ../../trace.patch ../../dispatch.patch; do
+            if ! apply_src --reverse --check "$patch" 2>/dev/null; then
+                apply_src "$patch"
+            fi
+        done
+        apply_src ../../four.patch
+    fi
+else
+    for patch in ../../dispatch.patch ../../trace.patch; do
+        if ! apply_src --check "$patch" 2>/dev/null; then
+            apply_src --reverse "$patch"
+        fi
+    done
+fi
 cmp -s project.cuh "$src/ggml/src/ggml-cuda/glimmer-project.cuh" || cp project.cuh "$src/ggml/src/ggml-cuda/glimmer-project.cuh"
 export CUDA_HOME=${CUDA_ROOT:-$(awk '/^CUDA_ROOT *:=/{print $3;exit}' ../qwen/Makefile)}
 # Some runtime images ship nvcc without the NVIDIA management headers.

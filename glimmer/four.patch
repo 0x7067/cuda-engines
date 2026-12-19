@@ -1,0 +1,1488 @@
+diff --git a/common/sampling.cpp b/common/sampling.cpp
+index 078bfd9..1769d3c 100644
+--- a/common/sampling.cpp
++++ b/common/sampling.cpp
+@@ -1,4 +1,6 @@
+ #include "sampling.h"
++#include "glimmer-greedy.h"
++#include "../ggml/src/ggml-cuda/glimmer-select.h"
+
+ #include "common.h"
+ #include "fit.h"
+@@ -124,6 +126,7 @@ struct common_sampler {
+
+     // for rejection sampling; independent of the draft, or the target distribution is not preserved
+     std::mt19937 rng;
++    bool id_only;
+
+     void reset() {
+         prev.clear();
+@@ -188,9 +191,45 @@ std::string common_params_sampling::print() const {
+     return std::string(result);
+ }
+
++bool glimmer_allows_ids(const common_sampler * sampler) {
++    return sampler && sampler->id_only;
++}
++
++bool glimmer_allowed(const common_sampler * sampler, const llama_context * ctx, int id) {
++    if (!glimmer_allows_ids(sampler) || id == LLAMA_TOKEN_NULL) {
++        return false;
++    }
++    for (const auto & b : sampler->params.logit_bias) {
++        if (b.token == id) {
++            return false;
++        }
++    }
++    int32_t n = 0;
++    const auto * masks = llama_vocab_get_suppress_tokens(llama_model_get_vocab(llama_get_model(ctx)), &n);
++    for (int32_t i = 0; i < n; ++i) {
++        if (masks[i] == id) {
++            return false;
++        }
++    }
++    return true;
++}
++
++static bool glimmer_can_greedy(const common_params_sampling & p) {
++    // Only the pinned default chain is recognized. Penalties, DRY, typical,
++    // XTC and sigma must be identities. Biases may only suppress tokens.
++    static const common_params_sampling defaults;
++    return p.temp == 0 && p.dynatemp_range == 0 && p.n_probs == 0 &&
++           !p.backend_sampling && p.mirostat == 0 && p.samplers == defaults.samplers &&
++           p.top_k >= 1 && p.top_k <= 128 && p.top_p >= 0 && p.top_p <= 1 &&
++           p.min_p >= 0 && p.min_p <= 1 && p.typ_p == 1 && p.top_n_sigma == -1 &&
++           p.penalty_repeat == 1 && p.penalty_freq == 0 && p.penalty_present == 0 &&
++           p.dry_multiplier == 0 && p.xtc_probability == 0 &&
++           std::all_of(p.logit_bias.begin(), p.logit_bias.end(), [](const auto & b) { return b.bias == -INFINITY; });
++}
++
+ struct common_sampler * common_sampler_init(
+         const struct llama_model * model,
+-        struct common_params_sampling & params) {
++        struct common_params_sampling & params, bool id_only) {
+     if (!std::isfinite(params.penalty_repeat) ||
+         params.penalty_repeat <= 0.0f ||
+         !std::isfinite(1.0f/params.penalty_repeat)) {
+@@ -449,6 +488,7 @@ struct common_sampler * common_sampler_init(
+         /* .cur_p   = */ {},
+         // mix it, the chain and the draft are seeded from this one too
+         /* .rng     = */ std::mt19937(llama_sampler_get_seed(chain) ^ 0x9e3779b9u),
++        /* .id_only = */ id_only && !grmr && !rbudget && glimmer_can_greedy(params),
+     };
+
+     return result;
+@@ -533,6 +573,7 @@ struct common_sampler * common_sampler_clone(common_sampler * gsmpl) {
+         /* .cur     = */ gsmpl->cur,
+         /* .cur_p   = */ gsmpl->cur_p,
+         /* .rng     = */ gsmpl->rng,
++        /* .id_only = */ gsmpl->id_only,
+     };
+ }
+
+@@ -554,6 +595,7 @@ void common_sampler_copy(const common_sampler * src, common_sampler * dst) {
+     dst->cur_p      = src->cur_p;
+     dst->cur_p.data = src->cur_p.data ? dst->cur.data() : nullptr; // re-point to dst's buffer
+     dst->rng        = src->rng;
++    dst->id_only    = src->id_only;
+     dst->t_total_us = src->t_total_us;
+ }
+
+@@ -612,6 +654,20 @@ struct llama_sampler * common_sampler_get(const struct common_sampler * gsmpl) {
+ }
+
+ llama_token common_sampler_sample(struct common_sampler * gsmpl, struct llama_context * ctx, int idx, bool grammar_first) {
++    const auto * compact = glimmer_selection::current;
++    if (compact && compact->target == ctx && compact->ready) {
++        // Every ID (including unused drafts) was checked before the draft
++        // context could overwrite any target logits in shared scratch.
++        GGML_ASSERT(idx >= 0 && idx < compact->count && gsmpl->id_only && !grammar_first);
++        static const bool trace = std::getenv("GLIMMER_SCHED_TRACE") != nullptr;
++        static thread_local unsigned seen_widths = 0;
++        if (trace && !(seen_widths & (1u << compact->count))) {
++            fprintf(stderr, "GLSELECT %d\n", compact->count);
++            seen_widths |= 1u << compact->count;
++        }
++        gsmpl->cur_p = {};
++        return compact->ids[idx];
++    }
+     llama_synchronize(ctx);
+
+     // start measuring sampling time after the llama_context synchronization in order to not measure any ongoing async operations
+@@ -624,6 +680,25 @@ llama_token common_sampler_sample(struct common_sampler * gsmpl, struct llama_co
+     auto & chain = gsmpl->chain;
+     auto & cur_p = gsmpl->cur_p; // initialized by set_logits
+
++#if defined(__x86_64__) && defined(__GNUC__)
++    if (gsmpl->id_only && !grammar_first && __builtin_cpu_supports("avx2") &&
++            llama_get_sampled_token_ith(ctx, idx) == LLAMA_TOKEN_NULL &&
++            !llama_get_sampled_probs_ith(ctx, idx) && !llama_get_sampled_logits_ith(ctx, idx)) {
++        const auto * vocab = llama_model_get_vocab(llama_get_model(ctx));
++        const auto winner = glimmer_unique_max(llama_get_logits_ith(ctx, idx), llama_vocab_n_tokens(vocab));
++        if (glimmer_allowed(gsmpl, ctx, winner)) {
++            static const bool trace = std::getenv("GLIMMER_SCHED_TRACE") != nullptr;
++            static thread_local bool seen = false;
++            if (trace && !seen) {
++                fprintf(stderr, "GLGREEDY\n");
++                seen = true;
++            }
++            cur_p = {};
++            return winner;
++        }
++    }
++#endif
++
+     gsmpl->set_logits(ctx, idx);
+
+     // Check if a backend sampler has already sampled a token in which case we
+diff --git a/common/sampling.h b/common/sampling.h
+index f19bd27..4880a3a 100644
+--- a/common/sampling.h
++++ b/common/sampling.h
+@@ -39,7 +39,8 @@ struct common_sampler;
+ // note: can mutate params in some cases
+ struct common_sampler * common_sampler_init(
+         const struct llama_model * model,
+-        struct common_params_sampling & params);
++        struct common_params_sampling & params,
++        bool id_only = false); // opt in only when no candidate list is consumed
+
+ void common_sampler_free(struct common_sampler * gsmpl);
+
+diff --git a/common/speculative.cpp b/common/speculative.cpp
+index 79ca8d5..d58c202 100644
+--- a/common/speculative.cpp
++++ b/common/speculative.cpp
+@@ -1223,6 +1223,35 @@ public:
+
+         const int32_t n_tokens = batch_in.size();
+
++        // DFlash2 injection only projects the supplied feature rows into
++        // the draft KV cache. All positions and sequence IDs stay independent.
++        // Keep the existing path for heads with additional per-slot state.
++        static const bool grouped = std::getenv("GLIMMER_INJECT") != nullptr;
++        if (grouped && type == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2 && use_dev_features &&
++                has_tokens && swa_bound == 0 && n_tokens > 1 && n_tokens <= 24 &&
++                n_tokens <= (int32_t) llama_n_ubatch(params.ctx_dft) &&
++                batch_in.tokens.front().seq_id != batch_in.tokens.back().seq_id &&
++                std::all_of(batch_in.tokens.begin(), batch_in.tokens.end(), [&](const auto & t) {
++                    return t.output && t.seq_id >= 0 && t.seq_id < (llama_seq_id) n_seq && t.seq_ids_extra.empty();
++                })) {
++            batch_inject.clear();
++            for (int32_t row = 0; row < n_tokens; ++row) {
++                const auto & t = batch_in.tokens[row];
++                const llama_pos p = t.pos[0], pos_arr[4] = { p, p, p, 0 };
++                batch_inject.add_embd_row(row, pos_arr, t.seq_id, false);
++            }
++            static const bool trace = std::getenv("GLIMMER_SCHED_TRACE") != nullptr;
++            if (trace) {
++                fprintf(stderr, "GLINJECT %d\n", n_tokens);
++            }
++            const int rc = llama_process(params.ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch_inject.get());
++            if (rc != 0) {
++                LOG_ERR("%s: grouped DFlash2 injection failed rc=%d (n_tokens=%d)\n", __func__, rc, n_tokens);
++                return false;
++            }
++            return true;
++        }
++
+         // per-seq inclusive batch range (assumes each seq's tokens are contiguous in the batch)
+         std::vector<int32_t> i_batch_beg(n_seq, -1);
+         std::vector<int32_t> i_batch_end(n_seq, -1);
+@@ -1722,6 +1751,18 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
+
+         batch.clear();
+
++        // Truncating results after diffusion still pays for all noise rows.
++        // The selector reshapes by sequence count, so cap all blocks equally.
++        int32_t n_draft = params.n_max;
++        static const bool adaptive = std::getenv("GLIMMER_ADAPTIVE") != nullptr;
++        if (adaptive) {
++            for (const auto & dp : dparams) {
++                if (dp.drafting && dp.n_max > 0) {
++                    n_draft = std::min(n_draft, dp.n_max);
++                }
++            }
++        }
++
+         // build one batch holding every drafting sequence's noise block into a single decode
+         // record where each block starts and its size
+         std::vector<int32_t> i_block_beg(n_seq, -1);
+@@ -1737,7 +1778,6 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
+
+             const int32_t n = (int32_t) dp.pos0;
+
+-            const int32_t n_draft = params.n_max;
+             const int32_t n_block_tokens = n_draft + 1;
+             i_block_beg[seq_id] = batch.size();
+             n_block    [seq_id] = n_block_tokens;
+diff --git a/ggml/src/ggml-cuda/argmax.cu b/ggml/src/ggml-cuda/argmax.cu
+index 65cd7b8..cff0cf1 100644
+--- a/ggml/src/ggml-cuda/argmax.cu
++++ b/ggml/src/ggml-cuda/argmax.cu
+@@ -2,6 +2,9 @@
+ #include <cstdint>
+
+ #include "argmax.cuh"
++#include "ggml-backend-impl.h"
++#include "glimmer-select.h"
++#include "glimmer-select.cuh"
+ #include "common-context.cuh"
+ #include "common-reduce.cuh"
+ #include "sum.cuh"
+@@ -95,3 +98,26 @@ void ggml_cuda_argmax(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+     argmax_f32<<<blocks_num, blocks_dim, 0, stream>>>(
+         src0_d, dst_d, ne00, src0->nb[0] / sizeof(float), src0->nb[1] / sizeof(float));
+ }
++
++bool glimmer_cuda_select(ggml_backend_t backend, const ggml_tensor * logits, int rows, int * ids) {
++    constexpr int cols = 202048;
++    static_assert((cols + GLIMMER_TILE - 1) / GLIMMER_TILE <= 64);
++    if (!ggml_backend_is_cuda(backend) || logits->type != GGML_TYPE_F32 ||
++        !ggml_is_contiguous(logits) || logits->ne[0] != cols || ggml_nrows(logits) != rows ||
++        rows <= 0 || rows > glimmer_selection::capacity) {
++        return false;
++    }
++    auto * ctx = (ggml_backend_cuda_context *) backend->context;
++    auto * buf = logits->view_src ? logits->view_src->buffer : logits->buffer;
++    if (!buf || buf->buft != ggml_backend_cuda_buffer_type(ctx->device)) {
++        return false;
++    }
++    ggml_cuda_set_device(ctx->device);
++    ggml_cuda_pool_alloc<glimmer_peak> partials(ctx->pool(), rows * ((cols + GLIMMER_TILE - 1) / GLIMMER_TILE));
++    ggml_cuda_pool_alloc<int> winners(ctx->pool(), rows);
++    glimmer_launch(ctx->stream(), (const float *) logits->data, cols, rows, partials.get(), winners.get());
++    CUDA_CHECK(cudaGetLastError());
++    CUDA_CHECK(cudaMemcpyAsync(ids, winners.get(), rows * sizeof(int), cudaMemcpyDeviceToHost, ctx->stream()));
++    // The server synchronizes the target context before consuming any ID.
++    return true;
++}
+diff --git a/ggml/src/ggml-cuda/fattn-common.cuh b/ggml/src/ggml-cuda/fattn-common.cuh
+index 2fc107a..8caf367 100644
+--- a/ggml/src/ggml-cuda/fattn-common.cuh
++++ b/ggml/src/ggml-cuda/fattn-common.cuh
+@@ -1,5 +1,7 @@
+ #pragma once
+
++#include "glimmer-four.cuh"
++
+ #include "common-arch.cuh"
+ #include "common-context.cuh"
+ #include "common-launch.cuh"
+@@ -1008,7 +1010,10 @@ void launch_fattn(
+         const bool serial_split = ncols1 == 1 && ncols2 == 1 && DV == 128 &&
+             Q->ne[1] > 1 && Q->ne[1] <= 8 && K->type == GGML_TYPE_Q4_0 &&
+             V->type == GGML_TYPE_Q4_0 && std::getenv("GLIMMER_VEC");
+-        const int split_tiles = serial_split ? ntiles_dst / ntiles_x : ntiles_dst;
++        const bool pool_split = ncols1 == 1 && ncols2 == 1 && DV == 128 && kv_rows &&
++            K->type == GGML_TYPE_Q4_0 && V->type == GGML_TYPE_Q4_0 && glimmer_four();
++        const int split_tiles = pool_split ? ntiles_z_gqa * K->ne[2]
++            : serial_split ? ntiles_dst / ntiles_x : ntiles_dst;
+         int nwaves_best = 0;
+         int efficiency_percent_best = 0;
+         for (int parallel_blocks_test = parallel_blocks; parallel_blocks_test <= ntiles_KV; ++parallel_blocks_test) {
+diff --git a/ggml/src/ggml-cuda/fattn-vec.cuh b/ggml/src/ggml-cuda/fattn-vec.cuh
+index a5745c5..f711647 100644
+--- a/ggml/src/ggml-cuda/fattn-vec.cuh
++++ b/ggml/src/ggml-cuda/fattn-vec.cuh
+@@ -623,9 +623,9 @@ void ggml_cuda_flash_attn_ext_vec_case(ggml_backend_cuda_context & ctx, ggml_ten
+     memcpy(&logit_softcap, (const float *) KQV->op_params + 2, sizeof(float));
+
+     // The kv_rows variant uses one query per block without softcap.
+-    GGML_ASSERT(!dst->src[5] || ((Q->ne[1] == 1 || (Q->ne[1] <= 8 && std::getenv("GLIMMER_VEC"))) && logit_softcap == 0.0f));
++    GGML_ASSERT(!dst->src[5] || ((Q->ne[1] == 1 || (Q->ne[1] <= 8 && (glimmer_four() || std::getenv("GLIMMER_VEC")))) && logit_softcap == 0.0f));
+
+-    if (Q->ne[1] == 1 || (D == 128 && type_K == GGML_TYPE_Q4_0 && type_V == GGML_TYPE_Q4_0 && Q->ne[1] <= 8 && std::getenv("GLIMMER_VEC"))) {
++    if (Q->ne[1] == 1 || (D == 128 && type_K == GGML_TYPE_Q4_0 && type_V == GGML_TYPE_Q4_0 && Q->ne[1] <= 8 && (glimmer_four() || std::getenv("GLIMMER_VEC")))) {
+         constexpr int cols_per_block = 1;
+         if (logit_softcap == 0.0f) {
+             constexpr bool use_logit_softcap = false;
+diff --git a/ggml/src/ggml-cuda/fattn.cu b/ggml/src/ggml-cuda/fattn.cu
+index 1e5403b..fac557b 100644
+--- a/ggml/src/ggml-cuda/fattn.cu
++++ b/ggml/src/ggml-cuda/fattn.cu
+@@ -903,7 +903,7 @@ static bool ggml_cuda_fattn_kv_type_supported(const ggml_type type) {
+ static bool glimmer_vec(int cc, const ggml_tensor * q, const ggml_tensor * k, const ggml_tensor * v) {
+     static const int limit = std::getenv("GLIMMER_PAIR") ? 3 : 8;
+     static const bool enabled = std::getenv("GLIMMER_VEC") != nullptr;
+-    return enabled && cc == GGML_CUDA_CC_AMPERE_GA10X && q->ne[1] <= limit &&
++    return (enabled || glimmer_four()) && cc == GGML_CUDA_CC_AMPERE_GA10X && q->ne[1] <= limit &&
+         q->ne[0] == 128 && k->type == GGML_TYPE_Q4_0 && v->type == GGML_TYPE_Q4_0;
+ }
+
+diff --git a/ggml/src/ggml-cuda/fusion.cu b/ggml/src/ggml-cuda/fusion.cu
+index 24d8518..4ad54d7 100644
+--- a/ggml/src/ggml-cuda/fusion.cu
++++ b/ggml/src/ggml-cuda/fusion.cu
+@@ -1,6 +1,7 @@
+ #include "common-arch.cuh"
+ #include "common-context.cuh"
+ #include "fusion.cuh"
++#include "glimmer-four.cuh"
+ #include "graph.cuh"
+ #include "binbcast.cuh"
+ #include "dsv4-hc.cuh"
+@@ -163,6 +164,8 @@ bool ggml_cuda_should_fuse_mul_mat_vec_q(const ggml_tensor * tensor) {
+                                    src0->view_src;
+
+     const int cc = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
++    if (glimmer_four() && std::getenv("GLIMMER_TENSOR") && tensor->op == GGML_OP_MUL_MAT &&
++        ggml_cuda_should_use_mmq_few(src0, src1, nullptr, dst, cc)) return false;
+     bool use_mul_mat_vec_q = ggml_cuda_should_use_mmvq(src0->type, cc, src1->ne[1]) && !bad_padding_clear &&
+                              (src1->type == GGML_TYPE_F32 || src1->type == GGML_TYPE_BF16) &&
+                              (dst->type  == GGML_TYPE_F32 || dst->type  == GGML_TYPE_BF16);
+diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
+index e57a2c3..b936e30 100644
+--- a/ggml/src/ggml-cuda/ggml-cuda.cu
++++ b/ggml/src/ggml-cuda/ggml-cuda.cu
+@@ -7,6 +7,7 @@
+ #include "ggml-cuda/common-context.cuh"
+ #include "ggml-cuda/common-launch.cuh"
+ #include "ggml-cuda/graph.cuh"
++#include "ggml-cuda/glimmer-four.cuh"
+ #include "ggml-cuda/acc.cuh"
+ #include "ggml-cuda/add-id.cuh"
+ #include "ggml-cuda/arange.cuh"
+@@ -2508,7 +2509,11 @@ static bool ggml_cuda_graph_update_required(ggml_backend_cuda_context * cuda_ctx
+     const void * graph_key = ggml_cuda_graph_get_key(cgraph);
+     ggml_cuda_graph * graph = cuda_ctx->cuda_graph(graph_key);
+
+-    if (cgraph->uid != 0 &&
++    // A short prefill and a verifier can have identical shapes and UIDs
++    // but dispatch different kernels. Warm the graph again on a transition.
++    res = graph->glimmer_decode != glimmer_four();
++    graph->glimmer_decode = glimmer_four();
++    if (!res && cgraph->uid != 0 &&
+         cgraph->uid == graph->uid) {
+         if (ggml_cuda_graph_debug_enabled()) {
+             GGML_LOG_DEBUG("CUDA Graph id %zu reused\n", cgraph->uid);
+@@ -2929,7 +2934,8 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend,
+     ggml_cuda_graph * graph = cuda_ctx->cuda_graph(graph_key);
+     if (graph->is_enabled()) {
+         // graph->uid is set only for a compatible graph (see ggml_cuda_graph_update_required), so a reused graph needs no new check
+-        const bool graph_reused     = cgraph->uid != 0 && cgraph->uid == graph->uid;
++        const bool graph_reused     = cgraph->uid != 0 && cgraph->uid == graph->uid &&
++                                      graph->glimmer_decode == glimmer_four();
+         const bool graph_compatible = graph_reused || ggml_cuda_graph_check_compability(cgraph);
+         if (graph_compatible) {
+             const bool properties_changed = ggml_cuda_graph_update_required(cuda_ctx, cgraph);
+diff --git a/ggml/src/ggml-cuda/graph.cuh b/ggml/src/ggml-cuda/graph.cuh
+index 9ef1a3f..f87da3d 100644
+--- a/ggml/src/ggml-cuda/graph.cuh
++++ b/ggml/src/ggml-cuda/graph.cuh
+@@ -52,6 +52,7 @@ struct ggml_cuda_graph {
+     std::vector<cudaGraphNode_t> nodes;
+     bool disable_due_to_gpu_arch = false;
+     bool warmup_complete = false;
++    bool glimmer_decode = false;
+     uint64_t uid = 0;
+     int64_t last_used_time = 0;
+     struct node_properties {
+diff --git a/ggml/src/ggml-cuda/internal-ops.cu b/ggml/src/ggml-cuda/internal-ops.cu
+index 78aaedd..f75c2b7 100644
+--- a/ggml/src/ggml-cuda/internal-ops.cu
++++ b/ggml/src/ggml-cuda/internal-ops.cu
+@@ -1120,7 +1120,33 @@ static void glimmer_forward(ggml_backend_cuda_context & ctx, ggml_tensor * dst)
+                     (float *) dst->src[1]->data, (float *) dst->data);
+ }
+
++#include "glimmer-conv.cuh"
++
++static bool glimmer_df2_conv_supported(const ggml_tensor * op) {
++    const auto * h = op->src[0];
++    const auto * d = op->src[1];
++    const auto * b = op->src[2];
++    const int width = op->op_params[GGML_INTERNAL_OP_PARAMS];
++    const int side = op->op_params[GGML_INTERNAL_OP_PARAMS + 1];
++    return h && d && b && h->type == GGML_TYPE_F32 && d->type == GGML_TYPE_F32 &&
++           b->type == GGML_TYPE_F32 && op->type == GGML_TYPE_F32 &&
++           ggml_is_contiguous(h) && ggml_is_contiguous(d) && ggml_is_contiguous(b) &&
++           ggml_is_contiguous(op) && ggml_are_same_shape(h, op) && ggml_is_matrix(h) &&
++           h->ne[0] == 6656 && h->ne[1] <= 24 && d->ne[0] == 1664 && ggml_nrows(d) == h->ne[1] &&
++           b->ne[0] == 6656 && b->ne[1] == 2 && b->ne[2] == 2 && b->ne[3] == 1 &&
++           width >= 2 && h->ne[1] % width == 0 && (side == 0 || side == 1);
++}
++
++static void glimmer_df2_conv_forward(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
++    GGML_ASSERT(glimmer_df2_conv_supported(dst));
++    glimmer_df2_conv<<<dim3(6656 / 256, dst->ne[1]), 256, 0, ctx.stream()>>>(
++        (const float *) dst->src[0]->data, (const float *) dst->src[1]->data,
++        (const float *) dst->src[2]->data, (float *) dst->data,
++        dst->op_params[GGML_INTERNAL_OP_PARAMS], dst->op_params[GGML_INTERNAL_OP_PARAMS + 1]);
++}
++
+ static const ggml_cuda_internal_op ggml_cuda_internal_ops[] = {
++    { "glimmer_df2_conv", glimmer_df2_conv_supported, glimmer_df2_conv_forward },
+     { "glimmer_writer", glimmer_supported, glimmer_forward },
+     { "ggml_internal_saxpy",        ggml_cuda_internal_saxpy_supported,        ggml_cuda_internal_saxpy        },
+     { "ggml_internal_top_k_rows",   ggml_cuda_internal_top_k_rows_supported,   ggml_cuda_op_top_k_rows         },
+diff --git a/ggml/src/ggml-cuda/mmq-few.cu b/ggml/src/ggml-cuda/mmq-few.cu
+index ec7e33e..26da73a 100644
+--- a/ggml/src/ggml-cuda/mmq-few.cu
++++ b/ggml/src/ggml-cuda/mmq-few.cu
+@@ -8,6 +8,8 @@
+ #include "cp-async.cuh"
+ #include "mma.cuh"
+ #include "mmvq.cuh"
++#include "glimmer-four.cuh"
++#include <cstdlib>
+ #include "quantize.cuh"
+ #include "vecdotq.cuh"
+
+@@ -260,7 +262,7 @@ static __device__ __forceinline__ void mmq_few_add_scaled(float (&sum)[ncg][4],
+ // vec_dot: one unit of 256 values of the 16 rows of a warp, x[0] and x[1] are the rows g and g+8 of lane (g, t).
+ // The lane decodes the values [4t, 4t + 4) and [16 + 4t, 16 + 4t + 4) of each sub-block, its A fragments.
+
+-template <ggml_type type, int ncg>
++template <ggml_type type, int ncg, bool uniform_qat = false>
+ static __device__ __forceinline__ void mmq_few_vec_dot_q45_K(const char * const (&x)[2], const mmq_few_y_frag (&yf)[ncg], float (&sum)[ncg][4]) {
+     using block_t = std::conditional_t<type == GGML_TYPE_Q4_K, block_q4_K, block_q5_K>;
+     const int t = threadIdx.x % 4;
+@@ -283,12 +285,20 @@ static __device__ __forceinline__ void mmq_few_vec_dot_q45_K(const char * const
+             qh[r][0] = get_int_b4(bx->qh,      t);
+             qh[r][1] = get_int_b4(bx->qh + 16, t);
+         }
+-        const int4 hdr = *(const int4 *) bx; // dm and the 12 scale bytes
+-        const int scales[3] = {hdr.y, hdr.z, hdr.w};
+-        sc[r][0] = unpack_scales_q45_K(scales, 0);
+-        sc[r][1] = unpack_scales_q45_K(scales, 1);
+-        mn[r][0] = unpack_scales_q45_K(scales, 2);
+-        mn[r][1] = unpack_scales_q45_K(scales, 3);
++        if constexpr (uniform_qat) {
++            // The pinned Glimmer QAT tensors have eight unit scales and
++            // the same six-bit minimum index in all eight sub-blocks.
++            static_assert(type == GGML_TYPE_Q4_K);
++            sc[r][0] = sc[r][1] = 0x01010101;
++            mn[r][0] = mn[r][1] = (bx->scales[4] & 63)*0x01010101;
++        } else {
++            const int4 hdr = *(const int4 *) bx; // dm and the 12 scale bytes
++            const int scales[3] = {hdr.y, hdr.z, hdr.w};
++            sc[r][0] = unpack_scales_q45_K(scales, 0);
++            sc[r][1] = unpack_scales_q45_K(scales, 1);
++            mn[r][0] = unpack_scales_q45_K(scales, 2);
++            mn[r][1] = unpack_scales_q45_K(scales, 3);
++        }
+         const float2 dm = __half22float2(bx->dm);
+         d[r]    = dm.x;
+         dmin[r] = dm.y;
+@@ -732,7 +742,7 @@ static __device__ __forceinline__ void mmq_few_write_back(
+
+ // has_ids: MUL_MAT_ID, blockIdx.y is a pair of quantize_mmq_few_id_q8_1, its expert is the src0 channel and dst dims 1 and 2 are slot and token.
+ // fp4: NVFP4 src0 with 4-bit src1, which has a scale per column in y_scale. x_scale is an optional scale of all of src0 (NVFP4, F8_E4M3).
+-template <ggml_type type, int ncg, int nmt, bool has_ids, bool fp4>
++template <ggml_type type, int ncg, int nmt, bool has_ids, bool fp4, bool paired = false, bool uniform_qat = false>
+ __launch_bounds__(MMQ_FEW_NWARPS*ggml_cuda_get_physical_warp_size(), 1)
+ static __global__ void mul_mat_q_few(
+         const char * x, const int4 * y_ptr, const float * y_scale, const float * x_scale, void * dst,
+@@ -769,8 +779,17 @@ static __global__ void mul_mat_q_few(
+     const bool ksplit   = mmq_few_ksplit(has_ids, nunits);
+     const int  row0_blk = blockIdx.x*(ksplit ? nrows : nwarps*nrows);
+     const int  row0     = ksplit ? row0_blk : row0_blk + threadIdx.y*nrows;
+-    const int  iu_begin = ksplit ? nunits_stage*threadIdx.y : 0;
+-    const int  iu_step  = ksplit ? nunits_stage*nwarps : nunits_stage;
++    // Serial Q4_K assigns two adjacent K units to each warp before
++    // advancing by eight. A 32-row tile stages only one unit at a time.
++    // Preserve the serial reduction order while sharing each y across both tiles.
++    auto unit_at = [&](int it) {
++        if constexpr (paired) {
++            static_assert(type == GGML_TYPE_Q4_K && !has_ids && nunits_stage == 1);
++            return int(2*threadIdx.y) + 2*nwarps*(it / 2) + it % 2;
++        }
++        return ksplit ? nunits_stage*(int(threadIdx.y) + it*nwarps) : nunits_stage*it;
++    };
++    const int iu_begin = unit_at(0);
+
+     const int channel_dst = blockIdx.y;
+     const int sample_dst  = blockIdx.z;
+@@ -851,7 +870,7 @@ static __global__ void mul_mat_q_few(
+
+ #pragma unroll
+     for (int stage = 0; stage < nstages - 1; ++stage) {
+-        const int iu0 = iu_begin + stage*iu_step;
++        const int iu0 = unit_at(stage);
+         if (iu0 < nunits) {
+             load_stage(stage, iu0);
+         }
+@@ -879,14 +898,14 @@ static __global__ void mul_mat_q_few(
+
+     float sum[nmt][ncg][4] = {{{0.0f}}};
+
+-    for (int iter = 0, iu0 = iu_begin; iu0 < nunits; ++iter, iu0 += iu_step) {
+-        const int iu_load = iu0 + (nstages - 1)*iu_step;
++    for (int iter = 0, iu0 = iu_begin; iu0 < nunits; ++iter, iu0 = unit_at(iter)) {
++        const int iu_load = unit_at(iter + nstages - 1);
+         if (iu_load < nunits) {
+             load_stage((iter + nstages - 1) % nstages, iu_load);
+         }
+         cp_async_commit_group();
+
+-        const bool has_next = iu0 + iu_step < nunits;
++        const bool has_next = unit_at(iter + 1) < nunits;
+
+         cp_async_wait_group<nstages - 1>();
+         ggml_cuda_syncwarp();
+@@ -905,12 +924,14 @@ static __global__ void mul_mat_q_few(
+                     mmq_few_vec_dot_nvfp4_fp4<ncg>(xr, yf[k], sum[m]);
+                 } else if constexpr (f16_y) {
+                     mmq_few_vec_dot_f8<ncg>(xr, yf[k], sum[m]);
++                } else if constexpr (uniform_qat) {
++                    mmq_few_vec_dot_q45_K<type, ncg, true>(xr, yf[k], sum[m]);
+                 } else {
+                     mmq_few_vec_dot<type, ncg>(xr, yf[k], sum[m]);
+                 }
+             }
+             if (has_next) {
+-                load_y(yf[k], iu0 + iu_step + k);
++                load_y(yf[k], unit_at(iter + 1) + k);
+             }
+         }
+
+@@ -977,6 +998,9 @@ static __global__ void mul_mat_q_few(
+ #endif // defined(CP_ASYNC_AVAILABLE)
+ }
+
++#include "glimmer-tensor.cuh"
++
++#ifndef GLIMMER_TENSOR_TEST
+ // RDNA version with WMMA for up to 16 src1 columns. A WMMA multiplies 16x16 int8 matrices, see mma.cuh:
+ //   A = src1, B = src0, C = A @ B.
+ //   A and B: lane l holds the column resp. row l%16, the values [16k, 16k + 16) on RDNA3 and [8*(l/16), 8*(l/16) + 8) on RDNA4.
+@@ -1332,7 +1356,7 @@ static bool mmq_few_is_constant(const ggml_tensor * src0) {
+ }
+
+ // MUL_MAT_ID: grid y is the pairs, the kernel takes the expert from the pair and does not use the channel and sample ratios.
+-template <ggml_type type, int ncg, int nmt, bool has_ids = false, bool fp4 = false>
++template <ggml_type type, int ncg, int nmt, bool has_ids = false, bool fp4 = false, bool paired = false, bool uniform_qat = false>
+ static void launch_mul_mat_q_few(const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst,
+         const int4 * src1_q, const float * y_scale, const float * x_scale, cudaStream_t stream, const int * pairs = nullptr, const int npairs_max = 0) {
+     GGML_TENSOR_BINARY_OP_LOCALS;
+@@ -1342,7 +1366,7 @@ static void launch_mul_mat_q_few(const ggml_tensor * src0, const ggml_tensor * s
+
+     const int warp_size     = ggml_cuda_info().devices[ggml_cuda_get_device()].warp_size;
+     const int nbytes_shared = mmq_few_nbytes_shared(type, ncg, nmt, fp4);
+-    CUDA_SET_SHARED_MEMORY_LIMIT((mul_mat_q_few<type, ncg, nmt, has_ids, fp4>), nbytes_shared);
++    CUDA_SET_SHARED_MEMORY_LIMIT((mul_mat_q_few<type, ncg, nmt, has_ids, fp4, paired, uniform_qat>), nbytes_shared);
+
+     const bool x_is_constant = mmq_few_is_constant(src0);
+
+@@ -1351,7 +1375,7 @@ static void launch_mul_mat_q_few(const ggml_tensor * src0, const ggml_tensor * s
+     const dim3 block_dims(warp_size, MMQ_FEW_NWARPS, 1);
+     const ggml_cuda_kernel_launch_params params(block_nums, block_dims, nbytes_shared, stream);
+     const size_t ts_dst = ggml_type_size(dst->type);
+-    ggml_cuda_kernel_launch(mul_mat_q_few<type, ncg, nmt, has_ids, fp4>, params,
++    ggml_cuda_kernel_launch(mul_mat_q_few<type, ncg, nmt, has_ids, fp4, paired, uniform_qat>, params,
+         (const char *) src0->data, src1_q, y_scale, x_scale, dst->data,
+         nunits, (int) ne01, (int) ne1, (int64_t) nb01, (int) (nb1/ts_dst),
+         (int) (ne12/ne02), (int64_t) nb02, (int) (nb2/ts_dst),
+@@ -1365,6 +1389,9 @@ static int mmq_few_ncg(const int64_t ncols) {
+ // With 2 column groups, 32-row tiles halve the src1 loads per src0 byte. With 3 column groups they spill registers.
+ // With 4-bit src1 (fp4) there are few src1 loads per unit and the 32-row tiles are slower.
+ static int mmq_few_nmt(const ggml_type type, const int ncg, const int64_t nrows_x, const bool fp4) {
++    // Match the serial two-unit dot-product schedule for both groups of eight.
++    if (type == GGML_TYPE_Q4_K && glimmer_four() && std::getenv("GLIMMER_TENSOR") &&
++            !std::getenv("GLIMMER_TALL")) return 1;
+     const int nsm = ggml_cuda_info().devices[ggml_cuda_get_device()].nsm;
+     return mmq_few_tall_supported(type) && !fp4 && ncg == 2 && nrows_x >= int64_t(nsm)*2*MMQ_FEW_NROWS ? 2 : 1;
+ }
+@@ -1374,6 +1401,12 @@ static void launch_mul_mat_q_few_tall(const ggml_tensor * src0, const ggml_tenso
+         const int4 * src1_q, const float * y_scale, const float * x_scale, cudaStream_t stream) {
+     if constexpr (mmq_few_tall_supported(type) && !fp4) {
+         if (mmq_few_nmt(type, 2, src0->ne[1], fp4) == 2) {
++            if constexpr (type == GGML_TYPE_Q4_K) {
++                if (glimmer_four() && std::getenv("GLIMMER_TENSOR")) {
++                    launch_mul_mat_q_few<type, 2, 2, false, fp4, true>(src0, src1, dst, src1_q, y_scale, x_scale, stream);
++                    return;
++                }
++            }
+             launch_mul_mat_q_few<type, 2, 2, false, fp4>(src0, src1, dst, src1_q, y_scale, x_scale, stream);
+             return;
+         }
+@@ -1392,6 +1425,39 @@ static void launch_mul_mat_q_few_switch_ncg(const ggml_tensor * src0, const ggml
+         }
+         return;
+     }
++    if constexpr (type == GGML_TYPE_Q4_K && !fp4) {
++        if (glimmer_four() && std::getenv("GLIMMER_TENSOR") && std::getenv("GLIMMER_UNIFORM")) {
++            const int64_t rows = src0->ne[1];
++            const int64_t units = src0->ne[0]/QK_K;
++            const bool dense = ggml_is_matrix(src0) && ggml_is_matrix(src1) && ggml_is_matrix(dst) &&
++                    src0->nb[1] == units*sizeof(block_q4_K) && dst->type == GGML_TYPE_F32 &&
++                    dst->nb[0] == sizeof(float) && dst->nb[1] <= INT_MAX/24 && rows%16 == 0 &&
++                    units > 0 && units <= INT_MAX/(ncg*MMQ_FEW_Q8_1_INT4) && rows <= INT_MAX/(units*9) &&
++                    mmq_few_is_constant(src0);
++            if (ncg == 1) {
++                launch_mul_mat_q_few<type, 1, 1, false, false, false, true>(src0, src1, dst, src1_q, y_scale, x_scale, stream);
++                return;
++            }
++            if (ncg == 2 && src0->ne[0] == 6656 && mmq_few_nmt(type, 2, rows, false) == 2) {
++                launch_mul_mat_q_few<type, 2, 2, false, false, true, true>(src0, src1, dst, src1_q, y_scale, x_scale, stream);
++                return;
++            }
++            if (dense && (ncg == 2 || ncg == 3)) {
++                const ggml_cuda_kernel_launch_params params(dim3(rows/16), dim3(32, 4), 4*2*16*sizeof(block_q4_K), stream);
++                const auto launch = [&](auto tag) {
++                    constexpr int groups = decltype(tag)::value;
++                    ggml_cuda_kernel_launch(glimmer_mmq_dense<groups>, params, (const int4 *) src0->data, src1_q,
++                        (float *) dst->data, (int) units, (int) src1->ne[1], (int) (dst->nb[1]/sizeof(float)));
++                };
++                if (ncg == 2) {
++                    launch(std::integral_constant<int, 2>{});
++                } else {
++                    launch(std::integral_constant<int, 3>{});
++                }
++                return;
++            }
++        }
++    }
+     switch (ncg) {
+         case 1:
+             launch_mul_mat_q_few<type, 1, 1, false, fp4>(src0, src1, dst, src1_q, y_scale, x_scale, stream);
+@@ -1400,6 +1466,12 @@ static void launch_mul_mat_q_few_switch_ncg(const ggml_tensor * src0, const ggml
+             launch_mul_mat_q_few_tall<type, fp4>(src0, src1, dst, src1_q, y_scale, x_scale, stream);
+             break;
+         case 3:
++            if constexpr (type == GGML_TYPE_Q4_K) {
++                if (glimmer_four() && std::getenv("GLIMMER_TENSOR")) {
++                    launch_mul_mat_q_few<type, 3, 1, false, fp4, true>(src0, src1, dst, src1_q, y_scale, x_scale, stream);
++                    break;
++                }
++            }
+             launch_mul_mat_q_few<type, 3, 1, false, fp4>(src0, src1, dst, src1_q, y_scale, x_scale, stream);
+             break;
+         default:
+@@ -1707,6 +1779,10 @@ bool ggml_cuda_should_use_mmq_few(const ggml_tensor * src0, const ggml_tensor *
+         return false;
+     }
+     const int64_t   ncols          = ids ? ids->ne[1] : src1->ne[1];
++    const bool four = !ids && cc == GGML_CUDA_CC_AMPERE_GA10X && ncols <= 24 &&
++        src0->type == GGML_TYPE_Q4_K && glimmer_four();
++    const bool tensor = four && std::getenv("GLIMMER_TENSOR");
++    if (four && !tensor && ncols >= 4 && ncols <= 16) return false;
+     if (!ids && cc == GGML_CUDA_CC_AMPERE_GA10X && ncols > 1 && ncols <= 8 && src0->type == GGML_TYPE_Q4_K &&
+         std::getenv("GLIMMER_MMVQ")) return false;
+     const ggml_prec prec_requested = ggml_prec_get_src(dst, 1);
+@@ -1719,7 +1795,7 @@ bool ggml_cuda_should_use_mmq_few(const ggml_tensor * src0, const ggml_tensor *
+         return false;
+     }
+     const bool fp4       = !ids && mmq_few_use_fp4(src0->type, prec_requested, cc);
+-    const int  min_ncols = ggml_cuda_mmq_few_min_ncols(src0->type, cc, src0->ne[0], ids != nullptr, fp4);
++    const int  min_ncols = tensor ? 1 : ggml_cuda_mmq_few_min_ncols(src0->type, cc, src0->ne[0], ids != nullptr, fp4);
+     // MXFP4: on Blackwell with 4-bit MMQ src1, native W4A4 MMQ is faster than 3 column groups (17-24 columns) of W4A8 few-row MMQ
+     const int  max_ncols = (!ids && src0->type == GGML_TYPE_MXFP4 && blackwell_mma_available(cc) &&
+             ggml_cuda_mmq_prec_src1_supported(prec_requested) &&
+@@ -1760,6 +1836,7 @@ bool ggml_cuda_should_use_mmq_few(const ggml_tensor * src0, const ggml_tensor *
+     return ggml_cuda_is_aligned(src0, x_alignment) && ggml_cuda_is_aligned(src1, 16);
+ }
+
++#endif // GLIMMER_TENSOR_TEST
+ #else // !defined(GGML_USE_MUSA)
+
+ void ggml_cuda_mul_mat_q_few(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, ggml_tensor * dst,
+diff --git a/ggml/src/ggml-cuda/mmvq.cu b/ggml/src/ggml-cuda/mmvq.cu
+index 3490a40..0f5beb2 100644
+--- a/ggml/src/ggml-cuda/mmvq.cu
++++ b/ggml/src/ggml-cuda/mmvq.cu
+@@ -5,6 +5,8 @@
+ #include "common-fastdiv.cuh"
+ #include "common-math.cuh"
+ #include "mmvq.cuh"
++#include "glimmer-four.cuh"
++#include <cstdlib>
+ #include "convert.cuh"
+ #include "quantize.cuh"
+ #include "fusion.cuh"
+@@ -142,6 +144,7 @@ static constexpr __device__ mmvq_parameter_table_id get_device_table_id() {
+ #endif
+ }
+
++#ifndef GLIMMER_MMVQ_TEST
+ static __host__ mmvq_parameter_table_id get_device_table_id(int cc) {
+     if (GGML_CUDA_CC_IS_RDNA4(cc)) {
+         return MMVQ_PARAMETERS_RDNA4;
+@@ -353,6 +356,9 @@ bool ggml_cuda_should_use_mmvq(enum ggml_type type, int cc, int64_t ne11) {
+     if (!ggml_is_quantized(type)) {
+         return false;
+     }
++    if (type == GGML_TYPE_Q4_K && cc == GGML_CUDA_CC_AMPERE_GA10X && ne11 > 8 && ne11 <= 16 && glimmer_four()) {
++        return true;
++    }
+     // k-quants cost more to decode and mvq redoes that per column, so MMQ wins sooner.
+     // Only list quant-types MMQ supports, others would fall back to cuBLAS.
+     if (GGML_CUDA_CC_IS_NVIDIA(cc) && cc == GGML_CUDA_CC_ADA_LOVELACE) {
+@@ -519,8 +525,9 @@ static constexpr __device__ int get_mmvq_mmid_max_batch_for_device() {
+ #endif
+ }
+
++#endif // GLIMMER_MMVQ_TEST
+ static constexpr __host__ __device__ int calc_nwarps(ggml_type type, int ncols_dst, mmvq_parameter_table_id table_id, bool small_k = false, bool halve_iters = false) {
+-    if (type == GGML_TYPE_Q4_K && table_id == MMVQ_PARAMETERS_GENERIC && ncols_dst >= 5 && ncols_dst <= 8) return 4;
++    if (type == GGML_TYPE_Q4_K && table_id == MMVQ_PARAMETERS_GENERIC && ncols_dst >= 5 && ncols_dst <= 12) return 4;
+     if (table_id == MMVQ_PARAMETERS_GENERIC || table_id == MMVQ_PARAMETERS_PASCAL_DP4A) {
+         // Pascal cc 6.1/6.2 decode is bandwidth-bound on small SMs: 2 warps beat 4 for single-token.
+         if (table_id == MMVQ_PARAMETERS_PASCAL_DP4A && ncols_dst == 1) {
+@@ -1088,6 +1095,7 @@ static __global__ void mul_mat_vec_q(
+     }
+ }
+
++#ifndef GLIMMER_MMVQ_TEST
+ // Dedicated MoE multi-token kernel.
+ // Grid: (ceil(nrows_x / c_rows_per_block), nchannels_dst)
+ // Block: (warp_size, ncols_dst) - each warp handles one token independently.
+@@ -1347,6 +1355,10 @@ static void mul_mat_vec_q_moe_launch(
+     }
+ }
+
++#endif // GLIMMER_MMVQ_TEST
++#include "glimmer-legacy.cuh"
++
++#ifndef GLIMMER_MMVQ_TEST
+ template <ggml_type type>
+ static void mul_mat_vec_q_switch_ncols_dst(
+         const void * vx, const void * vy, const int32_t * ids, const ggml_cuda_mm_fusion_args_device fusion, void * dst,
+@@ -1358,7 +1370,7 @@ static void mul_mat_vec_q_switch_ncols_dst(
+         const int ids_stride, cudaStream_t stream) {
+
+     GGML_ASSERT(ncols_x % ggml_blck_size(type) == 0);
+-    GGML_ASSERT(ncols_dst <= MMVQ_MAX_BATCH_SIZE);
++    GGML_ASSERT(ncols_dst <= MMVQ_MAX_BATCH_SIZE || (type == GGML_TYPE_Q4_K && !ids && ncols_dst <= 12 && glimmer_four()));
+
+     const uint3 nchannels_y_fd   = ids ? init_fastdiv_values(nchannels_y) : make_uint3(0, 0, 0);
+     const uint3 channel_ratio_fd = ids ? make_uint3(0, 0, 0)              : init_fastdiv_values(nchannels_dst / nchannels_x);
+@@ -1437,6 +1449,69 @@ static void mul_mat_vec_q_switch_ncols_dst(
+         return idle * 8 <= iters_wide * 2;
+     };
+
++    if constexpr (type == GGML_TYPE_Q4_K) {
++        if (!has_ids && cc == GGML_CUDA_CC_AMPERE_GA10X && ncols_dst >= 4 && ncols_dst <= 12 && glimmer_four()) {
++            GGML_ASSERT(!fusion.gate && !fusion.x_bias && !fusion.gate_bias);
++            static const int rows = [] {
++                const char * value = std::getenv("GLIMMER_FOUR_ROWS");
++                return value ? std::atoi(value) : 2;
++            }();
++            const auto dispatch = [&](auto cols_tag) {
++                constexpr int cols = decltype(cols_tag)::value;
++                const auto launch = [&](auto rows_tag) {
++                    constexpr int tile = decltype(rows_tag)::value;
++                    ggml_cuda_kernel_launch_params params(dim3(nrows_x / tile), dim3(32, 4), 0, stream);
++                    ggml_cuda_kernel_launch(glimmer_mmvq_q4_k<cols, tile>, params,
++                        (const block_q4_K *) vx, (const block_q8_1 *) vy, (float *) dst, blocks_per_row_x,
++                        stride_row_x, stride_col_y, stride_col_dst);
++                };
++                if (rows && nchannels_dst == 1 && nsamples_dst == 1 && type_dst == GGML_TYPE_F32 && nrows_x == nrows_dst) {
++                    static const bool uniform = std::getenv("GLIMMER_UNIFORM") != nullptr;
++                    if (uniform && nrows_x % 4 == 0) {
++                        const auto launch_uniform = [&](auto tile_tag) {
++                            constexpr int tile = decltype(tile_tag)::value;
++                            ggml_cuda_kernel_launch_params params(dim3(nrows_x / tile), dim3(32, 4), 0, stream);
++                            ggml_cuda_kernel_launch(glimmer_uniform_mmvq<cols, tile>, params,
++                                (const block_q4_K *) vx, (const block_q8_1 *) vy, (float *) dst, blocks_per_row_x,
++                                stride_row_x, stride_col_y, stride_col_dst);
++                        };
++                        if constexpr (cols == 8) {
++                            // At this width the short-K projections favor more concurrent CTAs.
++                            if (ncols_x <= 6656) {
++                                return launch_uniform(std::integral_constant<int, 2>{});
++                            }
++                        }
++                        return launch_uniform(std::integral_constant<int, 4>{});
++                    }
++                    if (rows == 4 && nrows_x % 4 == 0) {
++                        launch(std::integral_constant<int, 4>{});
++                    } else if (rows >= 2 && nrows_x % 2 == 0) {
++                        launch(std::integral_constant<int, 2>{});
++                    } else {
++                        launch(std::integral_constant<int, 1>{});
++                    }
++                } else {
++                    const auto dims = calc_launch_params<type>(cols, nrows_x, nchannels_dst, nsamples_dst, warp_size, table_id);
++                    mul_mat_vec_q_switch_fusion<type, cols>(vx, vy, ids, fusion, dst, type_dst, ncols_x, nrows_dst,
++                        nchannels_y_fd, stride_row_x, stride_col_y, stride_col_dst, channel_ratio_fd, stride_channel_x,
++                        stride_channel_y, stride_channel_dst, sample_ratio_fd, stride_sample_x, stride_sample_y, stride_sample_dst,
++                        dims.first, dims.second, 0, ids_stride, stream);
++                }
++            };
++            switch (ncols_dst) {
++                case  4: return dispatch(std::integral_constant<int,  4>{});
++                case  5: return dispatch(std::integral_constant<int,  5>{});
++                case  6: return dispatch(std::integral_constant<int,  6>{});
++                case  7: return dispatch(std::integral_constant<int,  7>{});
++                case  8: return dispatch(std::integral_constant<int,  8>{});
++                case  9: return dispatch(std::integral_constant<int,  9>{});
++                case 10: return dispatch(std::integral_constant<int, 10>{});
++                case 11: return dispatch(std::integral_constant<int, 11>{});
++                case 12: return dispatch(std::integral_constant<int, 12>{});
++            }
++        }
++    }
++
+     if (has_ids && ncols_dst > 1) {
+         // Multi-token MUL_MAT_ID path - dedicated MoE kernel
+         mul_mat_vec_q_moe_launch<type>(
+@@ -1626,12 +1701,24 @@ static void mul_mat_vec_q_switch_type(
+                  nchannels_x, nchannels_y, nchannels_dst, stride_channel_x, stride_channel_y, stride_channel_dst,
+                  nsamples_x, nsamples_dst, stride_sample_x, stride_sample_y, stride_sample_dst, ids_stride, stream);
+             break;
+-        case GGML_TYPE_Q4_K:
+-            mul_mat_vec_q_switch_ncols_dst<GGML_TYPE_Q4_K>
+-                (vx, vy, ids, fusion, dst, type_dst, ncols_x, nrows_x, ncols_dst, nrows_dst, stride_row_x, stride_col_y, stride_col_dst,
+-                 nchannels_x, nchannels_y, nchannels_dst, stride_channel_x, stride_channel_y, stride_channel_dst,
+-                 nsamples_x, nsamples_dst, stride_sample_x, stride_sample_y, stride_sample_dst, ids_stride, stream);
++        case GGML_TYPE_Q4_K: {
++            const auto launch = [&](const void * y, void * d, int cols) {
++                mul_mat_vec_q_switch_ncols_dst<GGML_TYPE_Q4_K>
++                    (vx, y, ids, fusion, d, type_dst, ncols_x, nrows_x, cols, nrows_dst, stride_row_x, stride_col_y, stride_col_dst,
++                     nchannels_x, nchannels_y, nchannels_dst, stride_channel_x, stride_channel_y, stride_channel_dst,
++                     nsamples_x, nsamples_dst, stride_sample_x, stride_sample_y, stride_sample_dst, ids_stride, stream);
++            };
++            if (!ids && ncols_dst > 12 && ncols_dst <= 16 && glimmer_four()) {
++                // Small projections and non-IMMA controls use two exact
++                // MMVQ launches. The second slice keeps all parent strides.
++                launch(vy, dst, 8);
++                launch((const block_q8_1 *) vy + 8*stride_col_y,
++                    (char *) dst + 8*stride_col_dst*ggml_type_size(type_dst), ncols_dst-8);
++            } else {
++                launch(vy, dst, ncols_dst);
++            }
+             break;
++        }
+         case GGML_TYPE_Q5_K:
+             mul_mat_vec_q_switch_ncols_dst<GGML_TYPE_Q5_K>
+                 (vx, vy, ids, fusion, dst, type_dst, ncols_x, nrows_x, ncols_dst, nrows_dst, stride_row_x, stride_col_y, stride_col_dst,
+@@ -1836,6 +1923,32 @@ void ggml_cuda_mul_mat_vec_q(
+
+     const int64_t ids_stride = ids ? ids->nb[1] / ggml_type_size(ids->type) : 0;
+
++    static const bool imma = std::getenv("GLIMMER_UNIFORM") != nullptr && std::getenv("GLIMMER_IMMA") != nullptr;
++    const bool wide = ncols_dst > 12 && ncols_dst <= 16 && (ne00 == 4096 || ne00 == 6656 || ne00 == 19968);
++    if (imma && glimmer_four() && !ids && !fusion && src0->type == GGML_TYPE_Q4_K && dst->type == GGML_TYPE_F32 &&
++            (ncols_dst == 8 || ncols_dst == 12 || wide) && ne01 >= 4096 && ne01 % 16 == 0 && ne0 == ne01 &&
++            ne2 == 1 && ne3 == 1 && ne00 % QK_K == 0 && s01 == ne00/QK_K && uintptr_t(src0->data) % 16 == 0 &&
++            ggml_cuda_info().devices[ggml_cuda_get_device()].cc == GGML_CUDA_CC_AMPERE_GA10X) {
++        const int blocks = ne00/QK_K;
++        const int groups = ncols_dst == 8 ? 1 : 2;
++        ggml_cuda_pool_alloc<glimmer_imma_input> packed(ctx.pool(), 4*blocks*groups);
++        const ggml_cuda_kernel_launch_params pack_params(dim3(blocks, groups), dim3(128), 0, stream);
++        ggml_cuda_kernel_launch(glimmer_imma_pack, pack_params,
++            (const block_q8_1 *) src1_q8_1_d, packed.get(), blocks, int(stride_col_y), int(ncols_dst));
++        const ggml_cuda_kernel_launch_params params(dim3(ne01/16), dim3(32, 8), 0, stream);
++        if (wide) {
++            const auto kernel = blocks == 26 ? glimmer_imma_wide<26> :
++                                blocks == 78 ? glimmer_imma_wide<78> : glimmer_imma_wide<16>;
++            ggml_cuda_kernel_launch(kernel, params, (const block_q4_K *) src0->data, packed.get(),
++                (float *) dst_d, int(ncols_dst), int(stride_col_dst));
++            return;
++        }
++        const auto kernel = ncols_dst == 8 ? glimmer_imma_mmvq<8> : glimmer_imma_mmvq<12>;
++        ggml_cuda_kernel_launch(kernel, params, (const block_q4_K *) src0->data, packed.get(),
++            (float *) dst_d, blocks, int(stride_col_dst));
++        return;
++    }
++
+     mul_mat_vec_q_switch_type(
+         src0->data, src0->type, src1_q8_1_d, ids_d, fusion_local, dst_d, dst->type, ne00,
+         ne01,              ncols_dst,     ne0, s01, stride_col_y,     stride_col_dst,
+@@ -1873,3 +1986,4 @@ void ggml_cuda_op_mul_mat_vec_q(
+
+     GGML_UNUSED_VARS(src1, dst, src1_ddf_i, src1_ncols, src1_padded_row_size);
+ }
++#endif // GLIMMER_MMVQ_TEST
+diff --git a/src/llama-context.cpp b/src/llama-context.cpp
+index fb62b98..18c0a9f 100644
+--- a/src/llama-context.cpp
++++ b/src/llama-context.cpp
+@@ -1,4 +1,5 @@
+ #include "llama-context.h"
++#include "../ggml/src/ggml-cuda/glimmer-select.h"
+
+ #include "ggml.h"
+ #include "llama-arch.h"
+@@ -1010,6 +1011,9 @@ void llama_context::sched_reserve() {
+     LLAMA_LOG_DEBUG("%s: max_nodes = %zu\n", __func__, max_nodes);
+
+     gf_res_prev_active = nullptr;
++    gf_inject_active = nullptr;
++    sched_inject.reset();
++    gf_inject.reset();
+
+     gf_res_reserve->set_max_nodes(max_nodes);
+     gf_res_reserve->reset();
+@@ -1303,6 +1307,7 @@ bool llama_context::memory_update(bool optimize) {
+             res->reset();
+         }
+         gf_res_prev_active = nullptr;
++        gf_inject_active = nullptr;
+
+         // the memory update graphs use the compute buffer without the MoE cache banks
+         if (moe_cache) {
+@@ -2686,6 +2691,37 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
+         ggml_backend_event_wait(h_nextn_backend, ev_h_nextn_read.get());
+     }
+
++    // Alternating projection/noise defeats the scheduler's single active
++    // graph and can force a synchronized re-plan on every switch. Keep an
++    // independent projection plan, only for small device injections. Both
++    // phases still use exactly the same CUDA stream, KV and event protocol.
++    struct projection_scope {
++        llama_context * ctx = nullptr;
++        void exchange() {
++            std::swap(ctx->sched, ctx->sched_inject);
++            std::swap(ctx->gf_res_prev[0], ctx->gf_inject);
++            std::swap(ctx->gf_res_prev_active, ctx->gf_inject_active);
++        }
++        ~projection_scope() { if (ctx) { exchange(); } }
++    } projection;
++    static const char * graph_opt = std::getenv("GGML_CUDA_GRAPH_OPT");
++    static const bool split_plan = std::getenv("GLIMMER_DF2_PLAN") && (!graph_opt || atoi(graph_opt) != 1);
++    if (split_plan && has_embd_row && model.dflash_selector_hidden && model.n_devices() == 1 &&
++            !has_samplers && !cparams.pipeline_parallel && !cparams.training && !cparams.cb_eval &&
++            !moe_cache && ctx_children.empty() && n_outputs_all == 0 && n_tokens_all <= 24) {
++        if (!sched_inject) {
++            LLAMA_LOG_INFO("%s: activating a separate DF2 injection plan\n", __func__);
++            const size_t nodes = gf_res_prev[0]->get_max_nodes();
++            gf_inject = std::make_unique<llm_graph_result>(nodes);
++            sched_inject.reset(ggml_backend_sched_new(backend_ptrs.data(), backend_buft.data(),
++                    backend_ptrs.size(), nodes, false, sched_params_cur.op_offload));
++            ggml_backend_sched_set_copy_callback(sched_inject.get(), sched_copy_experts, this);
++            ggml_backend_sched_set_realloc_callback(sched_inject.get(), sched_graph_realloc, this);
++        }
++        projection.ctx = this;
++        projection.exchange();
++    }
++
+     do {
+         const auto & ubatch = mctx->get_ubatch();
+
+@@ -2766,7 +2802,24 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
+             if (n_outputs) {
+                 GGML_ASSERT( n_outputs_prev + n_outputs <= n_outputs_all);
+                 GGML_ASSERT((n_outputs_prev + n_outputs)*n_vocab <= (int64_t) logits.size);
+-                ggml_backend_tensor_get_async(backend_res, t_logits, logits_out, 0, n_outputs*n_vocab*sizeof(float));
++                auto * compact = glimmer_selection::current;
++                bool selected = false;
++                if (compact && compact->target == this && !has_samplers && n_outputs_prev == 0 &&
++                        n_outputs == uint32_t(compact->count) && n_outputs == n_outputs_all && n_outputs == n_tokens_all &&
++                        n_vocab == t_logits->ne[0]) {
++                    // Keep the dense path for microbatches and reordered outputs.
++                    const auto & order = balloc->get_out_ids();
++                    bool identity = order.size() == n_outputs_all;
++                    for (int i = 0; identity && i < compact->count; ++i) identity = order[i] == i;
++                    if (identity && glimmer_cuda_select(backend_res, t_logits, compact->count, compact->ids)) {
++                        compact->pending = t_logits;
++                        compact->host = logits_out;
++                        selected = true;
++                    }
++                }
++                if (!selected) {
++                    ggml_backend_tensor_get_async(backend_res, t_logits, logits_out, 0, n_outputs*n_vocab*sizeof(float));
++                }
+             }
+         }
+
+@@ -3359,6 +3412,7 @@ ggml_cgraph * llama_context::graph_reserve(
+         res->reset();
+     }
+     gf_res_prev_active = nullptr;
++    gf_inject_active = nullptr;
+
+     // store the n_outputs as it is, and restore it afterwards
+     // TODO: not sure if needed, might simplify in the future by removing this
+diff --git a/src/llama-context.h b/src/llama-context.h
+index 3a6bb23..29e5e40 100644
+--- a/src/llama-context.h
++++ b/src/llama-context.h
+@@ -493,6 +493,12 @@ private:
+
+     llm_graph_result * gf_res_prev_active = nullptr;
+
++    // A small, self-contained plan for DF2 feature projection. The
++    // scheduler uses the regular backend streams and owns its scratch.
++    ggml_backend_sched_ptr sched_inject;
++    llm_graph_result_ptr   gf_inject;
++    llm_graph_result *     gf_inject_active = nullptr;
++
+     // host buffer for the model output (logits and embeddings)
+     ggml_backend_buffer_ptr buf_output;
+
+diff --git a/src/llama-kv-cache.cpp b/src/llama-kv-cache.cpp
+index 129bb6d..a746f91 100644
+--- a/src/llama-kv-cache.cpp
++++ b/src/llama-kv-cache.cpp
+@@ -1733,6 +1733,28 @@ static void set_input_attn_mask_impl(const args_set_input_attn_mask & args, T *
+     const T mask_keep = llama_cast<T>(0.0f);
+     const T mask_drop = llama_cast<T>(-INFINITY);
+
++    if constexpr (causal && !is_2d && !alibi) {
++        // A union of sequences can be in physical rather than position
++        // order. Only use binary search for individual sorted sequences.
++        if (glimmer_mask_enabled() && rows_all && !args.block_uniform &&
++                n_stream == ubatch->n_seqs_unq && n_tps > 0 &&
++                (!swa || (swa_type == LLAMA_SWA_TYPE_STANDARD && n_swa > 0 && n_swa <= INT32_MAX))) {
++            bool single = true;
++            for (int64_t i = 0; i < ubatch->n_tokens && single; ++i) {
++                single = ubatch->n_seq_id[i] == 1 && ubatch->pos[i] >= 0 &&
++                         ubatch->seq_id[i][0] == ubatch->seq_id[i - i % n_tps][0];
++            }
++            if (single) {
++                for (int64_t i = 0; i < ubatch->n_tokens; ++i) {
++                    const auto & cells = v_cells[seq_to_stream[ubatch->seq_id[i][0]]];
++                    glimmer_causal_mask(rows_all + (i/n_tps)*n_kv, n_kv, ubatch->pos[i], swa ? n_swa : 0,
++                            [&](int32_t j) { return cells.pos_get(j); }, data + i*n_kv, mask_keep, mask_drop);
++                }
++                return;
++            }
++        }
++    }
++
+     // the min position in the batch for each sequence
+     llama_pos seq_pos_min[LLAMA_MAX_SEQ];
+     std::fill(seq_pos_min, seq_pos_min + LLAMA_MAX_SEQ, INT32_MAX);
+diff --git a/src/llama-kv-cells.h b/src/llama-kv-cells.h
+index 488c6cb..e2c4ea1 100644
+--- a/src/llama-kv-cells.h
++++ b/src/llama-kv-cells.h
+@@ -2,6 +2,7 @@
+
+ #include "llama.h"
+ #include "llama-cparams.h"
++#include "glimmer-mask.h"
+
+ #include <algorithm>
+ #include <bitset>
+@@ -88,6 +89,7 @@ public:
+         has_shift = false;
+
+         used.clear();
++        for (auto & order : glimmer_order) order.prefix.clear();
+
+         for (uint32_t s = 0; s < LLAMA_MAX_SEQ; ++s) {
+             seq_pos[s].clear();
+@@ -474,6 +476,11 @@ public:
+                 const llama_seq_id seq_id = slices[s].seq_ids.front();
+                 const auto & sp = seq_pos[seq_id];
+
++                if (glimmer_mask_enabled() && unsigned(seq_id) < 4 &&
++                        glimmer_order[seq_id].write(sp.size(), pm, dst, n_per_seq)) {
++                    continue;
++                }
++
+                 std::fill(dst, end, -1);
+                 if (sp.empty()) {
+                     continue;
+@@ -692,10 +699,12 @@ private:
+     // bit i of seq_bits[s] is set if cell i carries sequence s (the transpose of `seq`), used to build the cell lists
+     // allocated on the first cell of the sequence, so the copies made by cp() never allocate it
+     std::vector<uint64_t> seq_bits[LLAMA_MAX_SEQ];
++    glimmer_cell_order glimmer_order[4];
+
+     // helper functions for updating `seq_pos` and `seq_bits`, once cell at a time:
+
+     void seq_pos_dec(llama_seq_id s, uint32_t i) {
++        if (glimmer_mask_enabled() && unsigned(s) < 4) glimmer_order[s].erase(pos[i]);
+         const auto n = seq_pos[s].erase({ pos[i], i });
+         assert(n == 1);
+         GGML_UNUSED(n);
+@@ -705,6 +714,7 @@ private:
+
+     void seq_pos_inc(llama_seq_id s, uint32_t i) {
+         seq_pos[s].insert({ pos[i], i });
++        if (glimmer_mask_enabled() && unsigned(s) < 4) glimmer_order[s].insert(pos[i], i);
+
+         if (seq_bits[s].empty()) {
+             seq_bits[s].assign((pos.size() + 63)/64, 0);
+diff --git a/src/llama-model-loader.cpp b/src/llama-model-loader.cpp
+index a59c0ce..c93b40e 100644
+--- a/src/llama-model-loader.cpp
++++ b/src/llama-model-loader.cpp
+@@ -1,4 +1,6 @@
+ #include "llama-model-loader.h"
++#include "glimmer-uniform.h"
++#include <cstdlib>
+
+ #include "ggml-alloc.h"
+ #include "ggml.h"
+@@ -1884,6 +1886,12 @@ bool llama_model_loader::load_all_data(
+         size_t n_size = ggml_nbytes(cur);
+
+         const bool from_mapping = use_mmap || lazy.has(cur);
++        static const bool uniform = std::getenv("GLIMMER_UNIFORM") != nullptr;
++        if (uniform && cur->type == GGML_TYPE_Q4_K &&
++            (!from_mapping || !glimmer_uniform_q4_k(
++                (const uint8_t *) mappings.at(weight->idx)->addr() + weight->offs, n_size))) {
++            throw std::runtime_error(format("Glimmer requires mmap and uniform Q4_K scales for '%s'", cur->name));
++        }
+
+         if (from_mapping) {
+             const auto & mapping = mappings.at(weight->idx);
+diff --git a/src/models/dflash2.cpp b/src/models/dflash2.cpp
+index c37e962..e9ff5dd 100644
+--- a/src/models/dflash2.cpp
++++ b/src/models/dflash2.cpp
+@@ -2,6 +2,9 @@
+
+ #include "llama-impl.h"
+
++#include <cstdio>
++#include <cstdlib>
++
+ void llama_model_dflash::load_tensors_dflash2() {
+     LLAMA_LOAD_LOCALS;
+
+@@ -76,6 +79,31 @@ ggml_tensor * llama_model_dflash::build_dflash2_conv(
+     if (!ggml_is_contiguous(dynamic) || dynamic->ne[1] != n_tokens) {
+         dynamic = ggml_cont_2d(ctx0, dynamic, dynamic->ne[0], n_tokens);
+     }
++    // Leave larger shapes and unsupported backends on the existing graph.
++    static const bool fuse = std::getenv("GLIMMER_DF2_CONV") != nullptr;
++    if (fuse && hidden_size == 6656 && n_tokens <= 24 && kernel_size == 2 &&
++            group_size == 16 && block_size >= 2 && base->buffer && g.sched) {
++        static char id[] = "glimmer_df2_conv";
++        ggml_tensor * args[] = { hidden, dynamic, base };
++        auto * out = ggml_custom_4d(ctx0, GGML_TYPE_F32, hidden_size, n_tokens, 1, 1,
++                args, 3, nullptr, GGML_N_TASKS_MAX, id);
++        out->op_params[GGML_INTERNAL_OP_PARAMS] = (int32_t) block_size;
++        out->op_params[GGML_INTERNAL_OP_PARAMS + 1] = side;
++        const auto buft = ggml_backend_buffer_get_type(base->buffer);
++        for (int i = 0; i < ggml_backend_sched_get_n_backends(g.sched); ++i) {
++            auto * backend = ggml_backend_sched_get_backend(g.sched, i);
++            if (ggml_backend_dev_type(ggml_backend_get_device(backend)) == GGML_BACKEND_DEVICE_TYPE_GPU &&
++                    ggml_backend_supports_buft(backend, buft) && ggml_backend_supports_op(backend, out)) {
++                static const bool trace = std::getenv("GLIMMER_SCHED_TRACE") != nullptr;
++                if (trace) {
++                    fprintf(stderr, "GLDFCONV rows=%lld width=%lld side=%d\n",
++                            (long long) n_tokens, (long long) block_size, side);
++                }
++                return out;
++            }
++        }
++    }
++
+     ggml_tensor * blocks = ggml_reshape_3d(ctx0, hidden, hidden_size, block_size, n_blocks);
+     ggml_tensor * coeffs = ggml_reshape_4d(ctx0, dynamic, n_groups, kernel_size, 2, n_tokens);
+     ggml_tensor * coeffs_side = ggml_view_3d(ctx0, coeffs, n_groups, kernel_size, n_tokens,
+diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
+index c84ce1b..cc8e457 100644
+--- a/tools/server/server-context.cpp
++++ b/tools/server/server-context.cpp
+@@ -1,4 +1,6 @@
+ #include "server-context.h"
++#include "../../ggml/src/ggml-cuda/glimmer-four.cuh"
++#include "../../ggml/src/ggml-cuda/glimmer-select.h"
+ #include <atomic>
+ #include <thread>
+ #include "base64.hpp"
+@@ -160,6 +162,9 @@ struct server_batch {
+         std::array<llama_pos, GGML_MROPE_SECTIONS> pos; // only pos[0] is used for text tokens
+         bool output;
+         bool is_prompt; // for stats tracking
++        bool replay_prompt = false; // preempted work does not count as new prompt tokens
++
++        bool prefill() const { return is_prompt || replay_prompt; }
+         int32_t span = 0;
+         int32_t span_type = 0;
+         int32_t attn_scope = 0;
+@@ -336,6 +341,7 @@ struct server_slot {
+     std::vector<int32_t> spec_i_batch;
+     common_prompt_checkpoint spec_ckpt;
+     bool spec_is_replay = false;
++    int glimmer_accept = 192; // speculative acceptance, fixed point with 256 = 100%
+     std::mt19937 spec_synth_rng;
+
+     // TODO: move members that belong to the task (such as `generated`, `has_new_line`) to task_results_state
+@@ -486,6 +492,7 @@ struct server_slot {
+         SLT_DBG(*this, "%s", "\n");
+
+         spec_is_replay = false;
++        glimmer_accept = 192;
+
+         last_nl_pos    = 0;
+         generated      = {};
+@@ -970,6 +977,65 @@ struct server_slot {
+     }
+ };
+
++// DFlash2's selector convolves equal-length blocks. Use one depth for the
++// entire batch, including a short last block at a request's token limit.
++// -1 leaves upstream dispatch unchanged. 0 means target only for this step.
++static int glimmer_draft_depth(const std::vector<server_slot> & slots, const common_speculative * spec) {
++    static const char * setting = std::getenv("GLIMMER_ADAPTIVE");
++    if (!setting || !spec) {
++        return -1;
++    }
++    static const bool tensor = std::getenv("GLIMMER_TENSOR") != nullptr;
++    static const int budget = tensor && std::string(setting) == "24" ? 24 :
++        std::string(setting) == "16" ? 16 :
++        std::string(setting) == "12" ? 12 : 8;
++    static const bool fixed = std::getenv("GLIMMER_POLICY") && std::string(std::getenv("GLIMMER_POLICY")) == "fixed";
++    static const bool trace = std::getenv("GLIMMER_SCHED_TRACE") != nullptr;
++    static const bool separate_prompts = std::getenv("GLIMMER_FOUR") != nullptr;
++
++    int active = 0, total = 0, lowest = 256, longest = 0;
++    int depth = std::min(budget == 24 ? 5 : 3, common_speculative_n_max(spec));
++    for (const auto & s : slots) {
++        if (!s.is_processing()) {
++            continue;
++        }
++        if (s.state != SLOT_STATE_GENERATING) {
++            if (!separate_prompts) {
++                return 0;
++            }
++            continue;
++        }
++        if (++active > 4 || !s.task || s.task->type != SERVER_TASK_TYPE_COMPLETION ||
++            s.use_spec_rejection() || !s.spec_draft.empty() || !s.inp_embd.empty() ||
++            (s.task->params.sampling.n_probs > 0 && s.task->params.post_sampling_probs)) {
++            return 0;
++        }
++        // process_token checks the context limit after the whole accepted
++        // span is committed. Leave the last token for target-only decode.
++        depth = std::min({depth, s.get_n_draft_max(), int(s.n_ctx - s.prompt.n_tokens()) - 3});
++        total += s.glimmer_accept;
++        lowest = std::min(lowest, s.glimmer_accept);
++        longest = std::max(longest, int(s.prompt.n_tokens()));
++    }
++    if (!active || depth <= 0) {
++        return 0;
++    }
++    // Reserve one target token per active slot before allocating drafts.
++    depth = std::min(depth, budget / active - 1);
++    const int mean = total / active;
++    if (!fixed) {
++        // Twelve and sixteen rows use two tensor tiles either way.
++        // Spend a third tile only when the slowest request benefits too.
++        const bool promote = longest < 8192 && mean >= 184 && lowest >= 128;
++        const int cap = mean < 72 ? 1 : (budget == 24 && promote ? 5 : 3);
++        depth = std::min(depth, cap);
++    }
++    if (trace) {
++        fprintf(stderr, "GLSTEP %d %d %d %d %d %d\n", active, budget, depth, mean, longest, lowest);
++    }
++    return depth;
++}
++
+ // encode the mtmd chunk at idx, batched with as many of the next chunks as possible
+ // returns 0 on success
+ static int encode_mtmd_chunk(const server_slot & slot, mtmd::batch_ptr & mbatch, size_t idx) {
+@@ -1780,7 +1846,7 @@ private:
+         {
+             const int32_t n_batch = llama_n_batch(ctx_tgt);
+             const int32_t n_embd  = llama_model_n_embd_inp(model_tgt);
+-            batch.init(ctx_tgt, std::max(n_batch, params_base.n_parallel), n_embd);
++            batch.init(ctx_tgt, std::max(n_batch, params_base.n_parallel) + (glimmer_four_enabled() ? 24 : 0), n_embd);
+         }
+
+         // decision requests rarely repeat a state, the prompt cache is opt-in for decision models
+@@ -2334,7 +2400,9 @@ private:
+         // initialize samplers
+         if (task.need_sampling()) {
+             try {
+-                slot.smpl.reset(common_sampler_init(model_tgt, task.params.sampling));
++                static const bool greedy = glimmer_four_enabled() && std::getenv("GLIMMER_GREEDY");
++                slot.smpl.reset(common_sampler_init(model_tgt, task.params.sampling,
++                        greedy && task.type == SERVER_TASK_TYPE_COMPLETION));
+             } catch (std::exception & e) {
+                 std::string err_msg = std::string("Failed to initialize samplers: ") + e.what();
+                 send_error(task, err_msg, ERROR_TYPE_INVALID_REQUEST);
+@@ -3943,7 +4011,34 @@ private:
+         int32_t off_next = 0;
+         int32_t n_batch = llama_n_batch(ctx_tgt);
+         for (int32_t off = 0; off < batch.size(); off = off_next) {
+-            const int32_t n_tokens = std::min(n_batch, batch.size() - off);
++            int32_t n_tokens = std::min(n_batch, batch.size() - off);
++            if (glimmer_four_enabled()) {
++                // Keep generated rows together, but give every prompt its own
++                // view so its checkpoint tail retains the isolated batch shape.
++                const auto & first = batch.tokens[off];
++                for (int32_t i = 1; i < n_tokens; ++i) {
++                    const auto & next = batch.tokens[off + i];
++                    if (next.prefill() != first.prefill() || (first.prefill() && next.id_slot != first.id_slot)) {
++                        n_tokens = i;
++                        break;
++                    }
++                }
++            }
++            glimmer_selection compact;
++            static const bool select = glimmer_four_enabled() && std::getenv("GLIMMER_SELECT") &&
++                                       !std::getenv("GLIMMER_TRACE");
++            if (select && n_tokens <= glimmer_selection::capacity && off == 0 &&
++                std::all_of(batch.tokens.begin(), batch.tokens.begin() + n_tokens, [&](const auto & t) {
++                    if (t.prefill() || !t.output || t.i_embd >= 0 || t.id_slot < 0 || t.id_slot >= int(slots.size())) {
++                        return false;
++                    }
++                    const auto & slot = slots[t.id_slot];
++                    return slot.id == t.id_slot && slot.state == SLOT_STATE_GENERATING && !slot.spec_is_replay &&
++                           glimmer_allows_ids(slot.smpl.get());
++                })) {
++                compact.target = ctx_tgt;
++                compact.count = n_tokens;
++            }
+             try {
+                 scoped_timer t(t_decode, n_decode);
+                 // TODO @ngxson : maybe handle n_batch == 1 here instead of inside decode()
+@@ -4172,6 +4267,8 @@ private:
+         const bool overlap = solo && std::count_if(slots.begin(), slots.end(),
+             [](const server_slot & s) { return s.is_processing(); }) > 1;
+
++        const int adaptive_depth = glimmer_draft_depth(slots, spec.get());
++
+         // determine which slots are generating and drafting
+         iterate(slots, [&](server_slot & slot) {
+             if (slot.state != SLOT_STATE_GENERATING || slot.task->type == SERVER_TASK_TYPE_TTS || slot.task->type == SERVER_TASK_TYPE_REALTIME) {
+@@ -4200,7 +4297,14 @@ private:
+                 // Keep sampled requests on the target and never start a new
+                 // speculative block in a mixed batch. Finish pending replays.
+                 const bool defer = solo && (overlap || slot.use_spec_rejection());
+-                const int n_draft_max = defer && slot.spec_draft.empty() ? 0 : slot.get_n_draft_max();
++                int n_draft_max = slot.get_n_draft_max();
++                if (slot.spec_draft.empty()) {
++                    if (defer) {
++                        n_draft_max = 0;
++                    } else if (adaptive_depth >= 0) {
++                        n_draft_max = std::min(n_draft_max, adaptive_depth);
++                    }
++                }
+
+                 if (n_draft_max > 0) {
+                     GGML_ASSERT(slot.can_speculate());
+@@ -4225,7 +4329,14 @@ private:
+                             slot.spec_ckpt.update_dft(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+                         }
+
+-                        slot.spec_prompt = slot.prompt.tokens.get_text_tokens();
++                        // yield_to_queue runs the draft synchronously, permitting only
++                        // read-only tasks until it returns. The text vector is stable
++                        // through this step. Media rows still need filtering.
++                        static const bool borrow = std::getenv("GLIMMER_BORROW") != nullptr;
++                        const bool plain = borrow && !slot.prompt.tokens.has_mtmd;
++                        if (!plain) {
++                            slot.spec_prompt = slot.prompt.tokens.get_text_tokens();
++                        }
+
+                         const bool spec_reject = slot.use_spec_rejection();
+
+@@ -4234,7 +4345,7 @@ private:
+                             /* .n_max    = */ n_draft_max,
+                             /* .pos0     = */ slot.prompt.tokens.pos_next(),
+                             /* .id_last  = */ slot.sampled,
+-                            /* .prompt   = */ &slot.spec_prompt,
++                            /* .prompt   = */ plain ? &slot.prompt.tokens.get_tokens() : &slot.spec_prompt,
+                             /* .result   = */ &slot.spec_draft,
+                             /* .result_q = */ spec_reject ? &slot.spec_draft_q : nullptr,
+                             /* .temp     = */ slot.task->params.sampling.temp,
+@@ -4314,6 +4425,10 @@ private:
+         auto & alora_scale       = batch.alora_scale;
+         auto & alora_disabled_id = batch.alora_disabled_id;
+
++        // A generated prefix is rendered separately. Preserve the full prompt
++        // chunk size even when the other slots are already generating.
++        const int32_t generated_rows = glimmer_four_enabled() ? std::min(batch.size(), 24) : 0;
++        const int32_t prompt_limit = n_batch + generated_rows;
+         // next, batch any pending prompts without exceeding n_batch
+         if (params_base.cont_batching || batch.size() == 0) {
+             bool add_ok = true; // false means the batch is full, skip remaining slots
+@@ -4356,6 +4471,9 @@ private:
+                     while (slot.prompt.n_tokens() < (int32_t) slot.preempt_tokens.size() && batch.size() < n_batch) {
+                         const llama_token cur_tok = slot.preempt_tokens[slot.prompt.n_tokens()];
+                         add_ok &= batch.add(slot.id, cur_tok, slot.prompt.tokens.pos_next(), slot.need_embd(), /* is_prompt = */ false);
++                        if (add_ok) {
++                            batch.tokens.back().replay_prompt = true;
++                        }
+                         slot.prompt.tokens.push_back(cur_tok);
+                     }
+
+@@ -4371,6 +4489,12 @@ private:
+
+                     // used to determine the number of tokens added to the batch for the current slot
+                     const auto n_tokens_prev = batch.size();
++                    // If a preceding prompt displaced part of this prompt's next
++                    // chunk, start in the next iteration with the serial shape.
++                    if (glimmer_four_enabled() && n_tokens_prev > generated_rows &&
++                            slot.task->n_tokens() > prompt_limit - n_tokens_prev) {
++                        return;
++                    }
+
+                     // TODO: maybe move branch to outside of this loop in the future
+                     if (slot.state == SLOT_STATE_STARTED) {
+@@ -4808,7 +4932,7 @@ private:
+                     const int32_t n_decision_first = slot.task->type == SERVER_TASK_TYPE_DECISION ? slot.task->decision.pos_first() : -1;
+
+                     // add prompt tokens for processing in the current batch
+-                    while (slot.prompt.n_tokens() < slot.task->n_tokens() && batch.size() < n_batch) {
++                    while (slot.prompt.n_tokens() < slot.task->n_tokens() && batch.size() < prompt_limit) {
+                         // get next token to process
+                         llama_token cur_tok = input_tokens[slot.prompt.n_tokens()];
+                         if (cur_tok == LLAMA_TOKEN_NULL) {
+@@ -5119,9 +5243,22 @@ private:
+         // note: the sync is done here too, so that the wait is also covered by the yield
+         int ret = 0;
+         queue_tasks.yield_to_queue([&]() {
++            glimmer_decode_scope glimmer_scope(!batch.tokens[off].prefill() && batch.view.size() <= 24);
+             ret = llama_process(ctx_tgt, LLAMA_PROCESS_TYPE_DECODE, batch.view.get());
+             if (ret == 0 && has_output) {
+                 llama_synchronize(ctx_tgt);
++                auto * compact = glimmer_selection::current;
++                if (compact && compact->target == ctx_tgt && compact->pending) {
++                    bool allowed = true;
++                    for (int i = 0; allowed && i < compact->count; ++i) {
++                        const auto & slot = slots[batch.tokens[off + i].id_slot];
++                        allowed = glimmer_allowed(slot.smpl.get(), ctx_tgt, compact->ids[i]);
++                    }
++                    compact->resolve(allowed);
++                    if (!allowed && std::getenv("GLIMMER_SCHED_TRACE")) {
++                        fprintf(stderr, "GLDENSE %d\n", compact->count);
++                    }
++                }
+             }
+         });
+
+@@ -5209,7 +5346,10 @@ private:
+
+         // handle `n_cmpl > 1` tasks - when the main prompt is processed, activate all child tasks too
+         for (auto & slot : slots) {
+-            if (slot.state == SLOT_STATE_DONE_PROMPT && slot.task->is_parent()) {
++            // The batch builder marks all finished prompts up front. With
++            // separate views the parent's final token may still be pending.
++            if (slot.state == SLOT_STATE_DONE_PROMPT && slot.task->is_parent() &&
++                    (!glimmer_four_enabled() || (slot.i_batch >= off && slot.i_batch < off + batch.view.size()))) {
+                 std::vector<server_slot *> children;
+                 for (auto & other : slots) {
+                     if (other.state == SLOT_STATE_WAIT_OTHER && slot.task->id == other.task->id_parent) {
+@@ -5373,7 +5513,15 @@ private:
+
+             // verify and try to accept the draft
+             {
+-                common_sampler_ptr smpl_save(common_sampler_clone(slot.smpl.get()));
++                // the recurrent snapshots are only guaranteed for batches of up to n_rs_seq + 1 tokens, so a longer draft uses its checkpoint
++                const bool use_ckpt_tgt =
++                    ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL ||
++                    (ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS && n_draft > llama_n_rs_seq(ctx_tgt));
++
++                // Only checkpoint rollback reads the pre-verification sampler.
++                static const bool skip_unused = std::getenv("GLIMMER_NO_CLONE") != nullptr;
++                common_sampler_ptr smpl_save((use_ckpt_tgt || !skip_unused)
++                        ? common_sampler_clone(slot.smpl.get()) : nullptr);
+
+                 GGML_ASSERT(spec_i_batch.size() == n_draft + 1);
+                 GGML_ASSERT(slot.spec_draft_q.empty() || (slot.spec_draft_q.size() == slot.spec_draft.size()));
+@@ -5404,11 +5552,6 @@ private:
+
+                 const uint32_t n_rollback = slot.spec_draft.size() + 1 - accepted.size();
+
+-                // the recurrent snapshots are only guaranteed for batches of up to n_rs_seq + 1 tokens, so a longer draft uses its checkpoint
+-                const bool use_ckpt_tgt =
+-                    ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL ||
+-                    (ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS && n_draft > llama_n_rs_seq(ctx_tgt));
+-
+                 // check for partial draft acceptance
+                 if (n_rollback > 0) {
+                     if (use_ckpt_tgt) {
+@@ -5451,6 +5594,10 @@ private:
+             const auto ids = std::move(slot.spec_draft);
+
+             size_t n_accepted = ids.size() - 1;
++            if (!slot.spec_is_replay) {
++                const int rate = int(256 * n_accepted / n_draft);
++                slot.glimmer_accept = (7 * slot.glimmer_accept + rate + 4) / 8;
++            }
+             if (slot.spec_is_replay && n_accepted > 0) {
+                 n_accepted--;
+             }

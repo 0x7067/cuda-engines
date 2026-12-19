@@ -15,6 +15,8 @@ python3 glimmer/engine.py serve
 
 Use `http://127.0.0.1:18986/v1/chat/completions` with model `glimmer`. Stop the process before starting another profile and restore the previous service afterward. The binary is `glimmer/build/sm86/bin/llama-server`. The Python launcher only sets flags and checks free memory.
 
+See [four simultaneous sessions](FOUR.md) for experimental CUDA verifiers, adaptive drafting, shared-context tests and the two different greedy references.
+
 ## Comparing profiles
 
 ```bash
@@ -157,7 +159,7 @@ The longest prompt used 13,468 tokens. The 1M pool size is a capacity setting.
 
 [Lean](../proofs/GlimmerRows.lean) proves the split scheduling identity for
 fixed padding and occupancy, plus the bounds and visibility conditions for
-the sliding window. The [log checker](../proofs/CheckGlimmer.lean) trusts
+the sliding window. The [log checker](../proofs/glimmer/CheckGlimmer.lean) trusts
 data acquisition and checks the paired IDs and integer microsecond durations
 in [stock](results/window-stock.jsonl) and [edited](results/window-open.jsonl)
 logs. Total decode times were 41.629 → 28.639 s and 41.835 → 28.861 s.
@@ -165,7 +167,7 @@ These checks do not establish universal floating-point parity or a latency guara
 
 ```bash
 lean -DwarningAsError=true proofs/GlimmerRows.lean
-lean -DwarningAsError=true --run proofs/CheckGlimmer.lean glimmer/results/window-{stock,open}.jsonl
+lean -DwarningAsError=true --run proofs/glimmer/CheckGlimmer.lean glimmer/results/window-{stock,open}.jsonl
 # Build after fetching the target, draft and edit as above. Use an idle GPU.
 GLIMMER_DIAGNOSTICS=1 make glimmer
 make check-glimmer

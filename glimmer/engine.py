@@ -1,5 +1,6 @@
 """Muse Glimmer server and sequential greedy verifier for a 24 GiB 3090."""
 import argparse
+import hashlib
 import json
 import mmap
 import os
@@ -32,7 +33,7 @@ CHAT = {
 
 
 def command(args, draft):
-    cmd = [str(BINARY), "--host", "127.0.0.1", "--port", str(args.port),
+    cmd = [str(getattr(args, "server_binary", BINARY)), "--host", "127.0.0.1", "--port", str(args.port),
            "-m", str(CACHE / TARGET), "-a", "glimmer", "-ngl", "999", "-np", str(getattr(args, "slots", 1)),
            "-c", str(args.ctx), "-fa", "on", "-ctk", args.kv, "-ctv", args.kv,
            "--fit", "off", "--no-ui", "-ub", "512", "-b", "2048"]
@@ -46,11 +47,83 @@ def command(args, draft):
     return cmd
 
 
-def require_diagnostics():
+def fingerprint(path, uncensored):
+    with path.open("rb") as f:
+        if uncensored:
+            with mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as binary:
+                if binary.find(b"GLIMMER_EDIT\0") < 0:
+                    raise SystemExit(f"{path} lacks OpenUncensored projection support")
+        return hashlib.file_digest(f, "sha256").hexdigest()
+
+
+def require_diagnostics(*markers):
     with BINARY.open("rb") as f, mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as binary:
-        for key in (b"GLIMMER_PAIR", b"GLIMMER_VEC", b"GLIMMER_SOLO", b"GLIMMER_TRACE"):
+        for key in (b"GLIMMER_PAIR", b"GLIMMER_VEC", b"GLIMMER_SOLO", b"GLIMMER_TRACE", *markers):
             if binary.find(key + b"\0") < 0:
                 raise SystemExit("Build with GLIMMER_DIAGNOSTICS=1 make glimmer first")
+
+
+def require_four():
+    require_diagnostics(b"GLIMMER_FOUR", b"GLIMMER_ADAPTIVE", b"GLIMMER_TENSOR",
+                        b"GLIMMER_INJECT", b"GLIMMER_TALL", b"GLIMMER_UNIFORM",
+                        b"GLIMMER_GREEDY", b"GLIMMER_IMMA", b"GLIMMER_SELECT", b"GLIMMER_MASK",
+                        b"GLIMMER_DF2_PLAN", b"GLIMMER_DF2_CONV")
+
+
+def clear_experiments():
+    for key in list(os.environ):
+        if key.startswith("GLIMMER_"):
+            del os.environ[key]
+
+
+def four_flags(backend, *, draft, budget, rows=4, uniform=False, fixed=False,
+               fast_host=False, trace=False, greedy=False, select=False, imma=False,
+               mask=False, plan=False, conv=False):
+    flags = {}
+    if uniform:
+        flags["GLIMMER_UNIFORM"] = "1"
+    if backend != "legacy":
+        flags.update(GLIMMER_FOUR="1", GLIMMER_TENSOR="1")
+        if backend == "tall":
+            flags["GLIMMER_TALL"] = "1"
+    if budget:
+        flags.update(GLIMMER_FOUR="1", GLIMMER_FOUR_ROWS=str(rows))
+        if imma:
+            flags["GLIMMER_IMMA"] = "1"
+        if greedy or select:
+            flags["GLIMMER_GREEDY"] = "1"
+        if select:
+            flags["GLIMMER_SELECT"] = "1"
+        if mask:
+            flags["GLIMMER_MASK"] = "1"
+        if trace:
+            flags["GLIMMER_SCHED_TRACE"] = "1"
+        if draft:
+            flags["GLIMMER_ADAPTIVE"] = str(budget)
+            if fixed:
+                flags["GLIMMER_POLICY"] = "fixed"
+            if plan:
+                flags["GLIMMER_DF2_PLAN"] = "1"
+            if conv:
+                flags["GLIMMER_DF2_CONV"] = "1"
+            if fast_host:
+                flags.update(GLIMMER_INJECT="1", GLIMMER_NO_CLONE="1", GLIMMER_BORROW="1")
+    return flags
+
+
+def configure_four(backend):
+    """Install one of the tested four-slot serving profiles. Return the draft limit."""
+    require_four()
+    clear_experiments()
+    if backend not in ("legacy", "tensor", "adaptive"):
+        raise ValueError(f"unknown backend {backend}")
+    depth = 5 if backend == "adaptive" else 3
+    flags = four_flags("legacy" if backend == "legacy" else "tall",
+                       draft=depth, budget=4*(depth+1), uniform=True, imma=backend == "legacy",
+                       select=True, fast_host=True, mask=True, plan=True, conv=True,
+                       fixed=backend != "adaptive")
+    os.environ.update(flags)
+    return depth
 
 
 def check_gpu():
@@ -146,22 +219,35 @@ def bench(args):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("mode", choices=["serve", "bench"])
-    parser.add_argument("--ctx", type=int, default=32768)
+    parser.add_argument("--ctx", type=int)
     parser.add_argument("--port", type=int, default=18986)
-    parser.add_argument("--kv", choices=["f16", "q8_0", "q4_0"], default="f16")
-    parser.add_argument("--slots", type=int, choices=range(1, 9), default=1)
+    parser.add_argument("--kv", choices=["f16", "q8_0", "q4_0"])
+    parser.add_argument("--slots", type=int, choices=range(1, 9))
     parser.add_argument("--uncensored", action="store_true", help="Load the verified OpenUncensored projection")
     parser.add_argument("--pair", action="store_true",
                         help="experimental two-token DFlash with solo greedy drafting (diagnostic build)")
+    parser.add_argument("--four", choices=["legacy", "tensor", "adaptive"],
+                        help="four shared slots, Q4_0 KV and 1M context. Tensor and adaptive change serial rounding.")
     parser.add_argument("--draft", type=int, choices=range(16), default=0)
     parser.add_argument("--sweep", nargs="+", type=int, choices=range(1, 16), default=[15])
     parser.add_argument("--chat", action="store_true", help="Use templated prompts including a long table")
     parser.add_argument("--tokens", type=int, default=128)
     parser.add_argument("--repeats", type=int, default=3)
     args = parser.parse_args()
+    if args.ctx is None:
+        args.ctx = 1048576 if args.four else 32768
+    if args.kv is None:
+        args.kv = "q4_0" if args.four else "f16"
+    if args.slots is None:
+        args.slots = 4 if args.four else 1
     if args.tokens < 2 or args.repeats < 1 or args.ctx < 512:
         parser.error("Need at least 2 tokens, 1 repeat and 512 context")
-    if args.pair:
+    if args.four:
+        if (args.mode != "serve" or args.pair or args.draft or args.kv != "q4_0"
+                or args.slots != 4 or args.ctx != 1048576):
+            parser.error("--four requires serve with four slots, Q4_0 KV, 1048576 context and no --draft or --pair")
+        args.draft = configure_four(args.four)
+    elif args.pair:
         if args.mode != "serve" or args.draft or args.kv != "q4_0" or args.slots != 8:
             parser.error("--pair requires serve --slots 8 --kv q4_0 without --draft")
         require_diagnostics()
@@ -181,9 +267,11 @@ def main():
     if args.mode == "bench":
         return bench(args)
     check_gpu()
-    if args.pair:
+    if args.four in ("tensor", "adaptive"):
+        print("Four-session tensor mode uses a different serial reduction order from legacy.", file=sys.stderr)
+    elif args.pair:
         print("Experimental DF2. Overlapping requests can differ from isolated output.", file=sys.stderr)
-    elif args.draft:
+    elif args.draft and not args.four:
         print("Experimental DFlash-2: greedy parity failed on longer chat prompts.",
               file=sys.stderr, flush=True)
     os.execv(BINARY, command(args, args.draft))
