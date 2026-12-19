@@ -78,3 +78,51 @@ RTX 3090, CUDA 13.2, no concurrent inference, FP32, median of seven CUDA event i
 | 1 | 0.6533 | 0.3911 | 1.67× |
 | 8 | 0.6636 | 0.3994 | 1.66× |
 | 512 | 6.9253 | 3.3966 | 2.04× |
+
+## Decode profile comparisons
+
+Keep target-only serving for both profiles. On denguinho-server's RTX 3090
+(300 W, SM86 build b16ba4329bc6), the runs below used Flash Attention,
+Q4_0 K and V, eight shared slots, 1,048,576 context and one active sequence.
+The benchmark warms each server, disables prompt reuse, ignores EOS and checks
+all greedy token IDs against the first target run. Rates are median decode
+tokens/s over two runs, excluding prefill. The first mismatch uses zero-based
+positions. Different clocks across sequential runs can affect small differences.
+
+After building and fetching weights, run the commands with an idle GPU.
+When scaling down a deployment, wait for the old pod to disappear before
+checking VRAM. Deployment status can report success before CUDA exits.
+Omit `--uncensored` to test stock. Exit 1 indicates a mismatch or a
+speculative profile with no drafts in the entire run.
+
+```bash
+python3 glimmer/decode.py --uncensored --tokens 192 --repeats 2 > glimmer/build/open-repeat.jsonl
+python3 glimmer/decode.py --uncensored --profiles backend ngram threads --prompts code prose copy python design --tokens 128 --repeats 2 > glimmer/build/open.jsonl
+```
+
+The 16-token lookup and 16-token draft gave these 192-token results.
+
+| Profile | Prompt | Target | Drafting | First difference |
+|---|---|---:|---:|---|
+| Uncensored | Sequence copy | 45.41 | 245.10 | Exact |
+| Uncensored | Python chat | 45.11 | 44.18 | 139 |
+| Uncensored | Design chat | 44.61 | 44.07 | 32 |
+| Uncensored | Source edit | 44.19 | 60.29 | 110 |
+| Stock | Sequence copy | 44.41 | 44.52 | Exact, no drafts |
+| Stock | Python chat | 44.37 | 44.66 | 118 |
+| Stock | Design chat | 44.44 | 44.48 | 31 |
+| Stock | Source edit | 44.15 | 56.12 | 61 |
+
+Raw code and prose matched with no drafts on either profile. The uncensored
+copy run accepted 165 of 165 drafts per repeat. The design task accepted only
+one of 16 per repeat. At 128 tokens, backend sampling matched all five prompts
+on both models but showed no consistent gain. Two CPU threads with full polling
+also failed to improve the uncensored baseline. A five-token lookup with
+six-token drafts diverged on both chat prompts on each model.
+
+[The lookup proof](../proofs/GlimmerLookup.lean) explains why the discarded
+four-token lookup with a three-token cap never proposed anything in
+[the pinned implementation](https://github.com/ggml-org/llama.cpp/blob/075e6c75d97b12089026c8cfa78256ae3ba183da/common/ngram-map.cpp).
+[The verification proof](../proofs/Speculative.lean) assumes serial-equivalent
+target predictions. The observed divergences rule out relying on that
+assumption for these runs.

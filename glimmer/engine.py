@@ -41,6 +41,7 @@ def command(args, draft):
     if draft:
         cmd += ["--model-draft", str(CACHE / ("dflash-" + TARGET)), "-ngld", "999",
                 "--spec-type", "draft-dflash", "--spec-draft-n-max", str(draft)]
+    cmd.extend(getattr(args, "decode_flags", ()))
     return cmd
 
 
@@ -66,7 +67,7 @@ def server(args, draft):
     with socket.socket() as probe:
         probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         probe.bind(("127.0.0.1", args.port))
-    log = BUILD / f"server-{draft}.log"
+    log = BUILD / f"server-{getattr(args, 'profile', draft)}.log"
     with log.open("w") as output:
         proc = subprocess.Popen(command(args, draft), stdout=output, stderr=output)
         try:

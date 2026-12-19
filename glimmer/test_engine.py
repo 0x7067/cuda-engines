@@ -6,6 +6,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 import engine
+import decode
 
 
 class EngineTest(unittest.TestCase):
@@ -47,6 +48,32 @@ class EngineTest(unittest.TestCase):
     def test_missing_drafts(self):
         with self.assertRaisesRegex(RuntimeError, "No speculative"):
             self.run_pair([1, 2, 3], 0)
+
+    def test_lookup_can_propose(self):
+        # See proofs/GlimmerLookup.lean and common_ngram_simple_draft.
+        for flags in decode.PROFILES.values():
+            if "ngram-simple" in flags:
+                n = int(flags[flags.index("--spec-ngram-simple-size-n") + 1])
+                m = int(flags[flags.index("--spec-ngram-simple-size-m") + 1])
+                self.assertGreaterEqual(m, n)
+                self.assertGreater(n, 0)
+
+    def test_decode_profiles(self):
+        self.args.tokens = 2
+        self.args.slots = 8
+        self.args.uncensored = False
+        self.args.profiles = ["ngram"]
+        self.args.prompts = ["code"]
+        props = {"default_generation_settings": {"params": {"backend_sampling": False}}}
+        for last, drafted, expected in [([1, 2], 1, 0), ([1, 3], 1, 1), ([1, 2], 0, 1)]:
+            target = ([1, 2], {"predicted_per_second": 20})
+            trial = {"predicted_per_second": 30, "draft_n": drafted}
+            runs = [None, target, target, None, ([1, 2], trial), (last, trial)]
+            with patch.object(engine, "server", return_value=nullcontext()), \
+                 patch.object(engine, "request", return_value=props), \
+                 patch.object(engine, "generate", side_effect=runs), redirect_stdout(io.StringIO()):
+                self.assertEqual(decode.compare(self.args), expected)
+            self.assertIn("ngram-simple", engine.command(self.args, 0))
 
     def test_short_output(self):
         with patch.object(engine, "request", return_value={"tokens": [1, 2]}):
