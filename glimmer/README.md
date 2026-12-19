@@ -17,7 +17,7 @@ Use `http://127.0.0.1:18986/v1/chat/completions` with model `glimmer`. Stop the 
 
 See [four simultaneous sessions](FOUR.md) for experimental CUDA verifiers, adaptive drafting, shared-context tests and the two different greedy references.
 
-The [Strata comparison](STRATA.md) covers packed INT4 on the same card, including independent CUDA streams and a longer-context trial. The deployed GGUF outputs differed in 13 of 14 tests. Both CLIProxy routes retain their existing engine.
+The [Strata comparison](STRATA.md) covers packed INT4 on the same card, including independent CUDA streams and a longer-context trial. The two targets differed in 13 of 14 token streams. Both answered all 20 short questions correctly on each profile. The [matched-prefix comparison](STRATA.md#what-the-token-differences-mean) separates numeric drift from speculative parity and final-answer quality. Both CLIProxy routes retain their existing engine.
 
 ## Comparing profiles
 

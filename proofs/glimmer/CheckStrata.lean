@@ -31,6 +31,82 @@ structure Window where
   tokens : List (List Nat)
   deriving FromJson
 
+-- A rank is [token ID, gap to the winner in millionths of a nat].
+-- Every variant sees the GGUF history. There is no continuation past the
+-- first native divergence, so both original histories are identical here.
+abbrev Ranking := List (List Nat)
+
+structure Replay where
+  model : String
+  prompt : String
+  gguf : List Nat
+  gguf_top : Ranking
+  a8 : List Nat
+  a8_top : Ranking
+  raw : List Nat
+  qad : List Nat
+  a16 : List Nat
+  mix : List Nat
+  bias : List Nat
+  offset : List Nat
+  kv : List Ranking
+  deriving FromJson
+
+def top3 (r : Ranking) : Except String (List Nat) := do
+  let [[w,0],[b,x],[c,y]] := r | throw "invalid top three"
+  unless x ≤ y && w != b && w != c && b != c && [w,b,c].all (· < 202048) do
+    throw "invalid ranking"
+  return [w,b,c]
+
+def mismatches (a b : List Nat) : Nat :=
+  ((a.zip b).filter fun (x,y) => x != y).length
+
+def checkReplays (model : String) (rs : Array Replay) (trials : Array Trial)
+    (controls : Array Window) : Except String String := do
+  unless rs.size == 7 do throw "expected seven replay windows"
+  let mut values := [0,0,0,0,0,0]
+  let mut positions := 0
+  let mut changed := 0
+  let mut second := 0
+  let mut rawFlips := 0
+  let mut prefill := 0
+  let mut kv := 0
+  for name in ["code", "prose", "python", "design", "edit", "copy", "long"] do
+    let some r := rs.find? (·.prompt == name) | throw s!"missing {name}"
+    let some t := trials.find? (fun s => s.prompt == name ++ ".json" && s.mode == "serial")
+      | throw s!"missing serial {name}"
+    let some b := controls.find? (fun s => s.prompt == name && s.profile == "target")
+      | throw s!"missing control {name}"
+    let [ids] := b.tokens | throw "expected one GGUF sequence"
+    let first := (ids.zip t.ids).findIdx fun (x,y) => x != y
+    let n := min 256 (first+1)
+    let variants := [r.a8,r.qad,r.a16,r.mix,r.bias,r.offset]
+    unless r.model == model && r.gguf == ids.take n && r.a8 == t.ids.take n &&
+        r.raw.length + 1 == n && r.raw.all (· < 202048) &&
+        variants.all (fun v => v.length == n && v.all (· < 202048)) do
+      throw s!"invalid replay window for {name}"
+    let g ← top3 r.gguf_top
+    let a ← top3 r.a8_top
+    unless g.head? == r.gguf.getLast? && a.head? == r.a8.getLast? do
+      throw s!"winner disagrees with original trace for {name}"
+    positions := positions + n
+    values := List.zipWith (· + ·) values (variants.map (mismatches r.gguf))
+    if first == 256 then
+      unless r.kv.isEmpty do throw "unexpected KV test without a divergence"
+    else
+      let some x := g.head? | throw "missing GGUF winner"
+      let some y := a.head? | throw "missing A8 winner"
+      unless g.contains y && a.contains x do throw s!"winner outside opposite top three for {name}"
+      changed := changed + 1
+      if a[1]? == some x && g[1]? == some y then second := second + 1
+      if r.raw.getLast? == some x then rawFlips := rawFlips + 1
+      let [q,f] := r.kv | throw "missing paired KV snapshots"
+      let q4 ← top3 q
+      let f16 ← top3 f
+      if q4.head? != some x then prefill := prefill + 1
+      if q4.head? != f16.head? then kv := kv + 1
+  return s!"{positions} common-history decisions, GGUF differences [a8,qad,a16,mix,bias,offset] {values}, {changed} first differences, {second} mutual runners-up, {rawFlips} raw recoveries, {prefill} prefill changes, {kv} KV changes"
+
 structure Lane where
   lane : Nat
   prompt : String
@@ -125,3 +201,5 @@ def main (args : List String) : IO Unit := do
     let lanes ← loadRows (α := Lane) s!"{root}/strata/four-{model}.jsonl"
     for line in ← IO.ofExcept (checkCapture rows controls lanes (model == "open")) do
       IO.println line
+    let replays ← loadRows (α := Replay) s!"{root}/strata/replay-{model}.jsonl"
+    IO.println (← IO.ofExcept (checkReplays model replays rows controls))

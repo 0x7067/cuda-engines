@@ -101,3 +101,147 @@ The [bounds proof](../proofs/glimmer/StrataBounds.lean) verifies modeled
 partial-buffer indices and packed KV offsets under the stated launch
 limits. It assumes the CUDA calls follow those limits. Retrieval and
 wall-clock measurements remain empirical.
+
+## What the token differences mean
+
+A different continuation can break reproducibility without changing the
+answer. We tested both properties separately on the same 3090. Strata's
+native speculative checks still require every token to match serial.
+
+* **Code.** All four targets produced the same 383-byte `merge_sorted`
+  function through `return merged`. Its SHA-256 is
+  `2d0a3a308cee570db5f7431815f03e1e5f6cffa18782343359a8339f8fc95e03`.
+  It passed all 15,876 pairs of sorted integer lists of lengths 0 through
+  4 drawn from −2 through 2. The first uncensored difference was two
+  newlines versus three after the function. Stock diverged in a later
+  function.
+* **Copy.** The stock GGUF target continued at 32. Both Strata targets
+  and uncensored GGUF produced the exact first 256 tokens of the requested
+  repetition. The complete ten repetitions require 640 tokens.
+* **Chat.** None of the eight xhigh comparisons reached a user-facing
+  answer on either engine within 256 tokens. The two prose completions
+  have no unique correct answer.
+
+### Final answers
+
+We fixed [20 short questions and exact answers](strata/answers.py) before
+running them. The set covers arithmetic, Python behavior, strings, extraction
+and state changes. We used the same input IDs on both engines, low reasoning,
+the date 2026-12-19, greedy decoding, a 512-token limit and normal stop tokens.
+GGUF used the deployed binary in isolation with Q4_0 KV, 16,384 positions,
+eight slots, no prompt reuse and one request at a time. Strata used the
+same single-session A8 configuration as above, serial followed by graph.
+We compared the extracted final answers after trimming surrounding whitespace.
+
+| Capture | GGUF correct | Strata correct | Identical GGUF and Strata token streams | Strata graph vs serial |
+|---|---:|---:|---:|---:|
+| [Stock](results/strata/answers-stock.jsonl) | 20/20 | 20/20 | 5/20 | 20/20 exact |
+| [OpenUncensored](results/strata/answers-open.jsonl) | 20/20 | 20/20 | 4/20 | 20/20 exact |
+
+No answer hit the cap. We checked serial and graph IDs directly and kept
+their SHA-256 digests and final answers. These 20 questions are too easy
+to establish general quality equivalence. Weighted Strata graph rates on
+these short questions were 353.93 and 304.50 tok/s respectively, excluding
+the first token, prefill and setup. Use the seven-prompt rates above for
+the broader workload.
+
+### Replay the same prefix
+
+For each original prompt we replayed both targets through the first
+disagreement inclusive, or 256 decisions for the exact match. GGUF returned
+its top 16 pre-sampling log probabilities. We instrumented the serial
+Strata runner to record the target head scores and feed the saved GGUF
+token into the next step. Both controls reproduced the original prefixes.
+All variants saw the same history even if their own first choice changed.
+
+In 12 of 13 disagreements each engine ranked the other's winner second.
+In the remaining case, stock long, Strata ranked the GGUF winner third
+and GGUF ranked Strata's winner second. Strata's gap on uncensored long
+was 1.238 nats, so some differences are substantial. The uncensored code
+decision was an exact tie after BF16 rounding. The lower token ID won.
+Across 885 non-prefill decisions, choosing unrounded logits instead would
+repair that mismatch and introduce one earlier mismatch on stock prose.
+
+The table counts differing next-token choices against GGUF on these
+selected histories. It cannot estimate a mismatch rate on arbitrary text.
+The first difference ends each comparison, so these data favor the native
+control. Matching the original GGUF prefix through one more token cannot
+establish that the rest of the completion would agree.
+
+| Strata arithmetic | [Stock](results/strata/replay-stock.jsonl) / 375 | [OpenUncensored](results/strata/replay-open.jsonl) / 524 |
+|---|---:|---:|
+| Native A8 | 7 | 6 |
+| A8 quantize then dequantize for BF16 matmul | 11 | 3 |
+| BF16 activations | 9 | 2 |
+| BF16 for attention output and MLP down projections | 11 | 2 |
+| A8 with GGUF bias and direct subtraction | 10 | 3 |
+| A8 with GGUF bias and Strata multiplication order | 5 | 4 |
+
+Strata scales INT8 activations per token. GGUF uses Q8_1 groups of 32
+in the CUDA vector dot product. Higher activation precision and matching
+the GGUF bias both changed which positions disagreed. The last variant
+repaired nine disagreements while introducing five others. The original
+Strata target remains the reference for speculative parity.
+
+### Cache and execution shape
+
+We replayed the complete matched history at each of the 13 differences
+as one prefill followed by one prediction in the deployed GGUF binary,
+with 16,384 positions. Even at Q4_0, prefill changed three winners relative
+to incremental decoding. Holding prefill fixed and changing both keys and
+values to FP16 then flipped four of seven stock decisions and zero of six
+uncensored decisions. All four flips moved toward Strata. This experiment
+isolates a cache configuration change including its attention kernels.
+
+A [separate diagnostic build](results/strata/sliding.json) retained Q4_0
+in all 13 global layers and used FP16 only in the 39 sliding-window layers.
+We used the same diagnostic objects for its Q4_0 control, with experimental
+dispatch disabled. At 1,048,576 shared positions and eight slots, the
+mixed cache consumed an additional 456 MiB on each profile. The control
+reproduced all 13 Q4_0 prefill choices from the deployed binary. Changing
+only local KV flipped three stock choices and two uncensored choices.
+It fixed the stock copy error through all 640 requested tokens. Uncensored
+copied all 640 under both configurations.
+
+This trial used short requests and the 13,468-token table. It did not
+fill the entire allocation or test concurrent retrieval. We discarded the
+runtime change because it also moved some choices away from Strata and
+the new cache has no full-window retrieval qualification. The diagnostic
+results stay separate from both CLIProxy routes.
+
+### Weight conversion
+
+The [read-only audit](strata/audit_weights.cpp) compared the three text
+shards against GGML's Q4_K decoder after undoing Q/K row ordering. All
+27,853,389,824 nibbles across 418 matrices, 108,802,304 scales and
+1,404,416 norm entries matched after the expected gain transformation.
+The GGUF stores the per-group minimum as a half-precision factor times
+an integer. This changes the bias in 98,097,381 groups. When rounded to
+BF16, 950,160,327 scalar weights differ (3.41%). The relative FP32 L2
+difference is only 0.00463%.
+
+For these files, recovering the packed offset as
+`FP16(-(FP32(dmin) * m) / FP32(d))` and evaluating `(q + offset) * d`
+restores **every** offset and BF16 weight. The [audit results](results/strata/weights.json)
+cover the pinned exports only. This offline round trip says nothing about
+the activation quantizer, attention or residuals. The inverse experiment
+in the table emulated the GGUF bias inside Strata in temporary GPU memory.
+Both variants checked the sum of the 108,802,304 bias bit patterns against
+the GGUF audit. No model files changed.
+
+To repeat the CPU audit after building Glimmer, run from `glimmer/` with
+the pinned GGUF file and the packed-int4 directory.
+
+```bash
+g++ -O3 -march=native -std=c++20 -fopenmp -fno-math-errno -ffp-contract=off \
+    -I. -Ibuild/llama/{ggml/include,vendor} strata/audit_weights.cpp \
+    build/sm86/ggml/src/libggml-base.a -o build/audit_weights
+build/audit_weights "$GGUF" "$PACKED_INT4"
+```
+
+Run `make check-glimmer` for the answer and audit checks and
+`make check-glimmer-four` for the Lean replay checker. The latter
+validates each window against the original greedy captures, recomputes
+mismatches for all six variants, and checks the top-three rankings.
+The rankings store token IDs and gaps to the winner in millionths of a
+nat. Acquisition and numeric precision are empirical assumptions.

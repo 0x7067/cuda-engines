@@ -1,0 +1,19 @@
+{
+  "bf16_errors": 950160327,
+  "bias_errors": 98097381,
+  "bias_sum_u32": 110837427049942144,
+  "blocks": 108802304,
+  "code_errors": 0,
+  "even_minima": 0,
+  "fp32_errors": 25112929472,
+  "gain_errors": 0,
+  "gains": 1404416,
+  "heuristic_errors": 0,
+  "invalid_blocks": 0,
+  "recoverable": true,
+  "recovered_bf16_errors": 0,
+  "recovered_offset_errors": 0,
+  "relative_l2_fp32": 4.63031634816447e-05,
+  "scale_errors": 0,
+  "weights": 27853389824
+}

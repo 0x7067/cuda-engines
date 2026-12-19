@@ -419,6 +419,7 @@ check-glimmer:
 	python3 -B glimmer/test_four.py
 	python3 -B glimmer/test_context_four.py
 	python3 -B glimmer/strata/test_inputs.py
+	python3 -B glimmer/strata/test_fidelity.py
 	@set -e; testbin=$$(mktemp); trap 'rm -f "$$testbin"' EXIT; \
 	    for test in uniform greedy mask; do \
 	        $(CXX) -std=c++20 -O2 -Wall -Wextra -Werror "glimmer/test_$$test.cpp" -o "$$testbin"; "$$testbin"; \
