@@ -407,3 +407,11 @@ check-portable:
 		FIRST_DIR="$(EVIDENCE)/first" \
 		SWIFT_CONTROL_DIR="$(EVIDENCE)/swift" ROW_DIR="$(EVIDENCE)/strict" \
 		PREFILL_DIR="$(EVIDENCE)/prefill" VISION_DIR="$(EVIDENCE)/vision"
+
+# Opt-in external backend. The core build remains offline.
+.PHONY: glimmer check-glimmer
+glimmer:
+	bash glimmer/build.sh
+
+check-glimmer:
+	python3 -B glimmer/test_engine.py
