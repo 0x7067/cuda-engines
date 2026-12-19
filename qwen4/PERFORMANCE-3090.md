@@ -202,6 +202,22 @@ The launcher samples up to 32,768 new tokens by default. Override with
 `--max-tokens`. Raw `qwen4-cuda --prompt` remains greedy unless given
 `--sample`. The launcher keeps `bench` greedy.
 
+#### Swift pair verification on 2026-12-19
+
+On the RTX 3090, build `6b10ff5` ran `qwen4/swift.sh PROFILE bench --bench-suite`
+sequentially for each overlay with K8V5, `--ctx 262144`, xhigh, W4 routed
+experts, W8 dense and W8 PLE. Each suite reported EXACT for all 30 greedy
+prompt rows and the radix QSA check. Parity is relative to each overlay's
+own serial output. The two overlays produced different token hashes.
+
+| DFlash 2, two drafts, 128 tokens | Chat tok/s | Code tok/s | Math tok/s |
+|---|---:|---:|---:|
+| Swift | 207.2 | 237.9 | 256.7 |
+| Swift Heretic | 189.0 | 218.0 | 249.2 |
+
+These are single-run decode measurements. They exclude prefill and do
+not measure answer quality or sampled HTTP throughput.
+
 The development volume also holds k3s images. Fresh preparation needs
 148 GiB plus 20% of the volume kept free. It uses `hf`, `uv` and the built
 engine. A cached pack, tokenizer, verified overlay and verified drafter skip network

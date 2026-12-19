@@ -111,6 +111,8 @@ For [Swift](https://huggingface.co/ukisai/Swift-Qwen4-35B-A3B) or [Swift Heretic
 
 Swift keeps the trained eight routed experts. The [routing study](qwen4/experiments/swift-routing/README.md) compares eight and sixteen on 120 questions and 24 Python programming tasks. See the [live serving measurements](qwen4/PERFORMANCE-3090.md#swift-through-llama-swap) for concurrent latency, throughput and prefix reuse.
 
+Both Swift profiles passed [full-model greedy parity checks](qwen4/PERFORMANCE-3090.md#swift-pair-verification-on-2026-12-19) against their respective serial baselines.
+
 The [weight and cache comparison](qwen4/experiments/swift-gptq/README.md#weight-and-kv-sweep-on-2026-12-12) covers one coding trace and a four-prompt KV panel. [Earlier W8 decode measurements](qwen4/PERFORMANCE-3090.md#swift-w8-decode-fusion) used shorter windows and INT8 KV. The [optional Python expression helper](qwen4/swift_trace.py) improved exact matches from 35/48 to 43/48 on one list-processing template.
 
 For current Unbound serving results and the cold versus repeated prompt benchmark, see [RTX 3090 measurements](qwen4/PERFORMANCE-3090.md). With `--reuse-prefix --mtp 0`, this build keeps both an exact retry and a whole-chunk prefix on each GPU worker (about 124 MiB per worker for long prompts, plus 21 MiB with DFlash 2). The primary also keeps complete 512-token checkpoints in the host LRU. Sampling runs anew for each request. Before the expert routing fix, alternating two 401-token prompts with 32-token answers fell from 439.4 to 144.5 ms per request. Fresh greedy decode reached 216.3 tok/s at 128 tokens.
