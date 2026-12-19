@@ -418,6 +418,7 @@ check-glimmer:
 	python3 -B glimmer/test_edit.py
 	python3 -B glimmer/test_four.py
 	python3 -B glimmer/test_context_four.py
+	python3 -B glimmer/strata/test_inputs.py
 	@set -e; testbin=$$(mktemp); trap 'rm -f "$$testbin"' EXIT; \
 	    for test in uniform greedy mask; do \
 	        $(CXX) -std=c++20 -O2 -Wall -Wextra -Werror "glimmer/test_$$test.cpp" -o "$$testbin"; "$$testbin"; \
@@ -428,6 +429,8 @@ GLIMMER_RESULTS := glimmer/results/four
 check-glimmer-four:
 	$(LEAN) -DwarningAsError=true proofs/GlimmerFour.lean
 	$(LEAN) -DwarningAsError=true proofs/GlimmerSelect.lean
+	$(LEAN) -DwarningAsError=true proofs/glimmer/StrataBounds.lean
+	$(LEAN) -DwarningAsError=true --run proofs/glimmer/CheckStrata.lean glimmer/results
 	$(LEAN) -DwarningAsError=true --run proofs/glimmer/CheckGlimmer.lean glimmer/results/window-stock.jsonl glimmer/results/window-open.jsonl
 	$(LEAN) -DwarningAsError=true --run proofs/glimmer/CheckGlimmerContext.lean \
 	    $(GLIMMER_RESULTS)/context-stock.json $(GLIMMER_RESULTS)/context-open.json
