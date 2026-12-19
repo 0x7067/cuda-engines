@@ -14,6 +14,20 @@ if git -C "$src" apply --check ../../writer.patch 2>/dev/null; then
 else
     git -C "$src" apply --reverse --check ../../writer.patch
 fi
+# Keep experimental dispatch and token logging out of serving builds.
+for patch in ../../trace.patch ../../dispatch.patch; do
+    mode=()
+    if [[ ${GLIMMER_DIAGNOSTICS:-0} != 1 ]]; then
+        mode=(--reverse)
+    fi
+    if git -C "$src" apply "${mode[@]}" --check "$patch" 2>/dev/null; then
+        git -C "$src" apply "${mode[@]}" "$patch"
+    elif [[ ${GLIMMER_DIAGNOSTICS:-0} == 1 ]]; then
+        git -C "$src" apply --reverse --check "$patch"
+    else
+        git -C "$src" apply --check "$patch"
+    fi
+done
 cmp -s project.cuh "$src/ggml/src/ggml-cuda/glimmer-project.cuh" || cp project.cuh "$src/ggml/src/ggml-cuda/glimmer-project.cuh"
 export CUDA_HOME=${CUDA_ROOT:-$(awk '/^CUDA_ROOT *:=/{print $3;exit}' ../qwen/Makefile)}
 # Some runtime images ship nvcc without the NVIDIA management headers.

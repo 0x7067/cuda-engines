@@ -1,0 +1,69 @@
+diff --git i/tools/server/server-context.cpp w/tools/server/server-context.cpp
+index 7907794..c84ce1b 100644
+--- i/tools/server/server-context.cpp
++++ w/tools/server/server-context.cpp
+@@ -277,6 +277,21 @@ struct server_batch {
+     }
+ };
+
++// Opt-in test instrumentation. Never enable for user traffic.
++static void glimmer_trace(llama_context * ctx, int at, int row, int token,
++                          int draft, int width, int offset) {
++    static const bool enabled = std::getenv("GLIMMER_TRACE") != nullptr;
++    if (!enabled) return;
++    const float * logits = llama_get_logits_ith(ctx, row);
++    const int n = llama_vocab_n_tokens(llama_model_get_vocab(llama_get_model(ctx)));
++    int runner = token == 0 ? 1 : 0;
++    for (int j = 0; j < n; ++j) {
++        if (j != token && logits[j] > logits[runner]) runner = j;
++    }
++    fprintf(stderr, "GLTRACE %d %d %d %d %d %.9g %d %.9g\n",
++            at, width, offset, draft, token, logits[token], runner, logits[runner]);
++}
++
+ struct server_slot {
+     int id;
+
+@@ -4152,6 +4167,11 @@ private:
+         std::vector<server_slot *> generating;
+         std::vector<server_slot *> drafting;
+
++        // The two-token verifier only matches the single-stream dispatch.
++        static const bool solo = std::getenv("GLIMMER_SOLO") != nullptr;
++        const bool overlap = solo && std::count_if(slots.begin(), slots.end(),
++            [](const server_slot & s) { return s.is_processing(); }) > 1;
++
+         // determine which slots are generating and drafting
+         iterate(slots, [&](server_slot & slot) {
+             if (slot.state != SLOT_STATE_GENERATING || slot.task->type == SERVER_TASK_TYPE_TTS || slot.task->type == SERVER_TASK_TYPE_REALTIME) {
+@@ -4177,7 +4197,10 @@ private:
+                 const bool use_ckpt_tgt = ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL;
+                 const bool use_ckpt_dft = ctx_dft_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL;
+
+-                const int n_draft_max = slot.get_n_draft_max();
++                // Keep sampled requests on the target and never start a new
++                // speculative block in a mixed batch. Finish pending replays.
++                const bool defer = solo && (overlap || slot.use_spec_rejection());
++                const int n_draft_max = defer && slot.spec_draft.empty() ? 0 : slot.get_n_draft_max();
+
+                 if (n_draft_max > 0) {
+                     GGML_ASSERT(slot.can_speculate());
+@@ -5292,6 +5315,7 @@ private:
+             {
+                 scoped_timer timer(t_sampl, n_sampl);
+                 id = common_sampler_sample(slot.smpl.get(), slot.ctx_tgt, tok_idx);
++                glimmer_trace(slot.ctx_tgt, slot.stats.n_gen, tok_idx, id, -1, 0, 0);
+             }
+
+             slot.i_batch = -1;
+@@ -5372,6 +5396,10 @@ private:
+                     accepted = common_sampler_sample_and_accept_n(slot.smpl.get(), slot.ctx_tgt, spec_i_batch, slot.spec_draft);
+                 }
+
++                for (size_t i = 0; i < accepted.size(); ++i) {
++                    glimmer_trace(slot.ctx_tgt, slot.stats.n_gen + i, spec_i_batch[i], accepted[i],
++                                  i < n_draft ? slot.spec_draft[i] : -1, n_draft, i);
++                }
+                 GGML_ASSERT(accepted.size() >= 1);
+
+                 const uint32_t n_rollback = slot.spec_draft.size() + 1 - accepted.size();

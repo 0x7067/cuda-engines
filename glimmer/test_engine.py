@@ -1,4 +1,5 @@
 import io
+import os
 import json
 import unittest
 from contextlib import nullcontext, redirect_stdout
@@ -7,12 +8,23 @@ from unittest.mock import patch
 
 import engine
 import decode
+import verify_rows
+import verify_pool
 
 
 class EngineTest(unittest.TestCase):
     def setUp(self):
         self.args = SimpleNamespace(ctx=32768, port=18986, kv="f16", tokens=3,
                                     chat=False, repeats=2, sweep=[15])
+
+    def test_trace(self):
+        log = "startup\nGLTRACE 0 0 0 -1 2 6.5 3 6\nGLTRACE 1 2 0 3 4 7 3 6\n"
+        rows = verify_rows.parse(log, [2, 4])
+        ref = [rows[0], dict(rows[1], token=3, score=8)]
+        self.assertEqual(verify_rows.compare(ref, rows), dict(block=1, rejected=1, logit=1, token=1))
+        for invalid in ["", log.replace("1 2 0", "3 2 0"), log.replace("4 7", "5 7"), log.replace("6.5", "nan")]:
+            with self.assertRaises(ValueError):
+                verify_rows.parse(invalid, [2, 4])
 
     def test_profiles(self):
         target = engine.command(self.args, 0)
@@ -74,6 +86,53 @@ class EngineTest(unittest.TestCase):
                  patch.object(engine, "generate", side_effect=runs), redirect_stdout(io.StringIO()):
                 self.assertEqual(decode.compare(self.args), expected)
             self.assertIn("ngram-simple", engine.command(self.args, 0))
+
+    @patch.dict(os.environ, {"GLIMMER_MMVQ": "1"})
+    def test_pair_profile(self):
+        self.args.profiles = ["df2"]
+        self.args.prompts = ["code"]
+        self.args.pair = True
+        self.args.slots = 8
+        self.args.uncensored = False
+        flags = []
+
+        def capture(args, draft):
+            flags.append((draft, "GLIMMER_PAIR" in os.environ, "GLIMMER_MMVQ" in os.environ))
+            return nullcontext()
+
+        props = {"default_generation_settings": {"params": {"backend_sampling": False}}}
+        run = ([1, 2, 3], {"predicted_per_second": 20, "draft_n": 1})
+        with patch.object(engine, "server", side_effect=capture), \
+             patch.object(engine, "request", return_value=props), \
+             patch.object(engine, "generate", return_value=run), redirect_stdout(io.StringIO()):
+            self.assertEqual(decode.compare(self.args), 0)
+        self.assertEqual(flags, [(0, False, False), (2, True, False)])
+
+    @patch.dict(os.environ, {})
+    def test_pool(self):
+        self.args.clients = 2
+        self.args.uncensored = False
+        for changed in [False, True]:
+            def generate(args, prompt, count):
+                token = int(changed and "GLIMMER_PAIR" in os.environ)
+                return [token]*count, {"draft_n": 1}
+
+            with patch.object(engine, "server", return_value=nullcontext()), \
+                 patch.object(engine, "generate", side_effect=generate), redirect_stdout(io.StringIO()):
+                self.assertEqual(verify_pool.run(self.args), int(changed))
+
+    @patch.dict(os.environ, {"GLIMMER_TRACE": "1", "GLIMMER_MMVQ": "1"})
+    def test_serve_pair(self):
+        with patch("sys.argv", ["engine.py", "serve", "--slots", "8", "--kv", "q4_0", "--pair"]), \
+             patch.object(engine, "require_diagnostics") as require, \
+             patch.object(engine, "check_gpu"), patch.object(os, "execv") as launch:
+            engine.main()
+        require.assert_called_once()
+        cmd = launch.call_args.args[1]
+        self.assertEqual(cmd[cmd.index("--spec-draft-n-max")+1], "2")
+        self.assertEqual(os.environ["GLIMMER_SOLO"], "1")
+        self.assertNotIn("GLIMMER_TRACE", os.environ)
+        self.assertNotIn("GLIMMER_MMVQ", os.environ)
 
     def test_short_output(self):
         with patch.object(engine, "request", return_value={"tokens": [1, 2]}):

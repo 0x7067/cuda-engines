@@ -1,6 +1,7 @@
 """Muse Glimmer server and sequential greedy verifier for a 24 GiB 3090."""
 import argparse
 import json
+import mmap
 import os
 from pathlib import Path
 import socket
@@ -43,6 +44,13 @@ def command(args, draft):
                 "--spec-type", "draft-dflash", "--spec-draft-n-max", str(draft)]
     cmd.extend(getattr(args, "decode_flags", ()))
     return cmd
+
+
+def require_diagnostics():
+    with BINARY.open("rb") as f, mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as binary:
+        for key in (b"GLIMMER_PAIR", b"GLIMMER_VEC", b"GLIMMER_SOLO", b"GLIMMER_TRACE"):
+            if binary.find(key + b"\0") < 0:
+                raise SystemExit("Build with GLIMMER_DIAGNOSTICS=1 make glimmer first")
 
 
 def check_gpu():
@@ -143,6 +151,8 @@ def main():
     parser.add_argument("--kv", choices=["f16", "q8_0", "q4_0"], default="f16")
     parser.add_argument("--slots", type=int, choices=range(1, 9), default=1)
     parser.add_argument("--uncensored", action="store_true", help="Load the verified OpenUncensored projection")
+    parser.add_argument("--pair", action="store_true",
+                        help="experimental two-token DFlash with solo greedy drafting (diagnostic build)")
     parser.add_argument("--draft", type=int, choices=range(16), default=0)
     parser.add_argument("--sweep", nargs="+", type=int, choices=range(1, 16), default=[15])
     parser.add_argument("--chat", action="store_true", help="Use templated prompts including a long table")
@@ -151,7 +161,15 @@ def main():
     args = parser.parse_args()
     if args.tokens < 2 or args.repeats < 1 or args.ctx < 512:
         parser.error("Need at least 2 tokens, 1 repeat and 512 context")
-    if args.slots > 1 and (args.draft or args.mode == "bench"):
+    if args.pair:
+        if args.mode != "serve" or args.draft or args.kv != "q4_0" or args.slots != 8:
+            parser.error("--pair requires serve --slots 8 --kv q4_0 without --draft")
+        require_diagnostics()
+        os.environ.pop("GLIMMER_MMVQ", None)
+        os.environ.pop("GLIMMER_TRACE", None)
+        os.environ.update(GLIMMER_PAIR="1", GLIMMER_VEC="1", GLIMMER_SOLO="1")
+        args.draft = 2
+    elif args.slots > 1 and (args.draft or args.mode == "bench"):
         parser.error("Shared slots require target-only serving")
     if args.uncensored:
         import edit
@@ -163,7 +181,9 @@ def main():
     if args.mode == "bench":
         return bench(args)
     check_gpu()
-    if args.draft:
+    if args.pair:
+        print("Experimental DF2. Overlapping requests can differ from isolated output.", file=sys.stderr)
+    elif args.draft:
         print("Experimental DFlash-2: greedy parity failed on longer chat prompts.",
               file=sys.stderr, flush=True)
     os.execv(BINARY, command(args, args.draft))

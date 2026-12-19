@@ -126,3 +126,83 @@ four-token lookup with a three-token cap never proposed anything in
 [The verification proof](../proofs/Speculative.lean) assumes serial-equivalent
 target predictions. The observed divergences rule out relying on that
 assumption for these runs.
+
+## Two-token DFlash on SM86
+
+An opt-in diagnostic build changes small Q4_0 Flash Attention batches to use
+the one-query vector kernel. It scores the KV split as one query, then
+launches the whole verifier batch. In the unified cache a sliding-window
+list can contain keys that only earlier queries need. The kernel skips
+masked leading entries and checks that all dropped trailing entries are
+masked before realigning a 2,048-key window. The two-token draft cap keeps
+the verifier at three queries or fewer. The four-token prompt checkpoint
+retains its original dispatch. No draft weights were trained on the edit.
+
+On denguinho-server, RTX 3090 24 GiB, 300 W limit, CUDA 13.2, Q4_K target,
+Q4_0 KV, Flash Attention, 1,048,576 shared context and eight configured
+slots, the following are decode tokens/s for **one active request**.
+Each trial used 256 greedy tokens, ignored EOS, disabled prompt reuse and
+ran once after warmup. All 14 comparisons matched every generated ID.
+The longest prompt used 13,468 tokens. The 1M pool size is a capacity setting.
+
+| Prompt | Stock | Stock DF2 | Uncensored | Uncensored DF2 |
+|---|---:|---:|---:|---:|
+| Long table | 35.36 | 50.15 | 35.31 | 50.51 |
+| Edit | 44.12 | 69.40 | 43.88 | 68.60 |
+| Python | 44.55 | 60.79 | 44.41 | 58.35 |
+| Design | 44.37 | 58.55 | 44.38 | 56.54 |
+| Code | 44.59 | 74.45 | 44.25 | 77.15 |
+| Prose | 44.59 | 55.11 | 44.18 | 53.80 |
+| Copy | 44.51 | 77.77 | 44.11 | 80.44 |
+
+[Lean](../proofs/GlimmerRows.lean) proves the split scheduling identity for
+fixed padding and occupancy, plus the bounds and visibility conditions for
+the sliding window. The [log checker](../proofs/CheckGlimmer.lean) trusts
+data acquisition and checks the paired IDs and integer microsecond durations
+in [stock](results/window-stock.jsonl) and [edited](results/window-open.jsonl)
+logs. Total decode times were 41.629 → 28.639 s and 41.835 → 28.861 s.
+These checks do not establish universal floating-point parity or a latency guarantee.
+
+```bash
+lean -DwarningAsError=true proofs/GlimmerRows.lean
+lean -DwarningAsError=true --run proofs/CheckGlimmer.lean glimmer/results/window-{stock,open}.jsonl
+# Build after fetching the target, draft and edit as above. Use an idle GPU.
+GLIMMER_DIAGNOSTICS=1 make glimmer
+make check-glimmer
+python3 -B glimmer/decode.py --pair --profiles df2 --tokens 256 --repeats 1 --prompts long edit python design code prose copy
+python3 -B glimmer/decode.py --pair --profiles df2 --tokens 256 --repeats 1 --prompts long edit python design code prose copy --uncensored
+python3 -B glimmer/verify_rows.py glimmer/build/rows --uncensored
+python3 -B glimmer/verify_pool.py --uncensored
+python3 -B glimmer/verify_pool.py --uncensored --solo
+```
+
+The row diagnostic disables prompt checkpoints for both sides to isolate
+decode. Its indices are zero-based. It records synthetic token IDs and top
+scores before rollback. Keep GLIMMER_TRACE off for user traffic. The wider
+experimental matrix override disables few-row MMQ up to width eight. The
+diagnostic build also fixes generic Q4_K MMVQ to four warps for widths
+five to eight. A normal `make glimmer` removes both diagnostic patches.
+
+Eight simultaneous 96-token uncensored requests yielded 265.6 aggregate
+wall-clock tokens/s target-only and 321.1 with unrestricted DF2. Three
+DF2 outputs differed from the corresponding pooled controls. With
+`--solo`, the server skipped all proposals during overlap, matched all eight
+pooled controls, and resumed drafting on the following isolated request.
+That run measured 249.4 versus 268.5 target-only. Three pooled controls
+differed from isolated greedy outputs in both trials, so both pool checks
+intentionally exit nonzero. Keep the production pool on target-only.
+
+For a local experiment with the guard enabled, run the following after the
+diagnostic build with the GPU free. Omit `--uncensored` for stock. The guard
+only starts drafts on isolated greedy requests. It keeps the draft model in
+VRAM even during overlap. The stock and edited variants must run sequentially.
+
+```bash
+python3 -B glimmer/engine.py serve --slots 8 --kv q4_0 --ctx 1048576 --pair --uncensored
+```
+
+A separate uncensored Python run crossed the sliding-window boundary during
+generation. All 2,304 greedy IDs matched at 57.31 versus 41.48 tokens/s.
+The launcher also matched the saved 256-token Python control and proposed
+234 draft tokens. The original million-token retrieval result applies only
+to the production target-only configuration.
