@@ -120,10 +120,13 @@ def bench(args):
                 if draft and any(t.get("draft_n", 0) <= 0 for t in timings):
                     raise RuntimeError("No speculative work recorded")
                 passed &= mismatch is None
+                parity = "EXACT" if mismatch is None else f"DIFF@{mismatch}"
+                rate = statistics.median(t["predicted_per_second"] for t in timings)
+                print(f"draft={draft} {name} {rate:.2f} tok/s {parity}", file=sys.stderr, flush=True)
                 print(json.dumps(dict(draft=draft, prompt=name, ctx=args.ctx, kv=args.kv,
                       chat=args.chat,
-                      parity="EXACT" if mismatch is None else f"DIFF@{mismatch}",
-                      median_tps=statistics.median(t["predicted_per_second"] for t in timings),
+                      parity=parity,
+                      median_tps=rate,
                       timings=timings, tokens=[ids for ids, _ in runs])), flush=True)
     return 0 if passed else 1
 
