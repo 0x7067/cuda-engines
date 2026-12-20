@@ -5,7 +5,7 @@ profiles use one packed INT4 target with DFlash-2 across eight streams.
 Greedy text, stop sequences and automatic function calls run natively.
 The worker supports eight 65,536-position lanes or a single exclusive
 1,048,576-position lane, with 16 positions reserved for verification.
-The exclusive layout still needs hardware qualification. Sampling,
+The [OpenUncensored retrieval test](strata/README.md#million-token-retrieval) passed on a 3090. Sampling,
 strict structured output and oversized requests return HTTP 400.
 
 ## GGUF benchmark reference

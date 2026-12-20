@@ -1,0 +1,4 @@
+{"lane": 0, "prompt": 8, "generated": 64, "prefill_s": 0.02664396499949362, "decode_s": 0.14218538500063005, "sha256": "314476555e50f8382d364c7c371158a6a6101428c0a07079461e69ab202b7bd1"}
+{"lane": 1, "prompt": 1048048, "generated": 119, "prefill_s": 3779.393622877, "decode_s": 2.7081901080000534, "sha256": "de1535b8c68f9775de4fafa37c3c6ef47fd32c5ff8d8bdae4bac0c37fe7fcfcf"}
+{"lane": 0, "prompt": 8, "generated": 64, "prefill_s": 0.2230691469994781, "decode_s": 0.1419800200001191, "sha256": "314476555e50f8382d364c7c371158a6a6101428c0a07079461e69ab202b7bd1"}
+{"edited": true, "expected": ["39a9842b8f", "374ea5b63d", "8f645a3489"], "answer": "39a9842b8f 374ea5b63d 8f645a3489", "retrieval": true, "short_replay": true}

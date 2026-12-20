@@ -48,7 +48,34 @@ KV uses BF16. The scheduler launches all ready decodes, interleaves one
 shared prefill workspace. The [Lean bounds](../../proofs/glimmer/StrataBounds.lean)
 check attention scratch, KV indexing and verifier headroom under these
 launch limits. These checks do not establish peak memory use or retrieval
-quality. The new exclusive layout needs GPU qualification before rollout.
+quality. The following measurement covers one edited model run.
+
+## Million-token retrieval
+
+On 2026-12-20 the [resident worker](check_wide.py) on denguinho-server
+(RTX 3090, 24 GiB, 300 W, SM86, CUDA 13.2) ran OpenUncensored with
+packed INT4 weights, 4-bit global KV, BF16 sliding KV, greedy DFlash-2,
+128-row prefill and one exclusive 1,048,576-position lane. The prompt used
+1,048,048 tokens, reserving 512 for output and 16 for verification.
+The [captured result](../results/strata/resident-wide-open.jsonl) includes
+all three planted codes in order in the final answer. The same process
+returned to short mode and repeated the initial 64 generated IDs exactly.
+
+* Submission through first token took 3,779.39 s (277.31 prompt tokens/s),
+  including layout allocation and graph capture. Model load and tokenization
+  are excluded.
+* The remaining 118 of 119 output tokens took 2.708 s (43.57 tokens/s).
+* GPU memory sampled during prefill showed 115 MiB free. This is a narrow
+  margin. Do not colocate another model.
+
+This tests the worker protocol directly. It does not establish serial parity
+at 1M, stock-model accuracy, or full-length HTTP behavior. To reproduce
+after building, passing `make check` and confirming the GPU is free, run
+
+```bash
+base=/data/development/llama-serving/glimmer-cuda
+GLIMMER_EDIT="$base/edit-3dad515a57dd.f32" python3 -B glimmer/strata/check_wide.py --weights "$base/strata-1e3cad12"
+```
 
 ## Build and stage
 

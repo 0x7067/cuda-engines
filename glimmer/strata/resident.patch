@@ -278,7 +278,7 @@
 +}
 --- /dev/null
 +++ b/engine/src/glimmer15/runner/resident.cuh
-@@ -0,0 +1,209 @@
+@@ -0,0 +1,211 @@
 +// Included in glimmer_runner.cu after Rank. Only this thread touches CUDA,
 +// input and output. A slot can be recycled only at a synchronized boundary.
 +struct ResidentLane {
@@ -374,6 +374,8 @@
 +    }
 +    void collect_prefill(){
 +        rank->sync();
++        if(prompt>resident::short_capacity && cursor%32768==0)
++            cerr<<"wide prefill "<<cursor<<"/"<<prompt<<"\n";
 +        if(cursor==prompt){
 +            int anchor=rank->anchor();
 +            emit(&anchor,1);
