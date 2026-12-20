@@ -1,0 +1,24 @@
+--- a/engine/src/glimmer15/runner/glimmer_runner.cu
++++ b/engine/src/glimmer15/runner/glimmer_runner.cu
+@@ -13,4 +13,5 @@
+ #include "resident_input.hpp"
+ #include "suffix.hpp"
++#include "load_pair.hpp"
+ #include <iostream>
+ #include <cstring>
+--- a/engine/src/glimmer15/runner/resident.cuh
++++ b/engine/src/glimmer15/runner/resident.cuh
+@@ -184,5 +184,5 @@
+
+ int run_resident(const string& root){
+-    Weights wt(root+"/packed-int4",false),dr(root+"/packed-int4-assistant",true);
++    auto models=resident::Models::load(root);
+     Mesh mesh(1,false);
+     // Array element zero owns the immutable model and prefill scratch. Its
+@@ -193,5 +193,5 @@
+         lanes[i].backup=capacity==resident::capacity
+             ?reinterpret_cast<unsigned char*>(lanes[0].rank->prefill_partial):nullptr;
+-        lanes[i].rank=std::make_unique<Rank>(mesh,0,wt,dr,capacity,
++        lanes[i].rank=std::make_unique<Rank>(mesh,0,models.target,models.assistant,capacity,
+                                             i?lanes[0].rank.get():nullptr,true);
+         // Short requests prefer lane zero. Tie its backup to rank one's

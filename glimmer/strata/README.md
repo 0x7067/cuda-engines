@@ -301,6 +301,21 @@ base=/data/development/llama-serving/glimmer-cuda
 GLIMMER_EDIT="$base/edit-3dad515a57dd.f32" python3 -B glimmer/strata/check_wide.py --weights "$base/strata-1e3cad12"
 ```
 
+## Profile startup
+
+The [resident loader](load_pair.hpp) overlaps assistant validation with
+the four target shards. Both weight sets must pass all original checks
+before CUDA initialization. An exception in either constructor aborts
+startup. The process only reads pinned files and keeps the same mappings.
+
+On denguinho-server the [CPU test](../results/strata/load-pair.txt)
+averaged 11.86 seconds sequentially and 9.08 seconds concurrently
+(two runs each, serial then parallel then parallel then serial, weights
+already in the OS file cache). This excludes GPU upload, packing, proxy
+routing and inference. After `make glimmer`, run
+`bash glimmer/strata/bench_load.sh /data/development/llama-serving/glimmer-cuda/strata-1e3cad12`
+to compare the two paths without acquiring the GPU.
+
 ## Build and stage
 
 Run from the repository root on the serving host. Use CUDA 13.2, CMake,

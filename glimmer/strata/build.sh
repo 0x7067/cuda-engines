@@ -28,9 +28,10 @@ patch --batch --fuzz=0 -d "$tree" -p1 < strata/prefix.patch
 patch --batch --fuzz=0 -d "$tree" -p1 < strata/wide.patch
 patch --batch --fuzz=0 -d "$tree" -p1 < strata/suffix.patch
 patch --batch --fuzz=0 -d "$tree" -p1 < strata/gate.patch
+patch --batch --fuzz=0 -d "$tree" -p1 < strata/load.patch
 src=$tree/engine/src/glimmer15
 cp project.cuh "$src/runner/glimmer-project.cuh"
-cp strata/suffix.hpp "$src/runner/"
+cp strata/suffix.hpp strata/load_pair.hpp "$src/runner/"
 
 # Use the upstream kernel recipes and dependencies. Skip GPU probes and
 # benchmark binaries. Compile only the patched runner with the serving flags.

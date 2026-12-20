@@ -1,0 +1,4 @@
+serial 11.822 s target=1463 assistant=153
+parallel 8.995 s target=1463 assistant=153
+parallel 9.168 s target=1463 assistant=153
+serial 11.901 s target=1463 assistant=153
