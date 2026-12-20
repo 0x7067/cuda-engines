@@ -48,6 +48,8 @@ cmake -S "$out/src" -B "$out/obj" -DCMAKE_BUILD_TYPE=Release \
     -DCMAKE_CXX_FLAGS="-O3 -fno-math-errno" -DNVCC="$cuda/bin/nvcc"
 cmake --build "$out/obj" -j "${JOBS:-8}" --target resident_objects check_layout test_requests
 ctest --test-dir "$out/obj" --output-on-failure
+c++ -std=c++20 -O2 -Wall -Wextra -Werror -I"$src/runner" strata/test_resident.cpp -o "$tree/test_resident"
+"$tree/test_resident"
 
 # Ubuntu 26.04's static libcrypto also uses the jitterentropy archive.
 # Supply its dev package locally when missing, without touching the host.

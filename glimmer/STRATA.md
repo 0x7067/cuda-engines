@@ -3,9 +3,8 @@
 On 2026-12-19, Strata accelerated its own greedy decoder by **3.96× stock**
 and **3.62× with OpenUncensored** across seven prompts. It changed 13 of
 14 outputs compared with the original GGUF engine. The [resident
-server](strata/README.md) uses Strata for ordinary greedy requests and
-keeps the target-only binary `b16ba4329bc6` for extended context and
-sampling. The comparisons below predate that change.
+server](strata/README.md) uses Strata exclusively. The comparisons
+below predate native tool and stop support.
 
 ## Single session
 

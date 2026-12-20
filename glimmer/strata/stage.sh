@@ -7,8 +7,6 @@ cache=/data/development/model-cache/glimmer/strata-1e3cad12
 weights="$base/${cache##*/}"
 runner=../build/strata-serving/bin/glimmer-resident
 test -x "$runner"
-test -x "$base/glimmer-cuda-b16ba4329bc6"
-test -r "$base/target-ded20b3bb3e9.gguf"
 test -r "$base/edit-3dad515a57dd.f32"
 manifest=$PWD/weights.sha256
 if [[ ! -e $weights ]]; then

@@ -1,15 +1,21 @@
 # Muse Glimmer 1.5 30B on the RTX 3090
 
-[Resident Strata](strata/README.md) serves greedy text by default for both CLIProxy aliases on the RTX 3090. It shares one packed INT4 target and DFlash-2 assistant across eight streams. Longer requests, sampling, tools and other advanced options switch automatically to the shared 1,048,576-position GGUF server.
+Build [resident Strata](strata/README.md) with `make glimmer`. Both Muse
+profiles use one packed INT4 target with DFlash-2 across eight streams.
+Greedy text, stop sequences and automatic function calls run natively.
+The worker supports eight 65,536-position lanes or a single exclusive
+1,048,576-position lane, with 16 positions reserved for verification.
+The exclusive layout still needs hardware qualification. Sampling,
+strict structured output and oversized requests return HTTP 400.
 
-## Standalone GGUF server
+## GGUF benchmark reference
 
 This text server builds [llama.cpp at 075e6c75](https://github.com/ggml-org/llama.cpp/tree/075e6c75d97b12089026c8cfa78256ae3ba183da) for SM86 with static CUDA libraries, CUDA graphs, Flash Attention and up to eight shared slots. It uses [Meta’s matched QAT INT4 GGUFs](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-GGUF/tree/916bf4e6737f6e99751310a7d4c569f21da516aa). No vision projector is downloaded.
 
 From the repository root, use Linux x86-64 with Git, CMake, a C++ compiler, CUDA 13.2, curl, dpkg-deb, aria2c and Python 3. Set `CUDA_ROOT` to override the toolkit path from qwen/Makefile. Allow 18 GB on the model volume.
 
 ```bash
-make glimmer check-glimmer
+make glimmer-gguf check-glimmer
 python3 glimmer/fetch.py
 # Unload other engines first. Verify the GPU is free.
 nvidia-smi
@@ -175,7 +181,7 @@ These checks do not establish universal floating-point parity or a latency guara
 lean -DwarningAsError=true proofs/GlimmerRows.lean
 lean -DwarningAsError=true --run proofs/glimmer/CheckGlimmer.lean glimmer/results/window-{stock,open}.jsonl
 # Build after fetching the target, draft and edit as above. Use an idle GPU.
-GLIMMER_DIAGNOSTICS=1 make glimmer
+GLIMMER_DIAGNOSTICS=1 make glimmer-gguf
 make check-glimmer
 python3 -B glimmer/decode.py --pair --profiles df2 --tokens 256 --repeats 1 --prompts long edit python design code prose copy
 python3 -B glimmer/decode.py --pair --profiles df2 --tokens 256 --repeats 1 --prompts long edit python design code prose copy --uncensored
@@ -189,7 +195,7 @@ decode. Its indices are zero-based. It records synthetic token IDs and top
 scores before rollback. Keep GLIMMER_TRACE off for user traffic. The wider
 experimental matrix override disables few-row MMQ up to width eight. The
 diagnostic build also fixes generic Q4_K MMVQ to four warps for widths
-five to eight. A normal `make glimmer` removes both diagnostic patches.
+five to eight. A normal `make glimmer-gguf` removes both diagnostic patches.
 
 Eight simultaneous 96-token uncensored requests yielded 265.6 aggregate
 wall-clock tokens/s target-only and 321.1 with unrestricted DF2. Three

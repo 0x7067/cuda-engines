@@ -8,26 +8,26 @@ import sys
 
 
 SLOTS = 8
-CAPACITY = 65536
-CONTEXT = 1_048_576
-MAX_OUTPUT = 32768
+SHORT_CAPACITY = 65_536
+CAPACITY = 1_048_576
+MAX_OUTPUT = CAPACITY - 17  # One prompt token and 16 verifier positions.
+WIDE_LANE = 1
 
 
 class Unavailable(Exception):
     pass
 
 
-async def spawn(cmd, *, stdio):
+async def spawn(cmd):
     env = {k: v for k, v in os.environ.items()
            if not k.startswith("GLIMMER_") and k not in ("LLAMA_API_TOKEN", "LLAMA_API_KEY")}
     if os.environ.get("GLIMMER_EDIT"):
         env["GLIMMER_EDIT"] = os.environ["GLIMMER_EDIT"]
     env["OMP_NUM_THREADS"] = "6"
-    channel = asyncio.subprocess.PIPE if stdio else asyncio.subprocess.DEVNULL
     # A parent death signal also covers an abrupt llama-swap eviction.
     return await asyncio.create_subprocess_exec(
         sys.executable, "-IS", str(Path(__file__).resolve()), str(os.getpid()), *cmd,
-        stdin=channel, stdout=channel, env=env)
+        stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, env=env)
 
 
 async def stop(proc):
@@ -53,7 +53,7 @@ class Native:
         self.done = {}
 
     async def start(self):
-        self.process = await spawn(self.cmd, stdio=True)
+        self.process = await spawn(self.cmd)
         line = await asyncio.wait_for(self.process.stdout.readline(), timeout=300)
         if not line:
             raise Unavailable("Strata exited during load")
@@ -120,98 +120,63 @@ class Native:
             await self.reader
 
 
-class GGUF:
-    name = "gguf"
-
-    def __init__(self, binary, model, alias, port, http):
-        self.http = http
-        self.process = None
-        self.url = f"http://127.0.0.1:{port}"
-        self.cmd = [binary, "--host", "127.0.0.1", "--port", str(port), "-m", model,
-                    "-a", alias, "-ngl", "999", "-np", str(SLOTS), "--kv-unified",
-                    "--kv-unified-preempt", "--cont-batching", "-c", str(CONTEXT),
-                    "-fa", "on", "-ctk", "q4_0", "-ctv", "q4_0", "--fit", "off",
-                    "--no-ui", "-ub", "512", "-b", "2048", "--threads-http", "16",
-                    "--timeout", "14400", "--sse-ping-interval", "10"]
-
-    async def start(self):
-        from aiohttp import ClientError
-        import socket
-        # Never route a request to an unrelated listener.
-        with socket.socket() as probe:
-            probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-            probe.bind(("127.0.0.1", int(self.cmd[4])))
-        self.process = await spawn(self.cmd, stdio=False)
-        async with asyncio.timeout(300):
-            while self.healthy:
-                try:
-                    async with self.http.get(self.url + "/health", timeout=2) as response:
-                        if response.status == 200:
-                            return
-                except (ClientError, asyncio.TimeoutError):
-                    pass
-                await asyncio.sleep(0.2)
-        raise Unavailable("GGUF exited during load")
-
-    @property
-    def healthy(self):
-        return self.process is not None and self.process.returncode is None
-
-    async def close(self):
-        if self.process:
-            await stop(self.process)
-
-
 class Pool:
-    """FIFO admission. A pending switch prevents new leases on the old model."""
+    """Share one resident worker and drain outstanding leases before recovery."""
 
-    def __init__(self, factories):
-        self.factories = factories
+    def __init__(self, factory):
+        self.factory = factory
         self.worker = None
         self.gate = asyncio.Lock()
         self.idle = asyncio.Event()
         self.idle.set()
         self.free = set(range(SLOTS))
-        self.available = asyncio.Semaphore(SLOTS)
-        self.switching = False
+        self.available = asyncio.Event()
+        self.available.set()
+        self.loading = False
 
-    async def _switch(self, name):
-        await self.idle.wait()
-        self.switching = True
+    async def _load(self):
+        self.loading = True
         try:
             await self.close()
-            worker = self.factories[name]()
+            worker = self.factory()
             try:
                 await worker.start()
             except BaseException:
                 await worker.close()
                 raise
             self.worker = worker
-            print(f"Glimmer ready on {name}", file=sys.stderr, flush=True)
+            print(f"Glimmer ready on {worker.name}", file=sys.stderr, flush=True)
         finally:
-            self.switching = False
+            self.loading = False
 
     @asynccontextmanager
-    async def lease(self, name):
+    async def lease(self, required=0):
+        if not 0 <= required <= CAPACITY:
+            raise ValueError("invalid Strata context budget")
+        wide = required > SHORT_CAPACITY
+        # asyncio.Lock is FIFO. Hold it through admission so later short requests
+        # cannot starve a wide request while the existing leases drain.
         async with self.gate:
-            if not self.worker or self.worker.name != name or not self.worker.healthy:
-                # A client going away must not leave a half-loaded engine on the GPU.
+            await (self.idle if wide else self.available).wait()
+            if not self.worker or not self.worker.healthy:
                 await self.idle.wait()
-                task = asyncio.create_task(self._switch(name))
+                # A disconnected client must not strand a partial load on the GPU.
+                task = asyncio.create_task(self._load())
                 try:
                     await asyncio.shield(task)
                 except asyncio.CancelledError:
                     await task
                     raise
-            await self.available.acquire()
-            lane = min(self.free)
+            lane = WIDE_LANE if wide else min(self.free)
             self.free.remove(lane)
             self.idle.clear()
+            if wide or not self.free:
+                self.available.clear()
         try:
             yield self.worker, lane
         finally:
             self.free.add(lane)
-            self.available.release()
+            self.available.set()
             if len(self.free) == SLOTS:
                 self.idle.set()
 

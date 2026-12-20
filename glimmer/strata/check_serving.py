@@ -1,10 +1,8 @@
 """Exercise an idle Glimmer adapter directly, one alias at a time.
 
-    python3 -B glimmer/strata/check_serving.py http://127.0.0.1:18986 muse-glimmer-1.5-30b --long
+    python3 -B glimmer/strata/check_serving.py http://127.0.0.1:18986 muse-glimmer-1.5-30b
 
-Repeat with muse-glimmer-1.5-30b-uncensored on its own adapter. By default
-the test switches once to GGUF and then back to Strata. --long adds a
-65k+ retrieval during the same GGUF visit. --skip-swaps tests Strata only.
+Repeat with muse-glimmer-1.5-30b-uncensored on its own adapter.
 Only status and counts are reported. No requests go through CLIProxy.
 """
 import argparse
@@ -14,7 +12,6 @@ import hashlib
 import http.client
 import ipaddress
 import json
-import random
 import threading
 import time
 from urllib.parse import urlsplit
@@ -47,8 +44,8 @@ class Client:
         self.port, self.model = parsed.port, model
 
     @contextmanager
-    def request(self, path, body=None, engine="strata"):
-        # No environment proxies, redirects or credentials. A cold swap can take minutes.
+    def request(self, path, body=None, *, expected=200):
+        # No environment proxies, redirects or credentials.
         conn = http.client.HTTPConnection(self.host, self.port, timeout=180)
         try:
             if body is None:
@@ -56,9 +53,9 @@ class Client:
             else:
                 conn.request("POST", path, json.dumps(body), {"Content-Type": "application/json"})
             with conn.getresponse() as response:
-                check(response.status == 200, f"{path} HTTP {response.status}")
-                if body is not None:
-                    check(response.getheader("X-Glimmer-Engine") == engine, f"{path} expected {engine}")
+                check(response.status == expected, f"{path} HTTP {response.status}")
+                if body is not None and expected == 200:
+                    check(response.getheader("X-Glimmer-Engine") == "strata", f"{path} expected strata")
                 yield response
         finally:
             conn.close()
@@ -67,19 +64,19 @@ class Client:
         with self.request(path) as response:
             return json.load(response)
 
-    def health(self, engine):
+    def health(self):
         status = self.get("/health")
         check(status["status"] == "ok" and status["model"] == self.model and
-              status["backend"] == engine, f"expected healthy {engine} and requested alias")
+              status["backend"] == "strata", "expected healthy Strata and requested alias")
 
-    def check_idle_metrics(self, engine):
+    def check_idle_metrics(self):
         self.idle()
-        self.health(engine)
+        self.health()
         with self.request("/metrics") as response:
             check(response.headers.get_content_type() == "text/plain" and
                   b"glimmer_slots_busy 0" in response.read().splitlines(),
                   "monitoring scrape consumed a slot or returned invalid metrics")
-        self.health(engine)
+        self.health()
 
     def busy(self):
         slots = self.get("/slots")
@@ -93,12 +90,12 @@ class Client:
             check(time.monotonic() < deadline, "slots did not drain")
             time.sleep(0.05)
 
-    def generate(self, *, engine="strata", stream=False, temperature=0, **params):
+    def generate(self, *, stream=False, **params):
         chat = "messages" in params
-        body = dict(model=self.model, stream=stream, temperature=temperature, **params)
+        body = dict(model=self.model, stream=stream, temperature=0, **params)
         if stream:
             body["stream_options"] = {"include_usage": True}
-        with self.request(CHAT if chat else TEXT, body, engine) as response:
+        with self.request(CHAT if chat else TEXT, body) as response:
             if stream:
                 text, digest, finish, usage = read_stream(response, chat, self.model)
             else:
@@ -209,56 +206,34 @@ def raw_and_cancel(client):
     return one
 
 
-def long_retrieval(client):
-    # Use the GGUF tokenizer to avoid a dependency on the packed model files.
-    def encode(text, bos=False):
-        body = dict(content=text, add_special=bos, parse_special=True)
-        with client.request("/tokenize", body, "gguf") as response:
-            return json.load(response)["tokens"]
-
-    head = encode("<|start|>user<|message|>The verification code for TOPAZ is 481237.\n", True)
-    rng = random.Random(492109)
-    ledger = encode("".join(f"{i:06d},{rng.randrange(10**6):06d},{rng.randrange(10**6):06d}\n"
-                            for i in range(9000)))
-    tail = encode("\nReturn only the verification code for TOPAZ."
-                  "<|eot|><|start|>assistant to=user<|message|>")
-    ids = head + ledger[:65536] + tail
-    check(len(ids) > 65536, "ledger too short")
-    answer = client.generate(engine="gguf", prompt=ids, max_tokens=16)
-    check(answer[3] == len(ids) and answer[0].strip() == "481237", "long retrieval failed")
-    return len(ids)
-
-
 def run(args):
     client = Client(args.url, args.model)
-    client.check_idle_metrics("strata")
+    client.check_idle_metrics()
     peak = concurrent_replay(client)
     one = raw_and_cancel(client)
-    count = 0
-    if not args.skip_swaps:
-        try:
-            client.generate(engine="gguf", prompt=CODE, temperature=0.6, max_tokens=16)
-            client.check_idle_metrics("gguf")
-            stopped = client.generate(engine="gguf", prompt=UTF8 * 16, stop=[" 東京\nca"], max_tokens=24)
-            check(stopped[0] == "café 🌐" and stopped[2] == "stop", "UTF-8 stop failed")
-            if args.long:
-                count = long_retrieval(client)
-        finally:
-            check(client.generate(prompt=CODE, max_tokens=1) == one, "post-swap replay mismatch")
-    client.health("strata")
-    client.idle()
+    # Exercise wide allocation and graph reuse before returning to short lanes.
+    wide = dict(prompt=[28] * 65537, max_tokens=2)
+    check(client.generate(**wide) == client.generate(**wide, stream=True), "wide replay failed")
+    check(client.generate(prompt=CODE, max_tokens=1) == one, "short recovery failed")
+    for stream in (False, True):
+        stopped = client.generate(prompt=UTF8 * 16, stop=[" 東京\nca"], max_tokens=24, stream=stream)
+        check(stopped[0] == "café 🌐" and stopped[2] == "stop", "UTF-8 stop failed")
+    for params in (dict(prompt=CODE, temperature=0.6), dict(prompt=[28] * 1048576, temperature=0)):
+        body = dict(model=args.model, max_tokens=16, **params)
+        with client.request(TEXT, body, expected=400) as response:
+            check(json.load(response)["error"]["message"], "missing rejection reason")
+        client.check_idle_metrics()
+    check(client.generate(prompt=CODE, max_tokens=1) == one, "post-rejection replay mismatch")
+    client.check_idle_metrics()
     return dict(model=args.model, peak_slots=peak, exact_chat_replays=len(CODES),
-                raw_tokens=256, cancel_recovery=True, gguf_swap=not args.skip_swaps,
-                long_prompt_tokens=count, final_backend="strata")
+                raw_tokens=256, cancel_recovery=True, native_stop=True,
+                sampling_rejected=True, overflow_rejected=True, final_backend="strata")
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("url")
     parser.add_argument("model")
-    mode = parser.add_mutually_exclusive_group()
-    mode.add_argument("--long", action="store_true")
-    mode.add_argument("--skip-swaps", action="store_true")
     try:
         print(json.dumps(run(parser.parse_args())))
     except Failure as exc:

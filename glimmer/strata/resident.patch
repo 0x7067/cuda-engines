@@ -115,21 +115,22 @@
              size_t bytes=(j%4==3?size_t(capacity)*80:t::ring*256)*kv/128;
              w.keys[j]=mem.alloc<char>(bytes);w.values[j]=mem.alloc<char>(bytes);
          }
-@@ -372,7 +392,12 @@
+@@ -372,7 +392,13 @@
          w.state=mem.alloc<t::State>(1);w.res=b(H);w.branch=b(H);w.x=b(std::max(ff,H));
          w.q=b(q);w.k=b(kv);w.v=b(kv);w.gate=b(q);w.g=b(ff);w.up=b(ff);w.taps=b(5*H);
          w.z={mem.alloc<signed char>(batch*I),mem.alloc<half>(batch),mem.alloc<int>(batch*80),mem.alloc<float>(batch),0};
 -        w.partial=mem.alloc<t::Partial>(size_t(batch)*cfg.heads*((std::max(capacity,t::ring+cfg.chunk)+cfg.chunk-1)/cfg.chunk));
++        if(resident)cfg.chunk=capacity>resident::short_capacity?1024:256;
 +        require(cfg.chunk==256||cfg.chunk==512||cfg.chunk==1024,"invalid attention chunk");
 +        const size_t partial_stride=size_t(cfg.heads)*((std::max(capacity,t::ring+cfg.chunk)+cfg.chunk-1)/cfg.chunk);
 +        // Each stream can decode 16 rows independently. The scheduler grants
 +        // exclusive use of one larger partial buffer to a single prefill.
 +        w.partial=mem.alloc<t::Partial>((resident?16:batch)*partial_stride);
-+        if(resident)prefill_partial=owner?owner->prefill_partial:mem.alloc<t::Partial>(batch*partial_stride);
++        if(resident)prefill_partial=owner&&capacity<=owner->allocation?owner->prefill_partial:mem.alloc<t::Partial>(batch*partial_stride);
          concat=b(std::max({ff*2,q*2+kv*2,5*H}));
          sum=mem.alloc<float>(batch*H);tmp=mem.alloc<float>(batch*H);
          logits=mem.alloc<float>(((teacher||save)?16:2)*V/n);hits=mem.alloc<d::Candidate>(16);
-@@ -382,7 +407,12 @@
+@@ -382,7 +408,12 @@
          size=(batch>128?132ULL:80ULL)<<20;
          scratch=mem.alloc<char>(size);
          CU(cudaMemset(hits,0,sizeof(*hits)*16));CU(cudaMemset(w.z.amax,0,64));
@@ -143,7 +144,7 @@
          cerr<<"rank "<<id<<" device bytes "<<mem.bytes<<"\n";
      }
      void select_method(string method,int width){
-@@ -702,6 +732,7 @@
+@@ -702,6 +733,7 @@
      }
  };
  #include "prefill_bench.cuh"
@@ -151,7 +152,7 @@
  struct Case {
      string topology,mode,precision,wire,path;
      int tokens;
-@@ -957,6 +988,10 @@
+@@ -957,6 +989,10 @@
  }
  int main(int argc,char** argv){
      try{
@@ -177,7 +178,7 @@
 +#include <vector>
 +
 +namespace resident {
-+constexpr int slots=8, capacity=65536, max_output=32768;
++constexpr int slots=8, short_capacity=65536, capacity=1048576, max_output=capacity-17;
 +constexpr size_t max_line=size_t(capacity)*16+256;
 +
 +// Strict, non-recursive grammar for the two fixed stdio fields. Reject
@@ -277,7 +278,7 @@
 +}
 --- /dev/null
 +++ b/engine/src/glimmer15/runner/resident.cuh
-@@ -0,0 +1,180 @@
+@@ -0,0 +1,209 @@
 +// Included in glimmer_runner.cu after Rank. Only this thread touches CUDA,
 +// input and output. A slot can be recycled only at a synchronized boundary.
 +struct ResidentLane {
@@ -289,7 +290,7 @@
 +    // One entry per prefill operation, independent of prompt length. Decode
 +    // keeps the common short buckets and a bounded number of larger graphs.
 +    PrefillGraph early,full,tail;
-+    std::array<std::unique_ptr<Graph>,8> decode;
++    std::array<std::unique_ptr<Graph>,12> decode;
 +    int id=0,prompt=0,cursor=0,generated=0,limit=0;
 +
 +    bool active() const{return limit>0;}
@@ -336,7 +337,8 @@
 +        // bound after 2048. Match its attention algorithm even when a large
 +        // generation budget crosses the 32-partition merge threshold.
 +        const int bound=prompt+limit+16;
-+        return bucket(need>2048&&bound>8192?std::max(need,8193):need);
++        const int threshold=32*rank->cfg.chunk;
++        return bucket(need>2048&&bound>threshold?std::max(need,threshold+1):need);
 +    }
 +    void engine(int width,bool prefill){
 +        Rank& r=*rank;
@@ -351,7 +353,9 @@
 +        int rows=left>=128?128:std::min(left,16);
 +        const bool last=rows==left;
 +        const bool draft=cursor+rows>prompt-d::W;
-+        int width=bucket(prompt+limit+16);
++        // Avoid launching empty partitions up to 1M during early prefill.
++        int width=r.allocation>resident::short_capacity
++            ?bucket(std::max(resident::short_capacity,cursor+rows+16)):bucket(prompt+limit+16);
 +        if(last){
 +            // A ragged final block must preserve its real row count. Never
 +            // push padding into the draft ring or the prompt's KV history.
@@ -403,12 +407,31 @@
 +    // Array element zero owns the immutable model and prefill scratch. Its
 +    // lifetime encloses the seven borrowers, including their graph instances.
 +    std::array<ResidentLane,resident::slots> lanes;
-+    for(int i=0;i<resident::slots;i++){
++    auto allocate=[&](int i,int capacity){
 +        lanes[i].id=i;
-+        lanes[i].rank=std::make_unique<Rank>(mesh,0,wt,dr,resident::capacity,
++        lanes[i].rank=std::make_unique<Rank>(mesh,0,wt,dr,capacity,
 +                                            i?lanes[0].rank.get():nullptr,true);
-+    }
++    };
++    for(int i=0;i<resident::slots;i++)allocate(i,resident::short_capacity);
 +    CU(cudaDeviceSynchronize());
++    bool wide=false;
++    auto resize=[&](bool want_wide){
++        if(want_wide==wide)return true;
++        if(std::any_of(lanes.begin(),lanes.end(),[](const auto& l){return l.active();}))return false;
++        // Keep rank zero (including model and assistant) resident. Destroy
++        // captured graphs before freeing any pointers they reference.
++        CU(cudaDeviceSynchronize());
++        for(int i=1;i<resident::slots;i++){
++            auto& lane=lanes[i];
++            lane.early={};lane.full={};lane.tail={};lane.decode={};
++            lane.rank.reset();
++        }
++        if(want_wide)allocate(1,resident::capacity);
++        else for(int i=1;i<resident::slots;i++)allocate(i,resident::short_capacity);
++        CU(cudaDeviceSynchronize());
++        wide=want_wide;
++        return true;
++    };
 +    cout<<"{\"ready\":true,\"slots\":"<<resident::slots<<",\"capacity\":"<<resident::capacity<<"}"<<std::endl;
 +
 +    resident::Input input;
@@ -428,7 +451,14 @@
 +            }
 +        }else if(lane.active()){
 +            ResidentLane::fail(req.lane,"lane busy");
-+        }else lane.start(req);
++        }else{
++            bool large=req.ids.size()+req.limit+16>resident::short_capacity;
++            if((large&&req.lane!=1)||!resize(large)){
++                ResidentLane::fail(req.lane,"incompatible lane allocation");
++                return;
++            }
++            lane.start(req);
++        }
 +    };
 +    int next=0;
 +    while(true){

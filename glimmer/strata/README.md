@@ -5,28 +5,41 @@ through CLIProxy. Both support streaming and eight active requests on a
 single loaded profile. Only the second profile applies the 104 verified
 OpenUncensored projections. Switching profiles reloads the model.
 
-## Automatic routing
+## One resident engine
 
-* Ordinary OpenAI chat and text completions with zero or omitted temperature
-  use packed INT4 Strata with DFlash-2. Omitted reasoning effort defaults
-  to low. A request fits when prompt tokens + output allowance + 16 ≤ 65,536.
-  The default output allowance is 32,768.
-* Longer requests, explicit sampling, tools, stops, structured output and
-  other unsupported native options go to the existing GGUF server. Its
-  eight slots share 1,048,576 positions with Q4_0 keys and values. It uses
-  target-only decode. Support for advanced options follows llama.cpp.
-* A switch waits for active leases to drain before unloading the current
-  worker. New requests queue in order. Cold loads can take tens of seconds.
-  Alternating between backends or profiles pays that cost repeatedly.
-  The adapter accepts up to 64 in-flight requests and returns HTTP 429 above
-  that limit. The adapter listens only on loopback. Its `/health` reports
-  the backend and `/slots` reports lease occupancy. The adapter serves
-  `glimmer_slots_busy` on `/metrics` without leasing a slot or switching
-  workers. Use that endpoint for monitoring. The llama.cpp-specific
-  `/props` endpoint loads GGUF to report its actual settings.
-* The [two targets](../STRATA.md#what-the-token-differences-mean) can make
-  different greedy choices. Request options and output budgets can change
-  which target runs. The native parity reference is serial Strata.
+Both profiles use packed INT4 Strata with DFlash-2. The adapter never
+starts llama.cpp. Unsupported generation options return HTTP 400 before
+leasing a lane. Unknown endpoints return 404. The separate GGUF build
+remains available for historical benchmark comparisons.
+
+* POST to `/v1/chat/completions` or `/v1/completions` with zero or omitted
+  temperature. Reasoning effort defaults to low. Allow 16 verifier positions
+  per request. Prompt plus output must fit 1,048,560 tokens.
+  Omitted output limits use the smaller of 32,768 and the remaining space.
+  Set an explicit output budget to generate longer responses.
+* Up to eight requests fit concurrently when each uses at most 65,536
+  positions including verifier space. Larger requests wait for active lanes
+  to drain, then run exclusively. Later requests queue in arrival order.
+  The adapter and CUDA worker both enforce exclusivity. The worker keeps
+  the weights on lane zero, destroys the other seven lanes and their graphs,
+  and allocates a 1,048,576-position cache on lane one with 1,024-wide
+  attention chunks. Consecutive long requests reuse it. The next short
+  request restores the eight-lane layout without reloading the model.
+* Text supports up to four stop strings of 1–256 characters each. Matches
+  span UTF-8 and verifier boundaries. Usage counts through the matching token.
+* Chat accepts OpenAI function tools with automatic selection and tool-result
+  history. Streaming emits complete calls at the end of the turn. Arguments
+  use the declared top-level JSON types. Callers must validate the complete
+  schema before execution. Malformed calls produce an error. Forced choices,
+  strict schemas, disabling parallel calls and combining tools with stops
+  are unsupported.
+* Sampling, penalties, grammar-constrained JSON, longer contexts and
+  llama.cpp-specific endpoints are unavailable. Clients relying on those
+  features need the previous release. The [benchmark](../STRATA.md)
+  explains why serial Strata is the parity reference.
+* The loopback adapter accepts 64 in-flight requests and returns HTTP 429
+  above that limit. Inspect `/health`, `/slots` and `/metrics` without
+  acquiring a GPU lane. Monitor `glimmer_slots_busy` for occupancy.
 
 Each native lane owns a CUDA stream, KV, draft ring, output state and
 16-row decode workspace. Global KV uses packed 4-bit groups and sliding
@@ -34,21 +47,22 @@ KV uses BF16. The scheduler launches all ready decodes, interleaves one
 128-row or smaller prefill block, then synchronizes before reusing the
 shared prefill workspace. The [Lean bounds](../../proofs/glimmer/StrataBounds.lean)
 check attention scratch, KV indexing and verifier headroom under these
-launch limits. Stream ordering and output equality are tested on hardware.
+launch limits. These checks do not establish peak memory use or retrieval
+quality. The new exclusive layout needs GPU qualification before rollout.
 
 ## Build and stage
 
 Run from the repository root on the serving host. Use CUDA 13.2, CMake,
 rsync, OpenSSL development files, Git and a C++20 compiler. The adapter
-uses Python 3.11 or later, aiohttp, Jinja2 and tokenizers from the serving
+uses Python 3.11 or later, aiohttp, Jinja2 and tokenizers 0.22.2 from the serving
 image. The [build](build.sh) fetches Strata commit
 `163bf75776e12d299bf431912d9e7c6986203733`, applies the two patches,
 runs the upstream CPU checks and rejects incompatible ELF dependencies.
 
 ```bash
-bash glimmer/strata/build.sh
+make glimmer
 sh qwen4/strata/check_container_abi.sh glimmer/build/strata-serving/bin/glimmer-resident
-make all && make check && make check-glimmer && make check-glimmer-four
+make all && make check && make check-glimmer check-glimmer-http && make check-glimmer-four
 bash glimmer/strata/stage.sh
 ```
 
@@ -59,8 +73,8 @@ The [stage script](stage.sh) hardlinks immutable shards on the same
 filesystem and copies the smaller files. Replace cached shards atomically
 to avoid mutating the live inodes. It verifies the initial import, checks
 the release checksums and publishes versioned directories by rename.
-Keep the existing `glimmer-cuda-b16ba4329bc6`, `target-ded20b3bb3e9.gguf`
-and `edit-3dad515a57dd.f32` beside those directories.
+Keep `edit-3dad515a57dd.f32` beside those directories for the edited profile.
+No GGUF files are needed.
 
 Point both llama-swap entries at the printed release directory under
 `/opt/glimmer-cuda` in the serving container. Use the canonical model
@@ -75,19 +89,18 @@ time in the serving container and run the check from the same network
 namespace. Replace the release path if a new build prints a new hash.
 
 ```bash
-release=/opt/glimmer-cuda/strata-046b33a9273e1c28
+release=/opt/glimmer-cuda/strata-${RELEASE_DIGEST:?set the staged digest}
 /opt/sglang/bin/python3 -IBu "$release/serve.py" --port 5902 --model muse-glimmer-1.5-30b
 # In a second shell
-python3 -B glimmer/strata/check_serving.py http://127.0.0.1:5902 muse-glimmer-1.5-30b --long
+python3 -B glimmer/strata/check_serving.py http://127.0.0.1:5902 muse-glimmer-1.5-30b
 ```
 
 The [serving check](check_serving.py) compares eight concurrent chat streams
 against isolated answers, checks UTF-8 and raw token accounting, cancels an
-active stream and checks lane reuse. It then requests sampling, a UTF-8 stop,
-a 65,567-token ledger and a short replay to verify both switch directions.
-It also checks that scraping metrics leaves each idle backend in place.
-The [earlier million-token retrieval](../README.md#openuncensored-on-one-sm86-gpu)
-used the same GGUF backend directly through CLIProxy.
+active stream and checks lane reuse. It checks a 65,537-token prompt, short-lane recovery, native UTF-8 stops, verifies that
+sampling and oversized prompts fail before generation, and replays a short
+request after the errors. Run `make check-glimmer-http` with aiohttp
+installed for deterministic HTTP tests using synthetic worker responses.
 
 On 2026-12-19 the [original release](../results/strata/serving.json) passed
 the inference checks in the llama-swap container for each alias. That run

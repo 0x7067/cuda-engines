@@ -2,7 +2,7 @@
 
 Custom **SM86 (NVIDIA RTX 3090, 24 GiB)** C++20 / CUDA inference engines for local self-hosted models. Each engine compiles to a single statically-linked binary (`-cudart static`) with zero Python or PyTorch runtime dependencies and an OpenAI-compatible HTTP/SSE server.
 
-See also [Muse Glimmer 1.5 30B](glimmer/README.md) on SM86, including the OpenUncensored projection, [two-token DFlash trials](glimmer/README.md#two-token-dflash-on-sm86), [decode comparisons](glimmer/README.md#decode-profile-comparisons), [four-session verification](glimmer/FOUR.md) the [Strata single-GPU benchmark](glimmer/STRATA.md) and [eight-stream serving](glimmer/strata/README.md).
+See also [Muse Glimmer 1.5 30B](glimmer/README.md) on SM86, including the OpenUncensored projection, [two-token DFlash trials](glimmer/README.md#two-token-dflash-on-sm86), [decode comparisons](glimmer/README.md#decode-profile-comparisons), [four-session verification](glimmer/FOUR.md), the [Strata single-GPU benchmark](glimmer/STRATA.md) and [Strata-only eight-stream serving](glimmer/strata/README.md) built with `make glimmer`.
 
 Qwen3.8 and Qwen4 share a [tiled BF16 vision projection](common/qwen_vision_linear.cuh). Both produced identical image embeddings to the previous encoders on the 256×256 gradient test. [Inkling](inkling/README.md) uses fused vision attention and parallel short convolutions during prefill.
 

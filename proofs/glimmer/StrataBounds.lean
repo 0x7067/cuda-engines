@@ -1,7 +1,7 @@
 import Std
 
 /-!
-Scratch-space bounds for the 1,048,576-position Strata trial on one SM86.
+Scratch-space bounds for Strata on one SM86, including the wide resident lane.
 In this layout global KV stays packed. The prefill fallback and sliding
 window kernels each pass at most 128 rows to attention. This proof assumes
 those call-site limits and models the indices, not the CUDA implementation.
@@ -45,7 +45,7 @@ theorem packedOffset (pos head group byte : Nat)
     ((pos * 2 + head) * 4 + group) * 20 + byte < 1048576 * 160 := by
   omega
 
--- The production pool allocates eight 16-row decode buffers. A single
+-- The short pool allocates eight 16-row decode buffers. A single
 -- 128-row prefill buffer is reused after the previous prefill synchronizes.
 -- These bounds assume the resident scheduler's launch sizes and 256-wide
 -- attention chunks. They do not prove CUDA stream ordering.
@@ -66,6 +66,52 @@ theorem residentVerify (prompt limit generated : Nat)
 theorem residentKV (pos head group byte : Nat)
     (ht : pos < 65536) (hh : head < 2) (hg : group < 4) (hb : byte < 20) :
     ((pos * 2 + head) * 4 + group) * 20 + byte < 65536 * 160 := by
+  omega
+
+-- The exclusive wide lane has its own 128-row prefill and 16-row decode
+-- buffers. The packedOffset bound above applies to its full KV allocation.
+theorem wideResidentIndex (rows row head part parts limit : Nat)
+    (hr : row < rows) (hh : head < 32) (hp : part < parts)
+    (hs : parts = splits limit 1024) (hl : limit ≤ 1048576) :
+    (row * 32 + head) * parts + part < rows * 32 * 1024 := by
+  have bound := globalParts 1048576 limit (by decide) hl
+  change splits limit 1024 ≤ 1024 at bound
+  have h := Nat.mul_le_mul_left (row * 32 + head) (show parts ≤ 1024 by omega)
+  omega
+
+-- Each doubling of the CUDA graph bucket also advances its array index.
+def graphSlot (need width : Nat) : Nat → Nat
+  | 0 => 0
+  | fuel + 1 =>
+      if need ≤ width then 0 else 1 + graphSlot need (width * 2) fuel
+
+theorem graphCover (need width fuel : Nat) (fits : need ≤ width * 2 ^ fuel) :
+    graphSlot need width fuel ≤ fuel ∧
+    need ≤ width * 2 ^ graphSlot need width fuel ∧
+    width * 2 ^ graphSlot need width fuel ≤ width * 2 ^ fuel := by
+  induction fuel generalizing width with
+  | zero => simpa [graphSlot] using fits
+  | succ fuel ih =>
+    rw [graphSlot]
+    split
+    · simp only [Nat.pow_zero, Nat.mul_one]
+      have h := Nat.mul_le_mul_left width (show 1 ≤ 2 ^ (fuel + 1) from Nat.two_pow_pos _)
+      omega
+    · rw [Nat.pow_succ', ← Nat.mul_assoc] at fits
+      have h := ih (width * 2) fits
+      rw [Nat.add_comm 1, Nat.pow_succ', ← Nat.mul_assoc, Nat.pow_succ', ← Nat.mul_assoc]
+      omega
+
+-- live_bucket may promote a request to at least 32769 to preserve dispatch.
+theorem wideResidentVerify (prompt limit generated need : Nat)
+    (budget : prompt + limit + 16 ≤ 1048576)
+    (active : 0 < generated ∧ generated < limit)
+    (requested : need = prompt + generated - 1 + 16 ∨
+      need = max (prompt + generated - 1 + 16) 32769) :
+    graphSlot need 512 11 < 12 ∧
+    prompt + generated - 1 + 16 ≤ 512 * 2 ^ graphSlot need 512 11 ∧
+    512 * 2 ^ graphSlot need 512 11 ≤ 1048576 := by
+  have h := graphCover need 512 11 (by omega)
   omega
 
 end StrataBounds

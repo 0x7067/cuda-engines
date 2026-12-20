@@ -1,9 +1,10 @@
+import json
 from datetime import datetime, timezone
 from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 
-from messages import Codec, Unsupported
+from messages import Codec, StopDecoder, ToolDecoder, Unsupported
 
 
 BOS, EOS, EOM, EOT, START, MESSAGE = 200000, 200001, 200007, 200008, 200022, 200023
@@ -35,6 +36,38 @@ class MessageTests(unittest.TestCase):
         self.codec.template = Mock()
         self.codec.template.render.return_value = "rendered"
         self.codec.bos = "<|begin_of_text|>"
+
+    def test_tools(self):
+        tools = [dict(type="function", function=dict(name="read", parameters=dict(
+            properties={"path": {"type": "string"}, "n": {"type": "integer"}},
+            required=["path"])))]
+        text = ('<atem:function_calls>\n<atem:invoke name="read">\n'
+                '<atem:parameter name="path">é & 01</atem:parameter>\n'
+                '<atem:parameter name="n">3</atem:parameter>\n'
+                '</atem:invoke>\n</atem:function_calls>')
+        def tokens(body):
+            return [*b" to=read", MESSAGE, *body.encode(), EOT]
+        decoder = ToolDecoder(self.codec.stream(True), tools)
+        for token in tokens(text)[:-1]:
+            self.assertEqual(decoder.feed([token], False), [])
+        out = decoder.feed([EOT], True)
+        call, = decoder.calls
+        self.assertEqual(out, [{"tool_calls": [dict(call, index=0)]}])
+        args = {"path": "é & 01", "n": 3}
+        self.assertEqual(json.loads(call["function"]["arguments"]), args)
+        history = [dict(role="assistant", content=None, tool_calls=[call]),
+                   dict(role="tool", tool_call_id=call["id"], content="ok")]
+        self.codec.prepare(dict(messages=history, tools=tools), True)
+        rendered = self.codec.template.render.call_args.kwargs
+        self.assertEqual(rendered["tools"], tools)
+        self.assertEqual(rendered["messages"][0]["tool_calls"][0]["function"]["arguments"], args)
+        self.assertEqual(rendered["messages"][1]["name"], "read")
+        with self.assertRaises(ValueError):
+            ToolDecoder(self.codec.stream(True), tools).feed(tokens(text)[:-1], True)
+        for malformed in (text[:-1], text.replace("read", "bad"), text.replace("3", "true"),
+                          text.replace("path", "n"), text.replace("path", "unknown")):
+            with self.assertRaises(ValueError):
+                ToolDecoder(self.codec.stream(True), tools).feed(tokens(malformed), True)
 
     def test_text_chat(self):
         history = [
@@ -133,6 +166,35 @@ class MessageTests(unittest.TestCase):
             self.assertEqual(stream.feed([32], False), [])
         self.assertEqual(stream.feed([*b"done  "], True), [{"content": " " * 2048 + "done"}])
         self.assertEqual(self.codec.tok.lookups, 2 + 2048 + 6)
+
+    def test_visible_stop_across_utf8_and_verifier_boundaries(self):
+        ids = list("café 🌐 東京\ncafé extra".encode())
+        for width in (1, 2, 7, 16, len(ids)):
+            decoder = StopDecoder(self.codec.stream(False), ["extra", " 東京\nca"])
+            deltas = [d for i in range(0, len(ids), width)
+                      for d in decoder.feed(ids[i:i + width], i + width >= len(ids))]
+            self.assertEqual("".join(d["content"] for d in deltas), "café 🌐")
+            self.assertTrue(decoder.stopped)
+            self.assertEqual(decoder.feed(list(b"ignore"), True), [])
+
+    def test_stop_ignores_reasoning_and_discards_rest_of_round(self):
+        decoder = StopDecoder(self.codec.stream(True), ["END"])
+        ids = [*b"to=self", MESSAGE, *b"END", EOM, START, MESSAGE, *b"resultE"]
+        self.assertEqual(decoder.feed(ids, False),
+                         [{"reasoning_content": "END"}, {"content": "result"}])
+        self.assertFalse(decoder.stopped)
+        self.assertEqual(decoder.feed(list(b"NDextra"), False), [])
+        self.assertTrue(decoder.stopped)
+
+    def test_stop_prefix_miss_and_final_flush(self):
+        decoder = StopDecoder(self.codec.stream(False), ["abc", "bc"])
+        self.assertEqual(decoder.feed(list(b"ab"), False), [])
+        self.assertEqual(decoder.feed(list(b"xa"), False), [{"content": "abx"}])
+        self.assertEqual(decoder.feed([], True), [{"content": "a"}])
+        self.assertFalse(decoder.stopped)
+        decoder = StopDecoder(self.codec.stream(False), ["abcd", "bc", "abc"])
+        self.assertEqual(decoder.feed(list(b"abcd"), True), [])
+        self.assertTrue(decoder.stopped)
 
 
 if __name__ == "__main__":
