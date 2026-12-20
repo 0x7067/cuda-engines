@@ -1,0 +1,1 @@
+{"model": "muse-glimmer-1.5-30b-uncensored", "peak_slots": 8, "exact_chat_replays": 8, "raw_tokens": 256, "cancel_recovery": true, "native_stop": true, "sampling_rejected": true, "overflow_rejected": true, "final_backend": "strata"}

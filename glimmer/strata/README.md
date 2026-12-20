@@ -50,6 +50,81 @@ check attention scratch, KV indexing and verifier headroom under these
 launch limits. These checks do not establish peak memory use or retrieval
 quality. The retrieval measurement below covers one edited model run.
 
+## Verifier throughput
+
+The [fixed gate/up kernel](gate.patch) handles the single-card M16,
+K=6656, N=19968 A8 verifier with BF16 SwiGLU output. It preloads both
+sets of quantization parameters and activation sums for each K256 group
+and stages two K128 tiles ahead. It preserves the integer dot products,
+ordered FP32 additions and final rounding. Other shapes and explicit
+tile choices still use upstream Strata dispatch. The specialized kernel
+uses 72 registers per thread and 24 KiB shared memory per block with
+zero spills.
+
+The [CUDA event sweep](../results/strata/linear-tiles.txt) on a 300 W
+RTX 3090 with the serving model idle measured 150.24 µs per gate/up
+launch against 166.91 µs for the original 64-wide kernel in the same
+binary. The 16- and 32-wide variants took 295.87 and 222.30 µs. The
+[test](test_linear.cu) checks synthetic BF16 and FP32 outputs against
+the previous build. Each median covers 12 rotated trials after one warmup,
+with 16 launches per CUDA graph. Run `bash glimmer/strata/bench_linear.sh`
+after building. Pass `--save FILE` on the original build and `--check FILE`
+on the new build to compare both against the same reference bytes.
+
+The resident scheduler can [propose repeated text](suffix.hpp) from the
+current prompt and already accepted output. It compares all 16 suffix IDs
+before proposing up to 15 more, including overlapping patterns. The
+target verifies the proposals in the usual 16-row pass. The worker
+updates DFlash history on every such pass and waits at least 16 more
+tokens after a short acceptance before trying again. The index is
+per lane and resets on each request. It takes 256 KiB plus four bytes
+per reserved token on the host. Each lane retains at most one additional
+[CUDA graph](suffix.patch) for this path. Use `--variants no-suffix` in
+the decode benchmark to isolate the projection change.
+
+### Resident decode comparison
+
+On 2026-12-20 on denguinho-server, RTX 3090 at 300 W, CUDA 13.2, SM86,
+one 65,536-position lane, greedy packed INT4 A8 target, FP32 reductions,
+packed 4-bit global KV and BF16 sliding KV, 16-row verification. Before
+is 6535c54 with DFlash-2. After adds both changes above. The
+[edited](../results/strata/verifier-open.jsonl) and
+[stock](../results/strata/verifier-stock.jsonl) trials used opposite
+build orders. All 84 runs including warmups matched their serial
+references for all 256 output tokens. The [loopback HTTP replay](../results/strata/verifier-http-open.json)
+passed with eight concurrent clients, including wide-to-short recovery.
+
+Each cell reports tokens/s across two timed runs following one warmup.
+Overall divides 3,570 tokens by the sum of decode seconds, excluding the
+first token of each run, model loading, prompt processing and HTTP.
+
+| Prompt | Edited before | Edited after | Stock before | Stock after |
+|---|---:|---:|---:|---:|
+| code | 337.0 | 348.9 | 442.9 | 459.2 |
+| prose | 104.4 | 107.1 | 125.7 | 130.6 |
+| python | 131.1 | 133.7 | 120.6 | 124.9 |
+| design | 105.9 | 107.9 | 108.2 | 111.9 |
+| edit | 234.2 | 235.3 | 290.3 | 302.7 |
+| copy | 623.8 | 803.9 | 631.7 | 826.3 |
+| long | 185.1 | 185.8 | 233.1 | 239.5 |
+| Overall | 171.2 | 175.8 | 188.9 | 197.4 |
+
+The aggregate gains were 2.7% edited and 4.5% stock. Copy took 16
+verification passes instead of 17 on both profiles, with most draft
+work skipped. Edited long and edit each took one extra pass, leaving
+throughput within 1% of the previous build. Other round counts stayed
+the same. Small differences may reflect variation between runs.
+
+Run once per build on an idle GPU after the checks below. Omit
+`--edit "$edit"` for stock.
+
+```bash
+base=/data/development/llama-serving/glimmer-cuda
+edit=$base/edit-3dad515a57dd.f32
+python3 -Bu glimmer/strata/bench_decode.py --weights "$base/strata-1e3cad12" \
+    --edit "$edit" --variants default --prompts code prose python design edit copy long --repeats 2
+```
+
 ## Prefix reuse and edited projections
 
 The [worker](prefix.patch) compares input token IDs with the last cacheable
@@ -97,13 +172,13 @@ respectively. An [earlier comparison](../results/strata/attention-pair-open.json
 of 3df6f61 and 58de4d3 averaged 53.99 and 53.88 seconds across two runs
 each. That difference is smaller than the variation between runs.
 
-A [final build replay](../results/strata/prefix-final-open.jsonl) matched the
+A [6535c54 replay](../results/strata/prefix-final-open.jsonl) matched the
 uncached control's output hashes for both prompts and the short recovery
 request. The four long requests took 53.162, 0.521, 2.751 and 0.656 seconds
 in table order. First-token latency on the exact repeat was 40 ms.
 
 The [short-lane pair](../results/strata/prefix-short-open.jsonl) compares
-58de4d3 with the final build on lane zero with 65,536 positions.
+58de4d3 with 6535c54 on lane zero with 65,536 positions.
 
 | Short lane | Uncached | With reuse | Output IDs |
 |---|---:|---:|---:|
@@ -130,7 +205,7 @@ Defaults led at 127.52 tok/s. Disabling slab attention gave 125.88.
 Forcing GQA group sizes of 2, 4 and 8 gave 126.42, 126.52 and 123.98.
 The small differences do not justify hard-coding a group size.
 
-A [stage profile](../results/strata/profile-design-open.txt) of the final
+A [stage profile](../results/strata/profile-design-open.txt) of the 6535c54
 standalone graph runner with GLIMMER_PROFILE=1 on the 171-token design
 prompt (64 output tokens, 22 rounds, same edited weights) averaged
 17.73 ms per round in verify (74.2%), 3.04 ms in draft, 1.77 ms in the

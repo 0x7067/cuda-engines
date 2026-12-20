@@ -1,0 +1,74 @@
+--- a/engine/src/glimmer15/glimmer/kernels/linear.cu
++++ b/engine/src/glimmer15/glimmer/kernels/linear.cu
+@@ -386,4 +386,61 @@
+ }
+
++// Fixed single-card verifier FFN. Each CTA consumes 32 gate/up pairs.
++// Stage a K256 group ahead, retaining one barrier between the final use
++// of each K128 tile and its next overwrite, as in tensor<true,64>.
++D void gate_fetch(Stage<true,64>& dst,const Job& j,int tile,int step){
++    int i=threadIdx.x,r=i/8,v=i%8;
++    copy16(dst.a+4*avector<true>(r,v),j.a.a+r*6656+step*128+16*v,true);
++    #pragma unroll
++    for(int h=0;h<2;h++)
++        copy16(dst.b[2*(i/32)+h]+4*(i%32),
++               j.w[h].codes+tile*(6656*4)+step*512+16*(i%32),true);
++}
++__global__ void gate16(Job j){
++    __shared__ Stage<true,64> pipe[4];
++    int tile=blockIdx.x*4+threadIdx.x/32;
++    int r=(threadIdx.x%32)/4,t=threadIdx.x%4;
++    float acc[2][4]={};
++    float2 unused[2]={};
++    #pragma unroll
++    for(int u=0;u<2;u++){
++        gate_fetch(pipe[u],j,tile,u);
++        asm volatile("cp.async.commit_group;":::"memory");
++    }
++    #pragma unroll 1
++    for(int g=0;g<26;g++){
++        int a=j.a.sums[r*26+g],b=j.a.sums[(r+8)*26+g];
++        Params meta[2][2];
++        #pragma unroll
++        for(int h=0;h<2;h++){
++            auto p=j.w[h].meta+(tile*26+g)*8+2*t;
++            meta[h][0]=p[0];meta[h][1]=p[1];
++        }
++        int dots[2][4]={};
++        #pragma unroll
++        for(int u=0;u<2;u++){
++            int stage=2*(g%2)+u;
++            if(g<25)gate_fetch(pipe[stage^2],j,tile,2*g+2+u);
++            asm volatile("cp.async.commit_group; cp.async.wait_group 2;":::"memory");
++            __syncthreads();
++            accumulate(pipe[stage],dots,acc,unused);
++        }
++        #pragma unroll
++        for(int h=0;h<2;h++){
++            auto p0=decode(meta[h][0]),p1=decode(meta[h][1]);
++            #pragma unroll
++            for(int z=0;z<4;z++)
++                acc[h][z]=__fadd_rn(acc[h][z],term(dots[h][z],z<2?a:b,z%2?p1:p0));
++        }
++    }
++    asm volatile("cp.async.wait_group 0;":::"memory");
++    #pragma unroll
++    for(int z=0;z<4;z++){
++        int row=r+8*(z/2);
++        float scale=float(j.a.scale[row]);
++        j.rounded[row*19968+tile*8+2*t+z%2]=bf(swish(acc[0][z]*scale,acc[1][z]*scale,true));
++    }
++}
++
+ template<bool I,int NT,bool Classic=false> __global__ void tensor(Plan p){
+     constexpr int buffers=I&&!Classic?4:3;
+@@ -825,4 +882,9 @@
+     if(need&&(!scratch||bytes<need||(uintptr_t(scratch)&15)))return cudaErrorInvalidValue;
+     p.partials=(float*)scratch;p.pool=(Hit*)scratch;
++    if(request.tile==0&&j.m==16&&j.a.a&&j.swiglu&&j.single_silu&&j.split==1&&
++       j.w[0].l.k==6656&&j.w[0].l.n==19968&&!j.w[0].l.phase&&j.rounded&&!j.out){
++        gate16<<<19968/32,128,0,s>>>(j);
++        return cudaGetLastError();
++    }
+     if(panel_merge(j,j.tile)){
+         int k=j.w[0].l.k;

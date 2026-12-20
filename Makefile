@@ -429,8 +429,8 @@ check-glimmer:
 	python3 -B glimmer/strata/test_messages.py
 	python3 -B glimmer/strata/test_workers.py
 	@set -e; testbin=$$(mktemp); trap 'rm -f "$$testbin"' EXIT; \
-	    for test in uniform greedy mask; do \
-	        $(CXX) -std=c++20 -O2 -Wall -Wextra -Werror "glimmer/test_$$test.cpp" -o "$$testbin"; "$$testbin"; \
+	    for test in test_uniform test_greedy test_mask strata/test_suffix; do \
+	        $(CXX) -std=c++20 -O2 -Wall -Wextra -Werror "glimmer/$$test.cpp" -o "$$testbin"; "$$testbin"; \
 	    done
 
 .PHONY: check-glimmer-four

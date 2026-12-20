@@ -1,0 +1,79 @@
+--- a/engine/src/glimmer15/runner/glimmer_runner.cu
++++ b/engine/src/glimmer15/runner/glimmer_runner.cu
+@@ -12,4 +12,5 @@
+ #include "request.hpp"
+ #include "resident_input.hpp"
++#include "suffix.hpp"
+ #include <iostream>
+ #include <cstring>
+@@ -663,5 +664,5 @@
+         CU(cudaGetLastError());
+     }
+-    void round(bool serial){
++    void round(bool serial,bool copied=false){
+         mark(serial?"verify":"draft");
+         if(serial){
+@@ -670,5 +671,9 @@
+             advance_serial<<<1,1,0,stream>>>(state,buf->target,out);
+         }else{
+-            if(proposal<0){
++            if(copied){
++                // Keep DFlash history current for the next ordinary round.
++                // The resident scheduler has populated buf->ids already.
++                CU(d::append(model,ops,state,w.taps,cache,buf,stream));
++            }else if(proposal<0){
+                 CU(d::append(model,ops,state,w.taps,cache,buf,stream));
+                 CU(d::draft16(model,ops,state,cache,buf,stream));
+--- a/engine/src/glimmer15/runner/resident.cuh
++++ b/engine/src/glimmer15/runner/resident.cuh
+@@ -9,5 +9,8 @@
+     // One entry per prefill operation, independent of prompt length. Decode
+     // keeps the common short buckets and a bounded number of larger graphs.
+-    PrefillGraph early,full,tail;
++    PrefillGraph early,full,tail,copy_graph;
++    resident::Suffix suffix;
++    bool copied=false;
++    const bool lookup_enabled=env("GLIMMER_SUFFIX",1);
+     std::array<std::unique_ptr<Graph>,12> decode;
+     int id=0,prompt=0,cursor=0,generated=0,limit=0;
+@@ -49,4 +52,6 @@
+         prompt=int(request.ids.size());
+         limit=request.limit;
++        copied=false;
++        if(lookup_enabled)suffix.start(request.ids,limit);
+         if(backup && prompt>=d::W+128){
+             // Short prefill uses the full request bucket. Recompute if the
+@@ -76,4 +81,5 @@
+         require(count>=1&&count<=16&&generated+count<=limit,"invalid resident output length");
+         for(int i=0;i<count;i++)require(unsigned(ids[i])<V,"invalid resident token");
++        if(lookup_enabled)suffix.accept(ids,count,copied);
+         generated+=count;
+         const int last=ids[count-1];
+@@ -149,8 +155,19 @@
+         size_t slot=0;
+         for(int n=512;n<width;n*=2)++slot;
+-        auto& graph=decode.at(slot);
++        copied=lookup_enabled && limit-generated>=4 && suffix.predict();
++        if(copied){
++            // Per-lane host storage survives until collect_decode syncs.
++            static_assert(sizeof(suffix.proposal)==16*sizeof(int));
++            CU(cudaMemcpyAsync(r.buf->ids,suffix.proposal.data(),sizeof(suffix.proposal),
++                               cudaMemcpyHostToDevice,r.stream));
++            if(copy_graph.bucket!=width){
++                copy_graph.graph.reset();
++                copy_graph.bucket=width;
++            }
++        }
++        auto& graph=copied?copy_graph.graph:decode.at(slot);
+         if(!graph){
+             engine(width,false);
+-            r.capture(graph,[&]{r.round(false);});
++            r.capture(graph,[&]{r.round(false,copied);});
+         }
+         CU(graph->replay(r.stream));
+@@ -198,4 +215,5 @@
+             auto& lane=lanes[i];
+             lane.early={};lane.full={};lane.tail={};lane.decode={};
++            lane.copy_graph={};
+             lane.prefix={};
+             lane.backup=nullptr;

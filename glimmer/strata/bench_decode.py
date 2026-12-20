@@ -15,6 +15,7 @@ from workers import CAPACITY, SLOTS
 FLAGS = {
     "default": {},
     "no-slab": {"GLIMMER_SLAB": "0"},
+    "no-suffix": {"GLIMMER_SUFFIX": "0"},
     **{f"gqa{n}": {"GLIMMER_GQA": str(n)} for n in (2, 4, 8, 16)},
     **{f"proposal{n}": {"GLIMMER_PROPOSAL": str(n)} for n in (0, 1, 2)},
 }

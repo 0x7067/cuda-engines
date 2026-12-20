@@ -26,8 +26,11 @@ patch --batch --fuzz=0 -d "$tree" -p1 < strata/projection.patch
 patch --batch --fuzz=0 -d "$tree" -p1 < strata/resident.patch
 patch --batch --fuzz=0 -d "$tree" -p1 < strata/prefix.patch
 patch --batch --fuzz=0 -d "$tree" -p1 < strata/wide.patch
+patch --batch --fuzz=0 -d "$tree" -p1 < strata/suffix.patch
+patch --batch --fuzz=0 -d "$tree" -p1 < strata/gate.patch
 src=$tree/engine/src/glimmer15
 cp project.cuh "$src/runner/glimmer-project.cuh"
+cp strata/suffix.hpp "$src/runner/"
 
 # Use the upstream kernel recipes and dependencies. Skip GPU probes and
 # benchmark binaries. Compile only the patched runner with the serving flags.
@@ -54,6 +57,8 @@ c++ -std=c++20 -O2 -Wall -Wextra -Werror -I"$src/runner" strata/test_resident.cp
 "$tree/test_resident"
 c++ -std=c++20 -O2 -Wall -Wextra -Werror -I"$src/runner" strata/test_prefix.cpp -o "$tree/test_prefix"
 "$tree/test_prefix"
+c++ -std=c++20 -O2 -Wall -Wextra -Werror strata/test_suffix.cpp -o "$tree/test_suffix"
+"$tree/test_suffix"
 
 # Ubuntu 26.04's static libcrypto also uses the jitterentropy archive.
 # Supply its dev package locally when missing, without touching the host.
