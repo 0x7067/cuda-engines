@@ -1,0 +1,4 @@
+{"prompt": 65537, "tokens": 91, "seconds": 51.986720512999455, "codes": true, "sha256": "4d07772cf364a12dbee5a05c09bc6d3c2fb510b02143ee08b238885642f52d73"}
+{"prompt": 65537, "tokens": 91, "seconds": 0.5266119759999128, "codes": true, "sha256": "4d07772cf364a12dbee5a05c09bc6d3c2fb510b02143ee08b238885642f52d73"}
+{"prompt": 65665, "tokens": 104, "seconds": 2.73452682900097, "codes": true, "sha256": "7ef14813cc29ec43fc08bc513130fe4574e4881839266461ac58a59a2fede1c2"}
+{"tool": "get_weather", "finish": "tool_calls", "valid": true}

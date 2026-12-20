@@ -348,6 +348,26 @@ name without the CLIProxy prefix. Set `GLIMMER_EDIT` only for the
 uncensored entry. To roll back, revert the llama-swap configuration
 through GitOps and retain the staged files until the old pod exits.
 
+## Live rollout on 2026-12-20
+
+Home Flux revision `ddce82e` deployed `strata-27b7fa1abc3ca0a6` from
+cuda-engines `38a459a` on denguinho-server. Both aliases used Strata.
+Through llama-swap, first and warm arithmetic requests took 29.52 s
+and 269 ms for stock and 15.97 s and 249 ms for OpenUncensored.
+On the preceding release they took 26.09 s and 269 ms, then 17.89 s
+and 248 ms respectively. A faster CPU check alone does not establish a
+cold-start improvement. Both aliases returned HTTP 400 for sampling
+and stayed on Strata.
+
+The [live replay](../results/strata/proxy-27b7fa1abc3ca0a6.jsonl)
+sent the same ledger token arrays as the prefix test through the
+pod's llama-swap completions endpoint on the loaded edited model.
+The first request took 51.99 s, the repeat 0.527 s, and the changed
+prompt 2.735 s. All three recovered the codes and matched the response
+text hashes of the preceding release. A subsequent chat request selected
+the declared weather function with the requested city. The tool was
+not executed. These measurements exclude external network and CLIProxy.
+
 ## Verification
 
 With other models unloaded and the GPU free, start one adapter at a
