@@ -1,5 +1,11 @@
 # Muse Glimmer 1.5 30B on the RTX 3090
 
+Both live Muse aliases use [patched vLLM](vllm/README.md) with sampling,
+automatic tools, strict JSON schemas and prefix caching. Stock supports
+734,208 total tokens and OpenUncensored supports 733,696.
+
+## Strata reference
+
 Build [resident Strata](strata/README.md) with `make glimmer`. Both Muse
 profiles use one packed INT4 target with DFlash-2 across eight streams.
 Greedy text, stop sequences and automatic function calls run natively.
