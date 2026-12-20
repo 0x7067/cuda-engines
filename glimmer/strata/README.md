@@ -48,9 +48,47 @@ KV uses BF16. The scheduler launches all ready decodes, interleaves one
 shared prefill workspace. The [Lean bounds](../../proofs/glimmer/StrataBounds.lean)
 check attention scratch, KV indexing and verifier headroom under these
 launch limits. These checks do not establish peak memory use or retrieval
-quality. The following measurement covers one edited model run.
+quality. The retrieval measurement below covers one edited model run.
+
+## Wide prefill attention
+
+[The wide kernel](wide.patch) expands a single global layer’s 4-bit keys and
+values to BF16 once per 128 input rows. It computes attention in four
+32-row passes, retaining the original split order, causal mask at the
+boundary and FP32 merge rounding. The 96-row allocation holds 32 rows
+of partials and 64 rows worth of KV storage. At 1,048,576 positions it
+uses 1,560 MiB instead of 2,080 MiB. Strict FP32 retains the old kernel
+and allocation. Short lanes, sliding attention and decode stay unchanged.
+
+Synthetic CUDA events on denguinho-server, RTX 3090 at 300 W, CUDA 13.2,
+SM86, 32 query heads and two packed KV heads, 1,024-key splits. Each
+measurement covers one global attention layer for the final 128 rows of
+the indicated bucket, including expansion, merge, gating and A8 conversion.
+The original GGUF worker was resident and idle. The [full results](../results/strata/wide-attention.txt)
+include off-boundary positions. Columns give capacity, prior tokens,
+parity, reference ms, optimized ms and ratio. Each time is the median of
+eight alternating trials after one warmup. These are kernel timings.
+They exclude KV preparation, other layers, sampling and model loading.
+
+| Positions | Reference ms | Optimized ms | Speedup |
+|---:|---:|---:|---:|
+| 65,536 | 3.4722 | 3.0417 | 1.14× |
+| 131,072 | 7.1839 | 5.9960 | 1.20× |
+| 262,144 | 14.3093 | 11.7417 | 1.22× |
+| 524,288 | 29.0109 | 23.3723 | 1.24× |
+| 1,048,576 | 58.0864 | 47.2376 | 1.23× |
+
+Run `bash glimmer/strata/bench_wide.sh` after `make glimmer` with at least
+3.3 GiB free. The [test](test_wide.cu) checks the BF16 and quantized
+output bytes against the packed reference and guards the unused suffix of
+the old scratch allocation. All 15 cases passed, including an empty prefix
+for each bucket. The new flash specialization uses 168 registers and has
+zero spills. [Lean](../../proofs/glimmer/StrataBounds.lean) checks the
+scratch layout and alignment. It does not establish numerical parity.
 
 ## Million-token retrieval
+
+This full-model test predates the wide prefill optimization above.
 
 On 2026-12-20 the [resident worker](check_wide.py) on denguinho-server
 (RTX 3090, 24 GiB, 300 W, SM86, CUDA 13.2) ran OpenUncensored with
@@ -83,7 +121,7 @@ Run from the repository root on the serving host. Use CUDA 13.2, CMake,
 rsync, OpenSSL development files, Git and a C++20 compiler. The adapter
 uses Python 3.11 or later, aiohttp, Jinja2 and tokenizers 0.22.2 from the serving
 image. The [build](build.sh) fetches Strata commit
-`163bf75776e12d299bf431912d9e7c6986203733`, applies the two patches,
+`163bf75776e12d299bf431912d9e7c6986203733`, applies the pinned patches,
 runs the upstream CPU checks and rejects incompatible ELF dependencies.
 
 ```bash

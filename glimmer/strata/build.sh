@@ -24,6 +24,7 @@ trap 'rm -rf -- "$tree"' EXIT
 git -C "$upstream" archive "$rev" engine/src/glimmer15 | tar -x -C "$tree"
 patch --batch --fuzz=0 -d "$tree" -p1 < strata/projection.patch
 patch --batch --fuzz=0 -d "$tree" -p1 < strata/resident.patch
+patch --batch --fuzz=0 -d "$tree" -p1 < strata/wide.patch
 src=$tree/engine/src/glimmer15
 cp project.cuh "$src/runner/glimmer-project.cuh"
 

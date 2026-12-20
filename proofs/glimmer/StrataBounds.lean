@@ -79,6 +79,35 @@ theorem wideResidentIndex (rows row head part parts limit : Nat)
   have h := Nat.mul_le_mul_left (row * 32 + head) (show parts ≤ 1024 by omega)
   omega
 
+-- Reuse the prefill scratch for four successive 32-row attention passes.
+-- Byte counts use 130 floats per Partial and two BF16 KV heads per token.
+-- All offsets are relative to the same 16-byte aligned CUDA allocation.
+theorem widePrefillLayout (bucket : Nat)
+    (positive : 0 < bucket) (whole : bucket % 1024 = 0) (cap : bucket ≤ 1048576) :
+    let n := bucket / 1024
+    let keys := 32 * 32 * n * 520
+    let bytes := bucket * 2 * 128 * 2
+    let values := keys + bytes
+    let allocation := 96 * 32 * n * 520
+    splits bucket 1024 = n ∧ 0 < n ∧ n ≤ 1024 ∧
+    keys % 16 = 0 ∧ values % 16 = 0 ∧
+    values + bytes ≤ allocation ∧ allocation < 2^32 := by
+  unfold splits
+  omega
+
+theorem widePrefillPartial (row head part n : Nat)
+    (hr : row < 32) (hh : head < 32) (hp : part < n) :
+    ((row * 32 + head) * n + part + 1) * 520 ≤ 32 * 32 * n * 520 := by
+  have h := Nat.mul_le_mul_right n (show row * 32 + head ≤ 1023 by omega)
+  omega
+
+-- A uint4 load or store covers eight consecutive BF16 elements.
+theorem widePrefillVector (bucket pos head block : Nat)
+    (ht : pos < bucket) (hh : head < 2) (hb : block < 16) :
+    let offset := ((pos * 2 + head) * 16 + block) * 16
+    offset % 16 = 0 ∧ offset + 16 ≤ bucket * 2 * 128 * 2 := by
+  omega
+
 -- Each doubling of the CUDA graph bucket also advances its array index.
 def graphSlot (need width : Nat) : Nat → Nat
   | 0 => 0

@@ -1,0 +1,134 @@
+--- a/engine/src/glimmer15/glimmer/prefill/attention.cu
++++ b/engine/src/glimmer15/glimmer/prefill/attention.cu
+@@ -42,22 +42,28 @@
+        "r"(unsigned(__cvta_generic_to_shared(dst))),"l"(src),"r"(count):"memory");
+ }
+-template<bool Global,int G>
+-__global__ __launch_bounds__(G*32) void flash(Cache c,int rows,int chunk,const B* q,Partial* p){
++template<bool Global,int G,bool Wide=false>
++__global__ __launch_bounds__(G*32) void flash(Cache c,int rows,int chunk,const B* q,Partial* p,int first_row=0){
+     __shared__ __align__(16) B keys[2][16][136],values[2][16][136];
+     int lane=threadIdx.x%32,rr=lane/4,t=lane%4;
+-    int h=blockIdx.y*G+threadIdx.x/32,pos=*c.pos+blockIdx.z*16;
+-    rows=min(rows-int(blockIdx.z)*16,16);
+-    q+=blockIdx.z*16*c.heads*128;
+-    p+=size_t(blockIdx.z)*16*c.heads*gridDim.x;
+-    int start=(Global?0:(max(0,pos-2047)/chunk)*chunk)+blockIdx.x*chunk;
++    // In wide mode adjacent blocks consume the same expanded KV split.
++    int split=Wide?blockIdx.z:blockIdx.x;
++    int tile=Wide?blockIdx.x:blockIdx.z;
++    int parts=Wide?gridDim.z:gridDim.x;
++    int h=blockIdx.y*G+threadIdx.x/32,pos=*c.pos+first_row+tile*16;
++    rows=min(rows-tile*16,16);
++    q+=tile*16*c.heads*128;
++    p+=size_t(tile)*16*c.heads*parts;
++    int start=(Global?0:(max(0,pos-2047)/chunk)*chunk)+split*chunk;
+     int end=min(pos+rows,start+chunk);
+     int first=Global?start:max(start,(max(0,pos-2047)/16)*16);
+     if(end<=first||(c.error&&*c.error)){
+         if(lane<(rows)){
+-            auto& dst=p[(lane*c.heads+h)*gridDim.x+blockIdx.x];
++            auto& dst=p[(lane*c.heads+h)*parts+split];
+             dst.mass=0;
+         }
+         return;
+     }
++    // All keys in a complete earlier partition are visible to every row.
++    const bool full=Wide && start+chunk<=pos;
+     float acc[16][4]={};
+     float peak[2]={-CUDART_INF_F,-CUDART_INF_F},mass[2]={};
+@@ -76,4 +82,12 @@
+             int i=u/16,col=u%16*8;
+             int t=base+i;
++            if constexpr(Wide){
++                if(full){
++                    int off=(t*2+h/16)*128+col;
++                    cp(&keys[stage][i][col],(const B*)c.k+off,16);
++                    cp(&values[stage][i][col],(const B*)c.v+off,16);
++                    continue;
++                }
++            }
+             int off=c.index(t<end?t:0,h/16)*128+col;
+             cp(&keys[stage][i][col],(const B*)c.k+off,t<end?16:0);
+@@ -107,10 +121,10 @@
+                 int at=base+(j/2)*8+2*t+j%2;
+                 auto& u=z[j/2][2*m+j%2];
+-                u=at<end&&at<=pos+row&&(Global||pos+row-at<2048)?u*0.08838834764831845f:-CUDART_INF_F;
++                u=(full||(at<end&&at<=pos+row&&(Global||pos+row-at<2048)))?u*0.08838834764831845f:-CUDART_INF_F;
+                 mx=fmaxf(mx,u);
+             }
+             mx=fmaxf(mx,__shfl_xor_sync(~0u,mx,1));
+             mx=fmaxf(mx,__shfl_xor_sync(~0u,mx,2));
+-            bool active=mx!=-CUDART_INF_F;
++            bool active=full||mx!=-CUDART_INF_F;
+             old[m]=active?expf(peak[m]-mx):0.f;
+             float den=0;
+@@ -146,5 +160,5 @@
+         int row=rr+8*m;
+         if(row>=(rows))continue;
+-        auto& dst=p[(row*c.heads+h)*gridDim.x+blockIdx.x];
++        auto& dst=p[(row*c.heads+h)*parts+split];
+         if(!t){dst.peak=peak[m];dst.mass=mass[m];}
+         #pragma unroll
+@@ -157,4 +171,5 @@
+ // Parallel prefix of maxima, followed by the original ordered FP32
+ // recurrence. All 128 columns share one pair of factors per split.
++template<bool Wide=false>
+ __global__ void combine(int n,const Partial* p,const B* gate,B* out){
+     __shared__ float prev[4],a[1024],w[1024],den[1024];
+@@ -192,6 +207,11 @@
+     for(int i=0;i<n;i++){
+         float v=den[i]?p[i].y[d]:0.f;
+-        y=y*a[i]+v*w[i];
+-        mass=mass*a[i]+den[i]*w[i];
++        if constexpr(Wide){
++            y=__fmaf_rn(y,a[i],__fmul_rn(v,w[i]));
++            mass=__fmaf_rn(mass,a[i],__fmul_rn(den[i],w[i]));
++        }else{
++            y=y*a[i]+v*w[i];
++            mass=mass*a[i]+den[i]*w[i];
++        }
+     }
+     B sig=B(1.f/(1.f+expf(-float(gate[idx]))));
+@@ -208,4 +228,22 @@
+ __global__ void offset(int *dst,const int *src,int skip){*dst=*src+skip;}
+ } // namespace
++
++// 128-row global attention only. Use 32 rows of partials for each pass
++// and the remaining 64 rows of scratch for one layer of expanded KV.
++void wide_attention(Cache c,const B* q,const B* gate,B* out,Partial* p,Quant z,cudaStream_t st){
++    constexpr int rows=32,heads=32,chunk=1024;
++    static_assert(64*heads*sizeof(Partial) >= 2*chunk*2*128*sizeof(B));
++    int n=c.bucket/chunk;
++    auto k=reinterpret_cast<B*>(p+size_t(rows)*heads*n);
++    auto v=k+size_t(c.bucket)*2*128;
++    expand<<<c.bucket/8,256,0,st>>>(c,128,(uint4*)k,(uint4*)v);
++    c.k=k;c.v=v;
++    for(int i=0;i<128;i+=rows){
++        int off=i*heads*128;
++        flash<true,4,true><<<dim3(rows/16,heads/4,n),128,0,st>>>(c,rows,chunk,q+off,p,i);
++        combine<true><<<rows*heads,128,0,st>>>(n,p,gate+off,out+off);
++    }
++    if(z.a||z.amax)post<8><<<128,512,0,st>>>(out,z);
++}
+
+ void prefill_attention(Cache c,int m,int chunk,Workspace& w,Quant z,cudaStream_t st){
+--- a/engine/src/glimmer15/glimmer/target/target_engine.cu
++++ b/engine/src/glimmer15/glimmer/target/target_engine.cu
+@@ -3,4 +3,5 @@
+ #include "glimmer/kernels/norm_internal.cuh"
+ namespace glimmer::target {
++void wide_attention(Cache,const B*,const B*,B*,Partial*,Quant,cudaStream_t);
+ void prefill_attention(Cache,int,int,Workspace&,Quant,cudaStream_t);
+ __global__ void start(State *s,int m,int cap) {
+@@ -92,5 +93,9 @@
+         else{
+             prepare(kv,m,w.q,w.k,w.v,s);
+-            attention(kv,m,c.chunk,w.q,w.gate,w.x,w.partial,z,s);
++            if(kv.global && m==128 && c.heads==32 && c.chunk==1024 &&
++               c.bucket>=65536 && c.bucket%1024==0 && !std::getenv("GLIMMER_STRICT_FP32"))
++                wide_attention(kv,w.q,w.gate,w.x,w.partial,z,s);
++            else
++                attention(kv,m,c.chunk,w.q,w.gate,w.x,w.partial,z,s);
+         }
+         linear.mark("verify");
