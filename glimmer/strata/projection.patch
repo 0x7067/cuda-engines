@@ -9,7 +9,7 @@
  #include "request.hpp"
  #include <iostream>
  #include <cstring>
-@@ -144,6 +146,30 @@
+@@ -144,6 +146,25 @@
      out[i]=B(a);
  }
  Control control;
@@ -32,15 +32,10 @@
 +            "unrecognized GLIMMER_EDIT");
 +    cerr<<"verified 104 OpenUncensored writer directions\n";
 +}
-+__global__ void add_writer(B* res,const float* output){
-+    int i=blockIdx.x*256+threadIdx.x;
-+    // Preserve Strata's BF16 post-norm output and BF16 residual update.
-+    res[i]=B(float(res[i])+float(B(output[i])));
-+}
  struct Arena {
      vector<void*> ptr;
      size_t bytes=0;
-@@ -221,6 +247,7 @@
+@@ -221,6 +242,7 @@
      d::RoundOutput *out=nullptr,*host=nullptr;
      B *concat;
      float *sum,*tmp,*logits;
@@ -48,7 +43,7 @@
      d::Candidate *hits;
      int *prompt,*halves;
      size_t size;
-@@ -281,6 +308,22 @@
+@@ -281,6 +303,22 @@
          dp=n==1?1:env("GLIMMER_DRAFT_TP",1);
          require(dp==1||dp==2,"invalid draft TP");
          if(dp==2)draft_group=n==2?full:mesh.pairs[id/2][id%2];
@@ -71,20 +66,19 @@
          if(!control.directions.empty()){
              cfg.directions=mem.alloc<float>(control.directions.size(),control.directions.data());
              cfg.first=control.first;
-@@ -412,6 +455,12 @@
+@@ -412,6 +450,11 @@
      bool fused(int m)const{return m==16&&fuse_sum&&wire==c::Wire::BF16;}
      bool sum_norm(t::Op op,int m,t::Workspace& z,const B* post,const B* pre,
                    t::Quant quant,bool final,cudaStream_t st)override{
 +        if(directions){
-+            // project() already computed the edited post-norm output in tmp.
-+            add_writer<<<m*H/256,256,0,st>>>(z.res,tmp);
++            // project() has already updated the BF16 residual.
 +            t::norm(m,z.res,nullptr,nullptr,pre,z.x,quant,final,st);
 +            return true;
 +        }
          if(!fused(m))return false;
          mark("comm");
          CU(c::sum_norm(op==t::Op::o?attn:full,tmp,{z.res,z.x,post,pre,quant,final},st));
-@@ -475,7 +524,13 @@
+@@ -475,7 +518,14 @@
                  CU(cudaMemsetAsync(z.x+m*width,0,(16-m)*width*sizeof(B),st));
                  j.m=16;
              }
@@ -94,12 +88,13 @@
 +                // The prefill, serial and graph paths share this adapter.
 +                j.out=tmp;run(j,st);
 +                const int offset=(2*i+(op==t::Op::down))*H;
-+                glimmer::launch(false,m,st,tmp,directions+offset,post_gain+offset,tmp);
++                glimmer::writer<true,true,true><<<m,glimmer::threads,0,st>>>(
++                    tmp,directions+offset,post_gain+offset,z.res);
 +            }else if(n==1){j.rounded=z.branch;run(j,st);}
              else{
                  j.out=tmp;run(j,st);
                  // The down branch must restore the x/g swap before sum_norm.
-@@ -926,6 +981,7 @@
+@@ -926,6 +976,7 @@
          }
          argc=pos;
          control.load(path,scale,layers);

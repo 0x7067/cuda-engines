@@ -50,6 +50,111 @@ check attention scratch, KV indexing and verifier headroom under these
 launch limits. These checks do not establish peak memory use or retrieval
 quality. The retrieval measurement below covers one edited model run.
 
+## Prefix reuse and edited projections
+
+The [worker](prefix.patch) compares input token IDs with the last cacheable
+prompt on lane zero in the short layout or lane one in the exclusive layout.
+The adapter prefers lane zero whenever it is free. Other short lanes run
+independently without caching. Prompts need at least 2,176 tokens. A worker
+restart, layout switch, cancellation or an intervening small prompt on the
+same lane discards the entry. A change of short attention bucket also
+invalidates it. The cache is shared across callers on that worker. A
+caller who can measure latency may infer whether a prefix was used recently.
+Use separate workers for separate trust boundaries.
+
+Global KV remains in place. The worker saves sliding KV after the final
+128-row block before the 2,048-token draft window and again just before
+the final block, including the draft ring at the latter cut. The first
+cut supports growing conversations. The second requires matching draft
+schedules. The worker always reruns the final block and generates every
+output token anew. The short layout reserves 205.75 MiB for checkpoints.
+The wide layout reuses idle prefill scratch. The [schedule proof](../../proofs/glimmer/StrataBounds.lean)
+checks block alignment and draft decisions. [CPU tests](test_prefix.cpp)
+cover changed IDs, growth and shrinkage.
+
+Measurements on denguinho-server, RTX 3090 at 300 W, CUDA 13.2, SM86,
+OpenUncensored packed INT4, A8, FP32 reduction, greedy DFlash-2 with 16
+verifier slots, packed 4-bit global KV and BF16 sliding KV. The
+[comparison](compare_wide.py) starts immediately before sending token IDs
+to the resident worker and ends with the last response. It includes layout
+changes and excludes loading, tokenization, queueing and HTTP. Output
+budget was 512. The extension duplicates 128 filler tokens just before the
+last 512 tokens. All three verification codes and all generated IDs matched
+the corresponding uncached run. These are individual observations.
+
+| Exclusive 1,048,576-position lane | Uncached | With reuse | Output IDs |
+|---|---:|---:|---:|
+| 65,537 tokens, first request | 53.266 s | 52.839 s | 91 |
+| Same request again | 53.266 s | 0.516 s | 91 |
+| Changed prompt, 65,665 tokens | 54.250 s | 2.752 s | 104 |
+| Changed prompt repeated | 54.250 s | 0.651 s | 104 |
+
+The [paired run](../results/strata/prefix-pair-open.jsonl) used one uncached
+control per prompt on 58de4d3 and a candidate with prefix reuse and fused
+projections, before the subsequent attention specialization and short cache.
+The repeated and changed prompts reused 65,536 and 63,488 positions
+respectively. An [earlier comparison](../results/strata/attention-pair-open.jsonl)
+of 3df6f61 and 58de4d3 averaged 53.99 and 53.88 seconds across two runs
+each. That difference is smaller than the variation between runs.
+
+A [final build replay](../results/strata/prefix-final-open.jsonl) matched the
+uncached control's output hashes for both prompts and the short recovery
+request. The four long requests took 53.162, 0.521, 2.751 and 0.656 seconds
+in table order. First-token latency on the exact repeat was 40 ms.
+
+The [short-lane pair](../results/strata/prefix-short-open.jsonl) compares
+58de4d3 with the final build on lane zero with 65,536 positions.
+
+| Short lane | Uncached | With reuse | Output IDs |
+|---|---:|---:|---:|
+| 16,385 tokens, first request | 11.918 s | 11.831 s | 83 |
+| Same request again | 11.918 s | 0.358 s | 83 |
+| Changed prompt, 16,513 tokens | 12.141 s | 2.125 s | 91 |
+| Changed prompt repeated | 12.141 s | 0.445 s | 91 |
+
+The edited profile folds the BF16 residual update into each of the 104
+projection writers, eliminating a temporary write/read and a kernel launch.
+Both BF16 rounding steps remain. The [microbenchmark](test_residual.cu)
+compares each writer against the two-kernel implementation with real edit
+directions and synthetic inputs and gains. [CUDA event medians](../results/strata/writer-open.txt)
+over 16 alternating graph trials after two warmups yielded 1.18× at one
+row, 1.24× at 16 and 1.96× at 128. The fused writer uses 64 registers
+with zero spills. These ratios apply only to the writers.
+
+The [decode sweep](../results/strata/decode-sweep-open.jsonl) used the wide-cache
+candidate with the diagnostic newline fixed, one short lane and four
+pinned prompts (prose, Python, design and edit). One warmup per prompt
+preceded two timed 256-token runs. Every run matched serial Strata.
+Throughput divides 2,040 tokens by total time after each first token.
+Defaults led at 127.52 tok/s. Disabling slab attention gave 125.88.
+Forcing GQA group sizes of 2, 4 and 8 gave 126.42, 126.52 and 123.98.
+The small differences do not justify hard-coding a group size.
+
+A [stage profile](../results/strata/profile-design-open.txt) of the final
+standalone graph runner with GLIMMER_PROFILE=1 on the 171-token design
+prompt (64 output tokens, 22 rounds, same edited weights) averaged
+17.73 ms per round in verify (74.2%), 3.04 ms in draft, 1.77 ms in the
+heads, 1.36 ms in attention and 0.012 ms in commit. Stage labels come
+from Strata's CUDA events. This breakdown applies to short decode.
+Improving verification and increasing accepted tokens per round have the
+most room to improve this case.
+
+To reproduce on an idle GPU after the checks below, save a copy of the
+reference worker before rebuilding. Repeating `--tokens` amortizes model
+loading over several lengths.
+
+```bash
+base=/data/development/llama-serving/glimmer-cuda
+weights=$base/strata-1e3cad12
+edit=$base/edit-3dad515a57dd.f32
+runner=glimmer/build/strata-serving/bin/glimmer-resident
+bash glimmer/strata/bench_residual.sh "$edit"
+GLIMMER_EDIT="$edit" python3 -Bu glimmer/strata/compare_wide.py --weights "$weights" \
+    --tokens 16385 --tokens 65537 --extend --single-control "${REFERENCE:?saved reference worker}" "$runner"
+python3 -Bu glimmer/strata/bench_decode.py --runner "$runner" --weights "$weights" \
+    --edit "$edit" --variants default no-slab gqa4 gqa2 gqa8
+```
+
 ## Wide prefill attention
 
 [The wide kernel](wide.patch) expands a single global layer’s 4-bit keys and
@@ -60,11 +165,17 @@ of partials and 64 rows worth of KV storage. At 1,048,576 positions it
 uses 1,560 MiB instead of 2,080 MiB. Strict FP32 retains the old kernel
 and allocation. Short lanes, sliding attention and decode stay unchanged.
 
+The current wide kernel specializes fully visible splits and uses three
+shared-memory stages (25.5 KiB per block). The third stage leaves one
+barrier between reading and reusing each tile, removing a second barrier
+inside the loop. The [previous version](../results/strata/wide-attention.txt)
+used two stages and a runtime mask check.
+
 Synthetic CUDA events on denguinho-server, RTX 3090 at 300 W, CUDA 13.2,
 SM86, 32 query heads and two packed KV heads, 1,024-key splits. Each
 measurement covers one global attention layer for the final 128 rows of
 the indicated bucket, including expansion, merge, gating and A8 conversion.
-The original GGUF worker was resident and idle. The [full results](../results/strata/wide-attention.txt)
+The GPU was dedicated to the test. The [full results](../results/strata/attention-pipeline.txt)
 include off-boundary positions. Columns give capacity, prior tokens,
 parity, reference ms, optimized ms and ratio. Each time is the median of
 eight alternating trials after one warmup. These are kernel timings.
@@ -72,11 +183,11 @@ They exclude KV preparation, other layers, sampling and model loading.
 
 | Positions | Reference ms | Optimized ms | Speedup |
 |---:|---:|---:|---:|
-| 65,536 | 3.4722 | 3.0417 | 1.14× |
-| 131,072 | 7.1839 | 5.9960 | 1.20× |
-| 262,144 | 14.3093 | 11.7417 | 1.22× |
-| 524,288 | 29.0109 | 23.3723 | 1.24× |
-| 1,048,576 | 58.0864 | 47.2376 | 1.23× |
+| 65,536 | 3.5937 | 2.9398 | 1.22× |
+| 131,072 | 7.3845 | 5.7641 | 1.28× |
+| 262,144 | 14.9984 | 11.2548 | 1.33× |
+| 524,288 | 30.6984 | 22.6278 | 1.36× |
+| 1,048,576 | 60.5923 | 45.9172 | 1.32× |
 
 Run `bash glimmer/strata/bench_wide.sh` after `make glimmer` with at least
 3.3 GiB free. The [test](test_wide.cu) checks the BF16 and quantized
@@ -166,6 +277,12 @@ active stream and checks lane reuse. It checks a 65,537-token prompt, short-lane
 sampling and oversized prompts fail before generation, and replays a short
 request after the errors. Run `make check-glimmer-http` with aiohttp
 installed for deterministic HTTP tests using synthetic worker responses.
+
+On 2026-12-20 the [edited build on loopback](../results/strata/prefix-http-open.json)
+passed the HTTP check with eight active slots on denguinho-server. The
+[stock worker](../results/strata/prefix-stock.jsonl) matched 256 serial IDs
+on each of seven prompts, both warmup and replay, including a prefix hit
+at 13,440 of 13,468 tokens. These checks ran outside the production proxy.
 
 On 2026-12-19 the [original release](../results/strata/serving.json) passed
 the inference checks in the llama-swap container for each alias. That run

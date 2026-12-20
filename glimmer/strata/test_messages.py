@@ -157,15 +157,25 @@ class MessageTests(unittest.TestCase):
         ids = [BOS, *data, EOM, START, MESSAGE, 200024, EOS, *b"ignored"]
         text = "".join(d["content"] for token in ids for d in stream.feed([token], False))
         self.assertEqual(text, data.decode("utf8", "replace"))
-        self.assertEqual(self.codec.tok.lookups, len(data))
+        self.assertEqual(self.codec.tok.lookups, len(set(data)))
 
-    def test_one_lookup_per_token_with_pending_spaces(self):
+    def test_one_lookup_per_distinct_token_with_pending_spaces(self):
         stream = self.codec.stream(True)
         self.assertEqual(stream.feed([MESSAGE, *b"ok"], False), [{"content": "ok"}])
         for _ in range(2048):
             self.assertEqual(stream.feed([32], False), [])
         self.assertEqual(stream.feed([*b"done  "], True), [{"content": " " * 2048 + "done"}])
-        self.assertEqual(self.codec.tok.lookups, 2 + 2048 + 6)
+        self.assertEqual(self.codec.tok.lookups, len(set(b"ok done")))
+
+    def test_reuse_vocabulary_bytes_across_independent_streams(self):
+        a, b = self.codec.stream(False), self.codec.stream(False)
+        self.assertEqual(a.feed([0xc3], False), [])
+        self.assertEqual(b.feed([0xc3, 0xa9], True), [{"content": "é"}])
+        self.assertEqual(a.feed([0xa8], True), [{"content": "è"}])
+        self.assertEqual(self.codec.tok.lookups, 3)
+        with self.assertRaises(ValueError):
+            self.codec.stream(False).feed([True], True)
+        self.assertEqual(self.codec.tok.lookups, 3)
 
     def test_visible_stop_across_utf8_and_verifier_boundaries(self):
         ids = list("café 🌐 東京\ncafé extra".encode())

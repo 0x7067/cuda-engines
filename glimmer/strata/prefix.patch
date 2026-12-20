@@ -1,0 +1,140 @@
+--- a/engine/src/glimmer15/runner/resident.cuh
++++ b/engine/src/glimmer15/runner/resident.cuh
+@@ -13,4 +13,30 @@
+     int id=0,prompt=0,cursor=0,generated=0,limit=0;
+
++    // Two sliding KV snapshots plus one late draft ring. Global KV stays
++    // in place. Only the first available lane in each layout owns a cache.
++    static constexpr size_t bytes=size_t(t::ring)*256*sizeof(B);
++    static constexpr size_t swa=39*2*bytes;
++    static constexpr size_t backup_size=2*swa+5*sizeof(d::Cache);
++    int prefix_bucket=0;
++    unsigned char* backup=nullptr;
++    resident::Prefix prefix;
++    void checkpoint(bool restore){
++        constexpr size_t scratch=size_t(128)*32*(resident::short_capacity/256)*sizeof(t::Partial);
++        static_assert(backup_size<=scratch);
++        const bool late=cursor==prefix.late;
++        auto ptr=backup+(late?swa:0);
++        auto copy=[&](void* current,size_t size){
++            void* saved=ptr;
++            CU(cudaMemcpyAsync(restore?current:saved,restore?saved:current,size,
++                               cudaMemcpyDeviceToDevice,rank->stream));
++            ptr+=size;
++        };
++        for(int i=0;i<52;i++)if(i%4!=3){
++            copy(rank->w.keys[i],bytes);
++            copy(rank->w.values[i],bytes);
++        }
++        if(late)copy(rank->cache,5*sizeof(d::Cache));
++    }
++
+     bool active() const{return limit>0;}
+     bool prefilling() const{return active()&&cursor<prompt;}
+@@ -23,9 +49,24 @@
+         prompt=int(request.ids.size());
+         limit=request.limit;
+-        d::State state{0,0,0,limit-1,0,0};
+-        // Target KV reads are masked by pos. Clear the draft ring and both
+-        // state records before replaying graphs from a previous request.
+-        CU(cudaMemsetAsync(r.w.state,0,sizeof(t::State),r.stream));
+-        CU(cudaMemsetAsync(r.cache,0,5*sizeof(d::Cache),r.stream));
++        if(backup && prompt>=d::W+128){
++            // Short prefill uses the full request bucket. Recompute if the
++            // split/merge schedule changes. Wide buckets depend on cursor.
++            int width=r.allocation>resident::short_capacity?0:bucket(prompt+limit+16);
++            if(width!=prefix_bucket)prefix={};
++            prefix_bucket=width;
++            cursor=prefix.start(request.ids,d::W);
++            if(cursor){
++                checkpoint(true);
++                cerr<<"prefix "<<cursor<<"/"<<prompt<<"\n";
++            }
++        }else prefix={};
++        // Ends of early blocks retain committed_count=128. Draft prefix()
++        // consumes those taps on late blocks. Always rebuild the final
++        // block, so a new limit never inherits an anchor or stop decision.
++        t::State target{cursor,0,cursor?128:0,0};
++        d::State state{0,cursor,cursor && cursor==prefix.early?128:0,limit-1,0,0};
++        CU(cudaMemcpyAsync(r.w.state,&target,sizeof(target),cudaMemcpyHostToDevice,r.stream));
++        if(!cursor || cursor!=prefix.late)
++            CU(cudaMemsetAsync(r.cache,0,5*sizeof(d::Cache),r.stream));
+         CU(cudaMemcpyAsync(r.state,&state,sizeof(state),cudaMemcpyHostToDevice,r.stream));
+         CU(cudaMemcpyAsync(r.prompt,request.ids.data(),prompt*sizeof(int),cudaMemcpyHostToDevice,r.stream));
+@@ -91,4 +132,6 @@
+         }
+         cursor+=rows;
++        if(backup && (cursor==prefix.early || cursor==prefix.late))
++            checkpoint(false);
+     }
+     void collect_prefill(){
+@@ -131,6 +174,13 @@
+     auto allocate=[&](int i,int capacity){
+         lanes[i].id=i;
++        lanes[i].backup=capacity==resident::capacity
++            ?reinterpret_cast<unsigned char*>(lanes[0].rank->prefill_partial):nullptr;
+         lanes[i].rank=std::make_unique<Rank>(mesh,0,wt,dr,capacity,
+                                             i?lanes[0].rank.get():nullptr,true);
++        // Short requests prefer lane zero. Tie its backup to rank one's
++        // lifetime so the wide layout can reclaim those bytes and use the
++        // idle rank zero prefill scratch instead.
++        if(i==1 && capacity==resident::short_capacity)
++            lanes[0].backup=lanes[1].rank->mem.alloc<unsigned char>(ResidentLane::backup_size);
+     };
+     for(int i=0;i<resident::slots;i++)allocate(i,resident::short_capacity);
+@@ -143,7 +193,11 @@
+         // captured graphs before freeing any pointers they reference.
+         CU(cudaDeviceSynchronize());
++        lanes[0].prefix={};
++        lanes[0].backup=nullptr;
+         for(int i=1;i<resident::slots;i++){
+             auto& lane=lanes[i];
+             lane.early={};lane.full={};lane.tail={};lane.decode={};
++            lane.prefix={};
++            lane.backup=nullptr;
+             lane.rank.reset();
+         }
+@@ -168,4 +222,6 @@
+             // cancellation state survives reuse of the lane.
+             if(lane.active()){
++                // A cancelled prefill may have overwritten either checkpoint.
++                lane.prefix={};
+                 lane.clear();
+                 ResidentLane::fail(req.lane,"cancelled");
+--- a/engine/src/glimmer15/runner/resident_input.hpp
++++ b/engine/src/glimmer15/runner/resident_input.hpp
+@@ -1,4 +1,5 @@
+ #pragma once
++#include <algorithm>
+ #include <array>
+ #include <cerrno>
+ #include <charconv>
+@@ -13,6 +14,28 @@
+ constexpr int slots=8, short_capacity=65536, capacity=1048576, max_output=capacity-17;
+ constexpr size_t max_line=size_t(capacity)*16+256;
+
++// A checkpoint always ends after a non-final 128-row block. The early
++// cut precedes the first draft write. The later one includes the draft
++// ring and requires the same draft schedule. No last-block state is reused.
++struct Prefix {
++    std::vector<int> ids;
++    int early=0,late=0;
++    int start(const std::vector<int>& next,int window){
++        const int n=int(next.size());
++        const int a=std::max(0,n-window)/128*128;
++        const int b=(n-1)/128*128;
++        int hit=0;
++        if(early && early<=a && std::equal(ids.begin(),ids.begin()+early,next.begin())){
++            hit=early;
++            if(early==a && late==b && std::equal(ids.begin()+early,ids.end(),next.begin()+early))
++                hit=late;
++        }
++        ids.assign(next.begin(),next.begin()+b);
++        early=a;late=b;
++        return hit;
++    }
++};
++
+ // Strict, non-recursive grammar for the two fixed stdio fields. Reject
+ // negative, overflowing or fractional IDs without narrowing conversions.
+ class Request {

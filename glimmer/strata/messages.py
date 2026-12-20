@@ -1,6 +1,7 @@
 """Text-only OpenAI requests and incremental responses for the pinned Glimmer tokenizer."""
 
 import codecs
+from functools import cache, cached_property
 from datetime import datetime, timezone
 import json
 from pathlib import Path
@@ -230,8 +231,9 @@ class Codec:
                 raise ValueError("expected a prompt or token IDs")
             if isinstance(prompt[0], (str, list)):
                 raise Unsupported("batched prompts")
-            if any(type(i) is not int or not 0 <= i < _VOCAB for i in prompt):
-                raise ValueError("invalid prompt token IDs")
+            for token in prompt:
+                if type(token) is not int or not 0 <= token < _VOCAB:
+                    raise ValueError("invalid prompt token IDs")
             return prompt
 
         messages = body.get("messages")
@@ -260,8 +262,20 @@ class Codec:
             current_date=datetime.now(timezone.utc).date().isoformat())
         return self._encode(prompt, False)
 
+    @cached_property
+    def _piece(self):
+        # Only validated ordinary IDs reach this lookup, so the cache is
+        # bounded by the vocabulary. UTF-8 state stays local to each stream.
+        lookup = self.tok.id_to_token
+
+        @cache
+        def piece(token: int) -> bytes:
+            return lookup(token).translate(_BYTES).encode("latin1")
+
+        return piece
+
     def stream(self, chat: bool):
-        return _Stream(self.tok, chat)
+        return _Stream(self._piece, chat)
 
 
 class StopDecoder:
@@ -318,8 +332,8 @@ _BYTES = dict(enumerate((i for i in range(256)
 
 
 class _Stream:
-    def __init__(self, tok, chat):
-        self.tok = tok
+    def __init__(self, piece, chat):
+        self.piece = piece
         self.chat = chat
         self.header = bytearray() if chat else None
         self.channel = None if chat else "content"
@@ -361,7 +375,7 @@ class _Stream:
             if type(token) is not int or not 0 <= token < _VOCAB:
                 raise ValueError("invalid generated token")
             if token < _BOS:
-                piece = self.tok.id_to_token(token).translate(_BYTES).encode("latin1")
+                piece = self.piece(token)
                 if self.header is not None:
                     self.header.extend(piece)
                     if len(self.header) > 80:

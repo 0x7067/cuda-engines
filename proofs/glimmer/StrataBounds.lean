@@ -143,4 +143,20 @@ theorem wideResidentVerify (prompt limit generated need : Nat)
   have h := graphCover need 512 11 (by omega)
   omega
 
+-- A hit also requires equality of the skipped input IDs. Here we check
+-- the scheduler: every skipped block was non-final in both requests and
+-- either wrote the draft ring on both passes or on neither.
+def earlyCut (n : Nat) := (n - 2048) / 128 * 128
+def lateCut (n : Nat) := (n - 1) / 128 * 128
+
+theorem prefixSchedule (old new cut block : Nat)
+    (ho : 2176 ≤ old) (hn : 2176 ≤ new)
+    (selected : (cut = earlyCut old ∧ cut ≤ earlyCut new) ∨
+      (cut = lateCut old ∧ cut = lateCut new ∧ earlyCut old = earlyCut new))
+    (skipped : 128 * block ≤ cut) :
+    cut % 128 = 0 ∧ cut < old ∧ cut < new ∧
+    (128 * block > old - 2048 ↔ 128 * block > new - 2048) := by
+  unfold earlyCut lateCut at selected
+  omega
+
 end StrataBounds

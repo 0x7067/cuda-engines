@@ -1,0 +1,4 @@
+rows=1 EXACT old_ms=0.477696 fused_ms=0.404992 speedup=1.180x
+rows=8 EXACT old_ms=0.497664 fused_ms=0.413184 speedup=1.204x
+rows=16 EXACT old_ms=0.529408 fused_ms=0.428032 speedup=1.237x
+rows=128 EXACT old_ms=1.540608 fused_ms=0.787456 speedup=1.956x

@@ -24,6 +24,7 @@ trap 'rm -rf -- "$tree"' EXIT
 git -C "$upstream" archive "$rev" engine/src/glimmer15 | tar -x -C "$tree"
 patch --batch --fuzz=0 -d "$tree" -p1 < strata/projection.patch
 patch --batch --fuzz=0 -d "$tree" -p1 < strata/resident.patch
+patch --batch --fuzz=0 -d "$tree" -p1 < strata/prefix.patch
 patch --batch --fuzz=0 -d "$tree" -p1 < strata/wide.patch
 src=$tree/engine/src/glimmer15
 cp project.cuh "$src/runner/glimmer-project.cuh"
@@ -51,6 +52,8 @@ cmake --build "$out/obj" -j "${JOBS:-8}" --target resident_objects check_layout 
 ctest --test-dir "$out/obj" --output-on-failure
 c++ -std=c++20 -O2 -Wall -Wextra -Werror -I"$src/runner" strata/test_resident.cpp -o "$tree/test_resident"
 "$tree/test_resident"
+c++ -std=c++20 -O2 -Wall -Wextra -Werror -I"$src/runner" strata/test_prefix.cpp -o "$tree/test_prefix"
+"$tree/test_prefix"
 
 # Ubuntu 26.04's static libcrypto also uses the jitterentropy archive.
 # Supply its dev package locally when missing, without touching the host.

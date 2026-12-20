@@ -8,6 +8,11 @@ The worker supports eight 65,536-position lanes or a single exclusive
 The [OpenUncensored retrieval test](strata/README.md#million-token-retrieval) passed on a 3090. Sampling,
 strict structured output and oversized requests return HTTP 400.
 
+[Prefix reuse](strata/README.md#prefix-reuse-and-edited-projections) cut a
+65,665-token follow-up from 54.25 s to 2.75 s on OpenUncensored. This
+requires compatible input on the same worker and layout. A fresh
+65,537-token request still took about 53 seconds.
+
 ## GGUF benchmark reference
 
 This text server builds [llama.cpp at 075e6c75](https://github.com/ggml-org/llama.cpp/tree/075e6c75d97b12089026c8cfa78256ae3ba183da) for SM86 with static CUDA libraries, CUDA graphs, Flash Attention and up to eight shared slots. It uses [Meta’s matched QAT INT4 GGUFs](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-GGUF/tree/916bf4e6737f6e99751310a7d4c569f21da516aa). No vision projector is downloaded.

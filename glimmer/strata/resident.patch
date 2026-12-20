@@ -8,7 +8,7 @@
  #include <iostream>
  #include <cstring>
  #include <algorithm>
-@@ -216,6 +217,7 @@
+@@ -211,6 +212,7 @@
      int head_rows=0;
      bool skip_head=false,rsag=false,tune=false,canonical=true;
      int batch=16,dp=1,allocation=0;
@@ -16,7 +16,7 @@
      bool fast_draft=env("GLIMMER_FAST_DRAFT",1);
      int proposal=0;
      bool fuse_sum=false;
-@@ -286,7 +288,7 @@
+@@ -281,7 +283,7 @@
          }
      }
      ~Rank(){cudaSetDevice(id);clear_trace();cudaStreamDestroy(stream);cudaFreeHost(host);}
@@ -25,7 +25,7 @@
          use();CU(cudaStreamCreateWithFlags(&stream,cudaStreamNonBlocking));
          CU(cudaHostAlloc(&host,sizeof(*host),cudaHostAllocDefault));
          subgroup=env("GLIMMER_SG",8);split=env("GLIMMER_SPLIT",1);tile=env("GLIMMER_TILE",0);
-@@ -299,6 +301,10 @@
+@@ -294,6 +296,10 @@
          link=mesh.large.links[id];
          full=mesh.all[id];attn=na<n?mesh.pairs[id/2][id%2]:full;
          batch=((teacher&&!env("GLIMMER_TF_WIDE",0))||sim||directed||getenv("GLIMMER_AUDIT"))?16:env("GLIMMER_PREFILL",512);
@@ -36,7 +36,7 @@
          require(batch==16||batch==64||batch==128||batch==256||batch==512,"invalid prefill width");
          if(batch>128){
              string method=getenv("GLIMMER_PP_METHOD")?getenv("GLIMMER_PP_METHOD"):"exact";
-@@ -308,7 +314,10 @@
+@@ -303,7 +309,10 @@
          dp=n==1?1:env("GLIMMER_DRAFT_TP",1);
          require(dp==1||dp==2,"invalid draft TP");
          if(dp==2)draft_group=n==2?full:mesh.pairs[id/2][id%2];
@@ -48,7 +48,7 @@
              require(n==1&&!sim,"GLIMMER_EDIT requires one GPU without TP simulation");
              directions=mem.alloc<float>(edit.size(),edit.data());
              vector<float> gains(edit.size());
-@@ -340,31 +349,42 @@
+@@ -335,31 +344,42 @@
          }
          cfg.heads=32/na;cfg.ffn=ff;cfg.phase=(id*ff)%256;
          allocation=cfg.bucket=capacity;cfg.chunk=env("GLIMMER_CHUNK",256);
@@ -115,7 +115,7 @@
              size_t bytes=(j%4==3?size_t(capacity)*80:t::ring*256)*kv/128;
              w.keys[j]=mem.alloc<char>(bytes);w.values[j]=mem.alloc<char>(bytes);
          }
-@@ -372,7 +392,18 @@
+@@ -367,7 +387,18 @@
          w.state=mem.alloc<t::State>(1);w.res=b(H);w.branch=b(H);w.x=b(std::max(ff,H));
          w.q=b(q);w.k=b(kv);w.v=b(kv);w.gate=b(q);w.g=b(ff);w.up=b(ff);w.taps=b(5*H);
          w.z={mem.alloc<signed char>(batch*I),mem.alloc<half>(batch),mem.alloc<int>(batch*80),mem.alloc<float>(batch),0};
@@ -135,7 +135,7 @@
          concat=b(std::max({ff*2,q*2+kv*2,5*H}));
          sum=mem.alloc<float>(batch*H);tmp=mem.alloc<float>(batch*H);
          logits=mem.alloc<float>(((teacher||save)?16:2)*V/n);hits=mem.alloc<d::Candidate>(16);
-@@ -382,7 +413,12 @@
+@@ -377,7 +408,12 @@
          size=(batch>128?132ULL:80ULL)<<20;
          scratch=mem.alloc<char>(size);
          CU(cudaMemset(hits,0,sizeof(*hits)*16));CU(cudaMemset(w.z.amax,0,64));
@@ -149,7 +149,7 @@
          cerr<<"rank "<<id<<" device bytes "<<mem.bytes<<"\n";
      }
      void select_method(string method,int width){
-@@ -702,6 +738,7 @@
+@@ -697,6 +733,7 @@
      }
  };
  #include "prefill_bench.cuh"
@@ -157,7 +157,7 @@
  struct Case {
      string topology,mode,precision,wire,path;
      int tokens;
-@@ -957,6 +994,10 @@
+@@ -952,6 +989,10 @@
  }
  int main(int argc,char** argv){
      try{

@@ -1,5 +1,7 @@
 #pragma once
 #include <cuda_runtime.h>
+#include <cuda_bf16.h>
+#include <type_traits>
 
 namespace glimmer {
 constexpr int width = 6656, threads = 256, items = width / threads, writers = 104;
@@ -18,8 +20,10 @@ __device__ inline float sum(float x) {
     return x;
 }
 
-template<bool project, bool normalize>
-__global__ void writer(const float * input, const float * v, const float * gain, float * output) {
+template<bool project, bool normalize, bool residual = false, class Out = float>
+__global__ void writer(const float * input, const float * v, const float * gain, Out * output) {
+    static_assert(residual ? (project && normalize && std::is_same_v<Out, __nv_bfloat16>)
+                           : std::is_same_v<Out, float>);
     const int lane = threadIdx.x;
     const int base = blockIdx.x * width + lane;
     float x[items], vec[items], dot = 0;
@@ -46,7 +50,15 @@ __global__ void writer(const float * input, const float * v, const float * gain,
             x[i] = __fmul_rn(__fmul_rn(x[i], scale), gain[lane + i * threads]);
     }
     #pragma unroll
-    for (int i = 0; i < items; ++i) output[base + i * threads] = x[i];
+    for (int i = 0; i < items; ++i) {
+        const int j = base + i * threads;
+        if constexpr (residual) {
+            // Strata rounds twice: post-norm to BF16, then the residual sum.
+            output[j] = Out(float(output[j]) + float(Out(x[i])));
+        } else {
+            output[j] = x[i];
+        }
+    }
 }
 
 inline void launch(bool split, int rows, cudaStream_t stream, const float * x,
