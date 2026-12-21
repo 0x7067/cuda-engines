@@ -1,14 +1,29 @@
 #!/usr/bin/env bash
 set -euo pipefail
 cd "$(dirname "$0")"
-rev=075e6c75d97b12089026c8cfa78256ae3ba183da
+rev=7eac9b583139229f67dffd2c5d50f007d6ced695
+# The diagnostic kernels depend on the earlier ggml internals. Do not
+# repatch a cached checkout or reuse its CMake cache across revisions.
+if [[ ${GLIMMER_DIAGNOSTICS:-0} == 1 ]]; then
+    rev=075e6c75d97b12089026c8cfa78256ae3ba183da
+fi
 src=build/llama
+out=build/sm86
+if [[ -d $src/.git && $(git -C "$src" rev-parse HEAD) != "$rev" ]]; then
+    src=build/llama-${rev:0:8}
+    out=build/sm86-${rev:0:8}
+fi
 if [[ ! -d $src/.git ]]; then
     git init "$src"
     git -C "$src" fetch --depth=1 https://github.com/ggml-org/llama.cpp "$rev"
     git -C "$src" checkout --detach FETCH_HEAD
 fi
 [[ $(git -C "$src" rev-parse HEAD) == "$rev" ]] || exit 1
+if [[ ${GLIMMER_DIAGNOSTICS:-0} != 1 ]]; then
+    if ! git -C "$src" apply --reverse --check ../../prefix.patch 2>/dev/null; then
+        git -C "$src" apply ../../prefix.patch
+    fi
+fi
 # Keep experimental dispatch and token logging out of serving builds.
 # four.patch extends both the writer and diagnostic patches. Remove it
 # first when switching back so the earlier hunks have the right context.
@@ -65,10 +80,12 @@ if [[ ! -f $CUDA_HOME/include/nvml.h ]]; then
 fi
 export PATH="$CUDA_HOME/bin:$PATH"
 cc -O3 -fno-math-errno -c libm_compat.c -o build/libm_compat.o
-cmake -S "$src" -B build/sm86 -DCMAKE_BUILD_TYPE=Release \
+cmake -S "$src" -B "$out" -DCMAKE_BUILD_TYPE=Release \
   "-DCMAKE_EXE_LINKER_FLAGS=$PWD/build/libm_compat.o -Wl,--wrap=sqrtf,--wrap=atan2f -lm" \
   -DCMAKE_CUDA_ARCHITECTURES=86-real -DCUDAToolkit_ROOT="$CUDA_HOME" \
   -DCMAKE_CXX_FLAGS=-fno-math-errno -DCMAKE_CUDA_FLAGS=-Xcompiler=-fno-math-errno \
   -DGGML_CUDA=ON -DGGML_STATIC=ON -DBUILD_SHARED_LIBS=OFF -DGGML_OPENMP=OFF \
   -DLLAMA_USE_PREBUILT_UI=OFF -DLLAMA_OPENSSL=OFF -DLLAMA_BUILD_TESTS=OFF -DLLAMA_BUILD_EXAMPLES=OFF
-cmake --build build/sm86 --target llama-server -j "${JOBS:-9}"
+cmake --build "$out" --target llama-server -j "${JOBS:-9}"
+ln -sfn "${out#build/}/bin/llama-server" build/llama-server
+ln -sfn "${src#build/}" build/llama-active

@@ -1,0 +1,28 @@
+diff --git i/tools/server/server-context.cpp w/tools/server/server-context.cpp
+index b24afae..4bdd200 100644
+--- i/tools/server/server-context.cpp
++++ w/tools/server/server-context.cpp
+@@ -646,7 +646,9 @@ struct server_slot {
+     int get_n_draft_max() const {
+         GGML_ASSERT(task);
+
+-        if (!can_speculate()) {
++        // Keep greedy requests on single-token target verification.
++        static const bool bench = getenv("GLIMMER_GREEDY_BENCH") != nullptr;
++        if (!can_speculate() || (!bench && task->params.sampling.temp <= 0.0f)) {
+             return 0;
+         }
+
+@@ -4839,10 +4841,11 @@ private:
+                         // process the last few tokens of the prompt separately in order to allow for a checkpoint to be created.
+                         // create checkpoints that many tokens before the end of the prompt:
+                         //  - 4 + n_ubatch
++                        //  - 32 (reuse a Muse prefix when the last few words change)
+                         //  - 4
+                         // ref: https://github.com/ggml-org/llama.cpp/pull/20288
+                         if (do_checkpoint) {
+-                            static const int checkpoint_offsets[] = {4 + n_ubatch, 4};
++                            static const int checkpoint_offsets[] = {4 + n_ubatch, 32, 4};
+
+                             bool should_break = false;
+                             for (int offset : checkpoint_offsets) {

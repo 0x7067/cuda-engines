@@ -31,6 +31,7 @@ class EngineTest(unittest.TestCase):
         draft = engine.command(self.args, 15)
         self.assertEqual(target, draft[:len(target)])
         self.assertNotIn("--model-draft", target)
+        self.assertEqual(draft[draft.index("--spec-type")+1], "draft-dflash2")
         self.assertEqual(draft[draft.index("--spec-draft-n-max")+1], "15")
         self.assertTrue(draft[draft.index("--model-draft")+1].endswith("dflash-" + engine.TARGET))
 
@@ -120,6 +121,18 @@ class EngineTest(unittest.TestCase):
             with patch.object(engine, "server", return_value=nullcontext()), \
                  patch.object(engine, "generate", side_effect=generate), redirect_stdout(io.StringIO()):
                 self.assertEqual(verify_pool.run(self.args), int(changed))
+
+    @patch.dict(os.environ, {"GLIMMER_GREEDY_BENCH": "1", "GLIMMER_EDIT": "stale"})
+    def test_shared_sampled_serving(self):
+        with patch("sys.argv", ["engine.py", "serve", "--slots", "3", "--draft", "7",
+                                "--ctx", "393216", "--kv", "q4_0"]), \
+             patch.object(engine, "check_gpu"), patch.object(os, "execv") as launch:
+            engine.main()
+        cmd = launch.call_args.args[1]
+        self.assertEqual(cmd[cmd.index("--spec-type")+1], "draft-dflash2")
+        self.assertIn("--kv-unified", cmd)
+        self.assertNotIn("GLIMMER_GREEDY_BENCH", os.environ)
+        self.assertNotIn("GLIMMER_EDIT", os.environ)
 
     @patch.dict(os.environ, {"GLIMMER_TRACE": "1", "GLIMMER_MMVQ": "1"})
     def test_serve_pair(self):

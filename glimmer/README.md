@@ -1,8 +1,84 @@
 # Muse Glimmer 1.5 30B on the RTX 3090
 
-Both live Muse aliases use [patched vLLM](vllm/README.md) with sampling,
-automatic tools, strict JSON schemas and prefix caching. Stock supports
-734,208 total tokens and OpenUncensored supports 733,696.
+## 384K serving
+
+Both live aliases run the same llama.cpp server on denguinho-server.
+`muse-glimmer-1.5-30b-uncensored` additionally loads 104 OpenUncensored
+projections. Three slots share 393,216 tokens including generation.
+The server uses Flash Attention, Q4_0 keys and values, 2,048-token
+batches and 512-token microbatches. The matched Muse DFlash 2 model
+proposes up to seven tokens per step for sampled requests.
+
+The [serving patch](prefix.patch) adds a checkpoint 32 tokens before
+the end of the prompt. A changed final question can reuse that prefix
+when the four-token checkpoint is too late. On stock the 1,712-token
+follow-up reused 1,679 tokens instead of 1,195. Time to first streamed
+delta fell from 473 ms to 190 ms in this single-request test.
+
+Temperature-zero requests skip proposals. Without that guard all four
+128-token greedy stock outputs differed from the target-only controls.
+`engine.py bench` sets `GLIMMER_GREEDY_BENCH` only in the benchmark child
+to measure unguarded drafting. Keep that variable unset in serving.
+Diagnostic CUDA experiments use the older 075e6c75 source in a separate
+build tree. The previous [vLLM measurements](vllm/README.md) used
+different KV precision, kernels and templates.
+
+### RTX 3090 results, 2026-12-21
+
+Release `glimmer-cuda-98814cf04363` on CUDA 13.2, SM86, one active
+client. Rates exclude prompt processing and the first token. Sampled
+decode uses temperature 1, top-p 0.95, top-k 64, min-p 0 and seeds 42
+and 43. Each profile ran six 512-token coding cases and two 768-token
+reasoning cases. Greedy checks compare four 128-token outputs per
+profile against a separate target-only process.
+
+| Profile | Coding tok/s | Reasoning tok/s | Greedy tok/s | Greedy matches |
+| --- | ---: | ---: | ---: | ---: |
+| [Stock](results/gguf-384k/stock.json) | 100.2 | 85.2 | 45.0 | 4/4 |
+| [OpenUncensored](results/gguf-384k/edit.json) | 88.1 | 85.1 | 42.9 | 4/4 |
+
+Sampled streaming, automatic tools and strict JSON schema passed on
+both aliases. The three slots share one cache. Multi-client throughput
+and greedy equivalence under overlapping requests remain unverified.
+
+Both profiles returned all three ledger codes in order. The first
+request reused only 145 template tokens. The sampled repeat reused
+392,703 of 392,704 tokens. These are different decoding modes, so the
+elapsed times reflect both cache reuse and drafting.
+
+| Profile | First retrieval, greedy | Cached repeat, sampled | Sampled decode tok/s | Draft tokens accepted |
+| --- | ---: | ---: | ---: | ---: |
+| Stock | 540.112 s | 1.539 s | 89.4 | 94/168 |
+| OpenUncensored | 539.695 s | 1.325 s | 79.7 | 68/140 |
+
+The boundary requests each processed all 393,215 inputs and produced
+one token. With context shifting disabled, llama.cpp flags the stop at
+the exact limit as truncated. Neither retrieval response was truncated.
+
+### Release checks
+
+Build and fetch as below. Run `python3 glimmer/edit.py` for the edited
+profile. The read-only serving mount contains the verified target
+`target-ded20b3bb3e9.gguf`, draft `dflash-f60ab6dee108.gguf` and
+`edit-3dad515a57dd.f32`. Keep linked cache files immutable.
+`bash glimmer/stage.sh` prints the content-addressed container path.
+Check `ldd -r` and `--version` inside the serving image before loading
+one profile at a time with the GitOps command. Verify the alias and
+`meta.n_ctx` via `/v1/models` on port 5902.
+
+```sh
+python3 glimmer/check_live.py http://127.0.0.1:5902 "$MODEL" --require-draft --require-cache
+python3 glimmer/bench_gguf.py
+python3 glimmer/check_context.py http://127.0.0.1:5902 --require-draft --check-limit
+```
+
+The coding sweep uses the same prompts and seeds as the earlier vLLM
+tests. Run `bench_gguf.py --control` separately without a draft model or
+speculation flags. Compare the four seed-zero hashes by task. The context
+test searches for three codes near the start, middle and end of 392,704
+tokens. It repeats the request with sampling and then reuses the ledger
+to check 393,215 input tokens plus one output. A single ledger does not
+measure general long-context accuracy.
 
 ## Strata reference
 
@@ -25,7 +101,7 @@ exact serial parity.
 
 ## GGUF benchmark reference
 
-This text server builds [llama.cpp at 075e6c75](https://github.com/ggml-org/llama.cpp/tree/075e6c75d97b12089026c8cfa78256ae3ba183da) for SM86 with static CUDA libraries, CUDA graphs, Flash Attention and up to eight shared slots. It uses [Meta’s matched QAT INT4 GGUFs](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-GGUF/tree/916bf4e6737f6e99751310a7d4c569f21da516aa). No vision projector is downloaded.
+This text server builds [llama.cpp at 7eac9b58](https://github.com/ggml-org/llama.cpp/tree/7eac9b583139229f67dffd2c5d50f007d6ced695) for SM86 with static CUDA libraries, CUDA graphs, Flash Attention and up to eight shared slots. It uses [Meta’s matched QAT INT4 GGUFs](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-GGUF/tree/916bf4e6737f6e99751310a7d4c569f21da516aa). No vision projector is downloaded.
 
 From the repository root, use Linux x86-64 with Git, CMake, a C++ compiler, CUDA 13.2, curl, dpkg-deb, aria2c and Python 3. Set `CUDA_ROOT` to override the toolkit path from qwen/Makefile. Allow 18 GB on the model volume.
 
@@ -35,10 +111,10 @@ python3 glimmer/fetch.py
 # Unload other engines first. Verify the GPU is free.
 nvidia-smi
 make all && make check
-python3 glimmer/engine.py serve
+python3 glimmer/engine.py serve --ctx 393216 --kv q4_0 --slots 3 --draft 7
 ```
 
-Use `http://127.0.0.1:18986/v1/chat/completions` with model `glimmer`. Stop the process before starting another profile and restore the previous service afterward. The binary is `glimmer/build/sm86/bin/llama-server`. The Python launcher only sets flags and checks free memory.
+Use `http://127.0.0.1:18986/v1/chat/completions` with model `glimmer`. Stop the process before starting another profile and restore the previous service afterward. The binary is `glimmer/build/llama-server`. The Python launcher only sets flags and checks free memory.
 
 See [four simultaneous sessions](FOUR.md) for experimental CUDA verifiers, adaptive drafting, shared-context tests and the two different greedy references.
 
@@ -53,7 +129,7 @@ python3 glimmer/engine.py bench --chat --tokens 192 --repeats 1 --sweep 7 11 15 
 
 Each invocation loads the target alone first, then starts each DFlash-2 configuration sequentially. After warmup it defaults to three 128-token greedy completions per raw prompt with prompt reuse disabled and EOS ignored. JSON lines include token IDs, server timings, median decode rate and the first zero-based mismatch. The command fails on divergence or absent draft work. Compare within each invocation. Changing kernel selection can change the baseline itself.
 
-## RTX 3090 measurements
+## Historical RTX 3090 measurements at 075e6c75
 
 On denguinho-server with CUDA 13.2, 24 GiB VRAM, 32,768 context, F16 K and V, one slot, greedy sampling and Flash Attention, the first command gave the following median decode rates in tokens/s. The two runs of each profile matched all 96 target token IDs per prompt. The copy task measures an unusually predictable sequence.
 
@@ -110,7 +186,7 @@ RTX 3090, CUDA 13.2, no concurrent inference, FP32, median of seven CUDA event i
 
 ## Decode profile comparisons
 
-The GGUF backend keeps target-only serving for both profiles. On denguinho-server's RTX 3090
+This earlier GGUF deployment used target-only serving for both profiles. On denguinho-server's RTX 3090
 (300 W, SM86 build b16ba4329bc6), the runs below used Flash Attention,
 Q4_0 K and V, eight shared slots, 1,048,576 context and one active sequence.
 The benchmark warms each server, disables prompt reuse, ignores EOS and checks

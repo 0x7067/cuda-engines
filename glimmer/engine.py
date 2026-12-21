@@ -16,7 +16,7 @@ from contextlib import contextmanager
 from fetch import CACHE, TARGET
 
 BUILD = Path(__file__).resolve().parent / "build"
-BINARY = BUILD / "sm86/bin/llama-server"
+BINARY = BUILD / "llama-server"
 PROMPTS = {
     "code": "def merge_sorted(left, right):\n    \"\"\"Merge two sorted lists in linear time.\"\"\"\n",
     "prose": "The first time I saw the Pacific Ocean, I was standing on",
@@ -42,7 +42,7 @@ def command(args, draft):
                 "--threads-http", "16", "--timeout", "14400", "--sse-ping-interval", "10"]
     if draft:
         cmd += ["--model-draft", str(CACHE / ("dflash-" + TARGET)), "-ngld", "999",
-                "--spec-type", "draft-dflash", "--spec-draft-n-max", str(draft)]
+                "--spec-type", "draft-dflash2", "--spec-draft-n-max", str(draft)]
     cmd.extend(getattr(args, "decode_flags", ()))
     return cmd
 
@@ -150,7 +150,8 @@ def server(args, draft):
         probe.bind(("127.0.0.1", args.port))
     log = BUILD / f"server-{getattr(args, 'profile', draft)}.log"
     with log.open("w") as output:
-        proc = subprocess.Popen(command(args, draft), stdout=output, stderr=output)
+        env = dict(os.environ, GLIMMER_GREEDY_BENCH="1")
+        proc = subprocess.Popen(command(args, draft), stdout=output, stderr=output, env=env)
         try:
             deadline = time.monotonic() + 180
             while proc.poll() is None and time.monotonic() < deadline:
@@ -242,8 +243,8 @@ def main():
         os.environ.pop("GLIMMER_TRACE", None)
         os.environ.update(GLIMMER_PAIR="1", GLIMMER_VEC="1", GLIMMER_SOLO="1")
         args.draft = 2
-    elif args.slots > 1 and (args.draft or args.mode == "bench"):
-        parser.error("Shared slots require target-only serving")
+    elif args.slots > 1 and args.mode == "bench":
+        parser.error("Run greedy benchmarks with a single slot")
     if args.uncensored:
         import edit
         path = edit.CACHE / f"edit-{edit.PACKED[:12]}.f32"
@@ -251,13 +252,14 @@ def main():
         os.environ["GLIMMER_EDIT"] = str(path)
     else:
         os.environ.pop("GLIMMER_EDIT", None)
+    os.environ.pop("GLIMMER_GREEDY_BENCH", None)
     if args.mode == "bench":
         return bench(args)
     check_gpu()
     if args.pair:
         print("Experimental DF2. Overlapping requests can differ from isolated output.", file=sys.stderr)
     elif args.draft:
-        print("Experimental DFlash-2: greedy parity failed on longer chat prompts.",
+        print("DFlash 2 is enabled for sampled requests on the serving build.",
               file=sys.stderr, flush=True)
     os.execv(BINARY, command(args, args.draft))
 

@@ -1,5 +1,7 @@
 # Muse Glimmer 1.5 on vLLM
 
+This is the previous backend. See [current llama.cpp serving](../README.md#384k-serving) and the [experimental INT4 KV results](INT4.md).
+
 This text-only RTX 3090 release pairs the INT4 Marlin target with the matched
 seven-token DFlash assistant. The launch flags follow the
 [Muse 3090 recipe](https://github.com/bgeneto/muse-glimmer-3090/tree/f5a684243e0855d3a1fb245ac469b869a85fe4ba).
