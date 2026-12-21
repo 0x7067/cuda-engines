@@ -85,9 +85,10 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("draft", type=int)
     parser.add_argument("--adaptive", action="store_true")
+    parser.add_argument("--context", type=int, default=262144)
     args = parser.parse_args()
     card, = json.loads(get("v1/models"))["data"]
-    if card["max_model_len"] != 262144:
+    if card["max_model_len"] != args.context:
         raise RuntimeError("wrong context")
     model = card["id"]
     run(model, args.draft, "python", 17, 64, args.adaptive)

@@ -115,3 +115,60 @@ Summarize the [24 separate measurements](../results/vllm/draft-bf16.jsonl)
 with `python3 report.py ../results/vllm/draft-bf16.jsonl`. This diagnostic
 has no BF16 no-draft baseline, so exact parity remains untested. The
 production context limits were only verified with the original KV settings.
+
+## SM86 adaptive FP8 trial at 512K
+
+On 2026-12-21 both Muse profiles started at 524,288 positions and passed
+sampled streaming, prefix reuse, strict JSON and automatic tool selection
+with adaptive DFlash-2. The prompts were short. This trial did not establish
+full-window capacity or retrieval accuracy. Production retains seven drafts
+and the original verified limits.
+
+| Profile | Drafts | Coding tok/s | Reasoning tok/s | Combined tok/s | Exact greedy |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Stock | Off | 47.7 | 47.7 | 47.7 | — |
+| Stock | Fixed 7 | 109.5 | 97.7 | 105.3 | 2/4 |
+| Stock | Adaptive 15 | 112.8 | 99.9 | 108.1 | 1/4 |
+| OpenUncensored | Off | 47.1 | 47.1 | 47.1 | — |
+| OpenUncensored | Fixed 7 | 110.8 | 102.0 | 107.7 | 0/4 |
+| OpenUncensored | Adaptive 15 | 113.0 | 95.4 | 106.4 | 1/4 |
+
+Same hardware, prompts, sampling and scoring as the fixed sweep above.
+Fixed 7 used the production FlashAttention 2 backend. Adaptive 15 and
+the no-draft reference used patched Triton. The fixed comparison
+includes the cost of switching backends. Across the two sampled seeds
+adaptive verification checked 6.97 and 7.00 tokens per proposal on
+stock and OpenUncensored respectively. Small gains may reflect run
+variation. Neither adaptive profile passed the greedy parity gate.
+
+### Reproduction
+
+Use an isolated serving environment on the idle RTX 3090 after the project
+preflight. Use the pinned vLLM package from the staged Muse release.
+The [overlay builder](overlay.py) checks the three source digests and
+copies those files before applying [the patch](sm86.patch). The other
+modules link to the original installation. The adapter stores E4M3FN
+bytes using round-to-nearest-even with finite saturation. It reconstructs
+the values through FP16 and applies the layer scale before BF16 attention.
+
+```sh
+cd glimmer/vllm
+runtime=/opt/glimmer-cuda/vllm-40c460a7d0c04018
+overlay=$(mktemp -d)
+python3 overlay.py "$runtime/local/lib/python3.14/dist-packages/vllm" "$overlay"
+PYTHONPATH="$overlay" PYTHONHOME="$runtime" PYTHONDONTWRITEBYTECODE=1 \
+    "$runtime/bin/python3" test_sm86.py
+python3 report.py ../results/vllm/adaptive-512k.jsonl
+```
+
+For the model runs, use a temporary copy of run.sh with here set to the
+original runtime. Export PYTHONPATH to the overlay after the environment
+reset. Set the length to 524288 and seed to 0. Force
+`--attention-backend TRITON_ATTN` for the reference and adaptive trials.
+Omit speculative config for the reference. For adaptive, set
+num_speculative_tokens to 15 and enable_adaptive_verification to true.
+For fixed 7 keep the default backend and speculative config. Run
+`bench.py 0`, `bench.py 15 --adaptive` or `bench.py 7` with
+`--context 524288` on the corresponding worker. Restore the original
+service after the trials. [All 72 measurements](../results/vllm/adaptive-512k.jsonl)
+include greedy response hashes.
