@@ -12,12 +12,15 @@ FILES = {
 }
 
 
-def overlay(source, dest):
-    attention = Path("v1/attention")
-    targets = {attention / f for f in FILES}
+def overlay(source, dest, int4=False):
+    base = Path("v1/core" if int4 else "v1/attention")
+    files = ({"kv_cache_planning.py":
+              "ddeed87450a928665d3b04dca5d8787287af577a39be69152c4aa876cdd91a6e"}
+             if int4 else FILES)
+    targets = {base / f for f in files}
     dirs = {parent for target in targets for parent in target.parents}
-    for name, digest in FILES.items():
-        if hashlib.sha256((source / attention / name).read_bytes()).hexdigest() != digest:
+    for name, digest in files.items():
+        if hashlib.sha256((source / base / name).read_bytes()).hexdigest() != digest:
             raise ValueError(f"unexpected vLLM source: {name}")
     dest.mkdir()
     for directory in sorted(dirs):
@@ -29,8 +32,11 @@ def overlay(source, dest):
                 shutil.copyfile(child, dest / rel)
             elif child.name != "__pycache__":
                 (dest / rel).symlink_to(child.resolve())
-    with Path(__file__).with_name("sm86.patch").open("rb") as patch:
-        subprocess.run(["patch", "--batch", "--fuzz=0", "-p1"], cwd=dest / attention,
+    if int4:
+        shutil.copyfile(Path(__file__).with_name("muse_pages.py"), dest / base / "muse_pages.py")
+    filename = "int4.patch" if int4 else "sm86.patch"
+    with Path(__file__).with_name(filename).open("rb") as patch:
+        subprocess.run(["patch", "--batch", "--fuzz=0", "-p1"], cwd=dest / base,
                        stdin=patch, check=True)
 
 
@@ -38,5 +44,6 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("source", type=Path, help="installed vllm package directory")
     parser.add_argument("dest", type=Path, help="empty parent directory for the shadow package")
+    parser.add_argument("--int4", action="store_true", help="install only the Muse INT4 planner")
     args = parser.parse_args()
-    overlay(args.source.resolve(), args.dest / "vllm")
+    overlay(args.source.resolve(), args.dest / "vllm", args.int4)

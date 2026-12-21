@@ -1,0 +1,13 @@
+--- a/kv_cache_planning.py
++++ b/kv_cache_planning.py
+@@ -242,6 +242,10 @@
+         # All layers have the same page size, no need to unify.
+         return layer_configs
+
++    if any(getattr(l.spec, "kv_quant_mode", None) == 4 for l in layer_configs.values()):
++        from .muse_pages import muse_pages
++        return muse_pages(layer_configs)
++
+     max_page_size = max(page_sizes)
+     new_layer_configs = {}
+     for layer_name, layer_config in layer_configs.items():
