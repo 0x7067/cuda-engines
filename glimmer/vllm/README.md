@@ -53,3 +53,65 @@ follow-up checks. Both reused 1,536 of 1,712 prompt tokens. The compiled
 graphs contained 104 distinct projection reads for OpenUncensored and
 none for stock. These checks do not measure retrieval quality at maximum
 length or establish speculative token parity.
+
+## DFlash-2 coding sweep, 2026-12-21
+
+One active request on denguinho-server's RTX 3090, three configured
+sequences, 262,144 context, FP8 global and BF16 sliding KV. Each cell
+reports aggregate sampled decode tokens/s. The last column counts
+128-token greedy output hashes identical to the same profile without
+drafting.
+
+| Profile | Draft length | Coding | Reasoning | Combined | Greedy matches |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Stock | Off | 46.3 | 46.0 | 46.2 | — |
+| Stock | 7 | 110.9 | 99.7 | 106.9 | 0/4 |
+| Stock | 11 | 122.8 | 93.5 | 111.2 | 0/4 |
+| Stock | 15 | 117.2 | 84.5 | 103.8 | 1/4 |
+| OpenUncensored | Off | 45.7 | 45.4 | 45.6 | — |
+| OpenUncensored | 7 | 111.1 | 102.0 | 107.9 | 1/4 |
+| OpenUncensored | 11 | 107.5 | 109.7 | 108.2 | 1/4 |
+| OpenUncensored | 15 | 113.6 | 92.8 | 105.7 | 1/4 |
+
+Each setting used one warmup followed by four greedy probes and two
+sampled passes (seeds 42 and 43, temperature 1, top-p 0.95, top-k 64).
+Coding covers Python asyncio, Rust streaming CSV and a React patch at
+low reasoning effort, capped at 512 tokens each. The database queue
+prompt used high reasoning effort and a 768-token cap. Rates include
+reasoning tokens. Divide total generated tokens after the first token
+of each response by summed vLLM request decode time. Model loading,
+prompt processing and transport are excluded. Short synthetic tasks
+measure generation throughput. No code was executed or graded.
+
+To reproduce in an isolated worker, use the launcher's flags with
+262144 as the second argument. Set num_speculative_tokens to the
+tested length in the speculative config or omit that entire option
+for zero. Run `python3 bench.py LENGTH` once per profile and setting
+on the idle worker. Combine the JSON lines for like KV settings.
+Run `python3 report.py ../results/vllm/draft-fp8.jsonl` from this
+directory to summarize the [96 measurements](../results/vllm/draft-fp8.jsonl).
+
+No speculative setting passed exact greedy parity. The hash check
+detects divergence but does not diagnose its cause. Production remains
+on seven drafts. Adaptive verification with FP8 selected Triton attention,
+which rejected SM86 because that backend requires SM89+ for FP8.
+
+### Adaptive verification diagnostic
+
+On stock Muse only, forcing `--attention-backend TRITON_ATTN` and
+`--kv-cache-dtype bfloat16` together allowed variable query lengths.
+BF16 alone failed because a FlashAttention layer required fixed lengths.
+Use the same sweep with 15 draft tokens. For the adaptive run add
+`"enable_adaptive_verification":true` inside the speculative config
+and pass `--adaptive` to bench.py. The drafter still proposes 15
+tokens. The verifier varies how many it checks.
+
+| BF16 KV, stock | Coding | Reasoning | Combined | Mean verified per draft |
+| --- | ---: | ---: | ---: | ---: |
+| Fixed 15 | 105.4 | 98.9 | 103.2 | 15.00 |
+| Adaptive 15 | 118.0 | 92.3 | 108.0 | 7.06 |
+
+Summarize the [24 separate measurements](../results/vllm/draft-bf16.jsonl)
+with `python3 report.py ../results/vllm/draft-bf16.jsonl`. This diagnostic
+has no BF16 no-draft baseline, so exact parity remains untested. The
+production context limits were only verified with the original KV settings.
