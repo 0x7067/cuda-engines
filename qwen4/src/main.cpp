@@ -627,8 +627,8 @@ int main(int argc, char** argv) {
         if (do_bench_suite) {
             bool suite_ok = true;
             printf("\n================ QWEN4 BENCHMARK SUITE ================\n");
-            // 1. Prefill benchmarks
-            for (int pp : {128, 1024, 4096}) {
+            // 1. Prefill + decode benchmarks (including long-context 16k/32k/64k/128k when ctx allows)
+            for (int pp : {128, 1024, 4096, 16384, 32768, 65536, 131072}) {
                 if (pp + 16 >= ctx) continue;
                 std::vector<int32_t> ptoks(pp);
                 for (int i = 0; i < pp; ++i) ptoks[i] = 1000 + (i % 5000);
@@ -643,10 +643,10 @@ int main(int argc, char** argv) {
                 auto t1 = std::chrono::steady_clock::now();
                 if (last < 0) return inference_error("Benchmark prefill");
                 double ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
-                printf("  PREFILL pp=%-4d : %8.2f ms (%8.1f tok/s) [tok=%d]\n",
+                printf("  PREFILL pp=%-6d : %8.2f ms (%8.1f tok/s) [tok=%d]\n",
                        pp, ms, 1000.0 * pp / std::max(ms, 1e-3), last);
 
-                if ((pp == 128 || pp == 4096) && pp + 129 <= ctx) {
+                if ((pp == 128 || pp == 4096 || pp == 16384 || pp == 32768 || pp == 65536 || pp == 131072) && pp + 129 <= ctx) {
                     int tg = 128;
                     int32_t cur = last;
                     cur = model.forward_tokens(&cur, 1);  // warmup decode graph
@@ -658,7 +658,7 @@ int main(int argc, char** argv) {
                     }
                     auto d1 = std::chrono::steady_clock::now();
                     double dms = std::chrono::duration<double, std::milli>(d1 - d0).count();
-                    printf("  DECODE  ctx=%-4d tg=%d (mtp=0) : %7.2f ms (%6.2f ms/tok, %6.1f tok/s) [tok=%d]\n",
+                    printf("  DECODE  ctx=%-6d tg=%d (mtp=0) : %7.2f ms (%6.2f ms/tok, %6.1f tok/s) [tok=%d]\n",
                            pp, tg, dms, dms / tg, 1000.0 * tg / std::max(dms, 1e-3), cur);
                 }
             }
