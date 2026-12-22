@@ -7,24 +7,50 @@ set -euo pipefail
 limit=${WITH_GPU_TIMEOUT:-180}
 
 die() { echo "with-gpu: $*" >&2; exit 1; }
+# Bounded, so a hung API server cannot keep llama down.
+bounded() { timeout -k 2 "${WITH_GPU_PROBE_TIMEOUT:-15}" "$@"; }
 suspend() {
-  kubectl -n flux-system patch kustomization llama --field-manager=flux-client-side-apply \
+  bounded kubectl -n flux-system patch kustomization llama --field-manager=flux-client-side-apply \
     --type=merge -p "{\"spec\":{\"suspend\":$1}}" >/dev/null
 }
-scale() { kubectl -n apps scale deployment llama --replicas="$1" >/dev/null; }
-serving() { [[ -n $(kubectl -n apps get pods -l app.kubernetes.io/name=llama -o name) ]]; }
-gpu_busy() { [[ -n $(nvidia-smi --query-compute-apps=pid --format=csv,noheader) ]]; }
+scale() { bounded kubectl -n apps scale deployment llama --replicas="$1" >/dev/null; }
+
+# Checks return 0 for yes, 1 for no and 2 when the query itself failed.
+reconciling() {
+  local out
+  out=$(bounded kubectl -n flux-system get kustomization llama \
+    -o jsonpath='{.status.conditions[?(@.type=="Reconciling")].reason}') || return 2
+  [[ $out == Progressing ]] # ProgressingWithRetry means it failed and stopped
+}
+serving() {
+  local out
+  out=$(bounded kubectl -n apps get pods -l app.kubernetes.io/name=llama -o name) || return 2
+  [[ -n $out ]]
+}
+gpu_busy() {
+  local out
+  out=$(bounded nvidia-smi --query-compute-apps=pid --format=csv,noheader) || return 2
+  [[ -n $out ]]
+}
 wait_until_not() {
-  local deadline=$((SECONDS + limit))
-  while "$1"; do
-    ((SECONDS < deadline)) || return 1
+  local check=$1 message=$2 deadline=$((SECONDS + limit)) status
+  while :; do
+    status=0
+    "$check" || status=$?
+    ((status != 1)) || return 0
+    if ((SECONDS >= deadline)); then
+      ((status == 0)) || message="could not check $check"
+      die "$message after ${limit}s"
+    fi
     sleep 1
   done
 }
 
-exec 9>>"${WITH_GPU_LOCK:-/tmp/with-gpu.lock}"
+lock=${WITH_GPU_LOCK:-$HOME/.cache/with-gpu.lock}
+mkdir -p "$(dirname "$lock")"
+exec 9>>"$lock"
 flock -n 9 || die 'another with-gpu command is running'
-suspended=$(kubectl -n flux-system get kustomization llama -o jsonpath='{.spec.suspend}')
+suspended=$(bounded kubectl -n flux-system get kustomization llama -o jsonpath='{.spec.suspend}')
 [[ $suspended != true ]] || die 'llama is already suspended in Flux; its owner must resume it first'
 
 child=
@@ -50,9 +76,13 @@ trap 'exit 130' INT
 trap 'exit 143' TERM
 
 suspend true
+# Suspending does not stop a reconcile that is already applying llama. Give one
+# that just started time to report itself, then let it finish.
+sleep 1
+wait_until_not reconciling 'Flux is still applying llama'
 scale 0
-wait_until_not serving || die "llama is still running after ${limit}s"
-wait_until_not gpu_busy || die "GPU is still in use after ${limit}s"
+wait_until_not serving 'llama is still running'
+wait_until_not gpu_busy 'GPU is still in use'
 
 # A separate session lets restore() stop everything the command started.
 setsid "$@" <&0 9>&- &

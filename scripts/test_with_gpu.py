@@ -11,18 +11,27 @@ from pathlib import Path
 
 SCRIPT = Path(__file__).with_name("with-gpu")
 KUBECTL = """#!{python}
-import json, os, sys
+import json, os, sys, time
 path = os.environ["FAKE_STATE"]
 state = json.load(open(path))
 args = " ".join(sys.argv[1:])
+applying = time.time() < state["applying_until"]
 if not state["suspend"]:
     state["replicas"] = 1
+if state["applying_until"] and not applying:
+    state["replicas"], state["applying_until"] = 1, 0
 if "patch kustomization llama" in args:
     state["suspend"] = '"suspend":true' in args
 elif "scale deployment llama" in args:
     state["replicas"] = int(args.split("--replicas=")[1].split()[0])
+elif "Reconciling" in args:
+    print("Progressing" if applying else "")
 elif "get kustomization llama" in args:
     print(str(state["suspend"]).lower())
+elif "get pods" in args and state["broken"] == "pods":
+    sys.exit("connection refused")
+elif "get pods" in args and state["broken"] == "hang":
+    time.sleep(60)
 elif "get pods" in args:
     print("pod/llama" if state["replicas"] else "")
 else:
@@ -30,8 +39,10 @@ else:
 json.dump(state, open(path, "w"))
 """
 NVIDIA_SMI = """#!{python}
-import json, os
+import json, os, sys
 state = json.load(open(os.environ["FAKE_STATE"]))
+if state["broken"] == "gpu":
+    sys.exit("driver mismatch")
 print("4242" if state["replicas"] or state["stuck"] else "")
 """
 
@@ -50,6 +61,7 @@ class WithGpu(unittest.TestCase):
             "FAKE_STATE": str(self.dir / "state"),
             "WITH_GPU_LOCK": str(self.dir / "lock"),
             "WITH_GPU_TIMEOUT": "2",
+            "WITH_GPU_PROBE_TIMEOUT": "3",
             "KUBECONFIG": str(self.dir / "kubeconfig"),
         }
         # BASH_ENV can put the real kubectl back in front of the fake. The dead
@@ -64,7 +76,8 @@ class WithGpu(unittest.TestCase):
         self.set_state()
 
     def set_state(self, **changes):
-        state = {"suspend": False, "replicas": 1, "stuck": False, **changes}
+        state = {"suspend": False, "replicas": 1, "stuck": False, "broken": "",
+                 "applying_until": 0, **changes}
         (self.dir / "state").write_text(json.dumps(state))
 
     def state(self):
@@ -121,6 +134,23 @@ class WithGpu(unittest.TestCase):
         self.assertNotEqual(code, 0)
         self.assertIn("GPU", err)
         self.assertFalse(ran.exists())
+        self.assert_serving()
+
+    def test_command_never_starts_when_a_check_fails_or_hangs(self):
+        for broken in ("pods", "gpu", "hang"):
+            with self.subTest(broken=broken):
+                self.set_state(broken=broken)
+                ran = self.dir / "ran"
+                code, _, err = self.finish("touch", str(ran))
+                self.assertNotEqual(code, 0)
+                self.assertIn("could not check", err)
+                self.assertFalse(ran.exists())
+                self.assert_serving()
+
+    def test_a_reconcile_already_running_finishes_before_llama_stops(self):
+        self.set_state(applying_until=time.time() + 1)
+        code, out, err = self.finish("sh", "-c", "sleep 1.5; kubectl -n apps get pods")
+        self.assertEqual((code, out.strip()), (0, ""), err)
         self.assert_serving()
 
     def test_existing_maintenance_is_left_alone(self):
