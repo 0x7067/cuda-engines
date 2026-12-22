@@ -20,6 +20,10 @@ if not state["suspend"]:
     state["replicas"] = 1
 if state["applying_until"] and not applying:
     state["replicas"], state["applying_until"] = 1, 0
+if '"suspend":false' in args and state["failed_resumes"]:
+    state["failed_resumes"] -= 1
+    json.dump(state, open(path, "w"))
+    sys.exit("connection refused")
 if "patch kustomization llama" in args:
     state["suspend"] = '"suspend":true' in args
 elif "scale deployment llama" in args:
@@ -77,7 +81,7 @@ class WithGpu(unittest.TestCase):
 
     def set_state(self, **changes):
         state = {"suspend": False, "replicas": 1, "stuck": False, "broken": "",
-                 "applying_until": 0, **changes}
+                 "applying_until": 0, "failed_resumes": 0, **changes}
         (self.dir / "state").write_text(json.dumps(state))
 
     def state(self):
@@ -115,6 +119,18 @@ class WithGpu(unittest.TestCase):
         code, _, _ = self.finish("sh", "-c", "exit 7")
         self.assertEqual(code, 7)
         self.assert_serving()
+
+    def test_restore_retries_until_the_api_answers(self):
+        self.set_state(failed_resumes=1)
+        code, _, err = self.finish("true")
+        self.assertEqual(code, 0, err)
+        self.assert_serving()
+
+    def test_a_failed_restore_says_how_to_resume(self):
+        self.set_state(failed_resumes=99)
+        code, _, err = self.finish("true")
+        self.assertEqual(code, 70)
+        self.assertIn("flux resume kustomization llama", err)
 
     def test_termination_stops_the_whole_command_before_restoring(self):
         ready, survived = self.dir / "ready", self.dir / "survived"

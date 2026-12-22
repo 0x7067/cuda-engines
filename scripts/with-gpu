@@ -66,8 +66,17 @@ restore() {
     done
     kill -KILL -- "-$child" 2>/dev/null
   fi
-  scale 1 || { echo 'with-gpu: could not scale llama back to 1' >&2; status=70; }
-  suspend false || { echo 'with-gpu: could not resume llama in Flux' >&2; status=70; }
+  # Resuming is the step that matters: Flux scales llama back up if this fails.
+  scale 1
+  local deadline=$((SECONDS + limit))
+  until suspend false; do
+    if ((SECONDS >= deadline)); then
+      echo 'with-gpu: llama is still suspended; run: flux resume kustomization llama' >&2
+      status=70
+      break
+    fi
+    sleep 1
+  done
   exit "$status"
 }
 trap restore EXIT
