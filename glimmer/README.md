@@ -108,13 +108,11 @@ From the repository root, use Linux x86-64 with Git, CMake, a C++ compiler, CUDA
 ```bash
 make glimmer-gguf check-glimmer
 python3 glimmer/fetch.py
-# Unload other engines first. Verify the GPU is free.
-nvidia-smi
 make all && make check
-python3 glimmer/engine.py serve --ctx 393216 --kv q4_0 --slots 3 --draft 7
+scripts/with-gpu python3 glimmer/engine.py serve --ctx 393216 --kv q4_0 --slots 3 --draft 7
 ```
 
-Use `http://127.0.0.1:18986/v1/chat/completions` with model `glimmer`. Stop the process before starting another profile and restore the previous service afterward. The binary is `glimmer/build/llama-server`. The Python launcher only sets flags and checks free memory.
+Use `http://127.0.0.1:18986/v1/chat/completions` with model `glimmer`. Stop the process before starting another profile. `scripts/with-gpu` restores the previous service when it exits. The binary is `glimmer/build/llama-server`. The Python launcher only sets flags and checks free memory.
 
 See [four simultaneous sessions](FOUR.md) for experimental CUDA verifiers, adaptive drafting, shared-context tests and the two different greedy references.
 
