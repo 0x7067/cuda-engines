@@ -416,12 +416,12 @@ python3 "$P/inkling_replay.py" "$INK" "$INK_BIN" "$RUN/inkling"
 ## Real GPU comparisons
 
 Use one exclusive RTX 3090 with CUDA 13.2. On `denguinho-server` arrange
-an idle window, confirm `apps/llama` has unloaded the model and check
-`nvidia-smi` before every load. Never run two full models at once. The
-helper below checks for compute processes. It cannot reserve the GPU or
-prevent the service from reloading. Stop if the GPU becomes busy. Restore
-and verify Unbound v1.4 at the end of **each** window, including on error.
-None of these scripts administer Kubernetes. Build the probes ahead of
+an idle window, save its commands as a script and run
+`scripts/with-gpu bash window.sh` from the repository root. That keeps
+`apps/llama` stopped for the window and restores it afterward, including on
+error. Never run two full models at once. The helper below checks for other
+compute processes before every load. Stop if the GPU becomes busy. Verify
+Unbound v1.4 at the end of **each** window. Build the probes ahead of
 time and run `make check` before loading any full model.
 
 ```bash

@@ -56,7 +56,7 @@ The build host (`denguinho-server`) may have a newer glibc than the Ubuntu 24.04
 This host has one RTX 3090 (24 GiB).
 - **Never run two full-model engines simultaneously** — they will OOM.
 - **Always run `make check` first** (synthetic weights, seconds to run) to catch numerical/regression bugs before loading a 15–28 GiB `.qbin`/`.ibin` pack.
-- Before running full-model benchmarks (`--bench`, `--bench-suite`, `--verify-golden`), check `nvidia-smi` and ensure `apps/llama` (`llama-swap`) has unloaded its model (or is scaled down), and restore it afterward.
+- Run full-model commands (`--bench`, `--bench-suite`, `--verify-golden`) through `scripts/with-gpu <command>`. It suspends llama's Flux Kustomization, stops `apps/llama`, waits for the GPU and restores both afterward. Scaling `apps/llama` by hand fails mid-run because Flux scales it back up.
 
 ### 5. Storage Hygiene
 - Never write `.qbin`, `.ibin`, or model weights onto the root NVMe OS SSD.

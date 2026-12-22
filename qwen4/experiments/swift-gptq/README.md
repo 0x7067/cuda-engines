@@ -83,11 +83,9 @@ python "$exp/test_calibration.py"
 python "$exp/reference.py" "$out"
 python "$exp/calibrate.py" "$out"
 OMP_NUM_THREADS=4 python "$exp/routed.py" "$out"
-# Reserve the 3090 exclusively and unload the serving model before scoring.
-nvidia-smi
-python3 qwen4/swift_memory.py && \
-  qwen4/build/score_swift "$cache/qwen4/swift-qwen4-35b-a3b-w4-ple-w8.qbin" "$out" --routed
-# Restore the previously loaded model after the scorer exits.
+cache="$cache" out="$out" scripts/with-gpu sh -c '
+  python3 qwen4/swift_memory.py &&
+  qwen4/build/score_swift "$cache/qwen4/swift-qwen4-35b-a3b-w4-ple-w8.qbin" "$out" --routed'
 python "$exp/compare.py" "$out" --routed
 ```
 
@@ -147,11 +145,10 @@ from the repository root with the variables defined above.
 ```sh
 make all && make check
 make -C qwen4 build/sweep_swift
-# Reserve the GPU and unload the serving model before loading Swift.
-python3 qwen4/swift_memory.py && \
+cache="$cache" out="$out" scripts/with-gpu sh -c '
+  python3 qwen4/swift_memory.py &&
   qwen4/build/sweep_swift "$cache/qwen4/swift-qwen4-35b-a3b-w4-ple-w8.qbin" "$out" \
-    "$cache/swift-qwen4/tokenizer-compat/tokenizer.json" --check-dense
-# Restore the previous serving model.
+    "$cache/swift-qwen4/tokenizer-compat/tokenizer.json" --check-dense'
 ```
 
 For a fresh run, use the paths and BF16 trace above. The dense overlay

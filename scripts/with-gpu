@@ -1,0 +1,60 @@
+#!/usr/bin/env bash
+# Run a command with the RTX 3090 to itself: with-gpu <command> [args...]
+# Flux restores a scaled-down llama, so its Kustomization is suspended first.
+set -euo pipefail
+
+(($#)) || { echo 'usage: with-gpu <command> [args...]' >&2; exit 64; }
+limit=${WITH_GPU_TIMEOUT:-180}
+
+die() { echo "with-gpu: $*" >&2; exit 1; }
+suspend() {
+  kubectl -n flux-system patch kustomization llama --field-manager=flux-client-side-apply \
+    --type=merge -p "{\"spec\":{\"suspend\":$1}}" >/dev/null
+}
+scale() { kubectl -n apps scale deployment llama --replicas="$1" >/dev/null; }
+serving() { [[ -n $(kubectl -n apps get pods -l app.kubernetes.io/name=llama -o name) ]]; }
+gpu_busy() { [[ -n $(nvidia-smi --query-compute-apps=pid --format=csv,noheader) ]]; }
+wait_until_not() {
+  local deadline=$((SECONDS + limit))
+  while "$1"; do
+    ((SECONDS < deadline)) || return 1
+    sleep 1
+  done
+}
+
+exec 9>>"${WITH_GPU_LOCK:-/tmp/with-gpu.lock}"
+flock -n 9 || die 'another with-gpu command is running'
+suspended=$(kubectl -n flux-system get kustomization llama -o jsonpath='{.spec.suspend}')
+[[ $suspended != true ]] || die 'llama is already suspended in Flux; its owner must resume it first'
+
+child=
+restore() {
+  local status=$?
+  trap '' INT TERM HUP
+  trap - EXIT
+  set +e
+  if [[ -n $child ]] && kill -TERM -- "-$child" 2>/dev/null; then
+    for _ in {1..20}; do
+      kill -0 -- "-$child" 2>/dev/null || break
+      sleep .5
+    done
+    kill -KILL -- "-$child" 2>/dev/null
+  fi
+  scale 1 || { echo 'with-gpu: could not scale llama back to 1' >&2; status=70; }
+  suspend false || { echo 'with-gpu: could not resume llama in Flux' >&2; status=70; }
+  exit "$status"
+}
+trap restore EXIT
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+suspend true
+scale 0
+wait_until_not serving || die "llama is still running after ${limit}s"
+wait_until_not gpu_busy || die "GPU is still in use after ${limit}s"
+
+# A separate session lets restore() stop everything the command started.
+setsid "$@" <&0 9>&- &
+child=$!
+wait "$child"
