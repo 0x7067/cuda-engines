@@ -191,6 +191,13 @@ class WithGpu(unittest.TestCase):
         self.assertEqual(first.returncode, 0)
         self.assert_serving()
 
+    def test_malformed_timeout_is_refused_before_anything_changes(self):
+        self.env["WITH_GPU_TIMEOUT"] = "08"
+        code, _, err = self.finish("true")
+        self.assertEqual(code, 1)
+        self.assertIn("whole seconds", err)
+        self.assert_serving()
+
     def test_no_command_is_a_usage_error(self):
         code, _, err = self.finish()
         self.assertEqual(code, 64)

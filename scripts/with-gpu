@@ -4,11 +4,12 @@
 set -euo pipefail
 
 (($#)) || { echo 'usage: with-gpu <command> [args...]' >&2; exit 64; }
-limit=${WITH_GPU_TIMEOUT:-180}
+limit=${WITH_GPU_TIMEOUT:-180} probe_limit=${WITH_GPU_PROBE_TIMEOUT:-15}
 
 die() { echo "with-gpu: $*" >&2; exit 1; }
+[[ $limit =~ ^[1-9][0-9]*$ && $probe_limit =~ ^[1-9][0-9]*$ ]] || die 'timeouts must be whole seconds'
 # Bounded, so a hung API server cannot keep llama down.
-bounded() { timeout -k 2 "${WITH_GPU_PROBE_TIMEOUT:-15}" "$@"; }
+bounded() { timeout -k 2 "$probe_limit" "$@"; }
 suspend() {
   bounded kubectl -n flux-system patch kustomization llama --field-manager=flux-client-side-apply \
     --type=merge -p "{\"spec\":{\"suspend\":$1}}" >/dev/null
