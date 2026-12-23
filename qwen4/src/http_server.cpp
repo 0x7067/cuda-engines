@@ -1,4 +1,5 @@
-#include "stream_writer.hpp"
+#include "../../common/http_clients.hpp"
+#include "../../common/stream_writer.hpp"
 #include "http_server.hpp"
 #include "json.hpp"
 #include "generation.hpp"
@@ -16,6 +17,7 @@
 #include <cstdio>
 #include <cstring>
 #include <mutex>
+#include <new>
 #include <condition_variable>
 #include <optional>
 #include <string>
@@ -43,14 +45,6 @@ bool send_all(int fd, const char* data, size_t len) {
 
 bool send_str(int fd, const std::string& s) {
     return send_all(fd, s.data(), s.size());
-}
-
-bool socket_client_closed(int fd) {
-    char tmp;
-    ssize_t n = ::recv(fd, &tmp, 1, MSG_PEEK | MSG_DONTWAIT);
-    if (n == 0) return true;
-    if (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) return true;
-    return false;
 }
 
 void send_json_response(int fd, int status, const char* status_text, const std::string& body) {
@@ -612,7 +606,7 @@ void handle_chat_completions(int fd, Workers& pool, const std::string& body) {
                                 std::chrono::system_clock::now().time_since_epoch())
                                 .count();
 
-    StreamWriter writer(fd);
+    cuda_engines::StreamWriter writer(fd);
     bool stream_started = false;
     auto start_stream = [&]() {
         std::string hdr =
@@ -637,6 +631,7 @@ void handle_chat_completions(int fd, Workers& pool, const std::string& body) {
         if (!reason) reason = paged ? "Inference failed. The shared KV cache may be full." : "Inference failed.";
         const std::string error = "{\"error\":{\"message\":" + json_escape(reason) + "}}";
         if (stream_started) {
+            writer.begin_finish();
             if (writer.push("data: " + error + "\n\n")) writer.finish();
         } else {
             send_json_response(fd, 503, "Service Unavailable", error);
@@ -646,24 +641,30 @@ void handle_chat_completions(int fd, Workers& pool, const std::string& body) {
     const bool cacheable = st.cfg.reuse_prefix && images.empty();
     const size_t max_pool_bytes = st.cfg.prefix_cache_max_mb * 1024ULL * 1024ULL;
 
-    auto save_current_to_pool = [&](const std::vector<int32_t>& toks) {
-        if (!cacheable || st.cfg.prefix_cache_slots <= 0 || max_pool_bytes == 0) return;
-        if (toks.size() < 64 || st.model.state().cur_pos != static_cast<int>(toks.size())) return;
+    auto save_current_to_pool = [&](size_t end) {
+        if (end < 64 || st.model.state().cur_pos != static_cast<int>(end)) return;
         for (auto& slot : st.prefix_pool) {
-            if (slot.tokens == toks) {
+            if (slot.tokens.size() == end && std::equal(slot.tokens.begin(), slot.tokens.end(), prompt_ids.begin())) {
                 slot.lru_tick = ++st.prefix_lru_clock;
                 return;
             }
         }
-        Qwen4StateSnapshot snap;
-        if (!st.model.capture_state_snapshot(snap)) return;
-        const size_t bytes = snap.total_bytes();
+        PrefixCacheSlot next;
+        if (!st.model.capture_state_snapshot(next.snap)) return;
+        const size_t bytes = next.snap.total_bytes();
         if (bytes > max_pool_bytes) return;
-        while (!st.prefix_pool.empty() &&
-               (static_cast<int>(st.prefix_pool.size()) >= st.cfg.prefix_cache_slots ||
-                st.prefix_pool_bytes + bytes > max_pool_bytes)) {
+        // Allocate the key and slot before evicting any existing session.
+        try {
+            next.tokens.assign(prompt_ids.begin(), prompt_ids.begin() + end);
+            st.prefix_pool.push_back(std::move(next));
+        } catch (const std::bad_alloc&) {
+            return;
+        }
+        st.prefix_pool.back().lru_tick = ++st.prefix_lru_clock;
+        while (static_cast<int>(st.prefix_pool.size()) > st.cfg.prefix_cache_slots ||
+               st.prefix_pool_bytes > max_pool_bytes - bytes) {
             auto victim = std::min_element(
-                st.prefix_pool.begin(), st.prefix_pool.end(),
+                st.prefix_pool.begin(), st.prefix_pool.end() - 1,
                 [](const PrefixCacheSlot& a, const PrefixCacheSlot& b) {
                     return a.lru_tick < b.lru_tick;
                 });
@@ -671,7 +672,6 @@ void handle_chat_completions(int fd, Workers& pool, const std::string& body) {
             st.prefix_pool.erase(victim);
         }
         st.prefix_pool_bytes += bytes;
-        st.prefix_pool.push_back(PrefixCacheSlot{toks, std::move(snap), ++st.prefix_lru_clock});
     };
 
     // An oversubscribed pool still reuses aligned host snapshots.
@@ -725,11 +725,11 @@ void handle_chat_completions(int fd, Workers& pool, const std::string& body) {
         while (save_prefix && boundary > cached && st.model.snapshot_bytes(boundary) > max_pool_bytes)
             boundary -= chunk;
         if (save_prefix && boundary > cached) {
-            auto checkpoint = [&](size_t end) {
+            auto checkpoint = [&](size_t end, bool save = true) {
                 if (!st.model.prefill_prefix(prompt_ids.data() + offset, static_cast<int>(end - offset)))
                     return false;
                 offset = end;
-                save_current_to_pool({prompt_ids.begin(), prompt_ids.begin() + end});
+                if (save) save_current_to_pool(end);
                 return true;
             };
             // Also retain the shared system prefix, rounded down to the
@@ -742,7 +742,13 @@ void handle_chat_completions(int fd, Workers& pool, const std::string& body) {
             for (size_t i = 0; i < boundary; ++i) {
                 if (prompt_ids[i] == st.im_end_id && --turns == 0) {
                     size_t system = (i + 1) / chunk * chunk;
-                    if (system > offset && system < boundary && !checkpoint(system)) return model_failed();
+                    if (system > offset && system < boundary) {
+                        // Keep the DFlash tap boundaries even when a system
+                        // snapshot would be evicted by the next checkpoint.
+                        const bool keep = st.cfg.prefix_cache_slots > 1 &&
+                            st.model.snapshot_bytes(system) <= max_pool_bytes - st.model.snapshot_bytes(boundary);
+                        if (!checkpoint(system, keep)) return model_failed();
+                    }
                     break;
                 }
             }
@@ -850,6 +856,13 @@ void handle_chat_completions(int fd, Workers& pool, const std::string& body) {
         if (use_suffix) suffix_matcher.push(token);
         if (needs_sampling) st.model.mark_sampling_seen(token);
         ++completion_tokens;
+        // Draft acceptance can skip every multiple of 16 in the outer loop.
+        // Poll here even if the parser is buffering a tool call.
+        if ((completion_tokens & 15) == 0 && cuda_engines::socket_client_closed(fd)) {
+            client_disconnected = true;
+            stopped = true;
+            return;
+        }
         bool was_thinking = response.in_thinking();
         emit_text_piece(utf8.push_token(st.tokenizer, token, /*skip_special=*/false));
         if (was_thinking && response.in_thinking()) {
@@ -861,11 +874,6 @@ void handle_chat_completions(int fd, Workers& pool, const std::string& body) {
     while (completion_tokens < max_tokens && !stopped) {
         emit_token(cur_tok);
         if (stopped || completion_tokens >= max_tokens) break;
-        if ((completion_tokens & 15) == 0 && socket_client_closed(fd)) {
-            client_disconnected = true;
-            stopped = true;
-            break;
-        }
 
         // Optional explicit reasoning_budget (0 = unlimited).
         if (reasoning_budget > 0 && !budget_closed_think &&
@@ -926,7 +934,9 @@ void handle_chat_completions(int fd, Workers& pool, const std::string& body) {
         return;
     }
 
-    // Flush trailing buffers
+    // A trailing parser event can exceed the live backlog bound. Only wait
+    // for the reader after giving the decode slot back to the worker pool.
+    if (stream) writer.begin_finish();
     std::string rem = utf8.flush();
     if (!stopped && !rem.empty()) emit_text_piece(rem);
     response.finish(deliver);

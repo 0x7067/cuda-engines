@@ -19,7 +19,7 @@ struct DFlash2Config {
     int sliding_window = 2048;
     int ring_cap = 2112;
     int conv_group_size = 16;
-    int selector_rank = 256;
+    static constexpr int selector_rank = 256;
     int selector_top_k = 16;
     int mask_token_id = 248070;
     int vocab_size = 248320;
@@ -60,10 +60,17 @@ public:
     size_t weight_bytes() const { return weight_arena_bytes_; }
     void reset(cudaStream_t stream);
     void commit_taps(const __nv_bfloat16* taps, int count, int pos, cudaStream_t stream);
-    void draft(int32_t anchor, int pos, const ModelWeights& target,
-               __nv_bfloat16* logits, int count, cudaStream_t stream, int32_t* ids,
-               float temperature = 0.0f, const float* uniforms = nullptr);
-    void reject(const float* target_probs, int count, const float* uniforms,
+    // On the model stream, replace mask IDs with draft IDs directly in
+    // the verifier's input. The caller supplies a full eight-token block.
+    struct VerifyBuffers {
+        __nv_bfloat16* logits;
+        int32_t* tokens;
+        int32_t* position;
+        bool operator==(const VerifyBuffers&) const = default;
+    };
+    void draft_into(int32_t anchor, int pos, const ModelWeights& target, VerifyBuffers buffers,
+                    int count, cudaStream_t stream, float temperature, const float* uniforms);
+    void reject(const float* target_probs, const int32_t* drafts, int count, const float* uniforms,
                 int32_t* accepted, float* residual, cudaStream_t stream);
     void penalize_verify(__nv_bfloat16* logits, const int32_t* tokens, int rows,
                          const int32_t* seen, int seen_count, float repetition,
@@ -76,6 +83,9 @@ public:
     void restore_rings(const void* src, cudaMemcpyKind kind, cudaStream_t stream);
 
 private:
+    friend class QwenEngine;
+    void unload() noexcept;
+
     bool loaded_ = false;
     DFlash2Config cfg_;
     int max_commit_chunk_ = 1024;
@@ -90,16 +100,15 @@ private:
     std::vector<DFlash2LayerWeights> layers_;
     __nv_bfloat16* d_kv_rings_ = nullptr;
     void* d_scratch_ = nullptr;
-    __nv_bfloat16 *d_ctx_, *d_ctx_norm_, *d_k_buf_, *d_v_buf_;
+    __nv_bfloat16 *d_proj_, *d_ctx_norm_;
     __nv_bfloat16 *d_x_, *d_xn_, *d_dyn_, *d_bh_, *d_q_, *d_ao_, *d_tmp_;
-    __nv_bfloat16 *d_gate_, *d_up_, *d_selh_, *d_qkv_, *d_gate_up_;
-    int32_t *d_tok_, *d_topk_tmp_ids_, *d_topk_ids_, *d_out_ids_, *d_pos_;
+    __nv_bfloat16 *d_gate_, *d_selh_, *d_gate_up_;
+    int32_t *d_topk_tmp_ids_, *d_topk_ids_;
     float *d_topk_tmp_vals_, *d_topk_vals_;
-    float *d_temperature_, *d_uniforms_, *d_candidate_probs_;
-    int32_t* h_draft_ids_ = nullptr;
+    float *d_draw_, *d_candidate_probs_;
     cudaGraph_t draft_graph_[8] = {};
     cudaGraphExec_t draft_graph_exec_[8] = {};
-    const __nv_bfloat16* graph_logits_ptr_[8] = {};
+    VerifyBuffers graph_buffers_[8] = {};
 };
 
 }

@@ -1,5 +1,7 @@
 #include "tokenizer.hpp"
 #include "json.hpp"
+#include "../../common/bpe.hpp"
+#include "../../common/tokenizer_json.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -317,107 +319,11 @@ bool Tokenizer::load(const std::string& tokenizer_json_path) {
 
 bool Tokenizer::load_from_json_bytes(std::string_view json_bytes) {
     init_byte_tables();
-    qwen::JsonValue root = qwen::parse_json(json_bytes);
-
-    const qwen::JsonValue& model = root.at("model");
-    const qwen::JsonValue& vocab = model.at("vocab");
-    const qwen::JsonValue& merges = model.at("merges");
-
-    int32_t max_id = 0;
-    for (const auto& kv : vocab.obj_val) {
-        int32_t id = static_cast<int32_t>(kv.second.as_int());
-        if (id > max_id) max_id = id;
-    }
-
-    added_tokens_.clear();
-    if (const qwen::JsonValue* added = root.get("added_tokens")) {
-        for (const auto& item : added->arr_val) {
-            AddedToken at;
-            at.id = static_cast<int32_t>(item.at("id").as_int());
-            at.content = item.at("content").as_string();
-            at.special = item.at("special").as_bool(false);
-            if (at.id > max_id) max_id = at.id;
-            added_tokens_.push_back(std::move(at));
-        }
-    }
-
-    size_t table_len = static_cast<size_t>(max_id) + 1;
-    id_to_piece_.assign(table_len, std::string{});
-    id_to_raw_bytes_.assign(table_len, std::string{});
-    id_is_special_.assign(table_len, 0);
-    piece_to_id_.clear();
-    piece_to_id_.reserve(table_len + 1024);
-
-    auto gpt2_to_raw = [&](const std::string& piece) -> std::string {
-        std::string raw;
-        raw.reserve(piece.size());
-        size_t i = 0;
-        while (i < piece.size()) {
-            uint32_t cp = decode_utf8(piece.data(), piece.size(), i);
-            if (cp < 512 && unicode_to_byte_[cp] >= 0) {
-                raw.push_back(static_cast<char>(unicode_to_byte_[cp]));
-            } else {
-                qwen::detail::append_utf8(raw, cp);
-            }
-        }
-        return raw;
-    };
-
-    for (const auto& kv : vocab.obj_val) {
-        int32_t id = static_cast<int32_t>(kv.second.as_int());
-        if (id >= 0 && static_cast<size_t>(id) < table_len) {
-            id_to_piece_[id] = kv.first;
-            id_to_raw_bytes_[id] = gpt2_to_raw(kv.first);
-            piece_to_id_.emplace(kv.first, id);
-        }
-    }
-
-    for (const auto& at : added_tokens_) {
-        if (at.id >= 0 && static_cast<size_t>(at.id) < table_len) {
-            id_to_piece_[at.id] = at.content;
-            id_to_raw_bytes_[at.id] = at.content;
-            id_is_special_[at.id] = at.special ? 1 : 0;
-            piece_to_id_[at.content] = at.id;
-        }
-    }
-
-    std::sort(added_tokens_.begin(), added_tokens_.end(),
-              [](const AddedToken& a, const AddedToken& b) {
-                  if (a.content.size() != b.content.size())
-                      return a.content.size() > b.content.size();
-                  return a.id < b.id;
-              });
-
-    size_t n_merges = merges.arr_val.size();
-    size_t cap = 1024;
-    while (cap < n_merges * 2 + 16) cap <<= 1;
-    merge_table_.assign(cap, MergeSlot{});
-    merge_mask_ = cap - 1;
-
-    for (uint32_t rank = 0; rank < n_merges; ++rank) {
-        const auto& pair = merges.arr_val[rank];
-        std::string a_str, b_str;
-        if (pair.is_array() && pair.arr_val.size() >= 2) {
-            a_str = pair.arr_val[0].as_string();
-            b_str = pair.arr_val[1].as_string();
-        } else if (pair.is_string()) {
-            const std::string& s = pair.str_val;
-            size_t sp = s.find(' ');
-            if (sp == std::string::npos) continue;
-            a_str = s.substr(0, sp);
-            b_str = s.substr(sp + 1);
-        } else {
-            continue;
-        }
-        auto ita = piece_to_id_.find(a_str);
-        auto itb = piece_to_id_.find(b_str);
-        auto itm = piece_to_id_.find(a_str + b_str);
-        if (ita != piece_to_id_.end() && itb != piece_to_id_.end() &&
-            itm != piece_to_id_.end()) {
-            insert_merge(ita->second, itb->second, rank, itm->second);
-        }
-    }
-
+    engines::bpe::load_json(json_bytes, id_to_piece_, id_to_raw_bytes_, id_is_special_,
+        piece_to_id_, added_tokens_, merge_table_, merge_mask_, unicode_to_byte_, decode_utf8,
+        [this](int32_t a, int32_t b, uint32_t rank, int32_t merged) {
+            insert_merge(a, b, rank, merged);
+        });
     id_endoftext_ = find_special("<|endoftext|>", 199999);
     id_message_user_ = find_special("<|message_user|>", 200000);
     id_message_model_ = find_special("<|message_model|>", 200001);
@@ -434,83 +340,15 @@ bool Tokenizer::load_from_json_bytes(std::string_view json_bytes) {
     id_image_placeholder_ = find_special("<|unused_200054|>", 200054);
     id_content_invoke_tool_text_ = find_special("<|content_invoke_tool_text|>", 200057);
 
+    engines::bpe::init_byte_ids(byte_ids_, byte_to_gpt2_, piece_to_id_);
     return true;
 }
 
 void Tokenizer::bpe_encode_chunk(std::string_view chunk, std::vector<int32_t>& out) const {
-    if (chunk.empty()) return;
-
-    std::string gpt2;
-    gpt2.reserve(chunk.size() * 2);
-    for (unsigned char b : chunk) gpt2 += byte_to_gpt2_[b];
-    if (auto it = piece_to_id_.find(gpt2); it != piece_to_id_.end()) {
-        out.push_back(it->second);
-        return;
-    }
-
-    struct Node {
-        int32_t id;
-        int32_t prev;
-        int32_t next;
-        bool alive;
-    };
-    size_t n = chunk.size();
-    std::vector<Node> nodes(n);
-    for (size_t i = 0; i < n; ++i) {
-        unsigned char b = static_cast<unsigned char>(chunk[i]);
-        auto it = piece_to_id_.find(byte_to_gpt2_[b]);
-        nodes[i].id = (it != piece_to_id_.end()) ? it->second : 0;
-        nodes[i].prev = static_cast<int32_t>(i) - 1;
-        nodes[i].next = (i + 1 < n) ? static_cast<int32_t>(i) + 1 : -1;
-        nodes[i].alive = true;
-    }
-
-    if (n >= 2) {
-        while (true) {
-            uint32_t best_rank = 0xFFFFFFFFu;
-            int32_t best_pos = -1;
-            int32_t best_merged = -1;
-            int32_t cur = 0;
-            while (cur >= 0 && !nodes[cur].alive) cur = nodes[cur].next;
-            while (cur >= 0) {
-                int32_t nxt = nodes[cur].next;
-                if (nxt < 0) break;
-                uint32_t r = 0;
-                int32_t mid = -1;
-                if (lookup_merge(nodes[cur].id, nodes[nxt].id, r, mid)) {
-                    if (r < best_rank) {
-                        best_rank = r;
-                        best_pos = cur;
-                        best_merged = mid;
-                    }
-                }
-                cur = nxt;
-            }
-            if (best_pos < 0) break;
-
-            int32_t target_a = nodes[best_pos].id;
-            int32_t target_b = nodes[nodes[best_pos].next].id;
-            int32_t p = best_pos;
-            while (p >= 0) {
-                int32_t q = nodes[p].next;
-                if (q < 0) break;
-                if (nodes[p].id == target_a && nodes[q].id == target_b) {
-                    nodes[p].id = best_merged;
-                    int32_t after = nodes[q].next;
-                    nodes[p].next = after;
-                    if (after >= 0) nodes[after].prev = p;
-                    nodes[q].alive = false;
-                    p = after;
-                } else {
-                    p = q;
-                }
-            }
-        }
-    }
-
-    for (size_t i = 0; i < n; ++i) {
-        if (nodes[i].alive) out.push_back(nodes[i].id);
-    }
+    engines::bpe::encode_chunk(chunk, out, byte_ids_, byte_to_gpt2_, piece_to_id_,
+        [this](int32_t a, int32_t b, uint32_t& rank, int32_t& id) {
+            return lookup_merge(a, b, rank, id);
+        });
 }
 
 // Exact Inkling-2 / o200k regex pretokenizer:
@@ -526,107 +364,34 @@ void Tokenizer::pretokenize_and_encode(std::string_view text, std::vector<int32_
     const size_t len = text.size();
     size_t pos = 0;
 
-    auto try_word_branch = [&](size_t start_pos, bool require_lower_tail) -> size_t {
-        size_t cur = start_pos;
-        if (cur >= len) return 0;
-        size_t after0 = cur;
-        uint32_t cp0 = decode_utf8(s, len, after0);
-
-        // Optional leading [^\r\n\p{L}\p{N}]
-        bool consumed_prefix = false;
-        if (cp0 != '\r' && cp0 != '\n' && !is_unicode_letter(cp0) && !is_unicode_number(cp0)) {
-            consumed_prefix = true;
-            cur = after0;
-        }
-
-        // Helper: scan [\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]* then [\p{Ll}\p{Lm}\p{Lo}\p{M}]+
-        // Note that Lm/Lo/M are in BOTH sets, so greedy backtracking means:
-        //   Branch 1: at least one lower_or_other after zero-or-more upper_or_other.
-        //   Branch 2: at least one upper_or_other followed by zero-or-more lower_or_other.
-        if (cur >= len) return 0;
-
-        if (require_lower_tail) {
-            // Branch 1: A* B+
-            // Scan maximal prefix of A; while scanning also track last position where a B could start.
-            size_t p = cur;
-            size_t last_b_end = 0;
-            // First advance through any A (Upper, OtherMod, Mark)
-            size_t a_end = p;
-            while (a_end < len) {
-                size_t nxt = a_end;
-                uint32_t cp = decode_utf8(s, len, nxt);
-                if (!is_o200k_upper_or_other(cp)) break;
-                a_end = nxt;
-            }
-            // Now advance through B (Lower, OtherMod, Mark) from a_end
-            size_t b_end = a_end;
-            while (b_end < len) {
-                size_t nxt = b_end;
-                uint32_t cp = decode_utf8(s, len, nxt);
-                if (!is_o200k_lower_or_other(cp)) break;
-                b_end = nxt;
-            }
-            if (b_end > a_end) {
-                last_b_end = b_end;
-            } else if (a_end > p) {
-                // Backtrack one char from a_end if the last char of A is also in B (OtherMod/Mark)
-                // Walk from p to find if any trailing char of [p, a_end) is in B
-                size_t scan = p;
-                size_t prev_end = p;
-                bool last_in_b = false;
-                while (scan < a_end) {
-                    size_t nxt = scan;
-                    uint32_t cp = decode_utf8(s, len, nxt);
-                    last_in_b = is_o200k_lower_or_other(cp);
-                    prev_end = nxt;
-                    scan = nxt;
-                }
-                if (last_in_b) last_b_end = prev_end;
-            }
-            if (last_b_end == 0) {
-                if (consumed_prefix) return 0;
-                return 0;
-            }
-            size_t clen = match_contraction(s, len, last_b_end);
-            return last_b_end + clen;
-        } else {
-            // Branch 2: A+ B*
-            size_t a_end = cur;
-            while (a_end < len) {
-                size_t nxt = a_end;
-                uint32_t cp = decode_utf8(s, len, nxt);
-                if (!is_o200k_upper_or_other(cp)) break;
-                a_end = nxt;
-            }
-            if (a_end == cur) return 0;
-            size_t b_end = a_end;
-            while (b_end < len) {
-                size_t nxt = b_end;
-                uint32_t cp = decode_utf8(s, len, nxt);
-                if (!is_o200k_lower_or_other(cp)) break;
-                b_end = nxt;
-            }
-            size_t clen = match_contraction(s, len, b_end);
-            return b_end + clen;
-        }
-    };
-
     while (pos < len) {
-        // Branch 1
-        if (size_t end1 = try_word_branch(pos, /*require_lower_tail=*/true); end1 > pos) {
-            bpe_encode_chunk(text.substr(pos, end1 - pos), out);
-            pos = end1;
-            continue;
-        }
-        // Branch 2
-        if (size_t end2 = try_word_branch(pos, /*require_lower_tail=*/false); end2 > pos) {
-            bpe_encode_chunk(text.substr(pos, end2 - pos), out);
-            pos = end2;
-            continue;
-        }
-
         size_t after0 = pos;
         uint32_t cp0 = decode_utf8(s, len, after0);
+
+        // Branches 1 and 2 share the optional prefix and contraction. Both
+        // scan the same maximal A* then B* runs. Branch 1 accepts a B tail,
+        // branch 2 accepts an A run even without a tail. A final character
+        // in A and B can satisfy either condition at the same endpoint.
+        const bool prefix = cp0 != '\r' && cp0 != '\n' &&
+                            !is_unicode_letter(cp0) && !is_unicode_number(cp0);
+        const size_t word_start = prefix ? after0 : pos;
+        size_t word_end = word_start;
+        while (word_end < len) {
+            size_t next = word_end;
+            if (!is_o200k_upper_or_other(decode_utf8(s, len, next))) break;
+            word_end = next;
+        }
+        while (word_end < len) {
+            size_t next = word_end;
+            if (!is_o200k_lower_or_other(decode_utf8(s, len, next))) break;
+            word_end = next;
+        }
+        if (word_end > word_start) {
+            word_end += match_contraction(s, len, word_end);
+            bpe_encode_chunk(text.substr(pos, word_end - pos), out);
+            pos = word_end;
+            continue;
+        }
 
         // Branch 3: \p{N}{1,3}
         if (is_unicode_number(cp0)) {
@@ -719,27 +484,24 @@ std::vector<int32_t> Tokenizer::encode(std::string_view text, bool parse_special
     size_t seg_start = 0;
     size_t pos = 0;
     const size_t n = text.size();
-    while (pos < n) {
-        if (text[pos] == '<') {
-            int32_t matched_id = -1;
-            size_t matched_len = 0;
-            for (const auto& at : added_tokens_) {
-                if (at.content.size() <= n - pos &&
-                    text.compare(pos, at.content.size(), at.content) == 0) {
-                    matched_id = at.id;
-                    matched_len = at.content.size();
-                    break;
-                }
+    while ((pos = text.find('<', pos)) != std::string_view::npos) {
+        int32_t matched_id = -1;
+        size_t matched_len = 0;
+        for (const auto& at : added_tokens_) {
+            if (!at.content.empty() && text.substr(pos).starts_with(at.content)) {
+                matched_id = at.id;
+                matched_len = at.content.size();
+                break;
             }
-            if (matched_id >= 0) {
-                if (pos > seg_start) {
-                    pretokenize_and_encode(text.substr(seg_start, pos - seg_start), out);
-                }
-                out.push_back(matched_id);
-                pos += matched_len;
-                seg_start = pos;
-                continue;
+        }
+        if (matched_id >= 0) {
+            if (pos > seg_start) {
+                pretokenize_and_encode(text.substr(seg_start, pos - seg_start), out);
             }
+            out.push_back(matched_id);
+            pos += matched_len;
+            seg_start = pos;
+            continue;
         }
         ++pos;
     }

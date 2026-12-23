@@ -117,11 +117,13 @@ private:
     std::vector<uint8_t> id_is_special_;
     std::unordered_map<std::string, int32_t> piece_to_id_;
     std::vector<AddedToken> added_tokens_;
+    std::string added_leads_;
 
     std::vector<MergeSlot> merge_table_;
     uint64_t merge_mask_ = 0;
 
     std::string byte_to_gpt2_[256];
+    int32_t byte_ids_[256] = {};
     int16_t unicode_to_byte_[512];
 
     void init_byte_tables();

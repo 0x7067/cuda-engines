@@ -104,7 +104,12 @@ attest to the clocks, integrity of the build machine or source of the files.
   [Qwen4](../qwen4/tests/test_gdn_m1.cu) byte comparisons.
 - [Marlin W4](MarlinW4.lean) proves input-fragment and correction-sum
   equality for five shapes, including padding, split boundaries and
-  stream-ordered reuse. [Marlin W8](MarlinW8.lean) proves the short
+  stream-ordered reuse. For the transposed 8 × 16 decode tile it also
+  checks operand placement, unique output ownership, scale and store
+  addresses, and the order of the eight inner products in a group.
+  The final implication assumes an individual rounded MMA dot product
+  is unchanged when exchanging its operands. The SM86 comparison tests
+  that assumption on the sampled inputs. [Marlin W8](MarlinW8.lean) proves the short
   unsplit path copies every consumed operand, including zeros, while
   halving scheduled shared writes. Both contracts require identical
   weight bits and MMA, scale, conversion and reduction operations.
@@ -162,14 +167,28 @@ attest to the clocks, integrity of the build machine or source of the files.
   barriers, alignment and disjoint buffers except for the residual
   update. These counts concern the source. Actual DRAM traffic depends
   on code generation and caching.
-- [Tiles](Tiles.lean) checks projection tile coverage, vector loads,
-  packed stores, inner-loop order and masked attention coordinates.
-  [Vision CUDA test](../qwen4/tests/test_vision_linear.cu) checks 310 shapes.
-  [Vision controls](baselines/VISION.md) compare pre/post encoders and the
-  upstream CPU and GPU implementations separately. Qwen4 failed the
-  reference threshold on both revisions. Inkling changed embeddings.
-  The recorded cosine cutoff remains 0.995. WMMA fragment semantics,
-  transcendental functions and accumulated numerical drift are empirical.
+- [Tiles](Tiles.lean) checks the [vision projection](../common/vision_linear.cuh)
+  schedules with 64 × 64, 96 × 128 and 128 × 128 blocks and respective
+  warp widths of 16, 32 and 64. It checks unique writers, packed stores,
+  vector load ownership, padded and XOR shared addresses, `ldmatrix` word
+  coordinates, distinct slots in the three-stage pipeline and the order
+  of 16-wide MMA steps. This assumes aligned buffers, N and K divisible
+  by 16, correct asynchronous copies and barriers, and matching instruction
+  semantics. When K mod 32 is 16, the zero-padded last step must preserve
+  the actual accumulator.
+  The five output cases preserve the original operation order. Qwen adds
+  bias before BF16 rounding and applies tanh GELU to the rounded MLP input.
+  Inkling rounds before adding V or MLP bias and feeds the FP32 sum to erf
+  GELU in the MLP. The proof assumes identical conversions, additions and
+  activation functions. It excludes Inkling's small GEMV and unaligned
+  output fallback, and the encoders' separate merger GELU. The
+  [CUDA test](../qwen4/tests/test_vision_linear.cu) compares 321 projection
+  cases against WMMA and separate output passes.
+  Tiles also checks masked attention coordinates. Historical
+  [vision controls](baselines/VISION.md) compare whole encoders and the
+  upstream CPU and GPU implementations separately. Qwen4 missed the 0.995
+  cosine cutoff on both revisions. Inkling changed embeddings. Accumulated
+  numerical drift remains empirical.
 - [Vision](Vision.lean) checks cosine thresholds and minimum values by
   integer inner products on the recorded BF16 words. Cauchy–Schwarz gives
   a necessary condition for a vector to have cosine at least 0.995 with

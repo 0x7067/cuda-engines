@@ -1,0 +1,387 @@
+diff --git a/common/sampling.cpp b/common/sampling.cpp
+--- a/common/sampling.cpp
++++ b/common/sampling.cpp
+@@ -16,6 +16,7 @@
+ #include <cstring>
+ #include <random>
+ #include <unordered_map>
++#include <utility>
+ #include <vector>
+
+ // the ring buffer works similarly to std::deque, but with a fixed capacity
+@@ -113,6 +114,7 @@
+
+ struct common_sampler {
+     common_params_sampling params;
++    llama_tokens banned; // only populated for a short list of pure -infinity biases
+
+     struct llama_sampler * grmr;
+     struct llama_sampler * rbudget;
+@@ -133,18 +135,50 @@
+         llama_sampler_reset(chain);
+     }
+
+-    // k of the first sampler that does anything, if that is top-k (a leading '?' marks a disabled one), else 0
++    // Top-k must come first, apart from hard bans and disabled samplers ('?').
+     int fast_top_k() const {
+         if (!(ggml_loopopt() & 2) || params.top_k <= 0 || params.top_k > 128) {
+             return 0;
+         }
+         for (int i = 0; i < llama_sampler_chain_n(chain); ++i) {
+             const char * name = llama_sampler_name(llama_sampler_chain_get(chain, i));
++            if (i == 0 && !banned.empty()) {
++                if (strcmp(name, "logit-bias") != 0) {
++                    return 0;
++                }
++                continue;
++            }
+             if (name[0] != '?') {
+                 return strcmp(name, "top-k") == 0 ? params.top_k : 0;
+             }
+         }
+         return 0;
++    }
++
++    // The device returns a sorted prefix of the raw row. Hard bans can only
++    // remove entries. Require a strictly lower next logit at the cutoff:
++    // the CPU partial_sort orders by score alone, so even interior ties
++    // could change a seeded draw. Fall back before applying any sampler.
++    bool set_logits_banned_top_k(const llama_top_k_row & row, int k) {
++        if (k <= 0 || k >= row.n) {
++            return false;
++        }
++        cur.clear();
++        cur.reserve(k);
++        for (int i = 0; i + 1 < row.n; ++i) {
++            if (!std::isfinite(row.logit[i]) || !(row.logit[i] > row.logit[i + 1])) {
++                return false;
++            }
++            if (std::find(banned.begin(), banned.end(), row.id[i]) != banned.end()) {
++                continue;
++            }
++            cur.push_back({ row.id[i], row.logit[i], 0.0f });
++            if ((int) cur.size() == k) {
++                cur_p = { cur.data(), cur.size(), -1, true };
++                return true;
++            }
++        }
++        return false;
+     }
+
+     // same result as set_logits() + top-k, without a candidate array over the whole vocabulary
+@@ -392,6 +426,7 @@
+     }
+
+     // logit bias: user biases + model suppress tokens (-INFINITY)
++    llama_tokens banned;
+     {
+         std::vector<llama_logit_bias> merged = params.logit_bias;
+
+@@ -403,6 +438,11 @@
+
+         if (!merged.empty()) {
+             samplers.push_back(llama_sampler_init_logit_bias(llama_vocab_n_tokens(vocab), merged.size(), merged.data()));
++            if (merged.size() <= 128 && std::all_of(merged.begin(), merged.end(), [](const auto & b) { return b.bias == -INFINITY; })) {
++                for (const auto & b : merged) {
++                    banned.push_back(b.token);
++                }
++            }
+         }
+     }
+
+@@ -498,6 +538,7 @@
+
+     auto * result = new common_sampler {
+         /* .params  = */ params,
++        /* .banned  = */ std::move(banned),
+         /* .grmr    = */ grmr,
+         /* .rbudget = */ rbudget,
+         /* .chain   = */ chain,
+@@ -584,6 +625,7 @@
+ struct common_sampler * common_sampler_clone(common_sampler * gsmpl) {
+     return new common_sampler {
+         /* .params  = */ gsmpl->params,
++        /* .banned  = */ gsmpl->banned,
+         /* .grmr    = */ llama_sampler_clone(gsmpl->grmr),
+         /* .rbudget = */ llama_sampler_clone(gsmpl->rbudget),
+         /* .chain   = */ llama_sampler_clone(gsmpl->chain),
+@@ -607,6 +649,7 @@
+     llama_sampler_copy(src->chain,   dst->chain);
+
+     dst->params     = src->params;
++    dst->banned     = src->banned;
+     dst->prev       = src->prev;
+     dst->cur        = src->cur;
+     dst->cur_p      = src->cur_p;
+@@ -687,7 +730,12 @@
+     const auto rb_state = rbudget ? common_reasoning_budget_get_state(rbudget) : REASONING_BUDGET_IDLE;
+     const int  top_k    = grammar_first || rb_state == REASONING_BUDGET_FORCING || llama_get_sampled_token_ith(ctx, idx) != LLAMA_TOKEN_NULL ||
+         llama_get_sampled_logits_ith(ctx, idx) || llama_get_sampled_probs_ith(ctx, idx) ? 0 : gsmpl->fast_top_k();
+-    if (top_k > 0) {
++    if (top_k > 0 && !gsmpl->banned.empty()) {
++        const auto * row = llama_get_top_k_ith(ctx, idx);
++        if (!row || !gsmpl->set_logits_banned_top_k(*row, top_k)) {
++            gsmpl->set_logits(ctx, idx);
++        }
++    } else if (top_k > 0) {
+         if (const llama_top_k_row * row = llama_get_top_k_ith(ctx, idx)) {
+             auto & cur = gsmpl->cur;
+             cur.resize(top_k);
+diff --git a/src/llama-kv-cells.h b/src/llama-kv-cells.h
+--- a/src/llama-kv-cells.h
++++ b/src/llama-kv-cells.h
+@@ -129,11 +129,27 @@
+
+     // the positions of the first n cells, -1 for the cells without the sequence
+     void get_seq_pos(llama_seq_id seq_id, llama_pos * dst, uint32_t n) const {
+-        std::copy_n(pos.begin(), n, dst);
+-        if (seq_pos[seq_id].size() != used.size()) {
+-            for (uint32_t i = 0; i < n; ++i) {
+-                dst[i] = pos[i] >= 0 && seq[i].test(seq_id) ? pos[i] : -1;
+-            }
++        if (seq_pos[seq_id].size() == used.size()) {
++            std::copy_n(pos.begin(), n, dst);
++            return;
++        }
++
++        // In a unified cache, other slots can retain long prefixes. Visit
++        // one membership word per 64 cells instead of a bitset per cell.
++        const auto & bits = seq_bits[seq_id];
++        for (uint32_t i = 0; i < n; ) {
++            const uint32_t count = std::min<uint32_t>(64, n - i);
++            const uint64_t mask = i/64 < bits.size() ? bits[i/64] : 0;
++            if (mask == 0) {
++                std::fill_n(dst + i, count, -1);
++            } else if (mask == UINT64_MAX) {
++                std::copy_n(pos.data() + i, count, dst + i);
++            } else {
++                for (uint32_t j = 0; j < count; ++j) {
++                    dst[i + j] = (mask >> j) & 1 ? pos[i + j] : -1;
++                }
++            }
++            i += count;
+         }
+     }
+
+diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
+--- a/tools/server/server-context.cpp
++++ b/tools/server/server-context.cpp
+@@ -637,6 +637,16 @@
+
+     bool can_speculate() const {
+         return !!spec;
++    }
++
++    // The draft reads the history synchronously before we append tokens.
++    // Only multimodal prompts can contain placeholders that need filtering.
++    const llama_tokens & draft_prompt() {
++        if (!prompt.tokens.has_mtmd) {
++            return prompt.tokens.get_tokens();
++        }
++        spec_prompt = prompt.tokens.get_text_tokens();
++        return spec_prompt;
+     }
+
+     // at temp 0 both p and q are point masses, so rejection is the same as sample-and-match
+@@ -4107,7 +4117,7 @@
+                 slot.prompt.checkpoints = std::move(slot.preempt_checkpoints);
+
+                 if (slot.state == SLOT_STATE_GENERATING && slot.can_speculate()) {
+-                    common_speculative_begin(spec.get(), slot.id, slot.prompt.tokens.get_text_tokens());
++                    common_speculative_begin(spec.get(), slot.id, slot.draft_prompt());
+                 }
+
+                 // to prevent starvation, requests that waited while a request was paused can start again
+@@ -4245,8 +4255,6 @@
+                         if (use_ckpt_dft) {
+                             slot.spec_ckpt.update_dft(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+                         }
+-
+-                        slot.spec_prompt = slot.prompt.tokens.get_text_tokens();
+
+                         const bool spec_reject = slot.use_spec_rejection();
+
+@@ -4268,7 +4276,7 @@
+                             /* .n_max    = */ n_draft_max,
+                             /* .pos0     = */ slot.prompt.tokens.pos_next(),
+                             /* .id_last  = */ slot.sampled,
+-                            /* .prompt   = */ &slot.spec_prompt,
++                            /* .prompt   = */ &slot.draft_prompt(),
+                             /* .result   = */ &slot.spec_draft,
+                             /* .result_q = */ spec_reject ? &slot.spec_draft_q : nullptr,
+                             /* .temp     = */ slot.task->params.sampling.temp,
+@@ -5368,7 +5376,7 @@
+                 slot.state = SLOT_STATE_GENERATING;
+
+                 if (slot.can_speculate()) {
+-                    common_speculative_begin(spec.get(), slot.id, slot.prompt.tokens.get_text_tokens());
++                    common_speculative_begin(spec.get(), slot.id, slot.draft_prompt());
+                 }
+             } else if (slot.state != SLOT_STATE_GENERATING) {
+                 return;
+diff --git a/src/llama-kv-cache.cpp b/src/llama-kv-cache.cpp
+--- a/src/llama-kv-cache.cpp
++++ b/src/llama-kv-cache.cpp
+@@ -1,5 +1,6 @@
+ #include "ggml-lprof.h"
+ #include "llama-kv-cache.h"
++#include "llama-kv-state.h"
+
+ #include "llama-impl.h"
+ #include "llama-io.h"
+@@ -2613,43 +2614,7 @@
+     for (uint32_t s = 0; s < n_stream; ++s) {
+         cell_ranges_t cr { s, {} };
+
+-        uint32_t cell_count = 0;
+-
+-        const auto & cells = v_cells[s];
+-
+-        // Count the number of cells with the specified seq_id
+-        // Find all the ranges of cells with this seq id (or all, when -1)
+-        uint32_t cell_range_begin = cells.size();
+-
+-        for (uint32_t i = 0; i < cells.size(); ++i) {
+-            bool add_cell = true;
+-
+-            add_cell = add_cell && !cells.is_empty(i);
+-            add_cell = add_cell && (seq_id == -1 || cells.seq_has(i, seq_id));
+-
+-            // check the cell is not SWA-masked
+-            if (add_cell && seq_id != -1) {
+-                const bool is_masked = llama_hparams::is_masked_swa(n_swa, swa_type, cells.pos_get(i), cells.seq_pos_max(seq_id));
+-
+-                add_cell = !is_masked;
+-            }
+-
+-            if (add_cell) {
+-                ++cell_count;
+-                if (cell_range_begin == cells.size()) {
+-                    cell_range_begin = i;
+-                }
+-            } else {
+-                if (cell_range_begin != cells.size()) {
+-                    cr.data.emplace_back(cell_range_begin, i);
+-                    cell_range_begin = cells.size();
+-                }
+-            }
+-        }
+-
+-        if (cell_range_begin != cells.size()) {
+-            cr.data.emplace_back(cell_range_begin, cells.size());
+-        }
++        const uint32_t cell_count = llama_kv_state::collect(v_cells[s], seq_id, n_swa, swa_type, cr.data);
+
+         // DEBUG CHECK: Sum of cell counts in ranges should equal the total cell count
+         uint32_t cell_count_check = 0;
+@@ -2749,36 +2714,7 @@
+ }
+
+ void llama_kv_cache::state_write_meta(llama_io_write_i & io, const cell_ranges_t & cr, llama_seq_id seq_id) const {
+-    const auto & cells = v_cells[cr.strm];
+-
+-    for (const auto & range : cr.data) {
+-        for (uint32_t i = range.first; i < range.second; ++i) {
+-            std::vector<llama_seq_id> seq_ids;
+-
+-            for (llama_seq_id cur = 0; cur < (int) n_seq_max; ++cur) {
+-                if (cur == seq_id || seq_id == -1) {
+-                    if (cells.seq_has(i, cur)) {
+-                        seq_ids.push_back(cur);
+-                    }
+-                }
+-            }
+-
+-            const llama_pos pos     = cells.pos_get(i);
+-            const uint32_t n_seq_id = seq_ids.size();
+-
+-            io.write(&pos,      sizeof(pos));
+-            io.write(&n_seq_id, sizeof(n_seq_id));
+-
+-            if (has_cell_ext()) {
+-                const llama_kv_cell_ext ext = cells.ext_get(i);
+-                io.write(&ext, sizeof(ext));
+-            }
+-
+-            for (const auto & seq_id : seq_ids) {
+-                io.write(&seq_id, sizeof(seq_id));
+-            }
+-        }
+-    }
++    llama_kv_state::write_meta(io, v_cells[cr.strm], cr.data, seq_id, n_seq_max, has_cell_ext());
+ }
+
+ void llama_kv_cache::state_write_data(llama_io_write_i & io, const cell_ranges_t & cr) const {
+diff --git a/src/llama-kv-state.h b/src/llama-kv-state.h
+new file mode 100644
+--- /dev/null
++++ b/src/llama-kv-state.h
+@@ -0,0 +1,68 @@
++#pragma once
++
++#include "llama-hparams.h"
++#include "llama-io.h"
++#include "llama-kv-cells.h"
++
++#include <utility>
++#include <vector>
++
++namespace llama_kv_state {
++
++using ranges = std::vector<std::pair<uint32_t, uint32_t>>;
++
++// State stores runs in physical cell order. The configured capacity can
++// dwarf the live prefix, especially when serializing one short request.
++inline uint32_t collect(const llama_kv_cells & cells, llama_seq_id seq_id,
++        uint32_t n_swa, llama_swa_type swa_type, ranges & out) {
++    out.clear();
++    const uint32_t end = cells.used_max_p1();
++    const llama_pos last = seq_id >= 0 && seq_id < LLAMA_MAX_SEQ ? cells.seq_pos_max(seq_id) : -1;
++    uint32_t start = end;
++    uint32_t count = 0;
++    for (uint32_t i = cells.used_min(); i < end; ++i) {
++        const bool keep = !cells.is_empty(i) && (seq_id == -1 ||
++                (cells.seq_has(i, seq_id) && !llama_hparams::is_masked_swa(n_swa, swa_type, cells.pos_get(i), last)));
++        if (keep) {
++            if (start == end) start = i;
++            ++count;
++        } else if (start != end) {
++            out.emplace_back(start, i);
++            start = end;
++        }
++    }
++    if (start != end) out.emplace_back(start, end);
++    return count;
++}
++
++inline void write_meta(llama_io_write_i & io, const llama_kv_cells & cells, const ranges & runs,
++        llama_seq_id seq_id, uint32_t n_seq_max, bool has_ext) {
++    assert(n_seq_max <= LLAMA_MAX_SEQ);
++    llama_seq_id ids[LLAMA_MAX_SEQ];
++    // collect() already checked membership for a single sequence. Preserve
++    // the original serialization limit even in a unified cache.
++    ids[0] = seq_id;
++    uint32_t n_ids = uint32_t(seq_id) < n_seq_max ? 1 : 0;
++    for (const auto & run : runs) {
++        for (uint32_t i = run.first; i < run.second; ++i) {
++            if (seq_id == -1) {
++                n_ids = 0;
++                for (uint32_t s = 0; s < n_seq_max; ++s) {
++                    if (cells.seq_has(i, s)) ids[n_ids++] = s;
++                }
++            }
++            const llama_pos pos = cells.pos_get(i);
++            io.write(&pos, sizeof(pos));
++            io.write(&n_ids, sizeof(n_ids));
++            if (has_ext) {
++                const auto & ext = cells.ext_get(i);
++                io.write(&ext, sizeof(ext));
++            }
++            for (uint32_t j = 0; j < n_ids; ++j) {
++                io.write(ids + j, sizeof(ids[j]));
++            }
++        }
++    }
++}
++
++} // namespace llama_kv_state

@@ -5,10 +5,12 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <cuda_runtime.h>
 #include <vector>
 
@@ -39,6 +41,122 @@ int check_picks(const char* test, const Picks& actual, const Picks& expected) {
         }
     }
     return errors;
+}
+
+// CPU control for the two-stage argmax and the raw, unordered candidate list.
+// Leave the previous counts in device memory between graph replays.
+template<int T>
+void check_filter(int v, int ld, float temperature) {
+    using List = inkling::LogitList;
+    struct Buffers {
+        inkling::LogitWorkspace scratch[T + 2];
+        List lists[T + 2];
+        int32_t ids[T + 2], single_block[T + 2];
+    } host, *device;
+    std::vector<float> scores(T * ld, INFINITY);  // padding must never win
+    float* logits;
+    cudaStream_t stream;
+    check(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
+    check(cudaMalloc(&device, sizeof(host)));
+    check(cudaMalloc(&logits, scores.size() * sizeof(float)));
+    check(cudaMemsetAsync(device, 0xa5, sizeof(host), stream));
+    auto launch = [&] {
+        inkling::launch_argmax_f32(logits, device->single_block + 1, T, v, ld, stream);
+        inkling::launch_argmax_f32(logits, device->ids + 1, T, v, ld, stream, device->scratch + 1);
+        check(inkling::launch_top_logits_f32(logits, device->ids + 1, temperature,
+                                             device->lists + 1, T, v, ld, stream));
+    };
+    cudaGraph_t graph;
+    cudaGraphExec_t replay;
+    check(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal));
+    launch();
+    check(cudaStreamEndCapture(stream, &graph));
+    check(cudaGraphInstantiate(&replay, graph, nullptr, nullptr, 0));
+    check(cudaGraphDestroy(graph));
+
+    for (int pass = 0; pass < (T == 1 ? 12 : 3); ++pass) {
+        for (int r = 0; r < T; ++r) {
+            float* x = scores.data() + r * ld;
+            std::fill_n(x, v, NAN);
+            switch ((pass * T + r) % 12) {
+                case 0: std::fill_n(x + 1, List::capacity + 1, 1.f); break;
+                case 1: {
+                    x[v - 1] = 0.015625f;
+                    float cut = x[v - 1] - 16.f * temperature;
+                    x[31] = cut;
+                    x[32] = std::nextafter(cut, -INFINITY);
+                    x[256] = std::nextafter(cut, INFINITY);
+                    break;
+                }
+                case 2: break;  // all NaN
+                case 3: x[255] = x[512] = x[v - 1] = INFINITY; break;
+                case 4: std::fill_n(x, v, -INFINITY); break;
+                case 5: x[v - 1] = -1e35f; break;  // finite winner below the sampler floor
+                case 6: x[65] = -0.f; x[v - 2] = 0.f; break;
+                case 7:
+                    for (int i = 0; i < List::capacity; ++i)
+                        x[i * (v - 1) / (List::capacity - 1)] = float(i % 9);
+                    break;
+                case 8: std::fill_n(x, v, -2.f); break;  // dense overflow
+                case 9: x[v - 1] = -1e30f; x[1] = std::nextafter(-1e30f, -INFINITY); break;
+                case 10: x[255] = x[512] = x[v - 1] = 1.f; break;
+                case 11: std::fill_n(x + v - List::capacity, List::capacity, 3.f); break;
+            }
+        }
+        check(cudaMemcpyAsync(logits, scores.data(), scores.size() * sizeof(float),
+                              cudaMemcpyHostToDevice, stream));
+        if (pass == 0) launch();
+        else check(cudaGraphLaunch(replay, stream));
+        check(cudaGetLastError());
+        check(cudaMemcpyAsync(&host, device, sizeof(host), cudaMemcpyDeviceToHost, stream));
+        check(cudaStreamSynchronize(stream));
+        auto guard = [](const auto& obj) {
+            auto* bytes = reinterpret_cast<const uint8_t*>(&obj);
+            return std::all_of(bytes, bytes + sizeof(obj), [](uint8_t b) { return b == 0xa5; });
+        };
+        for (int i : {0, T + 1}) {
+            if (!guard(host.ids[i]) || !guard(host.single_block[i]) ||
+                !guard(host.scratch[i]) || !guard(host.lists[i])) {
+                std::fprintf(stderr, "filter T=%d pass=%d guard %d overwritten\n", T, pass, i);
+                std::exit(1);
+            }
+        }
+        for (int r = 0; r < T; ++r) {
+            auto fail = [&](const char* field) {
+                std::fprintf(stderr, "filter T=%d V=%d pass=%d row=%d %s mismatch\n", T, v, pass, r, field);
+                std::exit(1);
+            };
+            const float* x = scores.data() + r * ld;
+            float best = -INFINITY;
+            int id = 0;
+            for (int i = 0; i < v; ++i) {
+                if (x[i] > best) { best = x[i]; id = i; }
+            }
+            if (host.single_block[r + 1] != id) fail("single-block argmax");
+            if (host.ids[r + 1] != id) fail("parallel argmax");
+            const float cut = std::max(-1e30f, best) - 16.f * temperature;
+            auto& list = host.lists[r + 1];
+            int count = std::count_if(x, x + v, [&](float a) { return a >= cut; });
+            if (count > List::capacity) {
+                if (list.count <= List::capacity) fail("overflow flag");
+                continue;
+            }
+            if (list.count != count) fail("count");
+            std::sort(list.items, list.items + count, [](auto a, auto b) { return a.id < b.id; });
+            int j = 0;
+            for (int i = 0; i < v; ++i) {
+                if (!(x[i] >= cut)) continue;
+                const auto& item = list.items[j++];
+                if (item.id != i || std::bit_cast<uint32_t>(item.score) != std::bit_cast<uint32_t>(x[i]))
+                    fail("candidate ID or score bits");
+            }
+        }
+    }
+    check(cudaGraphExecDestroy(replay));
+    check(cudaFree(logits));
+    check(cudaFree(device));
+    check(cudaStreamDestroy(stream));
+    std::printf("Inkling parallel argmax and sparse filter T=%d V=%d ld=%d direct + replay EXACT\n", T, v, ld);
 }
 
 __global__ void all_draws(float* values, uint32_t base) {
@@ -77,7 +195,12 @@ int check_draws() {
 }
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
+    const bool racecheck = argc == 2 && std::strcmp(argv[1], "--racecheck") == 0;
+    if (argc != 1 && !racecheck) return 2;
+    const int width = racecheck ? 773 : 200058, stride = racecheck ? 784 : 201024;
+    check_filter<1>(width, stride, 0.6f);
+    check_filter<8>(width, stride, 1.f);
     Scores scores;
     Picks picks;
     int32_t draft[7] = {2, 256, 32, 251, 42, 5, 225};
@@ -174,7 +297,7 @@ int main() {
     check(cudaFree(d_prob));
     check(cudaFree(d_draft));
     check(cudaFree(d_picks));
-    errors += check_draws();
+    if (!racecheck) errors += check_draws();
     if (errors) return 1;
     std::puts("Inkling greedy and Gumbel ties, finite endpoint and min_p support PASS");
     return 0;

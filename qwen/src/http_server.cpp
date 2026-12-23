@@ -1,6 +1,8 @@
 #include "http_server.hpp"
 #include "json.hpp"
 #include "parsers.hpp"
+#include "../../common/http_clients.hpp"
+#include "../../common/stream_writer.hpp"
 
 #include <algorithm>
 #include <arpa/inet.h>
@@ -18,10 +20,10 @@
 #include <mutex>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
+#include <optional>
 #include <sstream>
 #include <string>
 #include <sys/socket.h>
-#include <thread>
 #include <unistd.h>
 #include <vector>
 
@@ -29,10 +31,11 @@ namespace qwen {
 
 namespace {
 
-volatile sig_atomic_t g_stop_server = 0;
+static_assert(std::atomic<bool>::is_always_lock_free);
+std::atomic<bool> g_stop_server{false};
 
 void handle_sig(int) {
-    g_stop_server = 1;
+    g_stop_server.store(true);
 }
 
 bool send_all(int fd, const char* data, size_t len) {
@@ -52,14 +55,6 @@ bool send_str(int fd, std::string_view sv) {
     return send_all(fd, sv.data(), sv.size());
 }
 
-bool socket_client_closed(int fd) {
-    char tmp;
-    ssize_t n = ::recv(fd, &tmp, 1, MSG_PEEK | MSG_DONTWAIT);
-    if (n == 0) return true;
-    if (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) return true;
-    return false;
-}
-
 struct HttpRequest {
     std::string method;
     std::string path;
@@ -70,6 +65,7 @@ struct HttpRequest {
 bool decode_chunked_body(int fd, std::string& rem, std::string& out_body, size_t max_bytes) {
     auto ensure_line = [&](std::string& line) -> bool {
         while (true) {
+            if (g_stop_server.load()) return false;
             size_t crlf = rem.find("\r\n");
             if (crlf != std::string::npos) {
                 line = rem.substr(0, crlf);
@@ -95,11 +91,14 @@ bool decode_chunked_body(int fd, std::string& rem, std::string& out_body, size_t
         size_t chunk_len = std::strtoull(size_line.c_str(), nullptr, 16);
         if (chunk_len == 0) {
             std::string tr;
-            while (ensure_line(tr) && !tr.empty()) {}
-            return true;
+            while (ensure_line(tr)) {
+                if (tr.empty()) return true;
+            }
+            return false;
         }
-        if (out_body.size() + chunk_len > max_bytes) return false;
+        if (chunk_len > max_bytes - out_body.size()) return false;
         while (rem.size() < chunk_len + 2) {
+            if (g_stop_server.load()) return false;
             char tmp[8192];
             ssize_t n = ::recv(fd, tmp, sizeof(tmp), 0);
             if (n <= 0) {
@@ -108,6 +107,7 @@ bool decode_chunked_body(int fd, std::string& rem, std::string& out_body, size_t
             }
             rem.append(tmp, static_cast<size_t>(n));
         }
+        if (rem.compare(chunk_len, 2, "\r\n") != 0) return false;
         out_body.append(rem, 0, chunk_len);
         rem.erase(0, chunk_len + 2);  // skip trailing \r\n
     }
@@ -121,6 +121,7 @@ bool read_http_request(int fd, HttpRequest& req) {
     size_t header_end = std::string::npos;
 
     while ((header_end = buf.find("\r\n\r\n")) == std::string::npos) {
+        if (g_stop_server.load()) return false;
         ssize_t n = ::recv(fd, tmp, sizeof(tmp), 0);
         if (n <= 0) {
             if (n < 0 && errno == EINTR) continue;
@@ -188,6 +189,7 @@ bool read_http_request(int fd, HttpRequest& req) {
         if (content_length > MAX_BODY) return false;
         req.body = std::move(rem);
         while (req.body.size() < content_length) {
+            if (g_stop_server.load()) return false;
             ssize_t n = ::recv(fd, tmp, sizeof(tmp), 0);
             if (n <= 0) {
                 if (n < 0 && errno == EINTR) continue;
@@ -197,7 +199,7 @@ bool read_http_request(int fd, HttpRequest& req) {
         }
         if (req.body.size() > content_length) req.body.resize(content_length);
     }
-    return true;
+    return !g_stop_server.load();
 }
 
 void send_response(int fd, int status, const char* content_type, std::string_view body) {
@@ -309,7 +311,6 @@ struct ServerMetrics {
     std::atomic<int> active_requests{0};
     std::atomic<int> requests_running{0};
     std::atomic<int> requests_waiting{0};
-    std::atomic<int> prefix_checkpoints{0};
 };
 
 std::string to_lower_ascii(std::string s) {
@@ -351,7 +352,7 @@ int run_http_server(QwenEngine& engine, const ServerConfig& cfg) {
     std::signal(SIGTERM, handle_sig);
     std::signal(SIGPIPE, SIG_IGN);
 
-    int srv = ::socket(AF_INET, SOCK_STREAM, 0);
+    int srv = ::socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK, 0);
     if (srv < 0) {
         std::perror("socket");
         return 1;
@@ -384,34 +385,22 @@ int run_http_server(QwenEngine& engine, const ServerConfig& cfg) {
         std::fprintf(stderr, "HTTP speculation: DFlash 2 W4A16, block=8, serialized request state\n");
 
     std::atomic<uint64_t> req_counter{0};
-    std::atomic<int> open_workers{0};
     ServerMetrics metrics;
 
     auto handle_connection = [&](int cfd) {
-        open_workers.fetch_add(1);
-        auto guard_dec = [&]() {
-            ::close(cfd);
-            open_workers.fetch_sub(1);
-        };
-
         timeval rcv_tv{300, 0};
         ::setsockopt(cfd, SOL_SOCKET, SO_RCVTIMEO, &rcv_tv, sizeof(rcv_tv));
 
         HttpRequest req;
-        if (!read_http_request(cfd, req)) {
-            guard_dec();
-            return;
-        }
+        if (!read_http_request(cfd, req)) return;
 
         if (req.method == "OPTIONS") {
             send_response(cfd, 204, "text/plain", "");
-            guard_dec();
             return;
         }
 
         if (req.method == "GET" && (req.path == "/" || req.path == "/health" || req.path == "/healthz")) {
             send_json_response(cfd, 200, "{\"status\":\"ok\"}");
-            guard_dec();
             return;
         }
 
@@ -440,7 +429,7 @@ int run_http_server(QwenEngine& engine, const ServerConfig& cfg) {
                 << "# TYPE qwen_cuda_active_requests gauge\n"
                 << "qwen_cuda_active_requests " << metrics.active_requests.load() << "\n"
                 << "# TYPE qwen_cuda_prefix_cache_checkpoints gauge\n"
-                << "qwen_cuda_prefix_cache_checkpoints " << metrics.prefix_checkpoints.load() << "\n"
+                << "qwen_cuda_prefix_cache_checkpoints " << engine.prefix_cache_count() << "\n"
                 << "# TYPE qwen_cuda_kv_blocks_used gauge\n"
                 << "qwen_cuda_kv_blocks_used " << snap.kv_blocks_used << "\n"
                 << "# TYPE qwen_cuda_kv_blocks_total gauge\n"
@@ -486,7 +475,6 @@ int run_http_server(QwenEngine& engine, const ServerConfig& cfg) {
                     << snap.draft_accepted_pos[p] << "\n";
             }
             send_response(cfd, 200, "text/plain; version=0.0.4", oss.str());
-            guard_dec();
             return;
         }
 
@@ -494,7 +482,6 @@ int run_http_server(QwenEngine& engine, const ServerConfig& cfg) {
             std::string expected = "Bearer " + cfg.api_key;
             if (req.auth_header != expected) {
                 send_json_response(cfd, 401, "{\"error\":{\"message\":\"Unauthorized\"}}");
-                guard_dec();
                 return;
             }
         }
@@ -505,7 +492,6 @@ int run_http_server(QwenEngine& engine, const ServerConfig& cfg) {
                 << ",\"object\":\"model\",\"owned_by\":\"local\","
                 << "\"max_model_len\":" << engine.max_ctx() << "}]}";
             send_json_response(cfd, 200, oss.str());
-            guard_dec();
             return;
         }
 
@@ -513,13 +499,21 @@ int run_http_server(QwenEngine& engine, const ServerConfig& cfg) {
         bool is_comp = (req.method == "POST" && req.path == "/v1/completions");
         if (!is_chat && !is_comp) {
             send_json_response(cfd, 404, "{\"error\":{\"message\":\"Not found\"}}");
-            guard_dec();
             return;
         }
 
         metrics.requests_total.fetch_add(1);
         metrics.active_requests.fetch_add(1);
+        struct ActiveRequest {
+            ServerMetrics& metrics;
+            ~ActiveRequest() { metrics.active_requests.fetch_sub(1); }
+        } active{metrics};
+        auto cancelled = [cfd] {
+            return g_stop_server.load() || cuda_engines::socket_client_closed(cfd);
+        };
 
+        std::optional<cuda_engines::StreamWriter> sse;
+        bool client_ok = true;
         try {
             JsonValue body = parse_json(req.body);
             std::string resp_model = cfg.served_model_name;
@@ -602,6 +596,7 @@ int run_http_server(QwenEngine& engine, const ServerConfig& cfg) {
             gp.presence_penalty = body.get("presence_penalty")
                 ? static_cast<float>(body.get("presence_penalty")->as_double(def_pres))
                 : def_pres;
+            gp.validate_sampling();  // Reject invalid input before sending the SSE header.
             gp.seed = body.get("seed")
                 ? static_cast<uint64_t>(body.get("seed")->as_int(42))
                 : static_cast<uint64_t>(std::chrono::steady_clock::now().time_since_epoch().count());
@@ -729,6 +724,7 @@ int run_http_server(QwenEngine& engine, const ServerConfig& cfg) {
             ReasoningStreamParser reason_parser(is_chat && cf_opts.enable_thinking);
             QwenXmlToolParser tool_parser(std::move(tool_schemas), "call_" + std::to_string(rid));
 
+            if (cancelled()) return;
             metrics.requests_waiting.fetch_add(1);
             struct WaitGuard {
                 std::atomic<int>& w;
@@ -740,21 +736,27 @@ int run_http_server(QwenEngine& engine, const ServerConfig& cfg) {
                 }
             } wr_guard{metrics.requests_waiting, metrics.requests_running, false};
             auto on_admit = [&]() {
+                if (cancelled()) {
+                    client_ok = false;
+                    return false;
+                }
                 if (!wr_guard.acquired) {
                     metrics.requests_waiting.fetch_sub(1);
                     metrics.requests_running.fetch_add(1);
                     wr_guard.acquired = true;
                 }
+                return true;
             };
 
             if (stream) {
+                auto& writer = sse.emplace(cfd);
                 const char* sse_hdr =
                     "HTTP/1.1 200 OK\r\n"
                     "Content-Type: text/event-stream\r\n"
                     "Cache-Control: no-cache\r\n"
                     "Access-Control-Allow-Origin: *\r\n"
                     "Connection: close\r\n\r\n";
-                bool client_ok = send_str(cfd, sse_hdr);
+                client_ok = writer.push(sse_hdr);
 
                 auto send_sse_delta = [&](const std::string& delta_json, const char* finish_reason) {
                     if (!client_ok) return;
@@ -771,7 +773,7 @@ int run_http_server(QwenEngine& engine, const ServerConfig& cfg) {
                     oss << ",\"finish_reason\":"
                         << (finish_reason ? json_escape(finish_reason) : "null")
                         << "}]}\n\n";
-                    if (!send_str(cfd, oss.str())) client_ok = false;
+                    client_ok = writer.push(oss.view());
                 };
 
                 bool sent_role = false;
@@ -834,9 +836,12 @@ int run_http_server(QwenEngine& engine, const ServerConfig& cfg) {
                 };
 
                 std::vector<int32_t> out_toks;
-                GenStats st = engine.generate_concurrent(prompt_toks, gp, out_toks,
+                // The scheduler owns the writer during generate_concurrent.
+                // The HTTP thread resumes after the final callback returns.
+                GenStats st;
+                if (client_ok) st = engine.generate_concurrent(prompt_toks, gp, out_toks,
                     [&](int32_t, const std::string& piece) -> bool {
-                        if (socket_client_closed(cfd)) {
+                        if (!client_ok || cancelled()) {
                             client_ok = false;
                             return false;
                         }
@@ -849,7 +854,8 @@ int run_http_server(QwenEngine& engine, const ServerConfig& cfg) {
                     },
                     on_admit);
 
-                if (client_ok) {
+                if (client_ok && !g_stop_server.load()) {
+                    writer.begin_finish();
                     process_safe_text(stop_filter.flush());
                     const bool stopped_eos =
                         st.stopped_by_stop_seq || stop_filter.matched() ||
@@ -892,7 +898,7 @@ int run_http_server(QwenEngine& engine, const ServerConfig& cfg) {
                     }
                     send_sse_delta(is_chat ? "{}" : "\"\"", fr);
 
-                    if (include_usage) {
+                    if (client_ok && include_usage) {
                         std::ostringstream u;
                         u << "data: {\"id\":\"cmpl-" << rid << "\",\"object\":\""
                           << (is_chat ? "chat.completion.chunk" : "text_completion")
@@ -901,22 +907,26 @@ int run_http_server(QwenEngine& engine, const ServerConfig& cfg) {
                           << ",\"completion_tokens\":" << st.gen_tokens
                           << ",\"total_tokens\":" << (st.prompt_tokens + st.gen_tokens)
                           << ",\"prompt_tokens_details\":{\"cached_tokens\":" << st.cached_tokens << "}}}\n\n";
-                        send_str(cfd, u.str());
+                        client_ok = writer.push(u.view());
                     }
-                    send_str(cfd, "data: [DONE]\n\n");
+                    if (client_ok && (!writer.push("data: [DONE]\n\n") || !writer.finish()))
+                        std::fprintf(stderr, "Qwen stream delivery failed (cmpl-%llu)\n",
+                                     static_cast<unsigned long long>(rid));
                 }
                 metrics.prompt_tokens_total.fetch_add(st.prompt_tokens);
                 metrics.cached_tokens_total.fetch_add(st.cached_tokens);
                 metrics.generated_tokens_total.fetch_add(st.gen_tokens);
                 metrics.prefill_us_total.fetch_add(static_cast<uint64_t>(std::max(0.0, st.prefill_ms * 1000.0)));
                 metrics.decode_us_total.fetch_add(static_cast<uint64_t>(std::max(0.0, st.decode_ms * 1000.0)));
-                metrics.prefix_checkpoints.store(engine.prefix_cache_count());
             } else {
                 std::vector<int32_t> out_toks;
                 std::string full_safe;
                 GenStats st = engine.generate_concurrent(prompt_toks, gp, out_toks,
                     [&](int32_t, const std::string& piece) -> bool {
-                        if (socket_client_closed(cfd)) return false;
+                        if (cancelled()) {
+                            client_ok = false;
+                            return false;
+                        }
                         if (!piece.empty()) {
                             std::string safe;
                             stop_filter.push(piece, safe);
@@ -999,32 +1009,33 @@ int run_http_server(QwenEngine& engine, const ServerConfig& cfg) {
                     << ",\"completion_tokens\":" << st.gen_tokens
                     << ",\"total_tokens\":" << (st.prompt_tokens + st.gen_tokens)
                     << ",\"prompt_tokens_details\":{\"cached_tokens\":" << st.cached_tokens << "}}}";
-                send_json_response(cfd, 200, oss.str());
+                if (client_ok && !g_stop_server.load()) send_json_response(cfd, 200, oss.str());
 
                 metrics.prompt_tokens_total.fetch_add(st.prompt_tokens);
                 metrics.cached_tokens_total.fetch_add(st.cached_tokens);
                 metrics.generated_tokens_total.fetch_add(st.gen_tokens);
                 metrics.prefill_us_total.fetch_add(static_cast<uint64_t>(std::max(0.0, st.prefill_ms * 1000.0)));
                 metrics.decode_us_total.fetch_add(static_cast<uint64_t>(std::max(0.0, st.decode_ms * 1000.0)));
-                metrics.prefix_checkpoints.store(engine.prefix_cache_count());
             }
         } catch (const std::exception& e) {
+            if (!client_ok || g_stop_server.load()) return;
             metrics.errors_total.fetch_add(1);
             std::ostringstream oss;
             oss << "{\"error\":{\"message\":" << json_escape(e.what()) << "}}";
-            send_json_response(cfd, 400, oss.str());
+            if (!sse) {
+                send_json_response(cfd, 400, oss.str());
+            } else {
+                // Headers already went out. Keep the error behind any pending deltas.
+                sse->begin_finish();
+                if (sse->push("data: " + oss.str() + "\n\n")) sse->finish();
+            }
         }
-        metrics.active_requests.fetch_sub(1);
-        guard_dec();
     };
 
-    while (!g_stop_server) {
-        fd_set fds;
-        FD_ZERO(&fds);
-        FD_SET(srv, &fds);
-        timeval tv{1, 0};
-        int ready = ::select(srv + 1, &fds, nullptr, nullptr, &tv);
-        if (ready <= 0) continue;
+    cuda_engines::HttpClients clients;
+    while (!g_stop_server.load()) {
+        pollfd listener{srv, POLLIN, 0};
+        if (::poll(&listener, 1, 200) <= 0 || g_stop_server.load()) continue;
 
         sockaddr_in cli{};
         socklen_t clilen = sizeof(cli);
@@ -1032,13 +1043,10 @@ int run_http_server(QwenEngine& engine, const ServerConfig& cfg) {
         if (cfd < 0) continue;
         ::setsockopt(cfd, IPPROTO_TCP, TCP_NODELAY, &yes, sizeof(yes));
 
-        std::thread(handle_connection, cfd).detach();
+        clients.start(cfd, handle_connection);
     }
 
     ::close(srv);
-    while (open_workers.load() > 0) {
-        ::usleep(10000);
-    }
     return 0;
 }
 

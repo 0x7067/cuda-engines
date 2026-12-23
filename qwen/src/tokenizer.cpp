@@ -1,5 +1,7 @@
 #include "tokenizer.hpp"
 #include "json.hpp"
+#include "../../common/bpe.hpp"
+#include "../../common/tokenizer_json.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -227,195 +229,21 @@ bool Tokenizer::load_from_json_file(const std::string& path) {
 
 bool Tokenizer::load_from_json_bytes(std::string_view json_bytes) {
     init_byte_tables();
-    JsonValue root = parse_json(json_bytes);
-
-    const JsonValue& model = root.at("model");
-    const JsonValue& vocab = model.at("vocab");
-    const JsonValue& merges = model.at("merges");
-
-    int32_t max_id = 0;
-    for (const auto& kv : vocab.obj_val) {
-        int32_t id = static_cast<int32_t>(kv.second.as_int());
-        if (id > max_id) max_id = id;
-    }
-
-    added_tokens_.clear();
-    if (const JsonValue* added = root.get("added_tokens")) {
-        for (const auto& item : added->arr_val) {
-            AddedToken at;
-            at.id = static_cast<int32_t>(item.at("id").as_int());
-            at.content = item.at("content").as_string();
-            at.special = item.at("special").as_bool(false);
-            if (at.id > max_id) max_id = at.id;
-            added_tokens_.push_back(std::move(at));
-        }
-    }
-
-    size_t table_len = static_cast<size_t>(max_id) + 1;
-    id_to_piece_.assign(table_len, std::string{});
-    id_to_raw_bytes_.assign(table_len, std::string{});
-    id_is_special_.assign(table_len, 0);
-    piece_to_id_.clear();
-    piece_to_id_.reserve(table_len + 1024);
-
-    auto gpt2_to_raw = [&](const std::string& piece) -> std::string {
-        std::string raw;
-        raw.reserve(piece.size());
-        size_t i = 0;
-        while (i < piece.size()) {
-            uint32_t cp = decode_utf8(piece.data(), piece.size(), i);
-            if (cp < 512 && unicode_to_byte_[cp] >= 0) {
-                raw.push_back(static_cast<char>(unicode_to_byte_[cp]));
-            } else {
-                detail::append_utf8(raw, cp);
-            }
-        }
-        return raw;
-    };
-
-    for (const auto& kv : vocab.obj_val) {
-        int32_t id = static_cast<int32_t>(kv.second.as_int());
-        if (id >= 0 && static_cast<size_t>(id) < table_len) {
-            id_to_piece_[id] = kv.first;
-            id_to_raw_bytes_[id] = gpt2_to_raw(kv.first);
-            piece_to_id_.emplace(kv.first, id);
-        }
-    }
-
-    for (const auto& at : added_tokens_) {
-        if (at.id >= 0 && static_cast<size_t>(at.id) < table_len) {
-            id_to_piece_[at.id] = at.content;
-            id_to_raw_bytes_[at.id] = at.content;
-            id_is_special_[at.id] = at.special ? 1 : 0;
-            piece_to_id_[at.content] = at.id;
-        }
-    }
-
-    // Sort added tokens longest-first for greedy literal matching
-    std::sort(added_tokens_.begin(), added_tokens_.end(),
-              [](const AddedToken& a, const AddedToken& b) {
-                  if (a.content.size() != b.content.size())
-                      return a.content.size() > b.content.size();
-                  return a.id < b.id;
-              });
-
-    // Build open-addressed merge hash table (power of 2 >= 2 * num_merges)
-    size_t n_merges = merges.arr_val.size();
-    size_t cap = 1024;
-    while (cap < n_merges * 2 + 16) cap <<= 1;
-    merge_table_.assign(cap, MergeSlot{});
-    merge_mask_ = cap - 1;
-
-    for (uint32_t rank = 0; rank < n_merges; ++rank) {
-        const auto& pair = merges.arr_val[rank];
-        std::string a_str, b_str;
-        if (pair.is_array() && pair.arr_val.size() >= 2) {
-            a_str = pair.arr_val[0].as_string();
-            b_str = pair.arr_val[1].as_string();
-        } else if (pair.is_string()) {
-            const std::string& s = pair.str_val;
-            size_t sp = s.find(' ');
-            if (sp == std::string::npos) continue;
-            a_str = s.substr(0, sp);
-            b_str = s.substr(sp + 1);
-        } else {
-            continue;
-        }
-        auto ita = piece_to_id_.find(a_str);
-        auto itb = piece_to_id_.find(b_str);
-        auto itm = piece_to_id_.find(a_str + b_str);
-        if (ita != piece_to_id_.end() && itb != piece_to_id_.end() &&
-            itm != piece_to_id_.end()) {
-            insert_merge(ita->second, itb->second, rank, itm->second);
-        }
-    }
-
+    engines::bpe::load_json(json_bytes, id_to_piece_, id_to_raw_bytes_, id_is_special_,
+        piece_to_id_, added_tokens_, merge_table_, merge_mask_, unicode_to_byte_, decode_utf8,
+        [this](int32_t a, int32_t b, uint32_t rank, int32_t merged) {
+            insert_merge(a, b, rank, merged);
+        });
+    engines::bpe::init_byte_ids(byte_ids_, byte_to_gpt2_, piece_to_id_);
+    added_leads_ = engines::bpe::added_leads(added_tokens_);
     return true;
 }
 
 void Tokenizer::bpe_encode_chunk(std::string_view chunk, std::vector<int32_t>& out) const {
-    if (chunk.empty()) return;
-
-    // Fast path: check if entire mapped chunk is already a single vocab token
-    std::string gpt2;
-    gpt2.reserve(chunk.size() * 2);
-    for (unsigned char b : chunk) {
-        gpt2 += byte_to_gpt2_[b];
-    }
-    if (auto it = piece_to_id_.find(gpt2); it != piece_to_id_.end()) {
-        out.push_back(it->second);
-        return;
-    }
-
-    // Initialize byte-level token IDs
-    struct Node {
-        int32_t id;
-        int32_t prev;
-        int32_t next;
-        bool alive;
-    };
-    size_t n = chunk.size();
-    std::vector<Node> nodes(n);
-    for (size_t i = 0; i < n; ++i) {
-        unsigned char b = static_cast<unsigned char>(chunk[i]);
-        auto it = piece_to_id_.find(byte_to_gpt2_[b]);
-        nodes[i].id = (it != piece_to_id_.end()) ? it->second : 0;
-        nodes[i].prev = static_cast<int32_t>(i) - 1;
-        nodes[i].next = (i + 1 < n) ? static_cast<int32_t>(i) + 1 : -1;
-        nodes[i].alive = true;
-    }
-
-    if (n >= 2) {
-        while (true) {
-            uint32_t best_rank = 0xFFFFFFFFu;
-            int32_t best_pos = -1;
-            int32_t best_merged = -1;
-
-            int32_t cur = 0;
-            while (cur >= 0 && !nodes[cur].alive) cur = nodes[cur].next;
-            while (cur >= 0) {
-                int32_t nxt = nodes[cur].next;
-                if (nxt < 0) break;
-                uint32_t r = 0;
-                int32_t mid = -1;
-                if (lookup_merge(nodes[cur].id, nodes[nxt].id, r, mid)) {
-                    if (r < best_rank) {
-                        best_rank = r;
-                        best_pos = cur;
-                        best_merged = mid;
-                    }
-                }
-                cur = nxt;
-            }
-            if (best_pos < 0) break;
-
-            // Merge ALL non-overlapping occurrences of the lowest-rank pair?
-            // Note: standard HuggingFace BPE merges the single earliest lowest-rank pair
-            // (or all pairs of same rank left-to-right, which is equivalent when pairs
-            // have unique ranks, EXCEPT self-pairs like ('a','a') -> check left-to-right).
-            int32_t target_a = nodes[best_pos].id;
-            int32_t target_b = nodes[nodes[best_pos].next].id;
-            int32_t p = best_pos;
-            while (p >= 0) {
-                int32_t q = nodes[p].next;
-                if (q < 0) break;
-                if (nodes[p].id == target_a && nodes[q].id == target_b) {
-                    nodes[p].id = best_merged;
-                    int32_t after = nodes[q].next;
-                    nodes[p].next = after;
-                    if (after >= 0) nodes[after].prev = p;
-                    nodes[q].alive = false;
-                    p = after;
-                } else {
-                    p = q;
-                }
-            }
-        }
-    }
-
-    for (size_t i = 0; i < n; ++i) {
-        if (nodes[i].alive) out.push_back(nodes[i].id);
-    }
+    engines::bpe::encode_chunk(chunk, out, byte_ids_, byte_to_gpt2_, piece_to_id_,
+        [this](int32_t a, int32_t b, uint32_t& rank, int32_t& id) {
+            return lookup_merge(a, b, rank, id);
+        });
 }
 
 void Tokenizer::pretokenize_and_encode(std::string_view text, std::vector<int32_t>& out) const {
@@ -567,11 +395,13 @@ std::vector<int32_t> Tokenizer::encode(std::string_view text, bool parse_special
     size_t pos = 0;
     size_t plain_start = 0;
     while (pos < text.size()) {
+        // Qwen packs use a single lead byte. Other vocabularies may use several.
+        pos = added_leads_.size() == 1 ? text.find(added_leads_.front(), pos)
+                                      : text.find_first_of(added_leads_, pos);
+        if (pos == std::string_view::npos) break;
         const AddedToken* matched = nullptr;
         for (const auto& at : added_tokens_) {
-            if (pos + at.content.size() <= text.size() &&
-                text[pos] == at.content[0] &&
-                std::memcmp(text.data() + pos, at.content.data(), at.content.size()) == 0) {
+            if (!at.content.empty() && text.substr(pos).starts_with(at.content)) {
                 matched = &at;
                 break;
             }
@@ -603,7 +433,9 @@ std::string Tokenizer::decode(const std::vector<int32_t>& ids, bool skip_special
     std::string out;
     out.reserve(ids.size() * 4);
     for (int32_t id : ids) {
-        out += decode_token_bytes(id, skip_special_tokens);
+        if (id < 0 || static_cast<size_t>(id) >= id_to_raw_bytes_.size()) continue;
+        if (skip_special_tokens && id_is_special_[id]) continue;
+        out += id_to_raw_bytes_[id];
     }
     return out;
 }
@@ -894,6 +726,8 @@ bool Tokenizer::load_from_binary(const uint8_t* data, size_t size) {
     merge_table_.resize(merge_cap);
     std::memcpy(merge_table_.data(), data + off, mt_bytes);
     merge_mask_ = static_cast<uint64_t>(merge_cap) - 1;
+    engines::bpe::init_byte_ids(byte_ids_, byte_to_gpt2_, piece_to_id_);
+    added_leads_ = engines::bpe::added_leads(added_tokens_);
     return true;
 }
 

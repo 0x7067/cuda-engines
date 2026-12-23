@@ -78,8 +78,17 @@ struct Target {
         model.reset_sequence();
         require(model.ensure_pages_for_len(n), "Page allocation failed");
     }
+    // The observer is also compiled against archived engines that only
+    // distinguished the final row (false) from every row (true).
+    template<class Engine>
+    static void last_row(Engine& engine, const int32_t* ids, int n, int pos) {
+        if constexpr (requires { Engine::Logits::Last; })
+            engine.forward_target(ids, n, pos, Engine::Logits::Last);
+        else
+            engine.forward_target(ids, n, pos, false);
+    }
     void step(const int32_t* ids, int n, int pos) {
-        model.forward_target(ids, n, pos, false);
+        last_row(model, ids, n, pos);
     }
     int pick() {
         inkling::launch_argmax_f32(model.ws_logits_, model.d_argmax_, 1, vocab,

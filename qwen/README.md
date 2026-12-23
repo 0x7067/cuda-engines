@@ -1,5 +1,7 @@
 # qwen-cuda-engine
 
+[December 2026 RTX 3090 measurements, parity checks and reproduction commands](../PERFORMANCE-3090.md)
+
 Top-k ties favor lower token IDs. Top-p retains all ties at the cutoff
 within the selected set. The fallback for large or disabled top-k now
 uses deterministic compaction and renormalization. Older builds could

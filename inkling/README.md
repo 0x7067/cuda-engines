@@ -1,5 +1,7 @@
 # inkling-cuda-engine
 
+[December 2026 RTX 3090 measurements, parity checks and reproduction commands](../PERFORMANCE-3090.md)
+
 Zero-dependency native C++/CUDA inference engine for **Inkling-2-Mini-Unbound** (v3, `Inkling2LoopForConditionalGeneration`, 24 physical layers / 48 looped visits, 128-expert NVFP4/MXFP8 MoE, Block Attention Residuals, relative-bias FP8-KV GQA-3 attention with static/dynamic short convolutions, and DSpark 3-layer dense + folded Markov RNN speculative decoding) targeting **NVIDIA Ampere SM86 (RTX 3090)**.
 
 ## Decode on the v3 pack

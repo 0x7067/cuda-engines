@@ -3,6 +3,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <vector>
 #ifdef TEST_QWEN
 #include "../qwen/src/kernels.cu"
@@ -84,11 +85,48 @@ void exercise() {
     uniform.expect(65, 960, 0);
 }
 #else
+// Compare the register-resident controller with its dynamic-width path.
+// Three streams exercise broadcasting destinations and per-stream weights.
+void controller() {
+    constexpr int h = 2304, n = 3*h;
+    Device<float> dest(h), msg(n), gates(2*n);
+    Device<B> weight(n), cached(2*n), dynamic(2*n);
+    auto fill = [](auto& device, int count, int offset) {
+        using T = std::remove_pointer_t<decltype(device.ptr)>;
+        std::vector<T> data(count);
+        for (int i = 0; i < count; ++i)
+            data[i] = T(((i*7919 + offset) % 1009 - 504) * (1.f/128));
+        check(cudaMemcpy(device.ptr, data.data(), sizeof(T)*count, cudaMemcpyHostToDevice));
+    };
+    fill(dest, h, 13);
+    fill(msg, n, 79);
+    fill(gates, 2*n, 97);
+    fill(weight, n, 103);
+    auto compare = [&](int count) {
+        std::vector<B> a(count), b(count);
+        check(cudaMemcpy(a.data(), cached.ptr, count*sizeof(B), cudaMemcpyDeviceToHost));
+        check(cudaMemcpy(b.data(), dynamic.ptr, count*sizeof(B), cudaMemcpyDeviceToHost));
+        if (std::memcmp(a.data(), b.data(), count*sizeof(B))) {
+            std::fprintf(stderr, "Cached controller differs at width %d, %d elements\n", h, count);
+            std::exit(1);
+        }
+    };
+    inkling::launch_pair_rms_norm(dest.ptr, 1, msg.ptr, cached.ptr, 3, 1, h, 1e-6f, nullptr);
+    inkling::pair_rms_norm_kernel<false><<<3,256>>>(dest.ptr, 1, msg.ptr, dynamic.ptr, 1, h, 1e-6f);
+    compare(2*n);
+    inkling::launch_blend_rms_norm(dest.ptr, 1, msg.ptr, gates.ptr, weight.ptr, 3,
+                                   cached.ptr, 3, 1, h, 1e-6f, nullptr);
+    inkling::blend_rms_norm_kernel<false><<<3,256>>>(dest.ptr, 1, msg.ptr, gates.ptr, weight.ptr, 3,
+                                                     dynamic.ptr, 1, h, 1e-6f);
+    compare(n);
+}
+
 void exercise() {
     constexpr int h = 2304;
     Device<float> dest(h, 2), msg(h, -4), queries(h, 0.125f), mixed(h);
     Device<B> out(2*h), stack(2*h, 1), last(h, 2);
-    inkling::pair_rms_norm_kernel<<<1,256>>>(dest.ptr, 1, msg.ptr, out.ptr, 1, h, 1e-6f);
+    controller();
+    inkling::launch_pair_rms_norm(dest.ptr, 1, msg.ptr, out.ptr, 1, 1, h, 1e-6f, nullptr);
     out.expect(0, h, 1);
     out.expect(h, h, -1);
     inkling::attn_res_kernel<<<1,256>>>(stack.ptr, h, 2, last.ptr, nullptr, queries.ptr,
@@ -96,10 +134,13 @@ void exercise() {
     mixed.expect(0, h, 1, 2e-5f);
     // K/V convolution reuses the norm scratch for each time step.
     constexpr int rows = 8;
-    Device<B> k(1024*rows, 2), v(1024*rows, -1), kw(4096), vw(4096);
+    using C = inkling::InklingConfig;
+    Device<B> qkvr(C::QKVR_DIM*rows, 2), v(C::KV_DIM*rows, -1), kw(4096), vw(4096);
+    check(cudaMemcpy2D(qkvr.ptr + C::Q_SIDE_DIM + C::KV_DIM, C::QKVR_DIM*sizeof(B),
+                       v.ptr, C::KV_DIM*sizeof(B), C::KV_DIM*sizeof(B), rows, cudaMemcpyDeviceToDevice));
     Device<B> state(2*3*1024), kc(1024*rows), vc(1024*rows);
     inkling::kv_sconv_store_local_bf16_kernel<<<dim3(1,2),128>>>(
-        k.ptr, 1024, v.ptr, 1024, kw.ptr, vw.ptr, state.ptr, nullptr,
+        qkvr.ptr, kw.ptr, vw.ptr, state.ptr, nullptr,
         kc.ptr, vc.ptr, rows, rows, 0, nullptr);
     for (int t = 0; t < rows; ++t) vc.expect(1024*t, 128, -1);
 }

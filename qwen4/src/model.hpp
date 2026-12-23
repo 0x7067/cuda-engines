@@ -8,7 +8,9 @@
 #include <cstdint>
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
+#include <memory>
 #include <mutex>
+#include <new>
 #include <vector>
 
 namespace qwen4 {
@@ -112,8 +114,17 @@ struct Qwen4State {
 };
 
 // Committed target prefix (GDN, PLE, QSA KV/indexer and optional DFlash rings).
-// Used for multi-slot LRU prefix caching (~88 MB for 4K WHT4 tokens, ~7 ms save/restore).
 struct Qwen4StateSnapshot {
+    // Each resize in capture is followed by a complete device overwrite.
+    // Default-initialize the bytes instead of zeroing the whole host cache
+    // entry. Explicit values and vector copies still construct normally.
+    template<class T>
+    struct OverwriteAllocator : std::allocator<T> {
+        using std::allocator<T>::allocator;
+        void construct(T* p) noexcept { ::new (static_cast<void*>(p)) T; }
+    };
+    using Bytes = std::vector<uint8_t, OverwriteAllocator<uint8_t>>;
+
     int cur_pos = 0;
     int rope_delta = 0;
     int num_linear = 0;
@@ -121,18 +132,18 @@ struct Qwen4StateSnapshot {
     KvCacheMode kv_mode = KvCacheMode::INT8;
     int32_t ple_ctx_host[2] = {ModelConfig::EOS_TOKEN_ID, ModelConfig::EOS_TOKEN_ID};
 
-    std::vector<uint8_t> gdn_conv;
-    std::vector<uint8_t> gdn_ssm;
-    std::vector<uint8_t> ple_conv;
-    std::vector<uint8_t> k_cache;
-    std::vector<uint8_t> v_cache;
-    std::vector<uint8_t> k_scale;
-    std::vector<uint8_t> v_scale;
-    std::vector<uint8_t> idx_compressed_k;
-    std::vector<uint8_t> idx_tail_k;
-    std::vector<uint8_t> idx_tail_pos;
-    std::vector<uint8_t> last_hc_hidden;
-    std::vector<uint8_t> draft_rings;
+    Bytes gdn_conv;
+    Bytes gdn_ssm;
+    Bytes ple_conv;
+    Bytes k_cache;
+    Bytes v_cache;
+    Bytes k_scale;
+    Bytes v_scale;
+    Bytes idx_compressed_k;
+    Bytes idx_tail_k;
+    Bytes idx_tail_pos;
+    Bytes last_hc_hidden;
+    Bytes draft_rings;
 
     size_t total_bytes() const {
         return gdn_conv.size() + gdn_ssm.size() + ple_conv.size() +
@@ -363,8 +374,7 @@ private:
     // Each combination captures once. Positions and sampling parameters
     // still come from device memory on every replay.
     DecodeGraph decode_graphs_[2][2];  // [sampled][all keys fit]
-    cudaGraph_t verify_graph_[MAX_MTP_VERIFY + 1] = {};
-    cudaGraphExec_t verify_graph_exec_[MAX_MTP_VERIFY + 1] = {};
+    DecodeGraph verify_graphs_[2][MAX_MTP_VERIFY + 1];  // [all keys fit][rows]
     // Batch graphs can outlive another worker's allocations. A new init
     // or DFlash attachment changes the pointers encoded by a capture.
     uint64_t capture_id_ = 0;

@@ -164,7 +164,7 @@ int main(int argc, char** argv) try {
     constexpr int vocab = qwen::ModelConfig::VOCAB_SIZE;
     auto rows = verifier_test::load_panel(argv[3], vocab);
     if (argc == 4 && std::string(argv[2]) == "--audit") {
-        qwen::QwenEngine model;
+        qwen::QwenEngine model(qwen::QwenEngine::Batching::Single);
         check(model.init_from_qbin(argv[1], 4096, true, true, qwen::KvCacheType::BF16, 0), "Init failed");
         qwen::VerifierTest driver{model};
         verifier_test::exercise(driver, rows);
@@ -176,7 +176,7 @@ int main(int argc, char** argv) try {
     using K = qwen::KvCacheType;
     auto modes = codecs ? std::vector{K::INT8, K::WHT4} : std::vector{K::BF16};
     for (auto mode : modes) {
-        qwen::QwenEngine model;
+        qwen::QwenEngine model(qwen::QwenEngine::Batching::Single);
         check(model.init_from_qbin(argv[1], 4096, true, true, mode, 0), "Init failed");
         qwen::VerifierTest driver{model};
         auto name = codecs ? std::string("kv-") + qwen::kv_cache_type_name(mode) : "native";

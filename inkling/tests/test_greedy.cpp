@@ -20,6 +20,7 @@
 namespace inkling {
 
 struct TargetTrace {
+    using Logits = InklingModel::Logits;
     using Row = std::vector<int32_t>;
     static constexpr int vocab = InklingConfig::UNPADDED_VOCAB_SIZE;
 
@@ -32,13 +33,14 @@ struct TargetTrace {
         model.reset_sequence();
         check(!prompt.empty() && prompt.size() <= InklingModel::MAX_PREFILL_CHUNK &&
               model.ensure_pages_for_len(int(prompt.size()+ids.size())+16), "Invalid greedy prefix");
-        model.forward_target(prompt.data(), int(prompt.size()), 0, false);
+        model.forward_target(prompt.data(), int(prompt.size()), 0, Logits::Last);
+        std::vector<float> scores(vocab);
         for (size_t i = 0; i < ids.size(); ++i) {
-            if (i) model.forward_target(&ids[i-1], 1, int(prompt.size()+i-1), false);
-            check(cudaMemcpyAsync(model.h_logits_, model.ws_logits_, vocab * sizeof(float),
+            if (i) model.forward_target(&ids[i-1], 1, int(prompt.size()+i-1), Logits::Last);
+            check(cudaMemcpyAsync(scores.data(), model.ws_logits_, vocab * sizeof(float),
                                   cudaMemcpyDeviceToHost, model.stream_) == cudaSuccess &&
                   cudaStreamSynchronize(model.stream_) == cudaSuccess, "Serial readback failed");
-            out.scores(model.h_logits_, vocab, ids[i]);
+            out.scores(scores.data(), vocab, ids[i]);
         }
     }
 
@@ -50,7 +52,7 @@ struct TargetTrace {
         constexpr int chunk = InklingModel::MAX_PREFILL_CHUNK;
         Row tokens(2*chunk+9);
         for (size_t i = 0; i < tokens.size(); ++i) tokens[i] = 200 + int(i);
-        model.forward_target(tokens.data(), 1, 0, false);
+        model.forward_target(tokens.data(), 1, 0, Logits::Last);
         check(cudaStreamSynchronize(model.stream_) == cudaSuccess, "Graph warmup failed");
         model.reset_sequence();
         check(model.ensure_pages_for_len(2048), "Page allocation failed");
@@ -66,7 +68,7 @@ struct TargetTrace {
         };
         for (int i = 0; i < int(tokens.size());) {
             int n = i < 2*chunk ? chunk : 1;
-            model.forward_target(tokens.data()+i, n, i, false);
+            model.forward_target(tokens.data()+i, n, i, Logits::Last);
             copy(received+i, model.d_token_ids_, n);
             if (n == 1) copy(received+tokens.size()+i-2*chunk, model.d_step_pos_, 1);
             i += n;
@@ -83,9 +85,10 @@ struct TargetTrace {
     struct Checkpoint {
         std::vector<uint16_t> hidden, kv, taps;
         std::vector<uint32_t> scores;
+        bool operator==(const Checkpoint&) const = default;
     };
 
-    static Checkpoint resume(InklingModel& model, Row visible) {
+    static Checkpoint checkpoint(InklingModel& model) {
         // Capture the actual committed history before consuming the pending
         // token. A matching host prefix alone cannot detect a wrong rollback.
         using C = InklingConfig;
@@ -100,8 +103,14 @@ struct TargetTrace {
         constexpr size_t rows = C::NUM_VISITS * 2 * 3;
         save(state.hidden, model.hidden_conv_states_, rows * C::HIDDEN);
         save(state.kv, model.kv_conv_states_, rows * C::KV_DIM);
-        for (auto* tap : model.ws_dflare_taps_) save(state.taps, tap, C::HIDDEN);
+        if (model.dspark_enabled()) {
+            for (auto* tap : model.ws_dflare_taps_) save(state.taps, tap, C::HIDDEN);
+        }
+        return state;
+    }
 
+    static Checkpoint resume(InklingModel& model, Row visible) {
+        auto state = checkpoint(model);
         // No reset. The entire prompt except the final token must be cached.
         // Two one-output requests expose the first and second serial rows.
         GenerateParams next;
@@ -111,12 +120,15 @@ struct TargetTrace {
         next.reasoning_budget = 0;
         next.seed = 42;
         state.scores.resize(2 * vocab);
+        std::vector<float> row(vocab);
         for (int i = 0; i < 2; ++i) {
             auto r = model.generate(visible, next);
             check(r.cached_tokens == int(visible.size()) - 1 && model.seq_.tokens == visible &&
                   r.finish_reason != "error" && r.token_ids.size() == 1 && r.completion_tokens == 1 &&
                   r.dspark_draft_tokens == 0, "Serial resume missed the committed prefix");
-            const float* scores = model.h_logits_;
+            check(cudaMemcpy(row.data(), model.ws_logits_, vocab * sizeof(float),
+                             cudaMemcpyDeviceToHost) == cudaSuccess, "Resume score readback failed");
+            const float* scores = row.data();
             check(std::all_of(scores, scores + vocab, [](float x) { return std::isfinite(x); }) &&
                   std::max_element(scores, scores + vocab) - scores == r.token_ids[0],
                   "Invalid score row after resume");
@@ -124,6 +136,267 @@ struct TargetTrace {
             visible.push_back(r.token_ids[0]);
         }
         return state;
+    }
+
+    static void prefix_cache(InklingModel& model) {
+        constexpr size_t MiB = 1024 * 1024;
+        const bool draft = model.dspark_enabled();
+        ChatMessage msg;
+        msg.role = "user";
+        msg.content = "Write a Python function that merges two sorted lists. Return only code.";
+        RenderOptions opt;
+        opt.reasoning_effort = 0;
+        const Row chat = model.tokenizer().render_chat_messages({msg}, nullptr, opt);
+        check(!chat.empty() && chat.size() < 64, "Unexpected prefix test template");
+        auto prompt = [&](int n, int base) {
+            Row ids(n + 1);
+            for (int i = 0; i < n; ++i) ids[i] = base + i;
+            std::copy(chat.begin(), chat.end(), ids.end() - chat.size());
+            return ids;
+        };
+        auto clear = [&](size_t budget) {
+            model.reset_sequence();
+            model.saved_sessions_.clear();
+            model.host_kv_used_bytes_ = 0;
+            model.host_kv_budget_bytes_ = budget * MiB;
+        };
+        struct Trace {
+            Checkpoint state;
+            Row ids, proposals;
+            int accepted = 0;
+            std::string finish;
+            double wall_ms = 0;
+        };
+        auto request = [&](const char* name, const Row& ids, int cached, int limit, int round = 0,
+                           uint64_t sample_seed = 0, bool cancel_first = false) {
+            GenerateParams gp;
+            gp.max_tokens = cancel_first ? 8 : limit;
+            gp.temperature = sample_seed ? 4.0f : 0.0f;
+            gp.reasoning_budget = 0;
+            gp.seed = sample_seed ? sample_seed : 42;
+            if (sample_seed) {
+                // Every finite softcapped score enters the overflow fallback.
+                gp.top_k = 64;
+                gp.min_p = 0;
+            }
+            gp.use_dspark = draft;
+            const auto& stats = model.stats();
+            auto hits = stats.cached_tokens_total.load();
+            auto generated = stats.generated_tokens_total.load();
+            auto proposals = stats.dspark_draft_total.load();
+            using Clock = std::chrono::steady_clock;
+            check(cudaStreamSynchronize(model.stream_) == cudaSuccess, "Prefix setup failed");
+            std::vector<float> prefill(limit == 2 ? vocab : 0);
+            auto start = Clock::now();
+            bool first = true;
+            auto r = model.generate(ids, gp, [&](int32_t) {
+                // Observe the first row before decode reuses the device logits.
+                // The greedy engine itself now transfers only token IDs.
+                if (first && limit == 2) {
+                    check(cudaMemcpy(prefill.data(), model.ws_logits_, vocab * sizeof(float),
+                                     cudaMemcpyDeviceToHost) == cudaSuccess, "Prefill readback failed");
+                }
+                first = false;
+                return !cancel_first;
+            });
+            check(cudaStreamSynchronize(model.stream_) == cudaSuccess, "Prefix generation failed");
+            double wall = std::chrono::duration<double, std::milli>(Clock::now() - start).count();
+            std::printf("prefix %s draft=%d round=%d prompt=%d cached=%d expected=%d "
+                        "host_bytes=%zu budget_MiB=%zu prefill_ms=%.3f wall_ms=%.3f\n",
+                        name, draft, round, r.prompt_tokens, r.cached_tokens, cached,
+                        model.host_kv_used_bytes_, model.host_kv_budget_bytes_ / MiB, r.prefill_ms, wall);
+            check(r.finish_reason != "error" && r.prompt_tokens == int(ids.size()) &&
+                  r.cached_tokens == cached && int(r.token_ids.size()) == limit &&
+                  r.completion_tokens == limit && r.dspark_draft_tokens == (draft && limit == 2 ? 7 : 0),
+                  "Unexpected prefix hit, completion length or draft count");
+            if (cancel_first) check(r.finish_reason == "stop", "Cancellation failed");
+            check(stats.requests_active == 0 && stats.cached_tokens_total == hits + cached &&
+                  stats.generated_tokens_total == generated + limit &&
+                  stats.dspark_draft_total == proposals + r.dspark_draft_tokens &&
+                  model.host_kv_used_bytes_ <= model.host_kv_budget_bytes_, "Invalid cache accounting");
+            Row committed = ids;
+            committed.insert(committed.end(), r.token_ids.begin(), r.token_ids.end() - 1);
+            check(model.seq_.tokens == committed, "Wrong committed prefix");
+
+            Trace trace;
+            trace.wall_ms = wall;
+            trace.ids = r.token_ids;
+            if (limit == 1) return trace;  // Leave exactly the prompt in the active cache.
+            trace.state = checkpoint(model);
+            trace.accepted = r.dspark_accepted_tokens;
+            trace.finish = r.finish_reason;
+            if (draft) trace.proposals.assign(model.h_spec_pinned_, model.h_spec_pinned_ + 7);
+            // The GPU holds one serial row or eight verification rows.
+            const int rows = draft ? 8 : 1;
+            trace.state.scores.resize((rows + 1) * vocab);
+            auto record = [&](int row, const float* scores) {
+                check(std::all_of(scores, scores + vocab, [](float x) { return std::isfinite(x); }),
+                      "Non-finite prefix score");
+                if (!sample_seed && row < limit)
+                    check(std::max_element(scores, scores + vocab) - scores == trace.ids[row],
+                          "Prefix argmax disagrees with emitted token");
+                std::memcpy(trace.state.scores.data() + row * vocab, scores, vocab * sizeof(float));
+            };
+            record(0, prefill.data());
+            constexpr int stride = InklingConfig::VOCAB_SIZE;
+            std::vector<float> logits(rows * stride);
+            check(cudaMemcpy(logits.data(), model.ws_logits_, rows * stride * sizeof(float),
+                             cudaMemcpyDeviceToHost) == cudaSuccess, "Prefix score readback failed");
+            for (int i = 0; i < rows; ++i) record(i + 1, logits.data() + i * stride);
+            if (round == 0) {
+                // These two rows correspond to the same history in both processes.
+                unsigned long long bits = 14695981039346656037ull;
+                for (int i = 0; i < 2 * vocab; ++i)
+                    bits = (bits ^ trace.state.scores[i]) * 1099511628211ull;
+                std::printf("prefix %s ids=%d,%d first_two_rows=%016llx\n",
+                            name, trace.ids[0], trace.ids[1], bits);
+            }
+            return trace;
+        };
+        auto compare = [&](const Trace& ref, const Trace& got) {
+            check(ref.ids == got.ids && ref.finish == got.finish, "Prefix completion changed");
+            check(ref.proposals == got.proposals && ref.accepted == got.accepted, "Prefix draft changed");
+            check(ref.state.hidden == got.state.hidden && ref.state.kv == got.state.kv,
+                  "Prefix convolution state changed");
+            check(ref.state.taps == got.state.taps, "Prefix DFlare taps changed");
+            check(ref.state.scores == got.state.scores, "Prefix score bits changed");
+        };
+
+        // Four full chunks wrap the SWA ring. Cold and restored requests have
+        // exactly the same one-token final chunk and arithmetic.
+        constexpr int chunk = InklingModel::MAX_PREFILL_CHUNK, n = 4 * chunk;
+        const Row full_a = prompt(n, 200), full_b = prompt(n, 10000);
+        const Row a(full_a.begin(), full_a.end() - 1), b(full_b.begin(), full_b.end() - 1);
+        clear(0);
+        const auto cold_a = request("cold-A", full_a, 0, 2);
+        const auto cold_b = request("cold-B", full_b, 0, 2);
+        // Independent control for generate() skipping intermediate LM heads.
+        clear(0);
+        check(model.ensure_pages_for_len(n), "Control prefill allocation failed");
+        for (int pos = 0; pos < n; pos += chunk) {
+            model.forward_target(a.data() + pos, chunk, pos, Logits::Last);
+            if (draft) model.draft_store_context(chunk, pos);
+        }
+        model.seq_.tokens = a;
+        compare(cold_a, request("all-heads-A", full_a, n, 2));
+
+        clear(512);
+        request("save-A", a, 0, 1);
+        request("save-B", b, 0, 1);
+        check(model.saved_sessions_.size() == 2, "Expected two prompt snapshots");
+        for (int round = 1; round <= 4; ++round) {
+            // Keep the two original host snapshots. Discard only the extended
+            // active sequence, leaving the other request's KV bytes in place.
+            if (round > 1) model.reset_sequence();
+            compare(cold_a, request("restore-A", full_a, n, 2, round));
+            model.reset_sequence();
+            compare(cold_b, request("restore-B", full_b, n, 2, round));
+        }
+        std::printf("prefix long draft=%d rows=%d vocab=%d IDs, scores and state EXACT\n",
+                    draft, draft ? 9 : 2, vocab);
+
+        // One 64-token snapshot fits in 16 MiB. Saving B must not evict the
+        // matching A before restore. Use a 64+1 split for both control and hit.
+        const Row small = prompt(64, 300);
+        const Row short_a(small.begin(), small.end() - 1), short_b(b.begin(), b.begin() + 64);
+        clear(0);
+        request("short-cold-A", short_a, 0, 1);
+        const auto control = request("short-active-A", small, 64, 2);
+        clear(16);
+        request("short-A", short_a, 0, 1);
+        request("short-B", short_b, 0, 1);
+        check(model.saved_sessions_.size() == 1, "Expected one short snapshot");
+        compare(control, request("short-restore-A", small, 64, 2));
+        std::printf("prefix 16 MiB A/B/A+1 draft=%d IDs, scores and state EXACT\n", draft);
+
+        auto resumed = [&](const Trace& trace) {
+            Row visible = model.seq_.tokens;
+            visible.push_back(trace.ids.back());
+            return resume(model, std::move(visible));
+        };
+        auto poison_logits = [&] {
+            check(cudaMemsetAsync(model.ws_logits_, 0xff, InklingConfig::VOCAB_SIZE * sizeof(float),
+                                  model.stream_) == cudaSuccess, "Could not invalidate old logits");
+        };
+        // Compare the retry and two later serial rows with a cold sampled
+        // request. Open the assistant turn so the first draw can change.
+        constexpr uint64_t seed = 0x9e3779b97f4a7c15ULL;
+        bool changed = false;
+        for (int len : {chunk - 1, chunk, chunk + 1}) {
+            Row retry = prompt(len - 3, 800);
+            retry.push_back(model.tokenizer().message_model_id());
+            retry.push_back(model.tokenizer().content_text_id());
+            clear(0);
+            const auto cold = request("retry-cold", retry, 0, 2, 0, seed);
+            const auto reference = resumed(cold);
+
+            clear(256);
+            const auto prime = request("retry-prime", retry, 0, 1, 0, 0, len == chunk);
+            changed |= prime.ids[0] != cold.ids[0];
+            // Independent payload accounting for these sub-window prompts.
+            // DSpark includes the LM row among its four saved taps.
+            using C = InklingConfig;
+            const size_t padded = (len + 15) / 16 * 16;
+            const size_t global = padded * (16 * (C::KV_DIM / 2 + 2 * C::NUM_KV_HEADS)
+                                             + (draft ? 2 * C::KV_DIM : 0));
+            const size_t local = size_t(len) * (draft ? 84 : 80) * C::KV_DIM * 2;
+            const size_t conv = C::NUM_VISITS * 2 * 3 * (C::HIDDEN + C::KV_DIM) * 2;
+            const size_t bytes = global + local + conv + (draft ? 4 : 1) * C::HIDDEN * 2;
+            check(model.saved_sessions_.size() == 1 && model.host_kv_used_bytes_ == bytes,
+                  "Retry snapshot payload charged incorrectly");
+
+            poison_logits();
+            const auto active = request("retry-active", retry, len, 2, 0, seed);
+            compare(cold, active);
+            check(resumed(active) == reference, "Active retry changed resumed rows");
+            request("retry-displace", short_b, 0, 1);
+            poison_logits();
+            const auto host = request("retry-host", retry, len, 2, 0, seed);
+            compare(cold, host);
+            check(resumed(host) == reference, "Host retry changed resumed rows");
+            std::printf("retry draft=%d len=%d bytes=%zu cold_ms=%.3f active_ms=%.3f host_ms=%.3f "
+                        "IDs, scores, state and resume EXACT\n", draft, len, bytes,
+                        cold.wall_ms, active.wall_ms, host.wall_ms);
+
+            if (len == chunk - 1) {
+                // A 64+447 partition is valid for continuation, but is not
+                // interchangeable with a fresh 511-token prefill.
+                clear(256);
+                request("retry-split", Row(retry.begin(), retry.begin() + 64), 0, 1);
+                request("retry-extend", retry, 64, 1);
+                compare(cold, request("retry-split-miss", retry, 0, 2, 0, seed));
+                compare(cold, request("retry-upgraded", retry, len, 2, 0, seed));
+            }
+            if (!draft && len == chunk) {
+                // A budget one byte short of a full retry still admits the
+                // original KV payload for an ordinary extension.
+                clear(256);
+                model.host_kv_budget_bytes_ = bytes - 1;
+                request("retry-tight", retry, 0, 1);
+                check(model.host_kv_used_bytes_ == bytes - C::HIDDEN * 2,
+                      "Tight budget discarded the extension snapshot");
+                request("retry-tight-switch", short_b, 0, 1);
+                retry.push_back(prime.ids[0]);
+                request("retry-tight-extend", retry, len, 1);
+            }
+            if (len == chunk + 1) {
+                clear(0);
+                request("retry-aligned", Row(retry.begin(), retry.end() - 1), 0, 1);
+                request("retry-tail", retry, chunk, 1);
+                poison_logits();
+                compare(cold, request("retry-no-host", retry, len, 2, 0, seed));
+            }
+        }
+        check(changed, "Retry did not exercise a different first draw");
+
+        // A generated checkpoint with matching tokens can only be extended.
+        clear(64);
+        request("retry-decode", prompt(63, 700), 0, 2);
+        const Row generated_prompt = model.seq_.tokens;
+        request("retry-switch", short_b, 0, 1);
+        check(model.saved_sessions_.size() == 1, "Missing generated checkpoint");
+        request("retry-generated-miss", generated_prompt, 0, 1);
+        check(!model.reuse_prefix(generated_prompt, {123}), "Retry ignored an added image");
     }
 
     static void sampled(InklingModel& model) {
@@ -288,7 +561,7 @@ struct TargetTrace {
             int changed_rows = 0, changed_picks = 0;
         };
         Mode modes[] = {{1, true}, {8, true}, {1, false}, {8, false}};
-        std::vector<float> reference(32 * vocab);
+        std::vector<float> reference(32 * vocab), logits(8 * InklingConfig::VOCAB_SIZE);
         for (size_t p = 0; p < rows.size(); ++p) {
             const auto& row = rows[p];
             const int start = int(row.size()) - 33;
@@ -298,20 +571,20 @@ struct TargetTrace {
                 const int width = mode.width;
                 model.reset_sequence();
                 check(model.ensure_pages_for_len(int(row.size())), "Page allocation failed");
-                model.forward_target(row.data(), start, 0, false);
+                model.forward_target(row.data(), start, 0, Logits::Last);
                 check(cudaStreamSynchronize(model.stream_) == cudaSuccess, "Prefill failed");
                 for (int i = 0; i < 32; i += width) {
-                    model.forward_target(&row[start+i], width, start+i, width == 8, width == 8,
+                    model.forward_target(&row[start+i], width, start+i, width == 8 ? Logits::All : Logits::Last, width == 8,
                                          nullptr, nullptr, mode.graph);
                     if (mode.graph)
                         check(width == 1 ? model.graph_t1_exec_ : model.graph_t8_exec_,
                               "Expected a captured target graph");
                     constexpr int stride = InklingConfig::VOCAB_SIZE;
-                    check(cudaMemcpyAsync(model.h_logits_, model.ws_logits_, width * stride * sizeof(float),
+                    check(cudaMemcpyAsync(logits.data(), model.ws_logits_, width * stride * sizeof(float),
                                       cudaMemcpyDeviceToHost, model.stream_) == cudaSuccess &&
                           cudaStreamSynchronize(model.stream_) == cudaSuccess, "Target scoring failed");
                     for (int j = 0; j < width; ++j) {
-                        const float* got = model.h_logits_ + j * stride;
+                        const float* got = logits.data() + j * stride;
                         float* ref = reference.data() + (i+j) * vocab;
                         check(std::all_of(got, got + vocab, [](float x) { return std::isfinite(x); }),
                               "Non-finite Inkling logits");
@@ -351,6 +624,15 @@ struct TargetTrace {
 }  // namespace inkling
 
 int main(int argc, char** argv) try {
+    if (argc >= 4 && std::string(argv[3]) == "--prefix-cache") {
+        bool draft = argc == 4;
+        if (!draft && (argc != 5 || std::string(argv[4]) != "--no-dspark")) return 2;
+        inkling::InklingModel model;
+        if (!model.init(argv[1], argv[2], 4096, draft, 4096, 512) ||
+            model.dspark_enabled() != draft) return 2;
+        inkling::TargetTrace::prefix_cache(model);
+        return 0;
+    }
     std::unique_ptr<Continuations> capture;
     if (argc >= 6 && std::string(argv[argc-2]) == "--continuations") {
         if (std::string(argv[argc-3]) != "--bench") return 2;
@@ -362,7 +644,7 @@ int main(int argc, char** argv) try {
     bool bench = argc >= 4 && std::string(argv[argc-1]) == "--bench";
     if (bench) --argc;
     if (argc != 3 && argc != 5) {
-        std::fprintf(stderr, "Usage: test_greedy MODEL.ibin TOKENIZER.json [--boundaries | [PANEL_IDS OUTPUT.panel] [--bench [--continuations DIR]]]\n");
+        std::fprintf(stderr, "Usage: test_greedy MODEL.ibin TOKENIZER.json [--boundaries | --prefix-cache [--no-dspark] | [PANEL_IDS OUTPUT.panel] [--bench [--continuations DIR]]]\n");
         return 2;
     }
     inkling::InklingModel model;

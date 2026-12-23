@@ -1,6 +1,8 @@
 #include "http_server.hpp"
 #include "json.hpp"
 #include "parsers.hpp"
+#include "../../common/http_clients.hpp"
+#include "../../common/stream_writer.hpp"
 
 #include <arpa/inet.h>
 #include <atomic>
@@ -9,12 +11,13 @@
 #include <cstdio>
 #include <cstring>
 #include <ctime>
+#include <functional>
+#include <mutex>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <sstream>
 #include <string>
 #include <sys/socket.h>
-#include <thread>
 #include <unistd.h>
 #include <vector>
 
@@ -22,6 +25,7 @@ namespace inkling {
 
 namespace {
 
+static_assert(std::atomic<bool>::is_always_lock_free);
 std::atomic<bool> g_stop_server{false};
 std::atomic<uint64_t> g_req_counter{0};
 
@@ -46,14 +50,6 @@ bool send_str(int fd, const std::string& s) {
     return send_all(fd, s.data(), s.size());
 }
 
-bool socket_client_closed(int fd) {
-    char tmp;
-    ssize_t n = ::recv(fd, &tmp, 1, MSG_PEEK | MSG_DONTWAIT);
-    if (n == 0) return true;
-    if (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) return true;
-    return false;
-}
-
 void send_http_response(int fd, int status, const char* status_text,
                         const char* content_type, const std::string& body) {
     std::ostringstream oss;
@@ -73,6 +69,15 @@ void send_json_error(int fd, int status, const char* status_text, const std::str
     send_http_response(fd, status, status_text, "application/json", body);
 }
 
+void send_inference_error(int fd, cuda_engines::StreamWriter* stream = nullptr) {
+    const std::string body = R"({"error":{"message":"Inference failed.","type":"server_error"}})";
+    if (!stream) {
+        send_http_response(fd, 503, "Service Unavailable", "application/json", body);
+    } else if (stream->push("data: " + body + "\n\n")) {
+        stream->finish();
+    }
+}
+
 struct HttpRequest {
     std::string method;
     std::string path;
@@ -86,7 +91,9 @@ bool read_http_request(int fd, HttpRequest& req) {
     size_t hdr_end = std::string::npos;
 
     while (hdr_end == std::string::npos) {
+        if (g_stop_server.load()) return false;
         ssize_t n = ::recv(fd, tmp, sizeof(tmp), 0);
+        if (n < 0 && errno == EINTR) continue;
         if (n <= 0) return false;
         buf.append(tmp, static_cast<size_t>(n));
         hdr_end = buf.find("\r\n\r\n");
@@ -119,12 +126,14 @@ bool read_http_request(int fd, HttpRequest& req) {
     size_t body_start = hdr_end + 4;
     req.body = buf.substr(body_start);
     while (req.body.size() < content_len) {
+        if (g_stop_server.load()) return false;
         ssize_t n = ::recv(fd, tmp, sizeof(tmp), 0);
-        if (n <= 0) break;
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) return false;
         req.body.append(tmp, static_cast<size_t>(n));
     }
     if (req.body.size() > content_len) req.body.resize(content_len);
-    return true;
+    return !g_stop_server.load();
 }
 
 std::string build_metrics_body(const InklingModel& model, const ServerConfig& cfg) {
@@ -211,6 +220,25 @@ void parse_common_params(const qwen::JsonValue& body, GenerateParams& gp, int de
     if (const auto* v = body.get("reasoning_budget"); v && v->is_number()) {
         gp.reasoning_budget = static_cast<int>(v->as_int());
     }
+}
+
+bool generate_for_client(int fd, InklingModel& model, const std::vector<int32_t>& prompt,
+                         const GenerateParams& params, GenerateResult& result,
+                         const std::vector<PreprocessedImage>* images = nullptr,
+                         const std::function<bool(int32_t)>& emit = {}) {
+    // Inkling serializes generate() internally. Queue here so a cancelled
+    // waiter can skip prefill before entering the model's critical section.
+    static std::mutex admission;
+    std::lock_guard lock(admission);
+    if (g_stop_server.load() || cuda_engines::socket_client_closed(fd)) return false;
+    unsigned tokens = 0;
+    bool client_ok = true;
+    result = model.generate(prompt, params, [&](int32_t token) {
+        client_ok = !g_stop_server.load() &&
+                    (emit ? emit(token) : (++tokens & 15u) != 0 || !cuda_engines::socket_client_closed(fd));
+        return client_ok;
+    }, images);
+    return client_ok && !g_stop_server.load() && !cuda_engines::socket_client_closed(fd);
 }
 
 void handle_chat_completions(int fd, InklingModel& model, const ServerConfig& cfg,
@@ -367,14 +395,17 @@ void handle_chat_completions(int fd, InklingModel& model, const ServerConfig& cf
     InklingStreamParser parser(model.tokenizer(), enable_tools, call_prefix);
     parser.seed_from_prompt(prompt_ids);
 
+    GenerateResult res;
+    const auto* image_input = images.empty() ? nullptr : &images;
     if (stream) {
+        cuda_engines::StreamWriter writer(fd);
         std::string hdr =
             "HTTP/1.1 200 OK\r\n"
             "Content-Type: text/event-stream\r\n"
             "Cache-Control: no-cache\r\n"
             "Connection: close\r\n"
             "Access-Control-Allow-Origin: *\r\n\r\n";
-        if (!send_str(fd, hdr)) return;
+        if (!writer.push(hdr)) return;
 
         // Initial role chunk
         {
@@ -383,11 +414,16 @@ void handle_chat_completions(int fd, InklingModel& model, const ServerConfig& cf
                 << ",\"object\":\"chat.completion.chunk\",\"created\":" << created
                 << ",\"model\":" << qwen::json_escape(cfg.model_name)
                 << ",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\"},\"finish_reason\":null}]}\n\n";
-            if (!send_str(fd, oss.str())) return;
+            if (!writer.push(oss.view())) return;
         }
 
+        unsigned silent_tokens = 0;
         auto send_delta = [&](const StreamDelta& d) -> bool {
-            if (d.content.empty() && d.reasoning.empty() && d.tool_calls.empty()) return true;
+            if (d.content.empty() && d.reasoning.empty() && d.tool_calls.empty()) {
+                // A tool name or argument can be buffered for many tokens.
+                // Notice closed clients and retry earlier unsent bytes.
+                return (++silent_tokens & 15u) != 0 || (!cuda_engines::socket_client_closed(fd) && writer.push({}));
+            }
             std::ostringstream oss;
             oss << "data: {\"id\":" << qwen::json_escape(chat_id)
                 << ",\"object\":\"chat.completion.chunk\",\"created\":" << created
@@ -428,13 +464,18 @@ void handle_chat_completions(int fd, InklingModel& model, const ServerConfig& cf
                 oss << "]";
             }
             oss << "},\"finish_reason\":null}]}\n\n";
-            return send_str(fd, oss.str());
+            return writer.push(oss.view());
         };
 
-        auto res = model.generate(prompt_ids, gp, [&](int32_t tok) -> bool {
-            return send_delta(parser.feed_token(tok));
-        }, images.empty() ? nullptr : &images);
-        send_delta(parser.finish());
+        // The callback holds the model lock. Only wait for socket space after
+        // generate returns, and never publish a trailer for a cancelled stream.
+        if (!generate_for_client(fd, model, prompt_ids, gp, res, image_input,
+                [&](int32_t tok) { return send_delta(parser.feed_token(tok)); })) return;
+        writer.begin_finish();
+        // Finalizing the parser can publish a pending tool call. A failed
+        // generation must end with an error after any already queued deltas.
+        if (res.finish_reason == "error") return send_inference_error(fd, &writer);
+        if (!send_delta(parser.finish())) return;
 
         std::string fin_reason = !parser.tool_calls().empty() ? "tool_calls" : res.finish_reason;
         {
@@ -451,17 +492,14 @@ void handle_chat_completions(int fd, InklingModel& model, const ServerConfig& cf
                     << ",\"prompt_tokens_details\":{\"cached_tokens\":" << res.cached_tokens << "}}";
             }
             oss << "}\n\ndata: [DONE]\n\n";
-            send_str(fd, oss.str());
+            if (!writer.push(oss.view()) || !writer.finish())
+                std::fprintf(stderr, "Inkling stream delivery failed (%s)\n", chat_id.c_str());
         }
         return;
     }
 
-    // Non-streaming (abort promptly if client disconnects)
-    int poll_tok = 0;
-    auto res = model.generate(prompt_ids, gp, [&](int32_t) -> bool {
-        return ((++poll_tok & 15) != 0) || !socket_client_closed(fd);
-    }, images.empty() ? nullptr : &images);
-    if (socket_client_closed(fd)) return;
+    if (!generate_for_client(fd, model, prompt_ids, gp, res, image_input)) return;
+    if (res.finish_reason == "error") return send_inference_error(fd);
     for (int32_t tok : res.token_ids) parser.feed_token(tok);
     parser.finish();
 
@@ -517,7 +555,9 @@ void handle_completions(int fd, InklingModel& model, const ServerConfig& cfg,
     GenerateParams gp;
     parse_common_params(body, gp, cfg.default_reasoning_budget);
 
-    auto res = model.generate(prompt_ids, gp);
+    GenerateResult res;
+    if (!generate_for_client(fd, model, prompt_ids, gp, res)) return;
+    if (res.finish_reason == "error") return send_inference_error(fd);
     std::string text = model.tokenizer().decode(res.token_ids, true);
     uint64_t req_id = g_req_counter.fetch_add(1) + 1;
     std::ostringstream oss;
@@ -560,7 +600,6 @@ void handle_client(int fd, InklingModel* model, const ServerConfig* cfg) {
             send_json_error(fd, 404, "Not Found", "Unknown endpoint: " + req.path);
         }
     }
-    ::close(fd);
 }
 
 }  // namespace
@@ -570,7 +609,7 @@ int run_http_server(InklingModel& model, const ServerConfig& cfg) {
     std::signal(SIGTERM, sig_handler);
     std::signal(SIGPIPE, SIG_IGN);
 
-    int sfd = ::socket(AF_INET, SOCK_STREAM, 0);
+    int sfd = ::socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK, 0);
     if (sfd < 0) {
         std::perror("socket");
         return 1;
@@ -601,20 +640,17 @@ int run_http_server(InklingModel& model, const ServerConfig& cfg) {
                  cfg.host.c_str(), cfg.port, cfg.model_name.c_str(),
                  model.dspark_enabled() ? "on" : "off", model.max_model_len());
 
+    cuda_engines::HttpClients clients;
     while (!g_stop_server.load()) {
-        fd_set rfds;
-        FD_ZERO(&rfds);
-        FD_SET(sfd, &rfds);
-        timeval tv{0, 200000};
-        int r = ::select(sfd + 1, &rfds, nullptr, nullptr, &tv);
-        if (r <= 0) continue;
+        pollfd listener{sfd, POLLIN, 0};
+        if (::poll(&listener, 1, 200) <= 0 || g_stop_server.load()) continue;
         sockaddr_in cli{};
         socklen_t clen = sizeof(cli);
         int cfd = ::accept(sfd, reinterpret_cast<sockaddr*>(&cli), &clen);
         if (cfd < 0) continue;
         int nd = 1;
         ::setsockopt(cfd, IPPROTO_TCP, TCP_NODELAY, &nd, sizeof(nd));
-        std::thread(handle_client, cfd, &model, &cfg).detach();
+        clients.start(cfd, [&](int fd) { handle_client(fd, &model, &cfg); });
     }
 
     ::close(sfd);

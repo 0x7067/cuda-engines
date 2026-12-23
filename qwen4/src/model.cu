@@ -1,6 +1,7 @@
 #include <chrono>
 #include "model.hpp"
 #include "kernels.cuh"
+#include "../../common/causal_conv.cuh"
 
 #include <algorithm>
 #include <array>
@@ -182,8 +183,12 @@ bool PagedKvPool::allocate_blocks(int count, std::vector<int32_t>& out) {
 
 void PagedKvPool::release_blocks(std::vector<int32_t>& blocks) {
     if (blocks.empty()) return;
+    // allocate_blocks pops from the back. Preserve ascending runs on reuse
+    // so snapshot DMA can transfer contiguous pages together. Regroup a
+    // fragmented worker's own pages before taking the shared pool lock.
+    if (!std::is_sorted(blocks.begin(), blocks.end())) std::sort(blocks.begin(), blocks.end());
     std::lock_guard<std::mutex> lk(mu);
-    free_blocks.insert(free_blocks.end(), blocks.begin(), blocks.end());
+    free_blocks.insert(free_blocks.end(), blocks.rbegin(), blocks.rend());
     blocks.clear();
 }
 
@@ -336,15 +341,15 @@ void* Qwen4Model::alloc_scratch(size_t bytes) {
 }
 
 void Qwen4Model::free_all() {
-    for (auto& mode : decode_graphs_) for (auto& entry : mode) {
-        if (entry.exec) cudaGraphExecDestroy(entry.exec);
-        if (entry.graph) cudaGraphDestroy(entry.graph);
-        entry = {};
-    }
-    for (int i = 0; i <= MAX_MTP_VERIFY; ++i) {
-        if (verify_graph_exec_[i]) { cudaGraphExecDestroy(verify_graph_exec_[i]); verify_graph_exec_[i] = nullptr; }
-        if (verify_graph_[i]) { cudaGraphDestroy(verify_graph_[i]); verify_graph_[i] = nullptr; }
-    }
+    auto clear_graphs = [](auto& cache) {
+        for (auto& mode : cache) for (auto& entry : mode) {
+            if (entry.exec) cudaGraphExecDestroy(entry.exec);
+            if (entry.graph) cudaGraphDestroy(entry.graph);
+            entry = {};
+        }
+    };
+    clear_graphs(decode_graphs_);
+    clear_graphs(verify_graphs_);
     for (auto& bg : batch_graphs_) {
         if (bg.exec) cudaGraphExecDestroy(bg.exec);
         if (bg.graph) cudaGraphDestroy(bg.graph);
@@ -415,6 +420,13 @@ bool Qwen4Model::init(const ModelWeights& weights, int max_seq_len, int max_chun
     if (!state_.allocate(n_lin, n_full, max_seq_len, kv_mode, w_->mtp.loaded, kv_pool_)) return false;
     if (kv_pool_) {
         int max_kv_blocks = (max_seq_len + ModelConfig::KV_BLOCK_SIZE - 1) / ModelConfig::KV_BLOCK_SIZE;
+        // Keep the host source of async page-table uploads stable across
+        // consecutive prefill calls and avoid growing it by one page per decode.
+        try {
+            h_block_table_.reserve(std::min(max_kv_blocks, kv_pool_->total_blocks));
+        } catch (const std::bad_alloc&) {
+            return false;
+        }
         d_block_table_ = reinterpret_cast<int32_t*>(alloc_scratch(static_cast<size_t>(max_kv_blocks) * sizeof(int32_t)));
         if (!d_block_table_) return false;
     }
@@ -540,7 +552,8 @@ bool Qwen4Model::attach_dflash2(DFlash2Drafter* df) {
     for (const auto& mode : decode_graphs_) for (const auto& entry : mode)
         if (entry.graph) return false;
     if (state_.cur_pos || prompt_.data || chunk_.data) return false;
-    for (auto graph : verify_graph_) if (graph) return false;
+    for (const auto& mode : verify_graphs_) for (const auto& entry : mode)
+        if (entry.graph) return false;
     size_t elements = size_t(max_chunk_) * df->num_taps() * ModelConfig::HIDDEN_SIZE;
     d_df_taps_ = static_cast<__nv_bfloat16*>(alloc_scratch(elements * sizeof(__nv_bfloat16)));
     if (!d_df_taps_) return false;
@@ -615,8 +628,9 @@ bool Qwen4Model::copy_prompt_state(ResidentState& slot, bool restore) {
     // Unlike the target KV, the draft window wraps during generation.
     // Save its entire ring even if the corresponding prompt is still resident.
     if (dflash2_) {
-        if (restore) dflash2_->restore_rings(saved, cudaMemcpyDeviceToDevice, stream_);
-        else dflash2_->snapshot_rings(saved, cudaMemcpyDeviceToDevice, stream_);
+        const bool ok = restore ? dflash2_->restore_rings(saved, cudaMemcpyDeviceToDevice, stream_)
+                                : dflash2_->snapshot_rings(saved, cudaMemcpyDeviceToDevice, stream_);
+        if (!ok) return false;
     }
     if (restore) {
         mtp_base_ = -1;
@@ -670,7 +684,7 @@ namespace {
 // and both directions of transfer. PLE context IDs live in the fixed header.
 using Snapshot = Qwen4StateSnapshot;
 struct SnapshotRegion {
-    using Field = std::vector<uint8_t> Snapshot::*;
+    using Field = Snapshot::Bytes Snapshot::*;
     Field field;
     void* device;
     size_t bytes;                // Useful bytes per host row
@@ -768,17 +782,27 @@ size_t Qwen4State::snapshot_bytes(int pos) const {
 
 bool Qwen4Model::capture_state_snapshot(Qwen4StateSnapshot& out) const {
     if (!w_ || state_.cur_pos <= 0 || state_.cur_pos > state_.max_seq) return false;
-    out.cur_pos = state_.cur_pos;
-    out.rope_delta = rope_delta_;
-    out.num_linear = state_.num_linear;
-    out.total_full = state_.num_full;
-    out.kv_mode = state_.kv_mode;
-    for (const auto& part : regions(state_, out.cur_pos))
-        (out.*part.field).resize(part.bytes * part.rows);
-    out.draft_rings.resize(dflash2_ ? dflash2_->ring_bytes() : 0);
-    if (dflash2_) dflash2_->snapshot_rings(out.draft_rings.data(), cudaMemcpyDeviceToHost, stream_);
-    const bool ok = transfer_snapshot(state_, h_block_table_, out, stream_);
-    return cudaStreamSynchronize(stream_) == cudaSuccess && ok;
+    // Allocate before the first copy. Never expose unwritten bytes or replace
+    // a valid checkpoint if a copy fails, including an asynchronous failure.
+    Snapshot next;
+    next.cur_pos = state_.cur_pos;
+    next.rope_delta = rope_delta_;
+    next.num_linear = state_.num_linear;
+    next.total_full = state_.num_full;
+    next.kv_mode = state_.kv_mode;
+    try {
+        for (const auto& part : regions(state_, next.cur_pos))
+            (next.*part.field).resize(part.bytes * part.rows);
+        if (dflash2_) next.draft_rings.resize(dflash2_->ring_bytes());
+    } catch (const std::bad_alloc&) {
+        return false;
+    }
+    const bool ok = (!dflash2_ || dflash2_->snapshot_rings(next.draft_rings.data(),
+                                                           cudaMemcpyDeviceToHost, stream_)) &&
+                    transfer_snapshot(state_, h_block_table_, next, stream_);
+    if (cudaStreamSynchronize(stream_) != cudaSuccess || !ok) return false;
+    out = std::move(next);
+    return true;
 }
 
 bool Qwen4Model::restore_state_snapshot(const Qwen4StateSnapshot& snap) {
@@ -794,11 +818,11 @@ bool Qwen4Model::restore_state_snapshot(const Qwen4StateSnapshot& snap) {
     chunk_.ids.clear();
     if (!transfer_snapshot(state_, h_block_table_, snap, stream_) ||
         cudaMemcpyAsync(d_rope_delta_, &snap.rope_delta, sizeof(int32_t),
-                        cudaMemcpyHostToDevice, stream_) != cudaSuccess) {
+                        cudaMemcpyHostToDevice, stream_) != cudaSuccess ||
+        (dflash2_ && !dflash2_->restore_rings(snap.draft_rings.data(), cudaMemcpyHostToDevice, stream_))) {
         cudaStreamSynchronize(stream_);
         return false;
     }
-    if (dflash2_) dflash2_->restore_rings(snap.draft_rings.data(), cudaMemcpyHostToDevice, stream_);
     if (cudaStreamSynchronize(stream_) != cudaSuccess) return false;
     rope_delta_ = snap.rope_delta;
     std::copy_n(snap.ple_ctx_host, 2, ple_ctx_host_);
@@ -897,9 +921,14 @@ void Qwen4Model::run_layer(const LayerWeights& lw, int layer_idx, int lin_idx, i
         float* ssm_st = state_.gdn_ssm_state + static_cast<size_t>(lin_idx) * ModelConfig::LIN_V_HEADS * 128 * 128;
 
         const bool single = T == 1 && !capture_verify;
+        // The adjacent core and norm slices are unused until convolution
+        // finishes. Together they hold the raw projection during prefill.
+        static_assert(ModelConfig::LIN_QKV_DIM <= 2 * ModelConfig::LIN_VAL_DIM);
+        const bool tiled_conv = T >= 32 && !capture_verify;
+        auto* raw_qkv = tiled_conv ? d_gdn_core_ : d_gdn_qkv_;
         launch_gdn_in_proj_fused(
             d_x_in_,
-            lw.lin.in_proj_qkv.packed, lw.lin.in_proj_qkv.scale, d_gdn_qkv_, ModelConfig::LIN_QKV_DIM,
+            lw.lin.in_proj_qkv.packed, lw.lin.in_proj_qkv.scale, raw_qkv, ModelConfig::LIN_QKV_DIM,
             lw.lin.in_proj_z.packed, lw.lin.in_proj_z.scale, d_gdn_z_, ModelConfig::LIN_VAL_DIM,
             lw.lin.in_proj_a, d_gdn_a_, ModelConfig::LIN_V_HEADS,
             lw.lin.in_proj_b, d_gdn_b_, ModelConfig::LIN_V_HEADS,
@@ -917,15 +946,32 @@ void Qwen4Model::run_layer(const LayerWeights& lw, int layer_idx, int lin_idx, i
             float* c_knorm = capture_verify ? (d_gdn_c_knorm_ + static_cast<size_t>(lin_idx) * MAX_MTP_VERIFY * ModelConfig::LIN_K_HEADS * 128) : nullptr;
             float* c_delta = capture_verify ? (d_gdn_c_delta_ + static_cast<size_t>(lin_idx) * MAX_MTP_VERIFY * ModelConfig::LIN_V_HEADS * 128) : nullptr;
 
-            launch_causal_conv1d_silu(d_gdn_qkv_, conv_st, lw.lin.conv1d_w, T, ModelConfig::LIN_QKV_DIM, raw_in, stream_);
+            if (tiled_conv) {
+                cuda_engines::launch_causal_conv_prefill<ModelConfig::LIN_QKV_DIM, true>(
+                    raw_qkv, ModelConfig::LIN_QKV_DIM, conv_st, lw.lin.conv1d_w, d_gdn_qkv_, T, stream_);
+            } else {
+                launch_causal_conv1d_silu(d_gdn_qkv_, conv_st, lw.lin.conv1d_w, T,
+                                          ModelConfig::LIN_QKV_DIM, raw_in, stream_);
+            }
+            auto* core = d_gdn_core_;
             if (chunkwise_gdn_ && !capture_verify && T >= 32) {
+                // WY prep consumes each sub-batch before recurrence runs on
+                // this stream. Its 4096-wide output fits in the consumed
+                // 8192-wide QKV prefix, even with sub-batches still to come.
+                // Leave small arenas alone: the recurrent fallback reads
+                // QKV while writing the result. At capacity 128 the original
+                // scratch already has 4 MiB, enough for a 2.25 MiB WY chunk.
+                static_assert(ModelConfig::LIN_VAL_DIM <= ModelConfig::LIN_QKV_DIM);
+                const bool reuse_qkv = T > 64 && max_chunk_ >= 128;
+                if (reuse_qkv) core = d_gdn_qkv_;
+                auto* scratch = reuse_qkv ? d_gdn_core_ : d_gdn_norm_;
                 size_t ws_total_bytes = workspace_floats_ * sizeof(float);
-                size_t ws_used_bytes = static_cast<size_t>(reinterpret_cast<const char*>(d_gdn_norm_) -
+                size_t ws_used_bytes = static_cast<size_t>(reinterpret_cast<const char*>(scratch) -
                                                            reinterpret_cast<const char*>(d_moe_accum_));
                 size_t ws_avail_bytes = (ws_total_bytes > ws_used_bytes) ? (ws_total_bytes - ws_used_bytes) : 0;
                 launch_gated_deltanet_chunkwise(
-                    d_gdn_qkv_, d_gdn_a_, d_gdn_b_, lw.lin.A_log, lw.lin.dt_bias, ssm_st, d_gdn_core_,
-                    T, ModelConfig::LIN_QKV_DIM, d_gdn_norm_, ws_avail_bytes, stream_);
+                    d_gdn_qkv_, d_gdn_a_, d_gdn_b_, lw.lin.A_log, lw.lin.dt_bias, ssm_st, core,
+                    T, ModelConfig::LIN_QKV_DIM, scratch, ws_avail_bytes, stream_);
             } else {
                 launch_gated_deltanet_recurrent(
                     d_gdn_qkv_, d_gdn_a_, d_gdn_b_, lw.lin.A_log, lw.lin.dt_bias, ssm_st, d_gdn_core_,
@@ -933,7 +979,7 @@ void Qwen4Model::run_layer(const LayerWeights& lw, int layer_idx, int lin_idx, i
                     c_decay, c_knorm, c_delta, stream_);
             }
             launch_rmsnorm_gated_sigmoid(
-                d_gdn_core_, d_gdn_z_, lw.lin.norm_w, d_gdn_norm_,
+                core, d_gdn_z_, lw.lin.norm_w, d_gdn_norm_,
                 T, ModelConfig::LIN_V_HEADS, ModelConfig::LIN_HEAD_DIM, ModelConfig::RMS_EPS, stream_);
         }
         if (lw.attention_w8) project8(lw.lin.out_proj, d_gdn_norm_, d_blk_out_);
@@ -1167,8 +1213,9 @@ int32_t Qwen4Model::finish_sample_from_host_buf(
     const int V = w_->vocab_size;
     if (buf.total_cand > GpuSampleCandBuf::MAX_CAND || buf.cand_count < k) {
         std::vector<uint16_t> tmp(V);
-        cudaMemcpyAsync(tmp.data(), d_logits_ + size_t(row) * V, static_cast<size_t>(V) * 2, cudaMemcpyDeviceToHost, stream_);
-        cudaStreamSynchronize(stream_);
+        const auto read = cudaMemcpyAsync(tmp.data(), d_logits_ + size_t(row) * V,
+                                          tmp.size() * sizeof(uint16_t), cudaMemcpyDeviceToHost, stream_);
+        if (cudaStreamSynchronize(stream_) != cudaSuccess || read != cudaSuccess) return -1;
         std::vector<float> logits(V);
         for (int i = 0; i < V; ++i) logits[i] = __bfloat162float(__ushort_as_bfloat16(tmp[i]));
         return sample_logits_cpu(logits, p, gen_history, rng_state);
@@ -1876,28 +1923,49 @@ std::vector<int32_t> Qwen4Model::verify_draft_tokens_impl(
     }
     const int pos_start = state_.cur_pos;
     if (T > max_chunk_ || !ensure_paged_blocks(pos_start + T)) return {};
-    cudaMemcpyAsync(d_cur_pos_, &pos_start, sizeof(int32_t), cudaMemcpyHostToDevice, stream_);
-    cudaMemcpyAsync(d_tok_ids_, &cur_token, sizeof(int32_t), cudaMemcpyHostToDevice, stream_);
-    const int32_t* proposed = drafts.data();
-    if (neural)
-        proposed = dflash2_->enqueue_draft(cur_token, pos_start, *w_, d_logits_, T - 1, stream_, d_tok_ids_ + 1);
-    else
-        cudaMemcpyAsync(d_tok_ids_ + 1, proposed, (T - 1) * sizeof(int32_t), cudaMemcpyHostToDevice, stream_);
 
-    // The verifier and drafter share a logits buffer. The stream orders the
-    // last proposal read before the target head overwrites that buffer.
-    if (!verify_graph_exec_[T]) {
-        cudaStreamBeginCapture(stream_, cudaStreamCaptureModeRelaxed);
-        cudaMemcpyAsync(d_ple_conv_bak_, state_.ple_conv_state,
-                        static_cast<size_t>(ModelConfig::HC_HIDDEN_SIZE) * ModelConfig::PLE_CONV_STATE_LEN * 2,
-                        cudaMemcpyDeviceToDevice, stream_);
+    // Only reuse the ordered prefix when every proposed row fits. Even one
+    // sparse row needs per-layer scores. Recheck on replay after a restore
+    // or partial acceptance, before we know how many rows will be kept.
+    const bool dense = pos_start + T <= ModelConfig::IDX_MAX_SELECTED;
+    auto& entry = verify_graphs_[dense][T];
+    // A failed step may have queued transfers or partially changed device
+    // state. Drain before releasing host buffers. The caller resets the worker.
+    auto failed = [&]() -> std::vector<int32_t> {
+        cudaStreamSynchronize(stream_);
+        if (entry.exec) cudaGraphExecDestroy(entry.exec);
+        if (entry.graph) cudaGraphDestroy(entry.graph);
+        entry = {};
+        cudaGetLastError();
+        return {};
+    };
+    if (cudaMemcpyAsync(d_cur_pos_, &pos_start, sizeof(int32_t), cudaMemcpyHostToDevice, stream_) != cudaSuccess ||
+        cudaMemcpyAsync(d_tok_ids_, &cur_token, sizeof(int32_t), cudaMemcpyHostToDevice, stream_) != cudaSuccess)
+        return failed();
+    const int32_t* proposed = drafts.data();
+    if (neural) {
+        proposed = dflash2_->enqueue_draft(cur_token, pos_start, *w_, d_logits_, T - 1, stream_, d_tok_ids_ + 1);
+        if (!proposed) return failed();
+    } else if (cudaMemcpyAsync(d_tok_ids_ + 1, proposed, (T - 1) * sizeof(int32_t),
+                               cudaMemcpyHostToDevice, stream_) != cudaSuccess) {
+        return failed();
+    }
+
+    if (!entry.exec) {
+        if (cudaStreamBeginCapture(stream_, cudaStreamCaptureModeRelaxed) != cudaSuccess)
+            return failed();
+        const auto backup = cudaMemcpyAsync(
+            d_ple_conv_bak_, state_.ple_conv_state,
+            static_cast<size_t>(ModelConfig::HC_HIDDEN_SIZE) * ModelConfig::PLE_CONV_STATE_LEN * 2,
+            cudaMemcpyDeviceToDevice, stream_);
         launch_embed_lookup_w8(d_tok_ids_, T, w_->embed_tokens.packed, w_->embed_tokens.scale,
                                d_embed_, ModelConfig::HIDDEN_SIZE, stream_);
         launch_hc_expand(d_embed_, d_H_, T, ModelConfig::HC_COUNT, ModelConfig::HIDDEN_SIZE, stream_);
 
         int lin_idx = 0, full_idx = 0;
         for (int l = 0; l < w_->num_layers; ++l) {
-            run_layer(w_->layers[l], l, lin_idx, full_idx, T, 0, /*capture_verify=*/true, nullptr, d_cur_pos_);
+            run_layer(w_->layers[l], l, lin_idx, full_idx, T, 0, /*capture_verify=*/true,
+                      nullptr, d_cur_pos_, /*collect_taps=*/true, dense);
             if (w_->layers[l].is_full) ++full_idx;
             else ++lin_idx;
         }
@@ -1909,11 +1977,17 @@ std::vector<int32_t> Qwen4Model::verify_draft_tokens_impl(
             T, ModelConfig::HC_COUNT, ModelConfig::HIDDEN_SIZE, ModelConfig::HC_LOWRANK, stream_);
         launch_w8a16_linear(d_x_in_, w_->lm_head.packed, w_->lm_head.scale, d_logits_, T, w_->vocab_size, ModelConfig::HIDDEN_SIZE, stream_, !fast_verify_);
 
-        cudaStreamEndCapture(stream_, &verify_graph_[T]);
-        cudaGraphInstantiate(&verify_graph_exec_[T], verify_graph_[T], nullptr, nullptr, 0);
+        // End capture even if a submission failed, before draining the stream.
+        const auto launches = cudaGetLastError();
+        if (cudaStreamEndCapture(stream_, &entry.graph) != cudaSuccess ||
+            backup != cudaSuccess || launches != cudaSuccess ||
+            cudaGraphInstantiate(&entry.exec, entry.graph, nullptr, nullptr, 0) != cudaSuccess)
+            return failed();
     }
 
-    cudaGraphLaunch(verify_graph_exec_[T], stream_);
+    // The verifier and drafter share a logits buffer. The stream orders the
+    // last proposal read before the target head overwrites that buffer.
+    if (cudaGraphLaunch(entry.exec, stream_) != cudaSuccess) return failed();
 
     // Fetch all candidate lists in one transfer. Row j is only consumed if
     // rows 0..j-1 matched, so its penalty mask may assume those drafts won.
@@ -1924,10 +1998,12 @@ std::vector<int32_t> Qwen4Model::verify_draft_tokens_impl(
     std::vector<uint16_t> cpu_logits;
     std::vector<int32_t> history;
     bool penalties = false;
+    GpuSampleParams params{};
+    cudaError_t read;
     if (!sp) {
         for (int j = 0; j < T; ++j)
             launch_argmax_bf16(d_logits_ + size_t(j) * V, V, d_argmax_batch_ + j, stream_);
-        cudaMemcpyAsync(greedy, d_argmax_batch_, T * sizeof(int32_t), cudaMemcpyDeviceToHost, stream_);
+        read = cudaMemcpyAsync(greedy, d_argmax_batch_, T * sizeof(int32_t), cudaMemcpyDeviceToHost, stream_);
     } else {
         k = sp->temperature <= 1e-5f ? 1 :
             (sp->top_k > 0 && sp->top_k < V ? sp->top_k : std::min(V, 256));
@@ -1936,10 +2012,10 @@ std::vector<int32_t> Qwen4Model::verify_draft_tokens_impl(
         // Only the CPU fallback for requests with penalties needs the history.
         if (penalties && gen_history) history = *gen_history;
         if (k <= 256) {
-            GpuSampleParams params{k, int(penalties), sp->repetition_penalty, sp->presence_penalty};
-            cudaMemcpyAsync(d_sample_params_, &params, sizeof(params), cudaMemcpyHostToDevice, stream_);
-            if (penalties)
-                cudaMemcpyAsync(d_verify_seen_, d_seen_mask_, V, cudaMemcpyDeviceToDevice, stream_);
+            params = {k, int(penalties), sp->repetition_penalty, sp->presence_penalty};
+            if (cudaMemcpyAsync(d_sample_params_, &params, sizeof(params), cudaMemcpyHostToDevice, stream_) != cudaSuccess ||
+                (penalties && cudaMemcpyAsync(d_verify_seen_, d_seen_mask_, V, cudaMemcpyDeviceToDevice, stream_) != cudaSuccess))
+                return failed();
             for (int j = 0; j < T; ++j) {
                 if (penalties && j)
                     mark_draft_seen<<<1, 1, 0, stream_>>>(d_verify_seen_, d_tok_ids_ + j, V);
@@ -1947,51 +2023,49 @@ std::vector<int32_t> Qwen4Model::verify_draft_tokens_impl(
                     d_logits_ + size_t(j) * V, d_verify_seen_, V, d_sample_params_,
                     d_sample_hist_, d_sample_meta_, d_sample_buf_ + j, stream_);
             }
-            cudaMemcpyAsync(h_sample_buf_, d_sample_buf_, T * sizeof(GpuSampleCandBuf),
-                            cudaMemcpyDeviceToHost, stream_);
+            read = cudaMemcpyAsync(h_sample_buf_, d_sample_buf_, T * sizeof(GpuSampleCandBuf),
+                                   cudaMemcpyDeviceToHost, stream_);
         } else {
             cpu_logits.resize(size_t(T) * V);
-            cudaMemcpyAsync(cpu_logits.data(), d_logits_, cpu_logits.size() * sizeof(uint16_t),
-                            cudaMemcpyDeviceToHost, stream_);
+            read = cudaMemcpyAsync(cpu_logits.data(), d_logits_, cpu_logits.size() * sizeof(uint16_t),
+                                   cudaMemcpyDeviceToHost, stream_);
         }
     }
-    cudaStreamSynchronize(stream_);
+    if (read != cudaSuccess || cudaGetLastError() != cudaSuccess || cudaStreamSynchronize(stream_) != cudaSuccess)
+        return failed();
+    uint64_t step_rng = rng;
     std::vector<int32_t> emitted;
     emitted.reserve(T);
     for (int j = 0; j < T; ++j) {
         int32_t pred;
         if (!sp) pred = greedy[j];
-        else if (k <= 256) pred = finish_sample_from_host_buf(*sp, k, history, rng, j);
+        else if (k <= 256) pred = finish_sample_from_host_buf(*sp, k, history, step_rng, j);
         else {
             std::vector<float> row(V);
             for (int v = 0; v < V; ++v)
                 row[v] = __bfloat162float(__ushort_as_bfloat16(cpu_logits[size_t(j) * V + v]));
-            pred = sample_logits_cpu(row, *sp, history, rng);
+            pred = sample_logits_cpu(row, *sp, history, step_rng);
         }
+        if (pred < 0 || pred >= V) return failed();
         emitted.push_back(pred);
         if (pred == ModelConfig::EOS_TOKEN_ID || j + 1 == T || pred != proposed[j]) break;
-        if (penalties) {
-            history.push_back(pred);
-            mark_sampling_seen(pred);
-        }
+        if (penalties) history.push_back(pred);
     }
     const int n_accept = static_cast<int>(emitted.size());
 
-    // 5. Commit exact state at pos_start + n_accept
-    state_.cur_pos = pos_start + n_accept;
-    cudaMemcpyAsync(state_.last_hc_hidden,
-                    d_H_ + static_cast<size_t>(n_accept - 1) * ModelConfig::HC_HIDDEN_SIZE,
-                    ModelConfig::HC_HIDDEN_SIZE * 2, cudaMemcpyDeviceToDevice, stream_);
+    // Publish host progress only after the accepted prefix is committed.
+    if (cudaMemcpyAsync(state_.last_hc_hidden,
+                        d_H_ + static_cast<size_t>(n_accept - 1) * ModelConfig::HC_HIDDEN_SIZE,
+                        ModelConfig::HC_HIDDEN_SIZE * 2, cudaMemcpyDeviceToDevice, stream_) != cudaSuccess)
+        return failed();
 
+    int32_t next_ctx[2] = {ple_ctx_host_[0], ple_ctx_host_[1]};
     for (int i = 0; i < n_accept; ++i) {
         int32_t tid = i == 0 ? cur_token : proposed[i - 1];
-        if (tid == ModelConfig::EOS_TOKEN_ID) {
-            ple_ctx_host_[0] = ModelConfig::EOS_TOKEN_ID;
-            ple_ctx_host_[1] = ModelConfig::EOS_TOKEN_ID;
-        } else {
-            ple_ctx_host_[0] = ple_ctx_host_[1];
-            ple_ctx_host_[1] = tid;
-        }
+        if (penalties && i && cudaMemsetAsync(d_seen_mask_ + tid, 1, 1, stream_) != cudaSuccess)
+            return failed();
+        next_ctx[0] = tid == ModelConfig::EOS_TOKEN_ID ? tid : next_ctx[1];
+        next_ctx[1] = tid;
     }
 
     // Commit GDN in two grids. Input captures have a fixed
@@ -2011,7 +2085,8 @@ std::vector<int32_t> Qwen4Model::verify_draft_tokens_impl(
                                    d_rope_delta_, stream_);
 
     if (n_accept < T) {
-        cudaMemcpyAsync(state_.ple_ctx_ids, ple_ctx_host_, 2 * sizeof(int32_t), cudaMemcpyHostToDevice, stream_);
+        if (cudaMemcpyAsync(state_.ple_ctx_ids, next_ctx, sizeof(next_ctx), cudaMemcpyHostToDevice, stream_) != cudaSuccess)
+            return failed();
         launch_commit_compact_conv(d_ple_conv_bak_, d_ple_conv_raw_, state_.ple_conv_state,
                                    ModelConfig::HC_HIDDEN_SIZE, ModelConfig::PLE_CONV_STATE_LEN, n_accept, stream_);
     }
@@ -2020,7 +2095,10 @@ std::vector<int32_t> Qwen4Model::verify_draft_tokens_impl(
     if (dflash2_ && dflash2_->loaded()) {
         dflash2_->commit_taps(d_df_taps_, n_accept, pos_start, stream_);
     }
-    cudaStreamSynchronize(stream_);
+    if (cudaGetLastError() != cudaSuccess || cudaStreamSynchronize(stream_) != cudaSuccess) return failed();
+    state_.cur_pos = pos_start + n_accept;
+    std::copy_n(next_ctx, 2, ple_ctx_host_);
+    rng = step_rng;
     return emitted;
 }
 

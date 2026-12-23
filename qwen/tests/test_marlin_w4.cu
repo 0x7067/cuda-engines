@@ -196,17 +196,101 @@ struct Schedule {
     }
 };
 
+// Check the complete projection, including preparation, against the original
+// per-CTA conversion. The padded rows must stay inside the caller's scratch.
+void prefill(int m, int n, int k, cudaStream_t stream, bool bench) {
+    using BF = __nv_bfloat16;
+    Device<BF> x(m*k), y(m*n);
+    Device<uint32_t> weights(n*k/8);
+    Device<uint16_t> scales(n*k/128);
+    const size_t bytes = qwen::marlin_w4_prefill_bytes(m, k);
+    Device<uint8_t> temp(bytes + 32);
+    initialize<<<1024, 256, 0, stream>>>(weights.data, scales.data, x.data, n, k, n + k);
+    std::vector<BF> host(m*k);
+    for (int i = 0; i < m*k; ++i) {
+        unsigned v = i * 0x9e3779b9u;
+        v ^= v >> 13;
+        // Include all-zero groups and very small scales around the 1e-30 threshold.
+        int g = (i / 128) % 31;
+        host[i] = __ushort_as_bfloat16((v & 0x8000) |
+            (g == 0 ? 0 : (g == 1 ? 0x0d00 + (v & 255) : 0x3800 + (v & 0x7ff))));
+    }
+    check(cudaMemcpyAsync(x.data, host.data(), m*k*sizeof(BF), cudaMemcpyHostToDevice, stream));
+    check(cudaMemsetAsync(temp.data, 0xcd, bytes + 32, stream));
+    auto run = [&](bool prepared) {
+        if (prepared)
+            qwen::launch_w4a16_marlin_prefill(x.data, weights.data, scales.data, y.data,
+                                              m, n, k, stream, temp.data + 16);
+        else
+            qwen::launch_w4a16_marlin(x.data, weights.data, scales.data, y.data, m, n, k, stream);
+    };
+    run(false);
+    check(cudaStreamSynchronize(stream));
+    auto ref = read(y.data, m*n);
+    check(cudaMemsetAsync(y.data, 0xcd, m*n*sizeof(BF), stream));
+    run(true);
+    check(cudaStreamSynchronize(stream));
+    const auto guard = std::vector<uint8_t>(16, 0xcd);
+    if (std::memcmp(ref.data(), read(y.data, m*n).data(), m*n*sizeof(BF)) ||
+        read(temp.data, 16) != guard || read(temp.data + bytes + 16, 16) != guard) {
+        std::fprintf(stderr, "W4 prefill M=%d N=%d K=%d output or bounds mismatch\n", m, n, k);
+        std::exit(1);
+    }
+    std::printf("W4 prefill M=%d N=%d K=%d BF16 and guards EXACT\n", m, n, k);
+    if (!bench) return;
+    cudaEvent_t start, end;
+    check(cudaEventCreate(&start));
+    check(cudaEventCreate(&end));
+    for (int pair = -2; pair < 10; ++pair) {
+        for (int order : {0, 1}) {
+            bool prepared = (pair & 1) ^ order;
+            check(cudaEventRecord(start, stream));
+            for (int i = 0; i < 4; ++i) run(prepared);
+            check(cudaEventRecord(end, stream));
+            check(cudaEventSynchronize(end));
+            float ms;
+            check(cudaEventElapsedTime(&ms, start, end));
+            if (pair >= 0)
+                std::printf("prefill M=%d N=%d K=%d pair=%d order=%d prepared=%d us=%.6f\n",
+                            m, n, k, pair, order, prepared, ms * 250.);
+        }
+    }
+    check(cudaEventDestroy(start));
+    check(cudaEventDestroy(end));
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
     const bool bench = argc == 2 && !std::strcmp(argv[1], "--bench");
+    const bool bench_prefill = argc == 2 && !std::strcmp(argv[1], "--bench-prefill");
     const bool short_run = argc == 2 && !std::strcmp(argv[1], "--racecheck");
-    if (argc != 1 && !bench && !short_run) {
-        std::fprintf(stderr, "Usage: test_marlin_w4 [--bench|--racecheck]\n");
+    if (argc != 1 && !bench && !bench_prefill && !short_run) {
+        std::fprintf(stderr, "Usage: test_marlin_w4 [--bench|--bench-prefill|--racecheck]\n");
         return 2;
     }
     cudaStream_t stream;
     check(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
+    prefill(33, 128, 256, stream, false);
+    if (bench_prefill) {
+        for (int m : {33, 64, 73, 128, 192, 256, 512, 1024}) {
+            prefill(m, 5120, 6144, stream, true);
+            prefill(m, 5120, 8192, stream, true);
+            prefill(m, 14336, 5120, stream, true);
+            prefill(m, 16384, 5120, stream, true);
+            prefill(m, 34816, 5120, stream, true);
+            prefill(m, 5120, 17408, stream, true);
+        }
+        check(cudaStreamDestroy(stream));
+        return 0;
+    }
+    if (!short_run && !bench) {
+        prefill(64, 5120, 6144, stream, false);
+        prefill(73, 14336, 5120, stream, false);
+        prefill(128, 16384, 5120, stream, false);
+        prefill(512, 34816, 5120, stream, false);
+        prefill(1024, 5120, 17408, stream, false);
+    }
     Schedule schedule;
     check(cudaDeviceSynchronize());
     if (short_run) {

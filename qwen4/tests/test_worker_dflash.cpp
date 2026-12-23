@@ -74,7 +74,8 @@ struct VerifierTest {
 
     static Bytes rings(Model& m) {
         Bytes result(m.dflash2_->ring_bytes());
-        m.dflash2_->snapshot_rings(result.data(), cudaMemcpyDeviceToHost, m.stream_);
+        require(m.dflash2_->snapshot_rings(result.data(), cudaMemcpyDeviceToHost, m.stream_),
+                "DFlash ring copy failed");
         check(cudaGetLastError());
         check(cudaStreamSynchronize(m.stream_));
         require(std::any_of(result.begin(), result.end(), [](uint8_t b) { return b != 0; }),
@@ -221,7 +222,7 @@ struct VerifierTest {
             auto ids = m.decode_step_dflash2_greedy(output[w], depth);
             verified[w] = int(ids.size());
             const int pos = prefix(panel[w]) + forced;
-            require(!ids.empty() && verified[w] <= depth + 1 && m.verify_graph_exec_[depth + 1] &&
+            require(!ids.empty() && verified[w] <= depth + 1 && m.verify_graphs_[true][depth + 1].exec &&
                     m.state_.cur_pos == pos + verified[w], "Missing DFlash verification");
             for (int j = 0; j < verified[w]; ++j) compare(w, forced + j + 1, ids[j], j);
             // Rejected proposals can leave scratch beyond the committed cursor.

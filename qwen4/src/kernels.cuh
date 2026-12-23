@@ -137,7 +137,7 @@ void launch_hc_full_m1_coop(
     int router_top_k = 0,
     int32_t* router_done_counter = nullptr);
 
-// GDN QKV/Z and BF16 A/B. W8 fuses a single decode row with K=2048.
+// GDN QKV/Z and BF16 A/B. W8 fuses 1-8 exact decode rows with K=2048.
 void launch_gdn_in_proj_fused(
     const __nv_bfloat16* x,
     const uint32_t* qkv_packed, const uint16_t* qkv_scale, __nv_bfloat16* out_qkv, int n_qkv,
@@ -147,7 +147,7 @@ void launch_gdn_in_proj_fused(
     int T, int K, cudaStream_t s,
     __nv_bfloat16* conv_state = nullptr, const uint16_t* conv_w = nullptr, bool match_decode = false, bool w8 = false);
 
-// QSA Q/K/V and W8 indexer. W8 fuses a single decode row with K=2048.
+// QSA Q/K/V and W8 indexer. W8 fuses 1-8 exact decode rows with K=2048.
 void launch_qsa_qkv_idx_fused(
     const __nv_bfloat16* x,
     const uint32_t* q_packed, const uint16_t* q_scale, __nv_bfloat16* out_q, int n_q,

@@ -7,9 +7,10 @@ The prepared path assigns one warp per row and K group across the grid.
 
 Assume valid disjoint, aligned buffers, converged shuffles and completion
 of preparation before the projection on the same stream. Both paths use
-the same loaded weight and scale bits (including streaming loads), MMA
-instructions, correction, FMA, final split reduction and conversion.
-Treat those operations as opaque functions. No FP reassociation.
+the same loaded weight and scale bits, correction, FMA, final split
+reduction and conversion. The transposed path also assumes equality of
+one rounded MMA dot product when exchanging its operands. The device
+test checks this assumption on SM86. No FP reassociation.
 -/
 namespace MarlinW4
 
@@ -215,5 +216,78 @@ theorem work (m : Nat) (positive : 0 < m) :
   rw [count]
   dsimp
   omega
+
+-- The transposed m16n8k16 uses weights as A and the eight prepared rows as B.
+-- In producer lane 4*r+j, activation word f moves from A[2*p] to B[p].
+-- Old B[p] of half h moves to A[2*p+h]. Its uint4 is selected by i/2
+-- (see loads), word d by h and i%2. Field u is the nibble selected by
+-- the shift and 0x000F000F mask, counting e=0,1 from the low half.
+theorem transposed_pairs (lane : Fin 32) (i : Fin 4) (k p h e : Fin 2) :
+    let f := 2*k.val + p.val
+    let a := 2*p.val + h.val
+    let d := 2*h.val + i.val%2
+    let u := (8*k.val + 4*p.val + 16*e.val)/4
+    let c := i.val/2*64 + d%2*32 + u%4*8 + lane.val%4*2 + u/4
+    f < 4 ∧ f/2 = k.val ∧ f%2 = p.val ∧
+    a < 4 ∧ a/2 = p.val ∧ a%2 = h.val ∧
+    d < 4 ∧ lane.val/4 + d/2*8 = lane.val/4 + a%2*8 ∧
+    u < 8 ∧ u/4 = e.val ∧ c = preparedCol i (lane.val%4) k p e := by
+  dsimp [preparedCol]
+  omega
+
+-- For each logical row and column in an 8 by 16 tile, invert the MMA
+-- accumulator coordinates. The row < M guard simply restricts this map.
+theorem transposed_owner (m : Fin 8) (n : Fin 16) :
+    let lane := n.val%8*4 + m.val/2
+    let reg := n.val/8*2 + m.val%2
+    lane < 32 ∧ reg < 4 ∧ lane%4*2 + reg%2 = m.val ∧ lane/4 + reg/2*8 = n.val ∧
+    (∀ l : Fin 32, ∀ q : Fin 4, l.val%4*2 + q.val%2 = m.val →
+      l.val/4 + q.val/2*8 = n.val → l.val = lane ∧ q.val = reg) := by
+  dsimp
+  refine ⟨by omega, by omega, by omega, by omega, ?_⟩
+  intro l q hm hn
+  omega
+
+-- Compare scalar addresses with the old float2/half2 lanes. The scale
+-- base counts half2s. rowBase r is r*N or (sk*M+r)*N, so this covers both
+-- BF16 stores and FP32 partials. The sum indexed here is covered by correction.
+theorem transposed_addresses (lane : Fin 32) (q : Fin 4) (g scaleBase tile : Nat)
+    (rowBase : Nat → Nat) :
+    let h := q.val/2
+    let m := lane.val%4*2 + q.val%2
+    let c := lane.val/4
+    let old := m*4 + c/2
+    let side := c%2
+    m < 8 ∧ c + h*8 < 16 ∧ old < 32 ∧ old/4 = m ∧
+    (g*4 + lane.val%4)*2 + q.val%2 = g*8 + old/4 ∧
+    (scaleBase + g*8)*2 + c + h*8 = (scaleBase + old%4 + g*8 + h*4)*2 + side ∧
+    rowBase m + tile*16 + c + h*8 = rowBase (old/4) + tile*16 + old%4*2 + h*8 + side := by
+  dsimp
+  have same : ((lane.val%4*2 + q.val%2)*4 + lane.val/4/2)/4 =
+      lane.val%4*2 + q.val%2 := by omega
+  rw [same]
+  omega
+
+-- The former 16 instructions interleaved the two independent halves.
+-- Each result still receives the same eight K slices within each group.
+def halfOffsets (h : Fin 2) :=
+  ((List.range 16).filter fun pc => pc%2 == h.val).map fun pc => pc/4*32 + pc/2%2*16
+
+def transposedOffsets := (List.range 4).flatMap fun i => [i*32, i*32+16]
+
+theorem transposed_order : ∀ h : Fin 2,
+    halfOffsets h = transposedOffsets ∧ transposedOffsets = [0,16,32,48,64,80,96,112] := by
+  decide
+
+-- Equal rounded results when exchanging the two 16-element operands are
+-- a hardware assumption tested by qwen/tests/test_marlin_w4.cu. Only this
+-- last implication needs that assumption. No reassociation is used.
+theorem transposed_mma (h : Fin 2) (x w : Nat → Fin 16 → A)
+    (mma : F → (Fin 16 → A) → (Fin 16 → A) → F) (initial : F)
+    (hardware : ∀ acc k, mma acc (w k) (x k) = mma acc (x k) (w k)) :
+    transposedOffsets.foldl (fun acc k => mma acc (w k) (x k)) initial =
+    (halfOffsets h).foldl (fun acc k => mma acc (x k) (w k)) initial := by
+  rw [(transposed_order h).1]
+  simp only [hardware]
 
 end MarlinW4

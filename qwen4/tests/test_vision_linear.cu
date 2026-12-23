@@ -1,6 +1,6 @@
-// Compare common/qwen_vision_linear.cuh to the WMMA schedule used by both
-// Qwen encoders at ce87479. Exercise a ragged M and both 16-wide K tails.
-#include "../../common/qwen_vision_linear.cuh"
+// Check all three encoders against the WMMA schedule used by Qwen at
+// ce87479, with separate bias and activation passes where appropriate.
+#include "../../common/vision_linear.cuh"
 
 #include <mma.h>
 #include <cmath>
@@ -10,8 +10,9 @@
 #include <random>
 #include <vector>
 
-using qwen_vision::BF;
+using BF = __nv_bfloat16;
 namespace wm = nvcuda::wmma;
+enum class Mode { Qwen, QwenMLP, Inkling, InklingV, InklingMLP };
 
 __global__ void reference_linear(const BF* x, const BF* w, const BF* b, BF* out,
                                  int rows, int cols, int inner) {
@@ -30,8 +31,26 @@ __global__ void reference_linear(const BF* x, const BF* w, const BF* b, BF* out,
     __syncwarp();
     for (int j = threadIdx.x; j < 256; j += 32) {
         int i = r + j / 16, col = c + j % 16;
-        if (i < rows) out[i * cols + col] = __float2bfloat16_rn(tile[j] + float(b[col]));
+        if (i < rows)
+            out[i * cols + col] = __float2bfloat16_rn(b ? tile[j] + float(b[col]) : tile[j]);
     }
+}
+
+// Read the actual rounded BF16 result. Inkling adds its bias at this
+// point and feeds FP32 to erf, while Qwen already applied its bias.
+__global__ void reference_post(BF* y, const BF* b, int size, int cols, Mode mode) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= size) return;
+    float v = float(y[i]);
+    if (mode == Mode::QwenMLP) {
+        float g = tanhf(0.7978845608f * (v + 0.044715f * v * v * v));
+        v = 0.5f * v * (1.f + g);
+    } else {
+        v += float(b[i % cols]);
+        if (mode == Mode::InklingMLP)
+            v = 0.5f * v * (1.f + erff(v * 0.7071067811865475244f));
+    }
+    y[i] = __float2bfloat16_rn(v);
 }
 
 static void check(cudaError_t error) {
@@ -55,11 +74,11 @@ struct Device {
     }
 };
 
-static bool test(std::mt19937& rng, int m, int n, int k) {
+static bool test(std::mt19937& rng, int m, int n, int k, Mode mode = Mode::Qwen) {
     // WMMA reads a complete 16-row tile. Outputs have a full guard tile
     // at each end, with a distinct poison for unwritten elements.
     const int extent = (m+15) / 16 * 16 * k;
-    const int guard = 64 * (n+64), size = m*n + 2*guard;
+    const int guard = 128 * (n+128), size = m*n + 2*guard;
     Device x(extent), w(n*k), b(n), old(size), tiled(size);
     x.random(rng, extent);
     w.random(rng, n*k);
@@ -67,10 +86,20 @@ static bool test(std::mt19937& rng, int m, int n, int k) {
     check(cudaMemset(old.p, 0xff, size*2));
     check(cudaMemset(tiled.p, 0xff, size*2));
     check(cudaMemset(tiled.p + guard, 0x7f, 2*m*n));
-    reference_linear<<<dim3(n/16, (m+15)/16), 32>>>(x.p, w.p, b.p, old.p + guard, m, n, k);
+    const bool qwen = mode == Mode::Qwen || mode == Mode::QwenMLP;
+    const bool gelu = mode == Mode::QwenMLP || mode == Mode::InklingMLP;
+    reference_linear<<<dim3(n/16, (m+15)/16), 32>>>(
+        x.p, w.p, qwen ? b.p : nullptr, old.p + guard, m, n, k);
     check(cudaGetLastError());
-    qwen_vision::vision_linear<<<dim3((n+63)/64, (m+63)/64), 128>>>(
-        x.p, w.p, b.p, tiled.p + guard, m, n, k);
+    if (gelu || mode == Mode::InklingV) {
+        reference_post<<<(m*n+255)/256, 256>>>(old.p + guard, b.p, m*n, n, mode);
+        check(cudaGetLastError());
+    }
+    if (qwen)
+        cuda_engines::vision::linear<true>(x.p, w.p, b.p, tiled.p + guard, m, n, k, nullptr, gelu);
+    else
+        cuda_engines::vision::linear<false>(x.p, w.p, mode == Mode::Inkling ? nullptr : b.p,
+                                            tiled.p + guard, m, n, k, nullptr, gelu);
     check(cudaGetLastError());
     std::vector<BF> a(size), c(size);
     check(cudaMemcpy(a.data(), old.p, size*2, cudaMemcpyDeviceToHost));
@@ -78,8 +107,8 @@ static bool test(std::mt19937& rng, int m, int n, int k) {
     for (int i = 0; i < size; ++i) {
         if (std::memcmp(&a[i], &c[i], 2) ||
             (i >= guard && i < size - guard && !std::isfinite(float(c[i])))) {
-            std::fprintf(stderr, "WMMA vs tiled mismatch m=%d n=%d k=%d offset=%d\n",
-                         m, n, k, i-guard);
+            std::fprintf(stderr, "WMMA vs tiled mismatch m=%d n=%d k=%d mode=%d offset=%d\n",
+                         m, n, k, int(mode), i-guard);
             return false;
         }
     }
@@ -103,5 +132,16 @@ int main() {
         if (!test(rng, 67, n, 48)) return 1;
         ++count;
     }
-    std::printf("PASS Qwen vision WMMA vs tiled, %zu shapes with guards EXACT\n", count);
+    // Exercise the small, intermediate and large grids with partial tiles,
+    // the 1200/4304 K tails, and both orders of rounding and bias addition.
+    for (int m : {9, 769}) {
+        if (!test(rng, m, 1024, 1024, Mode::InklingV) ||
+            !test(rng, m, 1024, 1200, Mode::Inkling) ||
+            !test(rng, m, 4096, 1024, Mode::InklingMLP) ||
+            !test(rng, m, 1152, 4304) ||
+            !test(rng, m, 4304, 1152, Mode::QwenMLP)) return 1;
+        count += 5;
+    }
+    if (!test(rng, 257, 4608, 256)) return 1;
+    std::printf("PASS vision WMMA vs tiled, %zu shapes with guards EXACT\n", count + 1);
 }

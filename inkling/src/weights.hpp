@@ -166,7 +166,7 @@ struct DraftWeights {
 
     // Markov head
     __nv_bfloat16* markov_dflare_norm = nullptr; // [2304]
-    __nv_bfloat16* rnn_proj_step = nullptr;      // [768, 512] (state + prev_tok cols)
+    __nv_bfloat16* rnn_proj_step_tiles = nullptr; // [64, 768, 8] from D.rnns [768, 512]
     __nv_bfloat16* rnn_proj_ctx = nullptr;       // [768, 4608] (hidden + f_rnn cols)
     float* rnn_proj_bias = nullptr;              // [768]
     // Pre-folded in FP64 at pack time: fold_weight = lm_head @ hidden_out.weight ([201024, 256] INT8)
@@ -207,8 +207,8 @@ struct InklingWeights {
     // Pack HuggingFace checkpoint directory into a fast single-arena .ibin file (CPU-only!)
     static bool pack_from_hf(const std::string& hf_dir, const std::string& out_ibin_path);
 
-    // Load pre-packed .ibin directly into GPU + UVA pinned host arenas (~3-5s cold load)
-    bool load_ibin(const std::string& ibin_path);
+    // Load target tensors and, when requested and present, the DSpark draft.
+    bool load_ibin(const std::string& ibin_path, bool load_draft);
 
     // Merge a PEFT LoRA adapter (directory or adapter_model.safetensors) into BF16 attention weights in-place on GPU
     bool apply_lora(const std::string& lora_path, float scale_override = 0.0f);

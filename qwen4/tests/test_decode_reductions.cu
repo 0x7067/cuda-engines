@@ -5,6 +5,7 @@
 #include <cstdio>
 #include <cstring>
 #include <cstdlib>
+#include <iterator>
 #include <numeric>
 #include <random>
 #include <vector>
@@ -154,8 +155,8 @@ static void test_long_row(std::mt19937& rng) {
 
 static void test_w8_verify(std::mt19937& rng) {
     using namespace qwen4;
-    constexpr int K = 2048, M = 3;
-    for (int n : {2049, 16385}) {
+    constexpr int K = 2048, M = 8;
+    for (int n : {2049, 16384, 16385}) {
         std::vector<__nv_bfloat16> x(M*K);
         for (auto& v : x) v = __float2bfloat16((int(rng()%2001)-1000)/1000.0f);
         std::vector<uint32_t> w(n*K/4);
@@ -169,11 +170,24 @@ static void test_w8_verify(std::mt19937& rng) {
         for (int row = 0; row < M; ++row)
             launch_w8a16_linear(dx.p + row*K, dw.p, ds.p, ref.p + row*n, 1, n, K, 0);
         auto expected = ref.get(M*n);
-        for (int m : {2, 3}) {
+        for (int m = 2; m <= M; ++m) {
+            CHECK(cudaMemset(tuned.p, 0xa5, M*n*sizeof(__nv_bfloat16)));
             launch_w8a16_linear(dx.p, dw.p, ds.p, tuned.p, m, n, K, 0, true);
-            auto actual = tuned.get(m*n);
-            if (std::memcmp(expected.data(), actual.data(), m*n*sizeof(__nv_bfloat16))) {
+            auto actual = tuned.get(M*n);
+            if (std::memcmp(expected.data(), actual.data(), m*n*sizeof(__nv_bfloat16)) ||
+                !std::all_of(actual.begin()+m*n, actual.end(),
+                             [](auto v) { return __bfloat16_as_ushort(v) == 0xa5a5; })) {
                 fprintf(stderr, "W8 verifier mismatch M=%d N=%d\n", m, n);
+                std::exit(1);
+            }
+        }
+        if (n == 16384) {
+            // Non-matched heads must retain their original MMA rounding.
+            w8a16_gemm_wmma_kernel<16><<<n/64, 128>>>(dx.p, dw.p, ds.p, ref.p, M, n, K);
+            launch_w8a16_linear(dx.p, dw.p, ds.p, tuned.p, M, n, K, 0, false);
+            auto mma = ref.get(M*n), actual = tuned.get(M*n);
+            if (std::memcmp(mma.data(), actual.data(), M*n*sizeof(__nv_bfloat16))) {
+                fprintf(stderr, "W8 unmatched head no longer follows WMMA\n");
                 std::exit(1);
             }
         }
@@ -181,11 +195,55 @@ static void test_w8_verify(std::mt19937& rng) {
     puts("W8 verification vs individual decode rows, body and output head: EXACT");
 }
 
-static void test_w8_prompt_tiles() {
+// Prompt HC-down originally used one warp per output, unlike the block
+// reduction used by its single-row decode. Check all eight last-tile sizes.
+static void test_w8_hc_down(bool tiny = false) {
+    using namespace qwen4;
+    using B = __nv_bfloat16;
+    const int n = tiny ? 16 : ModelConfig::HC_LOWRANK;
+    const int k = tiny ? 1536 : ModelConfig::HC_HIDDEN_SIZE;
+    const int rows = tiny ? 9 : 96;
+    constexpr int guard = 16;
+    const int size = rows*n + 2*guard;
+    std::mt19937 rng(3029);
+    std::vector<B> x(rows*k);
+    std::vector<uint32_t> w(n*k/4);
+    std::vector<uint16_t> s(n*k/128);
+    for (auto& v : x) v = __ushort_as_bfloat16((rng() & 0x807f) | ((117 + rng()%15) << 7));
+    for (auto& v : w) v = rng();
+    for (auto& v : s) v = 0x1000 + (rng() & 0x7ff);
+    Buffer<B> dx(x.size()), ref(size), tuned(size);
+    Buffer<uint32_t> dw(w.size());
+    Buffer<uint16_t> ds(s.size());
+    dx.put(x); dw.put(w); ds.put(s);
+    for (int m : {9, 10, 11, 12, 13, 14, 15, 16, 36, 41, 42, 96}) {
+        if (m > rows) break;
+        CHECK(cudaMemset(ref.p, 0xff, size*sizeof(B)));
+        CHECK(cudaMemset(tuned.p, 0xff, size*sizeof(B)));
+        w8a16_linear_kernel<8><<<dim3(n/4, (m+7)/8), 128>>>(
+            dx.p, dw.p, ds.p, ref.p+guard, m, n, k);
+        if (tiny) {
+            // Three stripes exercise both buffers and the first reuse.
+            w8a16_multi_kernel<8, 2, true><<<dim3(n/16, (m+7)/8), 256>>>(
+                dx.p, dw.p, ds.p, tuned.p+guard, m, n, k);
+        } else {
+            launch_w8a16_linear(dx.p, dw.p, ds.p, tuned.p+guard, m, n, k, 0);
+        }
+        auto a = tuned.get(size), b = ref.get(size);
+        if (std::memcmp(a.data(), b.data(), size*sizeof(B)) ||
+            !std::all_of(a.begin()+guard, a.begin()+guard+m*n, [](B v) { return std::isfinite(float(v)); })) {
+            fprintf(stderr, "W8 HC-down mismatch M=%d N=%d K=%d\n", m, n, k);
+            std::exit(1);
+        }
+    }
+    puts("W8 HC-down vs warp reference with tail guards EXACT");
+}
+
+static void test_w8_prompt_tiles(int N) {
     using namespace qwen4;
     // Select one weight per output, including partial M and N tiles. Each
     // byte lane sees every code and both groups have different FP16 scales.
-    constexpr int M = 257, N = 2049, K = 256;
+    constexpr int M = 257, K = 256;
     std::vector<__nv_bfloat16> x(M*K, __float2bfloat16(0.f));
     for (int m = 0; m < M; ++m) x[m*K + m%K] = __float2bfloat16(1.f);
     std::vector<uint32_t> weights(N*K/4);
@@ -201,7 +259,7 @@ static void test_w8_prompt_tiles() {
     Buffer<uint32_t> dw(weights.size());
     Buffer<uint16_t> ds(scale.size());
     dx.put(x); dw.put(weights); ds.put(scale);
-    for (int rows : {32, 65, M}) {
+    for (int rows : {16, 32, 65, M}) {
         launch_w8a16_linear(dx.p, dw.p, ds.p, dy.p, rows, N, K, 0);
         auto y = dy.get(rows*N);
         for (int m = 0; m < rows; ++m) for (int n = 0; n < N; ++n) {
@@ -214,14 +272,16 @@ static void test_w8_prompt_tiles() {
             }
         }
     }
-    puts("W8 prompt tiles, all offset-binary codes and ragged edges: EXACT");
+    printf("W8 prompt tiles, all offset-binary codes and ragged edges N=%d EXACT\n", N);
 }
 
-// Call the cooperative kernel directly. Compare each stage with separate
-// launches and report the one-warp vs eight-warp router difference too.
-static void test_hyper_connections() {
+// Compare both the cooperative kernel and production dispatcher against
+// separate stages. Also report the one-warp vs eight-warp router difference.
+static void test_hyper_connections(bool bench = false) {
     using namespace qwen4;
     constexpr int H = 2048, C = 4, D = H*C, R = 256, E = 256, K = 8;
+    constexpr int words = R*D/4, scales = R*D/128;
+    const int banks = bench ? 8 : 1; // 32 MiB of W8 projections in timed graphs.
     using BF = __nv_bfloat16;
     std::mt19937 rng(251);
     auto fill = [&](auto& buf, size_t size, auto generate) {
@@ -234,29 +294,32 @@ static void test_hyper_connections() {
     auto bits = [&] { return __bfloat16_as_ushort(__float2bfloat16(__bfloat162float(val())/64)); };
     auto word = [&] { return uint32_t(rng()); };
     auto scale = [&] { return __half_as_ushort(__float2half((rng()%15+1)*.00001f)); };
-    Buffer<BF> y(H), up(D);
+    Buffer<BF> y(banks*H), up(D);
     Buffer<float> old_scores(E), old_prob(K);
     Buffer<int32_t> old_ids(K), done(1);
     done.put({0});
-    Buffer<uint16_t> norm(D), inject(C*D), router(E*H), sd(R*D/128), su(D*R/128);
-    Buffer<uint32_t> down(R*D/4), wup(D*R/4);
-    fill(y,H,val); fill(norm,D,bits); fill(inject,C*D,bits); fill(router,E*H,bits);
-    fill(sd,R*D/128,scale); fill(su,D*R/128,scale);
-    fill(down,R*D/4,word); fill(wup,D*R/4,word);
+    Buffer<uint16_t> norm(banks*D), inject(banks*C*D), router(banks*E*H), sd(banks*scales), su(banks*scales);
+    Buffer<uint32_t> down(banks*words), wup(banks*words);
+    fill(y,banks*H,val); fill(norm,banks*D,bits); fill(inject,banks*C*D,bits); fill(router,banks*E*H,bits);
+    fill(sd,banks*scales,scale); fill(su,banks*scales,scale);
+    fill(down,banks*words,word); fill(wup,banks*words,word);
     struct Stage {
         Buffer<BF> hidden{D}, normal{D}, mid{R}, mixed{H};
         Buffer<float> gates{C}, scores{E}, prob{K};
         Buffer<int32_t> ids{K};
-    } a, b;
-    auto match = [](const char* name, auto& left, auto& right, size_t n) {
-        auto l = left.get(n), r = right.get(n);
-        if (std::memcmp(l.data(), r.data(), n*sizeof(l[0]))) {
-            std::fprintf(stderr, "Cooperative HC mismatch in %s\n", name);
-            std::exit(1);
-        }
-    };
-    int count = C, hidden = H, rank = R, experts = E, top = K;
+    } a, b, wrapped;
+    int experts = E, top = K;
     float eps = 1e-6f;
+    auto launch = [&](int bank, bool add, bool route, cudaStream_t stream) {
+        launch_hc_full_m1_coop(
+            wrapped.hidden.p, add ? y.p + bank*H : nullptr, add ? wrapped.gates.p : nullptr,
+            norm.p + bank*D, wrapped.normal.p, down.p + bank*words, sd.p + bank*scales,
+            wup.p + bank*words, su.p + bank*scales, inject.p + bank*C*D,
+            wrapped.mid.p, up.p, wrapped.mixed.p, wrapped.gates.p, C, H, R, eps, stream,
+            route ? router.p + bank*E*H : nullptr, route ? wrapped.scores.p : nullptr,
+            route ? wrapped.ids.p : nullptr, route ? wrapped.prob.p : nullptr,
+            route ? E : 0, route ? K : 0, route ? done.p : nullptr);
+    };
     int device = 0, blocks = 0, sm = 0;
     CHECK(cudaGetDevice(&device));
     CHECK(cudaDeviceGetAttribute(&sm, cudaDevAttrMultiProcessorCount, device));
@@ -265,9 +328,11 @@ static void test_hyper_connections() {
     if (grid < C) std::exit(1);
     for (bool add : {false,true}) for (bool route : {false,true}) {
         fill(a.hidden,D,val);
-        b.hidden.put(a.hidden.get(D));
         a.gates.put({0.75f, -0.5f, 0.333f, 0.25f});
-        b.gates.put(a.gates.get(C));
+        auto initial = a.hidden.get(D);
+        auto initial_gates = a.gates.get(C);
+        b.hidden.put(initial); wrapped.hidden.put(initial);
+        b.gates.put(initial_gates); wrapped.gates.put(initial_gates);
         // When add is true the input gates and next gates share storage.
         auto residual = add ? y.p : nullptr;
         auto gates = add ? b.gates.p : nullptr;
@@ -284,20 +349,33 @@ static void test_hyper_connections() {
             launch_moe_router_topk8(a.mixed.p,wr,a.ids.p,a.prob.p,1,H,E,K,0,a.scores.p,nullptr,true);
         }
         void* args[] = {&b.hidden.p,&residual,&gates,&norm.p,&b.normal.p,&down.p,&sd.p,
-            &wup.p,&su.p,&inject.p,&b.mid.p,&b.mixed.p,&b.gates.p,&count,&hidden,&rank,&eps,
+            &wup.p,&su.p,&inject.p,&b.mid.p,&b.mixed.p,&b.gates.p,&eps,
             &wr,&b.scores.p,&b.ids.p,&b.prob.p,&experts,&top};
         CHECK(cudaLaunchCooperativeKernel(reinterpret_cast<void*>(hc_full_m1_coop_kernel),
                                            dim3(grid),dim3(256),args));
+        launch(0, add, route, nullptr);
         CHECK(cudaDeviceSynchronize());
-        match("residual",a.hidden,b.hidden,D);
-        match("norm",a.normal,b.normal,D);
-        match("down",a.mid,b.mid,R);
-        match("mix",a.mixed,b.mixed,H);
-        match("injection",a.gates,b.gates,C);
+        for (auto* out : {&b, &wrapped}) {
+            auto match = [&](const char* name, auto& left, auto& right, size_t n) {
+                auto l = left.get(n), r = right.get(n);
+                if (std::memcmp(l.data(), r.data(), n*sizeof(l[0]))) {
+                    std::fprintf(stderr, "HC %s mismatch in %s add=%d route=%d\n",
+                                 out == &b ? "direct" : "wrapper", name, add, route);
+                    std::exit(1);
+                }
+            };
+            match("residual",a.hidden,out->hidden,D);
+            match("norm",a.normal,out->normal,D);
+            match("down",a.mid,out->mid,R);
+            match("mix",a.mixed,out->mixed,H);
+            match("injection",a.gates,out->gates,C);
+            if (route) {
+                match("router logits",a.scores,out->scores,E);
+                match("expert IDs",a.ids,out->ids,K);
+                match("weights",a.prob,out->prob,K);
+            }
+        }
         if (route) {
-            match("router logits",a.scores,b.scores,E);
-            match("expert IDs",a.ids,b.ids,K);
-            match("weights",a.prob,b.prob,K);
             auto ref = old_scores.get(E), current = b.scores.get(E);
             float worst = 0;
             int changed = 0;
@@ -311,7 +389,400 @@ static void test_hyper_connections() {
                         int(old_ids.get(K)==b.ids.get(K)),int(old_prob.get(K)==b.prob.get(K)));
         }
     }
-    puts("Cooperative HC vs separate phases, residual, aliased gates and eight-warp router EXACT");
+    puts("Cooperative HC and wrapper vs separate phases, residual, aliased gates and eight-warp router EXACT");
+    if (!bench) return;
+
+    constexpr int calls = 2 * ModelConfig::NUM_LAYERS;
+    cudaStream_t stream;
+    cudaEvent_t start, stop;
+    CHECK(cudaStreamCreate(&stream));
+    CHECK(cudaEventCreate(&start));
+    CHECK(cudaEventCreate(&stop));
+    struct Sample {
+        const char* name;
+        cudaGraphExec_t exec{};
+        int adds = 0, routes = 0;
+    };
+    auto capture = [&](const char* name, bool add, bool route, bool decode = false) {
+        Sample sample{name};
+        CHECK(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal));
+        for (int i = 0; i < calls; ++i) {
+            if (decode) {
+                // Each layer runs attention then routed MLP. The initial
+                // and PLE attention calls have no pending residual.
+                int layer = i / 2;
+                route = i % 2;
+                add = route || (layer > 0 && layer != ModelConfig::PLE_LAYER_IDX);
+            }
+            launch(i % banks, add, route, stream);
+            sample.adds += add;
+            sample.routes += route;
+        }
+        cudaGraph_t graph;
+        CHECK(cudaStreamEndCapture(stream, &graph));
+        CHECK(cudaGraphInstantiate(&sample.exec, graph, nullptr, nullptr, 0));
+        CHECK(cudaGraphDestroy(graph));
+        return sample;
+    };
+    Sample samples[] = {capture("first", false, false), capture("attention", true, false),
+                        capture("mlp", true, true), capture("decode", false, false, true)};
+    for (int pass = -2; pass < 10; ++pass) {
+        for (auto sample : samples) {
+            CHECK(cudaMemcpyAsync(wrapped.hidden.p, a.hidden.p, D*sizeof(BF), cudaMemcpyDeviceToDevice, stream));
+            CHECK(cudaMemcpyAsync(wrapped.gates.p, a.gates.p, C*sizeof(float), cudaMemcpyDeviceToDevice, stream));
+            CHECK(cudaEventRecord(start, stream));
+            CHECK(cudaGraphLaunch(sample.exec, stream));
+            CHECK(cudaEventRecord(stop, stream));
+            CHECK(cudaEventSynchronize(stop));
+            float ms;
+            CHECK(cudaEventElapsedTime(&ms, start, stop));
+            if (pass >= 0)
+                printf("hc_single mode=%s pass=%d calls=%d adds=%d routes=%d inject=1 us=%.6f\n",
+                       sample.name, pass, calls, sample.adds, sample.routes, ms*1000.0/calls);
+        }
+        std::rotate(std::begin(samples), std::begin(samples) + 1, std::end(samples));
+    }
+    for (auto sample : samples) CHECK(cudaGraphExecDestroy(sample.exec));
+    CHECK(cudaEventDestroy(start));
+    CHECK(cudaEventDestroy(stop));
+    CHECK(cudaStreamDestroy(stream));
+}
+
+static void time_graph_pair(const char* label, cudaStream_t stream, cudaGraphExec_t* exec, int rows, int calls) {
+    cudaEvent_t start, stop;
+    CHECK(cudaEventCreate(&start));
+    CHECK(cudaEventCreate(&stop));
+    for (int pair = -2; pair < 10; ++pair) {
+        for (int order : {0, 1}) {
+            int tuned = (pair & 1) ^ order;
+            CHECK(cudaEventRecord(start, stream));
+            CHECK(cudaGraphLaunch(exec[tuned], stream));
+            CHECK(cudaEventRecord(stop, stream));
+            CHECK(cudaEventSynchronize(stop));
+            float ms;
+            CHECK(cudaEventElapsedTime(&ms, start, stop));
+            if (pair >= 0)
+                printf("%s rows=%d pair=%d order=%d tuned=%d calls=%d us=%.6f\n",
+                       label, rows, pair, order, tuned, calls, ms * 1000.0 / calls);
+        }
+    }
+    CHECK(cudaEventDestroy(start));
+    CHECK(cudaEventDestroy(stop));
+}
+
+// Keep raw-bit comparisons to the general WMMA implementation. Random
+// exponents and random bytes at each group boundary exercise rounding,
+// shared-memory permutations, zero-fill of short rows and scale reuse.
+template<int BM>
+static void check_w8_prompt(int m, int n, int k, bool bench, bool tiny) {
+    using namespace qwen4;
+    using B = __nv_bfloat16;
+    std::mt19937 rng(1012);
+    constexpr int guard = 32;
+    const size_t size = size_t(m) * n + 2*guard;
+    std::vector<B> x(m*k);
+    std::vector<uint32_t> w(n*k/4);
+    std::vector<uint16_t> scale(n*k/128);
+    for (auto& v : x)
+        v = __ushort_as_bfloat16((rng() & 0x807f) | ((117 + rng()%15) << 7));
+    for (auto& v : w) v = rng();
+    for (auto& v : scale) v = __half_as_ushort(__float2half((rng()%512 + 1)*1e-5f));
+    Buffer<B> dx(x.size()), ref(size), actual(size);
+    Buffer<uint32_t> dw(w.size());
+    Buffer<uint16_t> ds(scale.size());
+    dx.put(x); dw.put(w); ds.put(scale);
+    cudaStream_t stream;
+    CHECK(cudaStreamCreate(&stream));
+    cudaGraphExec_t exec[2];
+    const int calls = bench ? 8 : 1;
+    for (int tuned : {0, 1}) {
+        B* y = tuned ? actual.p : ref.p;
+        CHECK(cudaMemsetAsync(y, 0xff, size*sizeof(B), stream));
+        y += guard;
+        cudaGraph_t graph;
+        CHECK(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal));
+        for (int i = 0; i < calls; ++i) {
+            if (!tuned) {
+                dim3 grid((n+63)/64, (m+BM-1)/BM);
+                w8a16_gemm_wmma_kernel<BM><<<grid, BM == 64 ? 256 : 128, 0, stream>>>(
+                    dx.p, dw.p, ds.p, y, m, n, k);
+            } else if (tiny) {
+                // Exercise both B-buffer counts with a sanitizer-sized grid.
+                launch_w8a16_prefill<BM>(dx.p, dw.p, ds.p, y, m, n, k, stream);
+            } else {
+                launch_w8a16_linear(dx.p, dw.p, ds.p, y, m, n, k, stream);
+            }
+        }
+        CHECK(cudaStreamEndCapture(stream, &graph));
+        CHECK(cudaGraphInstantiate(&exec[tuned], graph, nullptr, nullptr, 0));
+        CHECK(cudaGraphDestroy(graph));
+        CHECK(cudaGraphLaunch(exec[tuned], stream));
+    }
+    CHECK(cudaStreamSynchronize(stream));
+    auto a = actual.get(size), b = ref.get(size);
+    if (std::memcmp(a.data(), b.data(), size*sizeof(B)) ||
+        !std::all_of(a.begin()+guard, a.end()-guard, [](B v) { return std::isfinite(float(v)); })) {
+        fprintf(stderr, "W8 prefill mismatch M=%d N=%d K=%d\n", m, n, k);
+        std::exit(1);
+    }
+    if (bench) {
+        char label[90];
+        std::snprintf(label, sizeof(label), "w8_prompt n=%d k=%d", n, k);
+        time_graph_pair(label, stream, exec, m, calls);
+    }
+    for (auto g : exec) CHECK(cudaGraphExecDestroy(g));
+    CHECK(cudaStreamDestroy(stream));
+}
+
+static void test_w8_prefill(bool bench, bool tiny = false) {
+    if (tiny) {
+        check_w8_prompt<16>(17, 64, 256, false, true);
+        check_w8_prompt<32>(53, 64, 256, false, true);
+        check_w8_prompt<64>(95, 64, 256, false, true);
+    } else {
+        check_w8_prompt<16>(16, 1024, 2048, bench, false);
+        check_w8_prompt<16>(32, 4096, 2048, bench, false);
+        check_w8_prompt<16>(65, 2048, 4096, bench, false);
+        check_w8_prompt<16>(97, 256, 8192, bench, false);
+        check_w8_prompt<16>(512, 256, 8192, bench, false);
+        check_w8_prompt<32>(63, 8192, 256, bench, false);
+        check_w8_prompt<32>(129, 2048, 4096, bench, false);
+        check_w8_prompt<64>(128, 8192, 256, bench, false);
+        check_w8_prompt<64>(257, 2048, 4096, bench, false);
+        check_w8_prompt<64>(512, 4096, 2048, bench, false);
+    }
+    puts("W8 prompt projections vs WMMA with graph replay and guards EXACT");
+}
+
+// GDN and QSA both project a 4096-wide row back to the hidden dimension.
+// Compare each graph to serial one-token decode, including unused row slots.
+static void test_w8_attention_output(bool bench) {
+    using namespace qwen4;
+    using B = __nv_bfloat16;
+    constexpr int N = ModelConfig::HIDDEN_SIZE, K = ModelConfig::LIN_VAL_DIM;
+    static_assert(N == 2048 && K == ModelConfig::ATTN_Q_DIM);
+    constexpr int capacity = 8 * N + 32;
+    std::mt19937 rng(9048);
+    std::vector<B> in(8 * K);
+    std::vector<uint32_t> packed(N * K / 4);
+    std::vector<uint16_t> scale(N * K / 128);
+    for (auto& x : in) x = __float2bfloat16((int(rng() % 8193) - 4096) / 4096.f);
+    for (auto& w : packed) w = rng();
+    for (auto& s : scale) s = 0x1000 + (rng() & 0x7ff);
+    Buffer<B> x(in.size()), y(capacity), ref(8 * N);
+    Buffer<uint32_t> w(packed.size());
+    Buffer<uint16_t> s(scale.size());
+    x.put(in);
+    w.put(packed);
+    s.put(scale);
+    for (int t = 0; t < 8; ++t)
+        launch_w8a16_linear(x.p + t * K, w.p, s.p, ref.p + t * N, 1, N, K, nullptr);
+    auto serial = ref.get(8 * N);
+    cudaStream_t stream;
+    CHECK(cudaStreamCreate(&stream));
+    const int calls = bench ? ModelConfig::NUM_LAYERS : 1;
+    for (int rows = 2; rows <= 8; ++rows) {
+        cudaGraphExec_t exec[2];
+        for (int tuned : {0, 1}) {
+            CHECK(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal));
+            for (int i = 0; i < calls; ++i) {
+                B* out = y.p + 16;
+                if (tuned)
+                    launch_w8a16_linear(x.p, w.p, s.p, out, rows, N, K, stream, true);
+                else
+                    dispatch_verify_w8_rows(rows, [&]<int T>() {
+                        // The prior fixed-shape implementation for rows 4..8.
+                        // Rows 2..3 still compare unroll-2 to the generic loop.
+                        w8a16_linear_kernel<T, true, (T >= 4 ? 2 : 1), (T >= 4)><<<N/4, 128, 0, stream>>>(
+                            x.p, w.p, s.p, out, T, N, K);
+                    });
+            }
+            cudaGraph_t graph;
+            CHECK(cudaStreamEndCapture(stream, &graph));
+            CHECK(cudaGraphInstantiate(&exec[tuned], graph, nullptr, nullptr, 0));
+            CHECK(cudaGraphDestroy(graph));
+            CHECK(cudaMemsetAsync(y.p, 0xa5, capacity * sizeof(B), stream));
+            CHECK(cudaGraphLaunch(exec[tuned], stream));
+            CHECK(cudaStreamSynchronize(stream));
+            auto result = y.get(capacity);
+            for (int i = 0; i < capacity; ++i) {
+                uint16_t expected = (i >= 16 && i < 16 + rows*N)
+                    ? __bfloat16_as_ushort(serial[i-16]) : 0xa5a5;
+                if (__bfloat16_as_ushort(result[i]) != expected) {
+                    std::fprintf(stderr, "Attention projection rows=%d tuned=%d index=%d mismatch\n", rows, tuned, i);
+                    std::exit(1);
+                }
+            }
+        }
+        if (bench) time_graph_pair("w8_output", stream, exec, rows, calls);
+        for (auto graph : exec) CHECK(cudaGraphExecDestroy(graph));
+    }
+    CHECK(cudaStreamDestroy(stream));
+    puts("Swift W8 attention output vs serial decode, 2..8 rows and guards EXACT");
+}
+
+// Compare the verifier dispatch with the original fused pair, including the
+// rounded SiLU intermediate. The final mixer omits both injection pointers.
+static void test_hc_verify(bool bench) {
+    using namespace qwen4;
+    using BF = __nv_bfloat16;
+    constexpr int C = 4, H = 2048, D = C * H, R = 256, words = D * R / 4, scales = D * R / 128;
+    // Eight sets of projections cycle through 32 MiB of W8 weights.
+    const int banks = bench ? 8 : 1;
+    const int capacity = 8 * (bench ? 64 : 1);
+    Buffer<BF> input(capacity*D), up(8*D);
+    Buffer<uint32_t> down(banks*words), wup(banks*words);
+    Buffer<uint16_t> sd(banks*scales), su(banks*scales), inject(banks*C*D);
+    std::mt19937 rng(1201);
+    auto value = [&] { return (int(rng()%8193) - 4096) / 2048.f; };
+    std::vector<BF> x(capacity*D);
+    for (auto& v : x) v = __float2bfloat16(value());
+    for (size_t i = 0; i < x.size(); i += 129) {
+        // Alternate signs on zeros and the smallest BF16 subnormals.
+        x[i] = __ushort_as_bfloat16(((i & 1) << 15) | ((i >> 1) & 1));
+    }
+    input.put(x);
+    std::vector<uint32_t> w(banks*words);
+    for (auto* dst : {&down, &wup}) {
+        for (auto& v : w) v = rng();
+        dst->put(w);
+    }
+    std::vector<uint16_t> s(banks*scales);
+    for (auto* dst : {&sd, &su}) {
+        for (auto& v : s) v = 0x0400 + rng() % 0x1200; // finite positive FP16 scales
+        dst->put(s);
+    }
+    std::vector<uint16_t> gates(banks*C*D);
+    for (auto& v : gates) v = __bfloat16_as_ushort(__float2bfloat16(value()/64));
+    inject.put(gates);
+
+    struct Output {
+        Buffer<BF> mid, mixed;
+        Buffer<float> gates;
+        explicit Output(int n) : mid(n*R), mixed(n*H), gates(n*C) {}
+    } ref(capacity), got(capacity);
+    cudaStream_t stream;
+    CHECK(cudaStreamCreate(&stream));
+    for (int rows = 2; rows <= 8; ++rows) for (bool add : {false, true}) {
+        const int calls = bench && add && (rows <= 5 || rows == 8) ? 64 : 1;
+        const int n = calls * rows;
+        cudaGraphExec_t exec[2];
+        for (int tuned : {0, 1}) {
+            auto& out = tuned ? got : ref;
+            // A missing write must not inherit the previous shape's output.
+            const int poison = tuned ? 0xcd : 0xff;
+            CHECK(cudaMemsetAsync(out.mid.p, poison, n*R*sizeof(BF), stream));
+            CHECK(cudaMemsetAsync(out.mixed.p, poison, n*H*sizeof(BF), stream));
+            CHECK(cudaMemsetAsync(out.gates.p, poison, n*C*sizeof(float), stream));
+            CHECK(cudaStreamSynchronize(stream));
+            CHECK(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal));
+            for (int f = 0; f < calls; ++f) {
+                int b = f % banks, t = f * rows;
+                auto* in = input.p + t*D;
+                auto* dw = down.p + b*words;
+                auto* ds = sd.p + b*scales;
+                auto* uw = wup.p + b*words;
+                auto* us = su.p + b*scales;
+                auto* iw = add ? inject.p + b*C*D : nullptr;
+                auto* mid = out.mid.p + t*R;
+                auto* mixed = out.mixed.p + t*H;
+                auto* gate = add ? out.gates.p + t*C : nullptr;
+                int blocks = R + (add ? C : 0);
+                if (tuned) {
+                    launch_hc_mix_and_inject_w8(in, dw, ds, uw, us, iw, mid, up.p,
+                                                mixed, gate, rows, C, H, R, stream);
+                } else if (rows <= 5) {
+                    hc_down_silu_inject_w8_kernel<5><<<blocks, 256, 0, stream>>>(
+                        in, dw, ds, iw, mid, gate, rows, R, C, D);
+                    hc_up_sigmoid_mix_w8_kernel<5><<<H/8, 128, 0, stream>>>(
+                        mid, uw, us, in, mixed, rows, C, H, R);
+                } else {
+                    hc_down_silu_inject_w8_kernel<8><<<blocks, 256, 0, stream>>>(
+                        in, dw, ds, iw, mid, gate, rows, R, C, D);
+                    hc_up_sigmoid_mix_w8_kernel<8><<<H/8, 128, 0, stream>>>(
+                        mid, uw, us, in, mixed, rows, C, H, R);
+                }
+            }
+            cudaGraph_t graph;
+            CHECK(cudaStreamEndCapture(stream, &graph));
+            CHECK(cudaGraphInstantiate(&exec[tuned], graph, nullptr, nullptr, 0));
+            CHECK(cudaGraphDestroy(graph));
+            CHECK(cudaGraphLaunch(exec[tuned], stream));
+            CHECK(cudaStreamSynchronize(stream));
+        }
+        auto check = [&](const char* name, auto& a, auto& b, int count) {
+            auto expected = a.get(count), actual = b.get(count);
+            if (std::memcmp(expected.data(), actual.data(), count * sizeof(expected[0]))) {
+                fprintf(stderr, "HC %s mismatch rows=%d inject=%d\n", name, rows, int(add));
+                std::exit(1);
+            }
+        };
+        check("down", ref.mid, got.mid, n*R);
+        check("mix", ref.mixed, got.mixed, n*H);
+        if (add) check("injection", ref.gates, got.gates, n*C);
+        if (calls > 1) time_graph_pair("hc", stream, exec, rows, calls);
+        for (auto graph : exec) CHECK(cudaGraphExecDestroy(graph));
+    }
+    CHECK(cudaStreamDestroy(stream));
+    puts("HC W8 verifier rows 2..8, BF16 SiLU and mix, optional FP32 injection EXACT");
+}
+
+// Constant magnitudes make the normalized BF16 keys and queries exact.
+// Vary their signs to cover positive, negative and zero gate correlations.
+static void test_ple_gate() {
+    using namespace qwen4;
+    using BF = __nv_bfloat16;
+    constexpr int T = 3, C = ModelConfig::HC_COUNT, H = ModelConfig::HIDDEN_SIZE, D = C * H;
+    constexpr float eps = ModelConfig::RMS_EPS;
+    auto bits = [](float v) { return __bfloat16_as_ushort(__float2bfloat16(v)); };
+    std::vector<BF> q(T*D), k(T*D), v(T*H);
+    std::vector<uint16_t> wk(D), wq(D), wc(D), gated(T*D), normalized(T*D);
+    for (int t = 0; t < T; ++t) {
+        const float amplitude = float(1 << t);
+        for (int i = 0; i < H; ++i)
+            v[t*H+i] = __float2bfloat16(amplitude * (i & 1 ? -1.f : 1.f) * (i & 2 ? .5f : 1.f));
+        for (int s = 0; s < C; ++s) {
+            const float ks = (s+1) * .5f, qs = s & 1 ? .5f : 1.f;
+            const int positive = H/2 + 32*(s+t-2);
+            const float g = (2*positive-H) * ks * qs / std::sqrt(float(H));
+            const float root = std::copysign(std::sqrt(std::max(std::fabs(g), 1e-6f)), g);
+            const float gate = 1.f / (1.f + std::exp(-root));
+            // Half of each row has half the amplitude of the other half.
+            const float peak = __bfloat162float(__float2bfloat16(gate * amplitude));
+            const float inv = 1.f / std::sqrt(.625f * peak * peak + eps);
+            for (int i = 0; i < H; ++i) {
+                const int j = s*H+i, idx = t*D+j;
+                k[idx] = __float2bfloat16(float(s+1));
+                q[idx] = __float2bfloat16((i < positive ? 1.f : -1.f) * (t+1));
+                const float conv = .5f + .25f * ((s+i) % 4);
+                wk[j] = bits(ks-1.f);
+                wq[j] = bits(qs-1.f);
+                wc[j] = bits(conv-1.f);
+                const BF y = __float2bfloat16(gate * __bfloat162float(v[t*H+i]));
+                gated[idx] = __bfloat16_as_ushort(y);
+                normalized[idx] = bits(__bfloat162float(y) * inv * conv);
+            }
+        }
+    }
+    Buffer<BF> dq(T*D), dk(T*D), dv(T*H), dg(T*D), dn(T*D);
+    Buffer<uint16_t> dwk(D), dwq(D), dwc(D);
+    dq.put(q); dk.put(k); dv.put(v); dwk.put(wk); dwq.put(wq); dwc.put(wc);
+    for (int rows : {1, T}) {
+        CHECK(cudaMemset(dg.p, 0xff, rows*D*sizeof(BF)));
+        CHECK(cudaMemset(dn.p, 0xff, rows*D*sizeof(BF)));
+        launch_ple_gate_and_norm(dq.p, dk.p, dv.p, dwk.p, dwq.p, dwc.p,
+                                 dg.p, dn.p, rows, C, H, eps, 0);
+        CHECK(cudaGetLastError());
+        auto gate = dg.get(rows*D), norm = dn.get(rows*D);
+        for (int i = 0; i < rows*D; ++i) {
+            if (__bfloat16_as_ushort(gate[i]) != gated[i] || __bfloat16_as_ushort(norm[i]) != normalized[i]) {
+                fprintf(stderr, "PLE mismatch rows=%d token=%d stream=%d channel=%d\n",
+                        rows, i/D, i/H%C, i%H);
+                std::exit(1);
+            }
+        }
+    }
+    puts("PLE gated and normalized BF16 outputs, rows 1 and 3 EXACT");
 }
 
 // A half-ulp tie at expert 8. The one-warp path adds 1 + 2^-24 first.
@@ -387,7 +858,7 @@ template<int MODE> static void test_attention(std::mt19937& rng) {
     std::vector<uint16_t> scales(L*2, __half_as_ushort(__float2half(0.007f)));
     std::vector<int32_t> ns = {0,1,7,31,65,257,2049,2051}, sel(T*S, -1), table(L/16);
     for (int i=0; i<L/16; ++i) table[i] = L/16-1-i;
-    for (int t=0; t<T; ++t) for (int j=0; j<ns[t]; ++j) if (j%13) sel[t*S+j] = (j*17)%L;
+    for (int t=0; t<T; ++t) for (int j=0; j<ns[t]; ++j) if (j%13 || t == 6) sel[t*S+j] = (j*17)%L;
     Buffer<__nv_bfloat16> dq(q.size()), dg(gate.size()), dk(kv.size()), tuned(T*H), ref(T*H);
     Buffer<uint8_t> dc(codes.size()); Buffer<uint16_t> ds(scales.size());
     Buffer<int32_t> dns(T), dsel(sel.size()), dt(table.size());
@@ -401,16 +872,16 @@ template<int MODE> static void test_attention(std::mt19937& rng) {
         qsa_sparse_gqa_kernel<MODE,8><<<dim3(16,T),256>>>(dq.p,dg.p,cache,cache,ds.p,ds.p,dsel.p,dns.p,T,S,tuned.p,bt);
         qsa_sparse_gqa_kernel<MODE,1><<<dim3(16,T),32>>>(dq.p,dg.p,cache,cache,ds.p,ds.p,dsel.p,dns.p,T,S,ref.p,bt);
         CHECK(cudaDeviceSynchronize()); compare("striped QSA vs serial reference", tuned, ref, T*H);
-        if constexpr (MODE == 4) {
+        {
             auto a = tuned.get(T*H);
             qsa_sparse_gqa_kernel<MODE,8,4><<<dim3(4,T),256>>>(
                 dq.p,dg.p,cache,cache,ds.p,ds.p,dsel.p,dns.p,T,S,tuned.p,bt);
             auto b = tuned.get(T*H);
             if (std::memcmp(a.data(), b.data(), T*H*sizeof(a[0]))) {
-                fprintf(stderr, "K8V5 grouped prefill differs (paged=%d)\n", paged);
+                fprintf(stderr, "QSA grouped prefill differs (mode=%d paged=%d)\n", MODE, paged);
                 std::exit(1);
             }
-            CHECK(cudaMemset(dsplit.p, 0, split_size*sizeof(float)));
+            if constexpr (MODE == 4) CHECK(cudaMemset(dsplit.p, 0, split_size*sizeof(float)));
         }
         qsa_sparse_gqa_splitk_kernel<MODE,splits><<<dim3(2,splits,T),256>>>(dq.p,cache,cache,ds.p,ds.p,dsel.p,dns.p,T,S,dsplit.p,bt);
         qsa_sparse_gqa_splitk_merge_kernel<MODE,splits><<<dim3(16,T),32>>>(dsplit.p,dg.p,T,tuned.p);
@@ -432,6 +903,130 @@ template<int MODE> static void test_attention(std::mt19937& rng) {
             printf("K8V5 grouped prefill, tiled 40 splits and parallel merge paged=%d EXACT\n", paged);
         }
     }
+}
+
+// Exercise both implementations directly so a dispatch change cannot turn
+// the comparison into two calls to the same kernel.
+template<int MODE> static void test_qsa_pair(bool bench) {
+    using namespace qwen4;
+    using BF = __nv_bfloat16;
+    constexpr int T = 8, S = ModelConfig::IDX_MAX_SELECTED, L = 8192;
+    constexpr int H = ModelConfig::ATTN_Q_DIM, heads = ModelConfig::ATTN_Q_HEADS;
+    constexpr int slots = L * ModelConfig::ATTN_KV_HEADS, pages = L / ModelConfig::KV_BLOCK_SIZE;
+    constexpr int splits = 40, stride = heads * splits * 260;
+    std::mt19937 rng(1751);
+    auto bf = [&] { return __float2bfloat16((int(rng() % 4097) - 2048) / 2048.f); };
+    Buffer<BF> q(T*H), gate(T*H), ref(T*H), got(T*H);
+    for (auto* d : {&q, &gate}) {
+        std::vector<BF> x(T*H);
+        std::generate(x.begin(), x.end(), bf);
+        d->put(x);
+    }
+    // Independent K/V data and scales catch swapped or mis-strided loads.
+    constexpr int words = slots * (MODE == 0 ? 256 : 128);
+    Buffer<uint16_t> k(words), v(words), ks(slots), vs(slots);
+    for (auto* d : {&k, &v}) {
+        std::vector<uint16_t> x(words);
+        for (auto& a : x) a = MODE == 0 ? __bfloat16_as_ushort(bf()) : uint16_t(rng());
+        d->put(x);
+    }
+    for (auto* d : {&ks, &vs}) {
+        std::vector<uint16_t> x(slots);
+        float scale = 0.007f;
+        if (MODE == 2 || (MODE == 3 && d == &vs)) scale = 0.5f;
+        if (MODE == 4 && d == &vs) scale = 0.05f;
+        for (auto& a : x) a = __half_as_ushort(__float2half(scale * (128 + rng()%256) / 256.f));
+        d->put(x);
+    }
+    Buffer<int> indices(T*S), counts(T), table(pages);
+    std::vector<int> sel(T*S), map(pages);
+    for (int b = 0; b < pages; ++b) map[b] = (73*b + 39) % pages;
+    table.put(map);
+    Buffer<float> partial(T*stride), tiled(T*stride);
+    cudaStream_t stream;
+    CHECK(cudaStreamCreate(&stream));
+    auto run = [&](int rows, int length, bool paged) {
+        const int calls = !bench ? 1 : length == 128 ? 32 : 8;
+        if (bench) counts.put(std::vector<int>(rows, length));
+        else counts.put({0, 1, 7, 39, 40, 321, 2048, S});
+        // Four contiguous positions per selected block, including a tail.
+        for (int t = 0; t < rows; ++t) for (int j = 0; j < S; ++j) {
+            int group = j / 4 * (L / 4 - 1) / (length / 4);
+            sel[t*S+j] = (j >= length || (!bench && (j+t)%13 == 5)) ? -1 : 4*group + j%4;
+        }
+        indices.put(sel);
+        cudaGraphExec_t exec[2];
+        auto capture = [&]<bool tuned>() {
+            auto* tmp = tuned ? tiled.p : partial.p;
+            auto* out = tuned ? got.p : ref.p;
+            // Both kernels leave two padding floats untouched per split.
+            CHECK(cudaMemsetAsync(tmp, 0xa5, rows*stride*sizeof(float), stream));
+            CHECK(cudaMemsetAsync(out, tuned ? 0xcd : 0xff, rows*H*sizeof(BF), stream));
+            CHECK(cudaStreamSynchronize(stream));
+            CHECK(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal));
+            for (int i = 0; i < calls; ++i) {
+                qsa_sparse_gqa_splitk_kernel<MODE,splits,tuned><<<dim3(2,splits,rows),256,0,stream>>>(
+                    q.p, k.p, v.p, MODE ? ks.p : nullptr, MODE ? vs.p : nullptr,
+                    indices.p, counts.p, rows, S, tmp, paged ? table.p : nullptr);
+                qsa_sparse_gqa_splitk_merge_kernel<MODE,splits,tuned><<<dim3(heads,rows),tuned ? 256 : 32,0,stream>>>(
+                    tmp, gate.p, rows, out);
+            }
+            cudaGraph_t graph;
+            CHECK(cudaStreamEndCapture(stream, &graph));
+            CHECK(cudaGraphInstantiate(&exec[tuned], graph, nullptr, nullptr, 0));
+            CHECK(cudaGraphDestroy(graph));
+            CHECK(cudaGraphLaunch(exec[tuned], stream));
+            CHECK(cudaStreamSynchronize(stream));
+        };
+        capture.template operator()<false>();
+        capture.template operator()<true>();
+        auto compare_bits = [&](const char* part, auto& a, auto& b, int n) {
+            auto x = a.get(n), y = b.get(n);
+            if (std::memcmp(x.data(), y.data(), n*sizeof(x[0]))) {
+                fprintf(stderr, "QSA %s mismatch mode=%d rows=%d selected=%d paged=%d\n",
+                        part, MODE, rows, length, paged);
+                std::exit(1);
+            }
+        };
+        compare_bits("split", partial, tiled, rows*stride);
+        compare_bits("merge", ref, got, rows*H);
+        if (!bench && !paged) {
+            // Empty, invalid and masked splits must not read stale values.
+            auto poison = partial.get(rows*stride);
+            for (int h = 0; h < rows*heads; ++h) {
+                for (int i : {0, 2, 33}) {
+                    float* p = poison.data() + (h*splits + i)*260;
+                    std::fill_n(p, 256, NAN);
+                    p[256] = -FLT_MAX;
+                    p[257] = i == 0 ? NAN : i == 2 ? 0.f : -1.f;
+                }
+            }
+            partial.put(poison);
+            qsa_sparse_gqa_splitk_merge_kernel<MODE,splits><<<dim3(heads,rows),32>>>(
+                partial.p, gate.p, rows, ref.p);
+            qsa_sparse_gqa_splitk_merge_kernel<MODE,splits,true><<<dim3(heads,rows),256>>>(
+                partial.p, gate.p, rows, got.p);
+            compare_bits("invalid split", ref, got, rows*H);
+        }
+        if (bench) {
+            char label[64];
+            std::snprintf(label, sizeof(label), "qsa mode=%d selected=%d paged=%d", MODE, length, paged);
+            time_graph_pair(label, stream, exec, rows, calls);
+        }
+        for (auto graph : exec) CHECK(cudaGraphExecDestroy(graph));
+    };
+    if (bench) {
+        for (int length : {128, 1024, S}) for (int rows : {1, 3, 8}) run(rows, length, true);
+    } else {
+        for (bool paged : {false, true}) run(T, S, paged);
+        printf("QSA mode=%d flat and paged, tiled 40 splits and parallel merge EXACT\n", MODE);
+    }
+    CHECK(cudaStreamDestroy(stream));
+}
+
+static void test_qsa_pairs(bool bench) {
+    test_qsa_pair<0>(bench); test_qsa_pair<1>(bench); test_qsa_pair<2>(bench);
+    test_qsa_pair<3>(bench); test_qsa_pair<4>(bench);
 }
 
 static void test_expert_offsets() {
@@ -503,8 +1098,8 @@ static void test_paired_experts(std::mt19937& rng) {
     x.put(hx); scales.put(hs);
     moe_gate_up_routes_kernel<2><<<dim3(I/4,E),128>>>(x.p, offsets.p, ids.p, w.p, scales.p, ref.p);
     CHECK(cudaMemset(got.p, 0xff, T*K*I*2));
-    moe_grouped_gate_up_mma_kernel<<<dim3(I/64,E),128>>>(
-        x.p, offsets.p, ids.p, w.p, scales.p, got.p, H, I, K);
+    moe_grouped_gate_up_mma_kernel<<<dim3(I/64,moe_prefill_slots(E,T*K)),128>>>(
+        x.p, offsets.p, ids.p, w.p, scales.p, got.p, H, I, K, E);
     a = ref.get(T*K*I); b = got.get(T*K*I);
     if (std::memcmp(a.data(), b.data(), a.size()*sizeof(a[0]))) std::exit(1);
 
@@ -669,17 +1264,34 @@ static void test_indexer_grid(std::mt19937& rng, bool radix) {
     }
 }
 
-static void test_compact_commit(std::mt19937& rng) {
-    constexpr int nk = 2, nv = 4, d = 128, steps = 8, layers = 3;
-    auto random = [&](size_t count) {
+// Replay every accepted prefix in FP32. The state multiply rounds before
+// the rank-one update. Comparing bytes also checks signed zeros and guards.
+static void check_gdn_commit(std::mt19937& rng, int nk, int nv, int d, int layers,
+                             int steps, int pad, bool bench) {
+    using namespace qwen4;
+    auto random = [&](size_t count, float lo, float hi) {
         std::vector<float> v(count);
-        for (auto& f : v) f = std::uniform_real_distribution<float>(-1, 1)(rng);
+        std::uniform_real_distribution<float> dist(lo, hi);
+        for (auto& f : v) f = dist(rng);
         return v;
     };
-    auto initial = random(layers*nv*d*d), decay = random(layers*steps*nv);
-    auto keys = random(layers*steps*nk*d), delta = random(layers*steps*nv*d);
-    Buffer<float> src(initial.size()), dst(initial.size()), a(decay.size()), k(keys.size()), b(delta.size());
-    a.put(decay); k.put(keys); b.put(delta);
+    const size_t cells = size_t(layers)*nv*d*d, count = cells + 2*pad, bytes = count*sizeof(float);
+    auto initial = random(count, -1.f, 1.f), decay = random(layers*steps*nv, .75f, 1.f);
+    auto keys = random(layers*steps*nk*d, -.125f, .125f);
+    auto delta = random(layers*steps*nv*d, -.125f, .125f);
+    std::memset(initial.data(), 0xff, pad*sizeof(float));
+    std::memset(initial.data()+pad+cells, 0xff, pad*sizeof(float));
+    // The first three probes distinguish -0, an unfused key*delta, and
+    // an incorrectly contracted state*decay. Both heads share one key.
+    constexpr float eps = 0x1p-23f;
+    initial[pad] = -0.f; initial[pad+1] = 1.f; initial[pad+d*d+d+2] = 1.f + eps;
+    decay[0] = 1.f; decay[1] = 1.f - eps;
+    keys[0] = 1.f + eps; keys[1] = 1.f;
+    delta[0] = -0.f; delta[1] = eps - 1.f; delta[d+2] = -1.f;
+    Buffer<float> seed(count), src(count), dst(count), a(decay.size()), k(keys.size()), b(delta.size());
+    seed.put(initial); a.put(decay); k.put(keys); b.put(delta);
+    cudaStream_t stream;
+    CHECK(cudaStreamCreate(&stream));
     auto expected = initial;
     for (int t = 0; t < steps; ++t) {
         for (int l = 0; l < layers; ++l) {
@@ -687,21 +1299,83 @@ static void test_compact_commit(std::mt19937& rng) {
             for (int h = 0; h < nv; ++h)
                 for (int row = 0; row < d; ++row)
                     for (int v = 0; v < d; ++v) {
-                        float& cell = expected[((l*nv + h)*d + row)*d + v];
+                        float& cell = expected[pad + ((l*nv + h)*d + row)*d + v];
                         cell = std::fma(keys[(r*nk + h/(nv/nk))*d + row],
                                         delta[(r*nv + h)*d + v], cell * decay[r*nv + h]);
                     }
         }
-        for (auto* out : {&dst, &src}) {
-            src.put(initial);
-            qwen4::launch_commit_compact_gdn(src.p, a.p, k.p, b.p, out->p, nk, nv, d, t+1, nullptr, layers, steps);
-            CHECK(cudaGetLastError());
-            if (out->get(expected.size()) != expected) {
-                fprintf(stderr, "Compact GDN mismatch at %d steps, alias=%d\n", t+1, out == &src);
-                std::exit(1);
+        const int keep = t + 1;
+        for (bool alias : {true, false}) {
+            auto& out = alias ? src : dst;
+            auto reset = [&] {
+                CHECK(cudaMemcpyAsync(src.p, seed.p, bytes, cudaMemcpyDeviceToDevice, stream));
+                if (!alias) CHECK(cudaMemsetAsync(dst.p, 0xff, bytes, stream));
+            };
+            auto run = [&](bool tuned) {
+                if (tuned)
+                    launch_commit_compact_gdn(src.p+pad, a.p, k.p, b.p, out.p+pad,
+                                              nk, nv, d, keep, stream, layers, steps);
+                else
+                    commit_compact_gdn_kernel<<<dim3((d+1)/2, nv, layers), dim3(d, 2), 0, stream>>>(
+                        src.p+pad, a.p, k.p, b.p, out.p+pad, nk, nv, d, keep, steps);
+            };
+            for (int tuned = bench ? 0 : 1; tuned <= 1; ++tuned) {
+                reset();
+                run(tuned);
+                CHECK(cudaGetLastError());
+                CHECK(cudaStreamSynchronize(stream));
+                auto got = out.get(count);
+                if (std::memcmp(got.data(), expected.data(), bytes)) {
+                    size_t i = 0;
+                    while (i < count && !std::memcmp(&got[i], &expected[i], sizeof(float))) ++i;
+                    fprintf(stderr, "Compact GDN d=%d layers=%d keep=%d pad=%d alias=%d tuned=%d "
+                                    "mismatch at %zu, expected %a got %a\n",
+                            d, layers, keep, pad, alias, tuned, i, expected[i], got[i]);
+                    std::exit(1);
+                }
+                if (!alias && std::memcmp(src.get(count).data(), initial.data(), bytes)) {
+                    fprintf(stderr, "Compact GDN modified distinct backup at keep=%d\n", keep);
+                    std::exit(1);
+                }
             }
+            if (!bench) continue;
+            // Production commits run after acceptance, outside graph replay.
+            // Give both variants identical initial state for every sample.
+            constexpr int calls = 4;
+            cudaEvent_t start, stop;
+            CHECK(cudaEventCreate(&start));
+            CHECK(cudaEventCreate(&stop));
+            for (int pair = -2; pair < 12; ++pair) {
+                for (int order : {0, 1}) {
+                    const int tuned = (pair & 1) ^ order;
+                    reset();
+                    CHECK(cudaEventRecord(start, stream));
+                    for (int i = 0; i < calls; ++i) run(tuned);
+                    CHECK(cudaEventRecord(stop, stream));
+                    CHECK(cudaEventSynchronize(stop));
+                    float ms;
+                    CHECK(cudaEventElapsedTime(&ms, start, stop));
+                    if (pair >= 0)
+                        printf("commit alias=%d keep=%d pair=%d order=%d tuned=%d calls=%d us=%.6f\n",
+                               alias, keep, pair, order, tuned, calls, ms*1000.0/calls);
+                }
+            }
+            CHECK(cudaEventDestroy(start));
+            CHECK(cudaEventDestroy(stop));
         }
     }
+    CHECK(cudaStreamDestroy(stream));
+    printf("Compact GDN layers=%d heads=%d/%d d=%d pad=%d cells=%zu separate and in-place 1..%d EXACT\n",
+           layers, nk, nv, d, pad, cells, steps);
+}
+
+static void test_compact_commit(std::mt19937& rng) {
+    using C = qwen4::ModelConfig;
+    constexpr int steps = 8, layers = 3;
+    check_gdn_commit(rng, 2, 4, 128, layers, steps, 4, false);
+    check_gdn_commit(rng, 2, 4, 37, layers, 5, 4, false);
+    for (int pad : {64, 1}) // preserve cudaMalloc alignment or offset by one float
+        check_gdn_commit(rng, C::LIN_K_HEADS, C::LIN_V_HEADS, C::LIN_HEAD_DIM, 1, steps, pad, false);
     constexpr int channels = 257;
     for (int len : {3, 9}) {
         std::vector<__nv_bfloat16> conv(layers*channels*len), raw(layers*steps*channels);
@@ -734,13 +1408,54 @@ static void test_compact_commit(std::mt19937& rng) {
     puts("Multi-layer compact GDN and convolution commit, separate and in-place, 1..8 steps EXACT");
 }
 
-int main() {
+int main(int argc, char** argv) {
+    if (argc == 2 && !std::strcmp(argv[1], "--racecheck-ple")) {
+        test_ple_gate();
+        test_w8_prefill(false, true);
+        test_w8_hc_down(true);
+        return 0;
+    }
+    if (argc == 2 && !std::strcmp(argv[1], "--bench-hc")) {
+        test_hc_verify(true);
+        return 0;
+    }
+    if (argc == 2 && !std::strcmp(argv[1], "--bench-hc-single")) {
+        test_hyper_connections(true);
+        return 0;
+    }
+    if (argc == 2 && !std::strcmp(argv[1], "--bench-w8-output")) {
+        test_w8_attention_output(true);
+        return 0;
+    }
+    if (argc == 2 && !std::strcmp(argv[1], "--bench-w8-prompt")) {
+        test_w8_prefill(true);
+        return 0;
+    }
+    if (argc == 2 && !std::strcmp(argv[1], "--bench-qsa")) {
+        test_qsa_pairs(true);
+        return 0;
+    }
+    if (argc == 2 && !std::strcmp(argv[1], "--bench-commit")) {
+        using C = qwen4::ModelConfig;
+        std::mt19937 rng(43127);
+        check_gdn_commit(rng, C::LIN_K_HEADS, C::LIN_V_HEADS, C::LIN_HEAD_DIM, C::NUM_LINEAR, 8, 64, true);
+        return 0;
+    }
+    if (argc != 1) {
+        fprintf(stderr, "Usage: %s [--bench-hc|--bench-hc-single|--bench-qsa|--bench-commit|--bench-w8-output|--bench-w8-prompt|--racecheck-ple]\n", argv[0]);
+        return 2;
+    }
     std::mt19937 rng(721);
     test_mixed_layout(); test_argmax(); test_long_row(rng); test_router(rng); test_hyper_connections();
+    test_hc_verify(false);
+    test_ple_gate();
     test_router_order();
     test_attention<0>(rng); test_attention<1>(rng); test_attention<2>(rng);
     test_expert_offsets(); test_paired_experts(rng); test_indexer_grid(rng, false); test_indexer_grid(rng, true);
-    test_compact_commit(rng); test_w8_prompt_tiles(); test_w8_verify(rng);
+    test_compact_commit(rng); test_w8_prompt_tiles(2049); test_w8_prompt_tiles(2048);
+    test_w8_prefill(false); test_w8_verify(rng); test_w8_hc_down();
+    test_w8_attention_output(false);
     test_attention<3>(rng); test_attention<4>(rng);
+    test_qsa_pairs(false);
     puts("ALL DECODE REDUCTION TESTS PASSED");
 }

@@ -3,6 +3,7 @@
 #include "model.hpp"
 #include <fstream>
 #include "tokenizer.hpp"
+#include "../../common/bench_tokens.hpp"
 
 #include <chrono>
 #include <cmath>
@@ -209,7 +210,7 @@ int run_bench(qwen::QwenEngine& engine, int mtp_steps, float temp, bool spec_suf
             }
             std::printf("]");
         }
-        std::printf("\n");
+        std::printf(" hash=%016llx\n", cuda_engines::token_digest(out));
     }
     return 0;
 }
@@ -240,7 +241,12 @@ int run_repl(qwen::QwenEngine& engine, int mtp_steps, bool spec_suffix, int reas
         if (line == "/think") { think = true; std::printf("[think=on]\n"); continue; }
         if (line == "/nothink") { think = false; std::printf("[think=off]\n"); continue; }
         if (line.rfind("/temp ", 0) == 0) {
-            temp = std::strtof(line.c_str() + 6, nullptr);
+            const float value = std::strtof(line.c_str() + 6, nullptr);
+            if (!qwen::GenParams::valid_temperature(value)) {
+                std::fprintf(stderr, "Invalid sampling temperature or reciprocal\n");
+                continue;
+            }
+            temp = value;
             std::printf("[temp=%.2f]\n", temp);
             continue;
         }
@@ -328,6 +334,16 @@ int main(int argc, char** argv) {
             }
             return argv[++i];
         };
+        auto next_float = [&](const char* flag) {
+            const auto raw = next_val(flag);
+            char* end;
+            const float value = std::strtof(raw.c_str(), &end);
+            if (end == raw.c_str() || *end || !std::isfinite(value)) {
+                std::fprintf(stderr, "Expected a finite number for %s\n", flag);
+                std::exit(1);
+            }
+            return value;
+        };
         if (a == "--help" || a == "-h") { print_usage(argv[0]); return 0; }
         else if (a == "--model") model_dir = next_val("--model");
         else if (a == "--qbin") qbin_path = next_val("--qbin");
@@ -365,10 +381,10 @@ int main(int argc, char** argv) {
         else if (a == "--spec-suffix") { spec_suffix = true; srv_cfg.default_spec_suffix = true; }
         else if (a == "--prompt") prompt_text = next_val("--prompt");
         else if (a == "--max-tokens") max_tokens = std::atoi(next_val("--max-tokens").c_str());
-        else if (a == "--temp") temp = std::strtof(next_val("--temp").c_str(), nullptr);
-        else if (a == "--top-p") top_p = std::strtof(next_val("--top-p").c_str(), nullptr);
+        else if (a == "--temp") temp = next_float("--temp");
+        else if (a == "--top-p") top_p = next_float("--top-p");
         else if (a == "--top-k") top_k = std::atoi(next_val("--top-k").c_str());
-        else if (a == "--min-p") min_p = std::strtof(next_val("--min-p").c_str(), nullptr);
+        else if (a == "--min-p") min_p = next_float("--min-p");
         else if (a == "--think") { think = true; srv_cfg.default_think = true; }
         else if (a == "--reasoning-budget") {
             reasoning_budget = std::atoi(next_val("--reasoning-budget").c_str());
@@ -379,11 +395,11 @@ int main(int argc, char** argv) {
         else if (a == "--host") srv_cfg.host = next_val("--host");
         else if (a == "--port") srv_cfg.port = std::atoi(next_val("--port").c_str());
         else if (a == "--served-model-name") srv_cfg.served_model_name = next_val("--served-model-name");
-        else if (a == "--default-temp") srv_cfg.default_temp = std::strtof(next_val("--default-temp").c_str(), nullptr);
-        else if (a == "--default-top-p") srv_cfg.default_top_p = std::strtof(next_val("--default-top-p").c_str(), nullptr);
+        else if (a == "--default-temp") srv_cfg.default_temp = next_float("--default-temp");
+        else if (a == "--default-top-p") srv_cfg.default_top_p = next_float("--default-top-p");
         else if (a == "--default-top-k") srv_cfg.default_top_k = std::atoi(next_val("--default-top-k").c_str());
-        else if (a == "--default-min-p") srv_cfg.default_min_p = std::strtof(next_val("--default-min-p").c_str(), nullptr);
-        else if (a == "--default-presence-penalty") srv_cfg.default_presence_penalty = std::strtof(next_val("--default-presence-penalty").c_str(), nullptr);
+        else if (a == "--default-min-p") srv_cfg.default_min_p = next_float("--default-min-p");
+        else if (a == "--default-presence-penalty") srv_cfg.default_presence_penalty = next_float("--default-presence-penalty");
         else if (a == "--default-max-tokens") srv_cfg.default_max_tokens = std::atoi(next_val("--default-max-tokens").c_str());
         else if (a == "--api-key") srv_cfg.api_key = next_val("--api-key");
         else if (a == "--verify-golden") do_verify = true;
@@ -395,6 +411,10 @@ int main(int argc, char** argv) {
         }
     }
 
+    if (!qwen::GenParams::valid_temperature(temp) || !qwen::GenParams::valid_temperature(srv_cfg.default_temp)) {
+        std::fprintf(stderr, "Invalid sampling temperature or reciprocal\n");
+        return 1;
+    }
     if (do_self_test) return run_self_test();
 
     if (!pack_out.empty()) {
@@ -422,7 +442,10 @@ int main(int argc, char** argv) {
         }
     }
 
-    qwen::QwenEngine engine;
+    // Only HTTP can submit concurrent requests. DFlash has one set of draft rings.
+    const bool batch = do_serve && !do_verify && !do_bench && dflash2_path.empty();
+    using Batching = qwen::QwenEngine::Batching;
+    qwen::QwenEngine engine(batch ? Batching::Automatic : Batching::Single);
     if (!vision_path.empty() && !engine.load_vision(vision_path)) {
         std::fprintf(stderr,"Could not load vision weights from %s\n",vision_path.c_str());
         return 1;

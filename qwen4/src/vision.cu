@@ -1,5 +1,7 @@
-#include "../../common/qwen_vision_linear.cuh"
+#include "../../common/qwen_vision_attention.cuh"
+#include "../../common/vision_linear.cuh"
 #include "vision.hpp"
+#include "../../common/vision_preprocess.hpp"
 #include "safetensors.hpp"
 
 #include <algorithm>
@@ -9,7 +11,6 @@
 #include <cstring>
 #include <fstream>
 #include <memory>
-#include <mma.h>
 #include <numeric>
 #include <stdexcept>
 #include <string_view>
@@ -129,14 +130,16 @@ __global__ void vision_layernorm_kernel(const __nv_bfloat16* __restrict__ x,
 using BF = __nv_bfloat16;
 using V = VisionConfig;
 
-__device__ void patch_coords(int patch, int cols, int& r, int& c) {
-    r = patch / (4 * cols) * 2 + patch % 4 / 2;
-    c = patch / 4 % cols * 2 + patch % 2;
-}
+namespace attention = cuda_engines::qwen_vision;
+static_assert(V::HIDDEN == attention::HIDDEN && V::NUM_HEADS == attention::HEADS);
+// Workspace::count also has to accommodate patch embedding, MLP and merger.
+static_assert(V::PATCH_DIM <= 3 * attention::HEADS * attention::STRIDE);
+static_assert(V::INTER <= V::HIDDEN + 3 * attention::HEADS * attention::STRIDE);
+static_assert(V::MERGER_IN == 4 * V::HIDDEN);
 
 __global__ void add_position(BF* x, const BF* table, int rows, int cols) {
     int p = blockIdx.x, r, c;
-    patch_coords(p, cols, r, c);
+    attention::patch_coords(p, cols, r, c);
     float y = r * 47.f / (rows * 2 - 1), u = c * 47.f / (cols * 2 - 1);
     int y0 = int(y), x0 = int(u), y1 = min(47, y0 + 1), x1 = min(47, x0 + 1);
     y -= y0;
@@ -151,120 +154,16 @@ __global__ void add_position(BF* x, const BF* table, int rows, int cols) {
     }
 }
 
-__global__ void vision_rope(BF* qkv, int cols) {
-    int patch = blockIdx.x, r, c;
-    patch_coords(patch, cols, r, c);
-    int pair = threadIdx.x;
-    if (pair >= 36) return;
-    float angle = (pair < 18 ? r : c) * powf(10000.f, -(pair % 18) / 18.f);
-    float sn, cs;
-    sincosf(angle, &sn, &cs);
-    BF* x = qkv + patch * 3 * V::HIDDEN + blockIdx.y * 72;
-    float a = x[pair], b = x[pair + 36];
-    x[pair] = __float2bfloat16(a * cs - b * sn);
-    x[pair + 36] = __float2bfloat16(b * cs + a * sn);
-}
-
-// Zero-pad head dimension 72 to 80 for 16x16x16 tensor-core tiles.
-constexpr int HEAD_STRIDE = 80;
-constexpr int QUERY_CHUNK = 128;
-namespace wm = nvcuda::wmma;
-using AFragment = wm::fragment<wm::matrix_a, 16, 16, 16, BF, wm::row_major>;
-using Accumulator = wm::fragment<wm::accumulator, 16, 16, 16, float>;
-
-__global__ void pack_heads(const BF* qkv, BF* heads, int rows, int pitch) {
-    int r = blockIdx.x, h = blockIdx.y, part = blockIdx.z;
-    int d = threadIdx.x;
-    if (d >= HEAD_STRIDE) return;
-    BF* dest = heads + ((part * V::NUM_HEADS + h) * size_t(pitch) + r) * HEAD_STRIDE;
-    dest[d] = r < rows && d < 72 ? qkv[(3 * r + part) * V::HIDDEN + h * 72 + d] : __float2bfloat16(0.f);
-}
-
-// Scores are held only for the current chunk of queries. Reproduce eager
-// attention's BF16 matmul and scale before the float softmax.
-__global__ void attention_scores(const BF* heads, BF* scores, int start, int pitch) {
-    int h = blockIdx.z, q = blockIdx.y * 16, k = blockIdx.x * 16;
-    const BF* base = heads + size_t(h) * pitch * HEAD_STRIDE;
-    const BF* keys = base + size_t(V::NUM_HEADS) * pitch * HEAD_STRIDE;
-    Accumulator acc;
-    wm::fill_fragment(acc, 0.f);
-    for (int d = 0; d < HEAD_STRIDE; d += 16) {
-        AFragment a;
-        wm::fragment<wm::matrix_b, 16, 16, 16, BF, wm::col_major> b;
-        wm::load_matrix_sync(a, base + (start + q) * HEAD_STRIDE + d, HEAD_STRIDE);
-        wm::load_matrix_sync(b, keys + k * HEAD_STRIDE + d, HEAD_STRIDE);
-        wm::mma_sync(acc, a, b, acc);
-    }
-    __shared__ __align__(32) float tile[256];
-    wm::store_matrix_sync(tile, acc, 16, wm::mem_row_major);
-    __syncwarp();
-    for (int i = threadIdx.x; i < 256; i += 32) {
-        float dot = float(__float2bfloat16(tile[i]));
-        scores[(size_t(h) * QUERY_CHUNK + q + i / 16) * pitch + k + i % 16] =
-            __float2bfloat16(dot * rsqrtf(72.f));
-    }
-}
-
-__global__ void attention_softmax(BF* scores, int rows, int pitch) {
-    BF* row = scores + (size_t(blockIdx.y) * QUERY_CHUNK + blockIdx.x) * pitch;
-    __shared__ float scratch[128];
-    int tid = threadIdx.x;
-    float peak = -INFINITY;
-    for (int k = tid; k < rows; k += 128)
-        peak = fmaxf(peak, float(row[k]));
-    scratch[tid] = peak;
-    __syncthreads();
-    for (int n = 64; n; n /= 2) {
-        if (tid < n) scratch[tid] = fmaxf(scratch[tid], scratch[tid + n]);
-        __syncthreads();
-    }
-    peak = scratch[0];
-    __syncthreads();
-    float sum = 0;
-    for (int k = tid; k < rows; k += 128)
-        sum += expf(float(row[k]) - peak);
-    scratch[tid] = sum;
-    __syncthreads();
-    for (int n = 64; n; n /= 2) {
-        if (tid < n) scratch[tid] += scratch[tid + n];
-        __syncthreads();
-    }
-    for (int k = tid; k < pitch; k += 128)
-        row[k] = __float2bfloat16(k < rows ? expf(float(row[k]) - peak) / scratch[0] : 0.f);
-}
-
-__global__ void attention_values(const BF* scores, const BF* values, BF* out, int start, int rows, int pitch) {
-    int h = blockIdx.z, q = blockIdx.y * 16, d = blockIdx.x * 16;
-    scores += (size_t(h) * QUERY_CHUNK + q) * pitch;
-    values += size_t(h) * pitch * HEAD_STRIDE + d;
-    Accumulator acc;
-    wm::fill_fragment(acc, 0.f);
-    for (int k = 0; k < pitch; k += 16) {
-        AFragment a;
-        wm::fragment<wm::matrix_b, 16, 16, 16, BF, wm::row_major> b;
-        wm::load_matrix_sync(a, scores + k, pitch);
-        wm::load_matrix_sync(b, values + k * HEAD_STRIDE, HEAD_STRIDE);
-        wm::mma_sync(acc, a, b, acc);
-    }
-    __shared__ __align__(32) float tile[256];
-    wm::store_matrix_sync(tile, acc, 16, wm::mem_row_major);
-    __syncwarp();
-    for (int i = threadIdx.x; i < 256; i += 32) {
-        int feature = d + i % 16, row = start + q + i / 16;
-        if (feature < 72 && row < rows) out[row * V::HIDDEN + h * 72 + feature] = __float2bfloat16(tile[i]);
-    }
-}
-
 __global__ void residual(BF* x, const BF* y, int n) {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) x[i] += y[i];
 }
 
-__global__ void gelu(BF* x, int n, bool exact) {
+__global__ void merger_gelu(BF* x, int n) {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n) return;
     float v = x[i];
-    float g = exact ? erff(v * 0.7071067812f) : tanhf(0.7978845608f * (v + 0.044715f * v * v * v));
+    float g = erff(v * 0.7071067812f);
     x[i] = __float2bfloat16(0.5f * v * (1.f + g));
 }
 
@@ -358,34 +257,8 @@ bool decode_and_preprocess_image_bytes(const uint8_t* data, size_t len, Preproce
     img.rows = rows;
     img.cols = cols;
     img.patches.resize(size_t(img.num_patches()) * V::PATCH_DIM);
-    int height = rows * 32, width = cols * 32;
-    for (int y = 0; y < height; ++y) {
-        float sy = std::clamp(float((y + 0.5) * h / height - 0.5), 0.f, float(h - 1));
-        int y0 = int(sy), y1 = std::min(y0 + 1, h - 1);
-        for (int x = 0; x < width; ++x) {
-            float sx = std::clamp(float((x + 0.5) * w / width - 0.5), 0.f, float(w - 1));
-            int x0 = int(sx), x1 = std::min(x0 + 1, w - 1);
-            int patch = (y / 32 * cols + x / 32) * 4 + (y / 16 % 2) * 2 + x / 16 % 2;
-            for (int c = 0; c < 3; ++c) {
-                auto sample = [&](int yy, int xx) { return rgb.get()[(size_t(yy) * w + xx) * 3 + c]; };
-                float a = std::lerp(float(sample(y0, x0)), float(sample(y0, x1)), sx - x0);
-                float b = std::lerp(float(sample(y1, x0)), float(sample(y1, x1)), sx - x0);
-                float pixel = std::round(std::lerp(a, b, sy - y0));
-                size_t i = size_t(patch) * V::PATCH_DIM + c * 512 + y % 16 * 16 + x % 16;
-                img.patches[i] = img.patches[i + 256] = __float2bfloat16(pixel / 127.5f - 1);
-            }
-        }
-    }
-    uint64_t hash = 14695981039346656037ULL;
-    auto mix = [&](const void* buffer, size_t size) {
-        auto p = static_cast<const uint8_t*>(buffer);
-        for (size_t i = 0; i < size; ++i)
-            hash = (hash ^ p[i]) * 1099511628211ULL;
-    };
-    mix(&rows, sizeof(rows));
-    mix(&cols, sizeof(cols));
-    mix(img.patches.data(), img.patches.size() * 2);
-    img.content_hash = hash;
+    static_assert(V::PATCH_SIZE == 16 && V::PATCH_DIM == 3 * 2 * 16 * 16);
+    img.content_hash = cuda_engines::vision::pack_qwen(rgb.get(), w, h, rows, cols, img.patches.data());
     out = std::move(img);
     return true;
 }
@@ -538,13 +411,9 @@ bool VisionEncoder::encode_image(const PreprocessedImage& img, BF* out, cudaStre
         img.patches.size() != size_t(img.num_patches()) * V::PATCH_DIM)
         return false;
     int tokens = img.num_tokens(), s = tokens * 4, d = V::HIDDEN;
-    // Merger inputs are read in tiles of 16 merged tokens.
-    size_t padded = size_t((tokens + 15) / 16 * 16) * 4;
+    const attention::Workspace layout(s);
+    const size_t count = layout.count;
     BF* ws = nullptr;
-    size_t count = padded * (V::PATCH_DIM + 6 * d + V::INTER);
-    int pitch = (s + 15) / 16 * 16;
-    size_t head_size = size_t(pitch) * V::NUM_HEADS * HEAD_STRIDE;
-    count += 3 * head_size + size_t(V::NUM_HEADS) * QUERY_CHUNK * pitch;
     // schema() packs each bias directly after its weight. The merger has the
     // largest pair. Stream ordering protects reuse until the previous kernel finishes.
     constexpr size_t capacity = size_t(V::MERGER_IN) * (V::MERGER_IN + 1);
@@ -558,55 +427,44 @@ bool VisionEncoder::encode_image(const PreprocessedImage& img, BF* out, cudaStre
             ok = false;
         return ws + count;
     };
-    BF* x = ws + padded * V::PATCH_DIM;
-    BF* norm = x + padded * d;
-    BF* qkv = norm + padded * d;
-    BF* attn = qkv + padded * 3 * d;
-    BF* mlp = attn + padded * d;
-    BF* heads = mlp + padded * V::INTER;
-    BF* scores = heads + head_size * 3;
-    auto linear = [&](const BF* input, BF* dest, const std::string& name, int m, int n, int k) {
+    BF* x = ws;
+    BF* norm = x + layout.padded * d;
+    BF* mlp = norm + layout.padded * d;
+    BF* attn = ws + layout.attn_offset;
+    BF* scores = ws + layout.scores_offset;
+    auto linear = [&](const BF* input, BF* dest, const std::string& name, int m, int n, int k,
+                      bool activate = false) {
         const BF* w = stage(name, size_t(n) * (k + 1));
         if (!ok) return;
-        qwen_vision::vision_linear<<<dim3((n + 63) / 64, (m + 63) / 64), 128, 0, stream>>>(
-            input, w, w + n * k, dest, m, n, k);
+        cuda_engines::vision::linear<true>(input, w, w + n * k, dest, m, n, k, stream, activate);
     };
     auto normalize = [&](const std::string& name) {
         const BF* w = stage(name, 2 * d);
         if (ok) vision_layernorm_kernel<<<s, 256, 0, stream>>>(x, w, w + d, norm, s, d, 1e-6f);
     };
-    if (cudaMemcpyAsync(ws, img.patches.data(), img.patches.size() * 2, cudaMemcpyHostToDevice, stream) !=
+    if (cudaMemcpyAsync(norm, img.patches.data(), img.patches.size() * 2, cudaMemcpyHostToDevice, stream) !=
         cudaSuccess) {
         cudaFree(ws);
         return false;
     }
-    linear(ws, x, "patch_embed.proj", s, d, V::PATCH_DIM);
+    linear(norm, x, "patch_embed.proj", s, d, V::PATCH_DIM);
     add_position<<<s, 256, 0, stream>>>(x, stage("pos_embed", 2304 * d), img.rows, img.cols);
     for (int l = 0; l < V::NUM_LAYERS; ++l) {
         std::string p = "blocks." + std::to_string(l) + ".";
         normalize(p + "norm1");
-        linear(norm, qkv, p + "attn.qkv", s, 3 * d, d);
-        vision_rope<<<dim3(s, 2 * V::NUM_HEADS), 64, 0, stream>>>(qkv, img.cols);
-        pack_heads<<<dim3(pitch, V::NUM_HEADS, 3), HEAD_STRIDE, 0, stream>>>(qkv, heads, s, pitch);
-        for (int start = 0; start < s; start += QUERY_CHUNK) {
-            int queries = std::min(QUERY_CHUNK, pitch - start);
-            attention_scores<<<dim3(pitch / 16, queries / 16, V::NUM_HEADS), 32, 0, stream>>>(heads, scores,
-                                                                                              start, pitch);
-            attention_softmax<<<dim3(queries, V::NUM_HEADS), 128, 0, stream>>>(scores, s, pitch);
-            attention_values<<<dim3(HEAD_STRIDE / 16, queries / 16, V::NUM_HEADS), 32, 0, stream>>>(
-                scores, heads + 2 * head_size, attn, start, s, pitch);
-        }
+        // Pack QKV before overwriting its projection with the attended values.
+        linear(norm, attn, p + "attn.qkv", s, 3 * d, d);
+        attention::launch(attn, norm, scores, attn, img.cols, s, layout.pitch, stream);
         linear(attn, norm, p + "attn.proj", s, d, d);
         residual<<<(s * d + 255) / 256, 256, 0, stream>>>(x, norm, s * d);
         normalize(p + "norm2");
-        linear(norm, mlp, p + "mlp.linear_fc1", s, V::INTER, d);
-        gelu<<<(s * V::INTER + 255) / 256, 256, 0, stream>>>(mlp, s * V::INTER, false);
+        linear(norm, mlp, p + "mlp.linear_fc1", s, V::INTER, d, true);
         linear(mlp, norm, p + "mlp.linear_fc2", s, d, V::INTER);
         residual<<<(s * d + 255) / 256, 256, 0, stream>>>(x, norm, s * d);
     }
     normalize("merger.norm");
     linear(norm, mlp, "merger.linear_fc1", tokens, V::MERGER_IN, V::MERGER_IN);
-    gelu<<<(tokens * V::MERGER_IN + 255) / 256, 256, 0, stream>>>(mlp, tokens * V::MERGER_IN, true);
+    merger_gelu<<<(tokens * V::MERGER_IN + 255) / 256, 256, 0, stream>>>(mlp, tokens * V::MERGER_IN);
     linear(mlp, out, "merger.linear_fc2", tokens, V::TEXT_HIDDEN, V::MERGER_IN);
     auto status = cudaStreamSynchronize(stream);
     cudaFree(ws);

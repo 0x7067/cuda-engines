@@ -2,6 +2,7 @@
 #include "../src/http_server.cpp"
 #include <cassert>
 #include <future>
+#include <utility>
 
 using namespace qwen4;
 using namespace std::chrono_literals;
@@ -34,6 +35,29 @@ static std::string drain(int fd) {
     return result;
 }
 
+static void check_half_close(Workers& pool) {
+    // A client may finish writing its request, then read the entire response.
+    // Token 16 runs the periodic connection check in both output modes.
+    for (bool stream : {false, true}) {
+        int fd[2];
+        assert(socketpair(AF_UNIX, SOCK_STREAM, 0, fd) == 0);
+        assert(shutdown(fd[1], SHUT_WR) == 0);
+        auto request = std::async(std::launch::async, [&] {
+            std::string body = R"({"messages":[{"role":"user","content":"hi"}],"temperature":0,)"
+                               R"("reasoning_effort":"off","max_tokens":16,"stream_options":{"include_usage":true},"stream":)";
+            body += stream ? "true}" : "false}";
+            handle_chat_completions(fd[0], pool, body);
+            close(fd[0]);
+        });
+        const auto reply = drain(fd[1]);
+        request.get();
+        assert(reply.starts_with("HTTP/1.1 200 OK\r\n"));
+        assert(reply.find(R"("completion_tokens":16)") != std::string::npos);
+        if (stream) assert(reply.ends_with("data: [DONE]\n\n"));
+    }
+    puts("PASS [half-closed HTTP clients receive all 16 tokens and SSE completion]");
+}
+
 static void check_paged_requests(const ModelWeights& weights, const Tokenizer& tokenizer) {
     // This tokenizer has no merges. End the prompt on both a checkpoint
     // and a page boundary, with spare logical context but no spare pages.
@@ -55,9 +79,9 @@ static void check_paged_requests(const ModelWeights& weights, const Tokenizer& t
     cfg.reuse_prefix = false;
     ServerState st{model, tokenizer, nullptr, cfg, {1}, {}};
     Workers pool{st, nullptr, {}, {}, {}, 1, {}, {}, 0, {}, {}};
-    auto dispatch = [&](Workers& workers, int extra, int limit, int top_k, bool stream) {
+    auto dispatch = [&](Workers& workers, int extra, int limit, int top_k, bool stream, char fill = 'q') {
         const auto body = R"({"messages":[{"role":"user","content":)" +
-            engines::json_escape(text + std::string(extra, 'q')) +
+            engines::json_escape(std::string(text.size() + extra, fill)) +
             R"(}],"reasoning_effort":"off","presence_penalty":0,"seed":42,"temperature":)" +
             (top_k ? "0.9" : "0") + R"(,"top_k":)" + std::to_string(top_k) +
             R"(,"stream":)" + (stream ? "true" : "false") + R"(,"max_tokens":)" + std::to_string(limit) + "}";
@@ -121,8 +145,8 @@ static void check_paged_requests(const ModelWeights& weights, const Tokenizer& t
     ServerState secondary{other, tokenizer, nullptr, st.cfg, {1}, {}};
     secondary.cfg.prefix_cache_slots = 0;
     Workers shared{primary, &secondary, {}, {}, {}, 1, {}, {}, 0, {}, {&secondary}};
-    auto success = [&](int cached) {
-        auto reply = dispatch(shared, 0, 1, 0, false);
+    auto success = [&](int cached, char fill = 'q') {
+        auto reply = dispatch(shared, 0, 1, 0, false, fill);
         assert(reply.starts_with("HTTP/1.1 200 OK\r\n"));
         auto response = parse_json(reply.substr(reply.find("\r\n\r\n") + 4));
         const auto& usage = response.at("usage");
@@ -142,6 +166,32 @@ static void check_paged_requests(const ModelWeights& weights, const Tokenizer& t
     unavailable(dispatch(shared, 0, 2, 0, false));  // Failed append after restore also releases all pages.
     assert(success(aligned) == cold);
     puts("PASS [oversubscribed paged workers, idle page release and aligned host prefix retry]");
+
+    // Three equally sized keys. Touch q before adding s, so r must go first.
+    const size_t bytes = model.snapshot_bytes(aligned);
+    auto check_pool = [&](size_t count) {
+        assert(primary.prefix_pool.size() == count && primary.prefix_pool_bytes == count * bytes);
+        for (const auto& slot : primary.prefix_pool)
+            assert(slot.snap.total_bytes() == bytes && slot.snap.cur_pos == aligned);
+    };
+    primary.cfg.prefix_cache_slots = 2;
+    check_pool(1);
+    const auto other_reply = success(0, 'r');
+    check_pool(2);
+    assert(success(aligned) == cold);
+    success(0, 's');
+    check_pool(2);
+    assert(best_host_prefix(primary, prompt, 0));
+    assert(!best_host_prefix(primary, encode(std::string(text.size(), 'r')), 0));
+
+    constexpr size_t mib = 1024 * 1024;
+    primary.cfg.prefix_cache_max_mb = (bytes + mib - 1) / mib;
+    assert(primary.cfg.prefix_cache_max_mb * mib < 2 * bytes);
+    assert(success(0, 'r') == other_reply);
+    check_pool(1);
+    assert(success(aligned, 'r') == other_reply);
+    check_pool(1);
+    puts("PASS [host prefix LRU, slot limit and byte accounting]");
 }
 
 static void check_chunk_replay(Workers& pool) {
@@ -307,6 +357,45 @@ static void check_multimodal_rejection(const ModelWeights& weights) {
     puts("PASS [QSA rejection after image layout, M-RoPE tail positions and compressed keys EXACT]");
 }
 
+namespace qwen4 {
+struct VerifierTest {
+    static void check_failures(Qwen4Model& m) {
+        constexpr uint64_t initial = 301;
+        const auto sp = chat_sampling_defaults(true);
+        auto step = [&](uint64_t& seed) {
+            return m.verify_draft_tokens_sampled(307, {309, 311}, sp, {307}, seed);
+        };
+        // Reject one CUDA copy at each stage, without launching a kernel
+        // with invalid memory. Like a failed request, reset before reuse.
+        auto reject = [&](auto& destination) {
+            m.reset_state();
+            uint64_t seed = initial;
+            auto* saved = std::exchange(destination, nullptr);
+            auto ids = step(seed);
+            destination = saved;
+            assert(ids.empty() && seed == initial && m.state_.cur_pos == 0);
+            assert(m.ple_ctx_host_[0] == ModelConfig::EOS_TOKEN_ID &&
+                   m.ple_ctx_host_[1] == ModelConfig::EOS_TOKEN_ID);
+            assert(cudaGetLastError() == cudaSuccess && cudaStreamQuery(m.stream_) == cudaSuccess);
+        };
+        auto retry = [&] {
+            m.reset_state();
+            uint64_t seed = initial;
+            auto ids = step(seed);
+            assert(!ids.empty() && seed != initial && m.state_.cur_pos == int(ids.size()));
+            return std::make_pair(ids, seed);
+        };
+        reject(m.d_ple_conv_bak_);  // first graph capture
+        const auto expected = retry();
+        reject(m.h_sample_buf_);    // pinned candidate readback
+        assert(retry() == expected);
+        reject(m.state_.last_hc_hidden);  // commit after sampling
+        assert(retry() == expected);
+        puts("PASS [verifier capture, readback and commit failures, seeded retry EXACT]");
+    }
+};
+}  // namespace qwen4
+
 static void check_sampled_verification(Qwen4Model& model) {
     const std::vector<int32_t> prompt{301, 379, 812, 912, 458, 390};
     model.reset_state();
@@ -436,6 +525,7 @@ int main() {
     secondary.cfg.prefix_cache_slots = 0;
     Workers pool{primary, &secondary, {}, {}, {}, 1, {}, {}, 0, {}, {}};
     check_metrics(pool);
+    VerifierTest::check_failures(a);
     check_greedy_verification(a);
     check_sampled_verification(a);
     check_chunk_replay(pool);
@@ -484,4 +574,5 @@ int main() {
         assert(slot.tokens.size() % a.prefill_chunk_size() == 0);
     }
     puts("PASS [two stalled streams, independent short completion, overflow cancellation, cache length]");
+    check_half_close(pool);
 }

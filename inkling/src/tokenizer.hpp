@@ -109,6 +109,7 @@ private:
     int32_t find_special(const char* name, int32_t fallback = -1) const;
 
     std::string byte_to_gpt2_[256];
+    int32_t byte_ids_[256] = {};
     int16_t unicode_to_byte_[512];
 
     std::vector<std::string> id_to_piece_;

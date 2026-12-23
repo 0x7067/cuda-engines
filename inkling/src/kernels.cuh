@@ -18,6 +18,12 @@ void launch_bf16_gemm(const __nv_bfloat16* X, const __nv_bfloat16* W,
                       int ld_x, int ld_y,
                       cudaStream_t stream);
 
+// Three [rows,H] inputs and packed [8600,H] weights -> [rows,8600].
+// The two [32,H] dynamic weights and [rows,32] outputs are all present or all null.
+void launch_qkvr(const __nv_bfloat16* x, const __nv_bfloat16* weight, __nv_bfloat16* out,
+                 const __nv_bfloat16* k_weight, const __nv_bfloat16* v_weight,
+                 __nv_bfloat16* k_out, __nv_bfloat16* v_out, int rows, cudaStream_t stream);
+
 // Batched BF16 GEMM over S streams: Y[s, M, N] = X[s, M, K] @ W[s, N, K]^T
 void launch_bf16_bmm(const __nv_bfloat16* X, const __nv_bfloat16* W,
                      __nv_bfloat16* Y_bf16, float* Y_f32,
@@ -113,10 +119,7 @@ void launch_hidden_sconv(const __nv_bfloat16* x,
 // Local layers (`is_local == true`): k_cache/v_cache are BF16 [SWA_CAP, 8, 128]; k_scale/v_scale unused (nullptr).
 // Global layers (`is_local == false`): Q is Rademacher-WHT128 rotated in q_out; K/V are rotated and quantized
 // to WHT-KV4: k_cache/v_cache are uint8_t [num_pages, PAGE, 8, 64] and k_scale/v_scale are __half [num_pages, PAGE, 8].
-void launch_attn_prologue(const __nv_bfloat16* qkvr,      // [T, ld_qkvr] (q, r, gate, sink, k, v) or separate k,v
-                          const __nv_bfloat16* k_in,      // [T, ld_k]
-                          const __nv_bfloat16* v_in,      // [T, ld_v]
-                          int ld_qkvr, int ld_k, int ld_v,
+void launch_attn_prologue(const __nv_bfloat16* qkvr,      // [T, 8600] (q, r, gate, sink, k, v)
                           const __nv_bfloat16* q_scale,   // [24, 128]
                           const __nv_bfloat16* r_scale,   // [24, 16]
                           const __nv_bfloat16* k_sconv_w,
@@ -131,7 +134,7 @@ void launch_attn_prologue(const __nv_bfloat16* qkvr,      // [T, ld_qkvr] (q, r,
                           __half* k_scale,
                           void* v_cache,
                           __half* v_scale,
-                          const int32_t* page_table,      // nullptr for local ring buffer
+                          const int32_t* page_table,      // nullptr for linear global storage or local ring
                           int page_size, int swa_cap,
                           bool is_local,
                           int T, int start_pos,
@@ -182,9 +185,9 @@ void launch_moe_route(const float* router_logits,  // [T, 128]
                       int T, float route_scale,
                       cudaStream_t stream);
 
-// Expert-grouped NVFP4 / MXFP8 MoE kernels (processes up to 8 tokens sharing an expert per weight load!)
-// Scratch buffers needed:
-//   exp_counts[128], exp_offsets[129], exp_sorted_ts[T * 8] (int32)
+// W13 builds the grouping consumed by W2. Short batches use packed ranges,
+// and prefill (T >= 16) uses CSR. Scratch buffers needed:
+//   exp_offsets[129], exp_sorted_ts[T * 8] (int32)
 //   w2_slots[T * 8, 2304] (BF16) for T > 1 grouped path
 void launch_moe_nvfp4_w13_situ(const __nv_bfloat16* X,
                                const uint8_t* w13_weight,
@@ -308,15 +311,20 @@ void launch_silu_mul(const __nv_bfloat16* gate_up, __nv_bfloat16* out,
 // Add 1D FP32 bias[N] to every row of out[M, N] in-place
 void launch_add_bias_f32(float* out, const float* bias, int M, int N, cudaStream_t stream);
 
+// Repack the row-major D.rnns matrix into aligned 16-byte groups at load time.
+void launch_tile_markov_step(const __nv_bfloat16* rows, __nv_bfloat16* tiles,
+                             cudaStream_t stream);
+
 // Markov head step (reads prev_token from device pointer if prev_token_dev != nullptr, avoiding host sync!):
-//   raw = ctx[step] + [state, markov_w1_uva[prev_token]] @ rnn_proj_step[768, 512]^T
+//   raw = ctx[step] + [state, markov_w1_uva[prev_token]] @ D.rnns[768, 512]^T
+//   rnn_proj_step_tiles[j / 8][row][j % 8] = D.rnns[row][j] (16-byte aligned)
 //   (new_state, latent) = markov_gate(raw, state)
 void launch_markov_step(const __nv_bfloat16* state_in,
                         int32_t prev_token_imm,
                         const int32_t* prev_token_dev,
                         const __nv_bfloat16* markov_w1_uva,
                         const float* ctx_step,              // [768] FP32
-                        const __nv_bfloat16* rnn_proj_step, // [768, 512]
+                        const __nv_bfloat16* rnn_proj_step_tiles, // [64, 768, 8]
                         __nv_bfloat16* state_out,           // [256]
                         __nv_bfloat16* latent_out,          // [256]
                         cudaStream_t stream);
@@ -334,10 +342,30 @@ void launch_markov_logits_argmax(const float* base_logits,   // [V]
                                  float softcap,
                                  cudaStream_t stream);
 
+struct LogitCandidate {
+    float score;
+    int32_t id;
+};
+struct LogitWorkspace {
+    static constexpr int tiles = 256;
+    LogitCandidate partials[tiles];
+};
+struct LogitList {
+    static constexpr int capacity = 512;
+    int count;
+    LogitCandidate items[capacity];
+};
+
 // GPU argmax over FP32 logits [T, V] -> out[T]. Lowest ID wins ties.
 // Ignore NaNs and -infinity. Return zero if no other value occurs.
+// With scratch[T], distribute the scan of each row across the GPU.
 void launch_argmax_f32(const float* logits, int32_t* out_ids, int T, int V, int ld,
-                       cudaStream_t stream);
+                       cudaStream_t stream, LogitWorkspace* scratch = nullptr);
+
+// Gather the serial sampler's raw candidates before the CPU sorts and
+// normalizes them. count > capacity requests the full row as a fallback.
+cudaError_t launch_top_logits_f32(const float* logits, const int32_t* argmax, float temperature,
+                                  LogitList* lists, int T, int V, int ld, cudaStream_t stream);
 
 // GPU speculative rejection sampling (top_p=1, top_k=0, min_p in [0,1]).
 // Uses FP32 reductions, a finite hash and the serial sampler's 16*T cutoff.

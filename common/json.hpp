@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cctype>
+#include <charconv>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -118,6 +119,76 @@ public:
         return v;
     }
 
+    // A visitor consumes exactly one value at the current cursor. Both
+    // direct readers and the DOM builder use the same JSON grammar.
+    char token() { skip_ws(); return peek(); }
+    void append_string(std::string& out) { skip_ws(); parse_string(out); }
+
+    // Read repeated integer fields without creating a temporary string or
+    // JsonValue. Accept integral decimal/exponent forms as well (e.g. 1.0).
+    int32_t integer() {
+        const bool negative = token() == '-';
+        const char* start = data_ + pos_;
+        const char* limit = data_ + size_;
+        int32_t value;
+        const auto [end, error] = std::from_chars(start, limit, value);
+        if (error != std::errc{} || (end > start + negative + 1 && start[negative] == '0'))
+            throw std::runtime_error("Expected JSON integer");
+        if (end != limit && (*end == '.' || *end == 'e' || *end == 'E')) {
+            double d;
+            const auto [last, status] = std::from_chars(start, limit, d);
+            if (status != std::errc{} || !(d >= INT32_MIN && d <= INT32_MAX) || int32_t(d) != d ||
+                (*end == '.' && (end + 1 == limit || end[1] < '0' || end[1] > '9')))
+                throw std::runtime_error("Invalid JSON integer");
+            pos_ = last - data_;
+            return static_cast<int32_t>(d);
+        }
+        pos_ = end - data_;
+        return value;
+    }
+
+    template<class Field>
+    void fields(Field field) {
+        if (token() != '{') throw std::runtime_error("Expected JSON object");
+        ++pos_;
+        if (token() == '}') { ++pos_; return; }
+        while (true) {
+            std::string key;
+            append_string(key);
+            skip_ws();
+            if (next() != ':') throw std::runtime_error("Expected ':' in JSON object");
+            field(std::move(key));
+            skip_ws();
+            char sep = next();
+            if (sep == '}') break;
+            if (sep != ',') throw std::runtime_error("Expected ',' or '}' in JSON object");
+        }
+    }
+
+    template<class Element>
+    void items(Element element) {
+        if (token() != '[') throw std::runtime_error("Expected JSON array");
+        ++pos_;
+        if (token() == ']') { ++pos_; return; }
+        while (true) {
+            element();
+            skip_ws();
+            char sep = next();
+            if (sep == ']') break;
+            if (sep != ',') throw std::runtime_error("Expected ',' or ']' in JSON array");
+        }
+    }
+
+    // Validate ignored metadata without retaining an entire subtree.
+    void discard(unsigned depth = 0) {
+        if (depth >= 256) throw std::runtime_error("JSON nesting too deep");
+        switch (token()) {
+            case '{': fields([&](const std::string&) { discard(depth + 1); }); break;
+            case '[': items([&] { discard(depth + 1); }); break;
+            default: parse_value(); break;
+        }
+    }
+
 private:
     const char* data_;
     size_t size_;
@@ -158,24 +229,19 @@ private:
         return val;
     }
 
-    std::string parse_string() {
+    void parse_string(std::string& s) {
         if (next() != '"') throw std::runtime_error("Expected '\"' in JSON string");
         // Fast scan for simple strings with no escapes
         size_t start = pos_;
         while (pos_ < size_) {
             char c = data_[pos_];
-            if (c == '"') {
-                std::string s(data_ + start, pos_ - start);
-                ++pos_;
-                return s;
-            }
-            if (c == '\\') break;
+            if (c == '"' || c == '\\') break;
             ++pos_;
         }
-        std::string s(data_ + start, pos_ - start);
+        s.append(data_ + start, pos_ - start);
         while (pos_ < size_) {
             char c = next();
-            if (c == '"') return s;
+            if (c == '"') return;
             if (c == '\\') {
                 char e = next();
                 switch (e) {
@@ -243,48 +309,21 @@ private:
         if (c == '"') {
             JsonValue v;
             v.type = JsonType::String;
-            v.str_val = parse_string();
+            parse_string(v.str_val);
             return v;
         }
         if (c == '{') {
-            ++pos_;
             JsonValue v;
             v.type = JsonType::Object;
-            skip_ws();
-            if (pos_ < size_ && data_[pos_] == '}') {
-                ++pos_;
-                return v;
-            }
-            while (true) {
-                skip_ws();
-                std::string k = parse_string();
-                skip_ws();
-                if (next() != ':') throw std::runtime_error("Expected ':' in JSON object");
-                JsonValue val = parse_value();
-                v.obj_val.emplace_back(std::move(k), std::move(val));
-                skip_ws();
-                char sep = next();
-                if (sep == '}') break;
-                if (sep != ',') throw std::runtime_error("Expected ',' or '}' in JSON object");
-            }
+            fields([&](std::string&& k) {
+                v.obj_val.emplace_back(std::move(k), parse_value());
+            });
             return v;
         }
         if (c == '[') {
-            ++pos_;
             JsonValue v;
             v.type = JsonType::Array;
-            skip_ws();
-            if (pos_ < size_ && data_[pos_] == ']') {
-                ++pos_;
-                return v;
-            }
-            while (true) {
-                v.arr_val.push_back(parse_value());
-                skip_ws();
-                char sep = next();
-                if (sep == ']') break;
-                if (sep != ',') throw std::runtime_error("Expected ',' or ']' in JSON array");
-            }
+            items([&] { v.arr_val.push_back(parse_value()); });
             return v;
         }
         if (c == 't' && pos_ + 4 <= size_ && std::memcmp(data_ + pos_, "true", 4) == 0) {

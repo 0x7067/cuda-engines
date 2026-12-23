@@ -613,11 +613,16 @@ __global__ void dflash2_candidate_path_kernel(
 // DFlash2Drafter Implementation
 // ============================================================================
 
+void DFlash2Drafter::clear_draft_graph(int depth) {
+    if (draft_graph_exec_[depth]) cudaGraphExecDestroy(draft_graph_exec_[depth]);
+    if (draft_graph_[depth]) cudaGraphDestroy(draft_graph_[depth]);
+    draft_graph_exec_[depth] = nullptr;
+    draft_graph_[depth] = nullptr;
+    graph_logits_ptr_[depth] = nullptr;
+}
+
 DFlash2Drafter::~DFlash2Drafter() {
-    for (int i = 0; i < 8; ++i) {
-        if (draft_graph_exec_[i]) cudaGraphExecDestroy(draft_graph_exec_[i]);
-        if (draft_graph_[i]) cudaGraphDestroy(draft_graph_[i]);
-    }
+    for (int i = 0; i < 8; ++i) clear_draft_graph(i);
     if (d_kv_rings_) cudaFree(d_kv_rings_);
     if (d_scratch_) cudaFree(d_scratch_);
     if (h_draft_ids_) cudaFreeHost(h_draft_ids_);
@@ -992,14 +997,12 @@ void DFlash2Drafter::reset(cudaStream_t s) {
     cudaMemsetAsync(d_kv_rings_, 0, ring_bytes(), s);
 }
 
-void DFlash2Drafter::snapshot_rings(void* dst, cudaMemcpyKind kind, cudaStream_t s) const {
-    if (!loaded_) return;
-    cudaMemcpyAsync(dst, d_kv_rings_, ring_bytes(), kind, s);
+bool DFlash2Drafter::snapshot_rings(void* dst, cudaMemcpyKind kind, cudaStream_t s) const {
+    return loaded_ && cudaMemcpyAsync(dst, d_kv_rings_, ring_bytes(), kind, s) == cudaSuccess;
 }
 
-void DFlash2Drafter::restore_rings(const void* src, cudaMemcpyKind kind, cudaStream_t s) {
-    if (!loaded_) return;
-    cudaMemcpyAsync(d_kv_rings_, src, ring_bytes(), kind, s);
+bool DFlash2Drafter::restore_rings(const void* src, cudaMemcpyKind kind, cudaStream_t s) {
+    return loaded_ && cudaMemcpyAsync(d_kv_rings_, src, ring_bytes(), kind, s) == cudaSuccess;
 }
 
 void DFlash2Drafter::commit_taps(const __nv_bfloat16* d_taps, int n, int pos_start, cudaStream_t s) {
@@ -1037,7 +1040,8 @@ const int32_t* DFlash2Drafter::enqueue_draft(
     int num_draft, cudaStream_t s, int32_t* d_verify_ids) {
     const int B = cfg_.block_size;
     const int D1 = B - 1;
-    if (num_draft > D1) num_draft = D1;
+    if (!loaded_ || num_draft < 1 || num_draft > D1 || !d_shared_logits || !d_verify_ids)
+        return nullptr;
     const int H = cfg_.hidden_size;
     const int KV = cfg_.num_kv_heads * cfg_.head_dim;
     const int FF = cfg_.intermediate_size;
@@ -1047,13 +1051,13 @@ const int32_t* DFlash2Drafter::enqueue_draft(
     const size_t kv_ring_elems = static_cast<size_t>(cfg_.ring_cap) * KV;
 
     // Update dynamic inputs (anchor_tok and pos) before graph launch
-    cudaMemcpyAsync(d_tok_, &anchor_tok, sizeof(int32_t), cudaMemcpyHostToDevice, s);
-    cudaMemcpyAsync(d_pos_, &pos, sizeof(int32_t), cudaMemcpyHostToDevice, s);
+    if (cudaMemcpyAsync(d_tok_, &anchor_tok, sizeof(int32_t), cudaMemcpyHostToDevice, s) != cudaSuccess ||
+        cudaMemcpyAsync(d_pos_, &pos, sizeof(int32_t), cudaMemcpyHostToDevice, s) != cudaSuccess)
+        return nullptr;
 
     if (!draft_graph_exec_[num_draft] || graph_logits_ptr_[num_draft] != d_shared_logits) {
-        if (draft_graph_exec_[num_draft]) { cudaGraphExecDestroy(draft_graph_exec_[num_draft]); draft_graph_exec_[num_draft] = nullptr; }
-        if (draft_graph_[num_draft]) { cudaGraphDestroy(draft_graph_[num_draft]); draft_graph_[num_draft] = nullptr; }
-        cudaStreamBeginCapture(s, cudaStreamCaptureModeRelaxed);
+        clear_draft_graph(num_draft);
+        if (cudaStreamBeginCapture(s, cudaStreamCaptureModeRelaxed) != cudaSuccess) return nullptr;
 
         const int B_eff = cfg_.is_causal ? (num_draft + 1) : B;
         launch_embed_lookup_w8(d_tok_, B_eff, target_w.embed_tokens.packed, target_w.embed_tokens.scale, d_x_, H, s);
@@ -1117,14 +1121,26 @@ const int32_t* DFlash2Drafter::enqueue_draft(
             d_topk_ids_, d_topk_vals_, d_selh_, sel_pred_cb_, sel_succ_cb_,
             d_tok_, num_draft, cfg_.selector_top_k, cfg_.selector_rank, d_out_ids_);
 
-        cudaStreamEndCapture(s, &draft_graph_[num_draft]);
-        cudaGraphInstantiate(&draft_graph_exec_[num_draft], draft_graph_[num_draft], nullptr, nullptr, 0);
+        // Always leave capture, including when a kernel submission failed.
+        const auto launches = cudaGetLastError();
+        if (cudaStreamEndCapture(s, &draft_graph_[num_draft]) != cudaSuccess ||
+            launches != cudaSuccess ||
+            cudaGraphInstantiate(&draft_graph_exec_[num_draft], draft_graph_[num_draft],
+                                 nullptr, nullptr, 0) != cudaSuccess) {
+            clear_draft_graph(num_draft);
+            return nullptr;
+        }
         graph_logits_ptr_[num_draft] = d_shared_logits;
     }
 
-    cudaGraphLaunch(draft_graph_exec_[num_draft], s);
-    cudaMemcpyAsync(d_verify_ids, d_out_ids_, num_draft * sizeof(int32_t), cudaMemcpyDeviceToDevice, s);
-    cudaMemcpyAsync(h_draft_ids_, d_out_ids_, num_draft * sizeof(int32_t), cudaMemcpyDeviceToHost, s);
+    if (cudaGraphLaunch(draft_graph_exec_[num_draft], s) != cudaSuccess) {
+        clear_draft_graph(num_draft);
+        return nullptr;
+    }
+    const size_t bytes = num_draft * sizeof(int32_t);
+    if (cudaMemcpyAsync(d_verify_ids, d_out_ids_, bytes, cudaMemcpyDeviceToDevice, s) != cudaSuccess ||
+        cudaMemcpyAsync(h_draft_ids_, d_out_ids_, bytes, cudaMemcpyDeviceToHost, s) != cudaSuccess)
+        return nullptr;
     return h_draft_ids_;
 }
 

@@ -1,5 +1,7 @@
 # Qwen4 on RTX 3090: measured tuning and DFlash 2 research
 
+[December 2026 RTX 3090 measurements, parity checks and reproduction commands](../PERFORMANCE-3090.md)
+
 ## Checking optimization claims
 
 On Unbound v1.4 W4 with W8 PLE and K8V5, serial greedy decode reached

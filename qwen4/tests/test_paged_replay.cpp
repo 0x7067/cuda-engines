@@ -5,6 +5,7 @@
 
 #include <array>
 #include <bit>
+#include <chrono>
 
 namespace qwen4 {
 using namespace verifier_test;
@@ -289,6 +290,15 @@ struct VerifierTest {
         auto& m = paged[target];
         require(m.forward_tokens(&panel[target][pos[target]], 1) == expected[target][extra+1].id,
                 "Failed to advance beyond saved prefix");
+
+        // A failed overwrite must leave the previous checkpoint restorable.
+        const int last = m.h_block_table_.back();
+        m.h_block_table_.pop_back();
+        const bool accepted = m.capture_state_snapshot(saved);
+        m.h_block_table_.push_back(last);
+        require(!accepted, "Captured incomplete page table");
+        capture(fixed[target], ref, pos[target]);
+        same(ref, saved, "previous snapshot after rejected capture");
         reset(m);
 
         // The pool is LIFO. Keep the just-released pages occupied so a
@@ -325,11 +335,97 @@ struct VerifierTest {
         std::puts("K8V5 fragmented snapshots, capacity failure, remap and four serial continuations EXACT");
     }
 
+    // Time the same fresh host allocation and KV page reuse as cache turnover.
+    // Keep prefill, reset, comparisons and the continuation outside the timers.
+    static void bench_snapshots(const ModelWeights& weights, const Panel& panel, bool dense) {
+        using Clock = std::chrono::steady_clock;
+        using Millis = std::chrono::duration<double, std::milli>;
+        constexpr int capacity = 16384 + page, prefill = 512, repeats = 6;
+        Tokens ids;
+        while (int(ids.size()) < capacity)
+            for (const auto& row : panel) ids.insert(ids.end(), row.begin(), row.end());
+
+        PagedKvPool pool;
+        Model m;
+        require(pool.init(capacity, ModelConfig::NUM_FULL, KvCacheMode::K8V5) &&
+                m.init(weights, capacity, prefill, KvCacheMode::K8V5, true, false, &pool),
+                "Snapshot benchmark initialization failed");
+        std::printf("Qwen4 paged K8V5 radix ctx=%d chunk=%d dense8=%d greedy no draft\n",
+                    capacity, prefill, dense);
+        auto runs = [&] {
+            const auto& table = m.h_block_table_;
+            int count = 0;
+            for (size_t i = 0; i < table.size(); ++i)
+                if (!i || table[i] != table[i-1] + 1) ++count;
+            return count;
+        };
+        for (int n : {512, 4096, 16384}) {
+            m.reset_state();
+            require(m.prefill_prefix(ids.data(), n), "Prefix prefill failed");
+            check(cudaStreamSynchronize(m.stream_));
+            Snapshot ref;
+            capture(m, ref, n);
+            auto continuation = [&] { return read(m, m.forward_tokens(ids.data() + n, 1), n + 1, "suffix"); };
+            const auto expected = continuation();
+            m.reset_state();
+            require(m.restore_state_snapshot(ref), "Warm restore failed");
+
+            std::array<double, repeats> saves, restores, totals;
+            for (int i = 0; i < repeats; ++i) {
+                const int save_runs = runs();
+                Snapshot fresh;
+                auto start = Clock::now();
+                const bool saved = m.capture_state_snapshot(fresh);
+                saves[i] = Millis(Clock::now() - start).count();
+                require(saved, "Timed capture failed");
+                same(ref, fresh, "after host restore");
+
+                m.reset_state();
+                check(cudaStreamSynchronize(m.stream_));
+                start = Clock::now();
+                const bool restored = m.restore_state_snapshot(fresh);
+                restores[i] = Millis(Clock::now() - start).count();
+                require(restored, "Timed restore failed");
+                totals[i] = saves[i] + restores[i];
+                std::printf("prefix=%d run=%d save_runs=%d restore_runs=%d save_ms=%.3f restore_ms=%.3f\n",
+                            n, i + 1, save_runs, runs(), saves[i], restores[i]);
+            }
+            Snapshot got;
+            capture(m, got, n);
+            same(ref, got, "after final restore");
+            const auto actual = continuation();
+            require(actual.id == expected.id && actual.logits == expected.logits,
+                    "Snapshot continuation differs from cold prefill");
+            unsigned long long digest = 14695981039346656037ULL;
+            for (auto value : actual.logits) digest = (digest ^ value) * 1099511628211ULL;
+            auto median = [](auto values) {
+                std::sort(values.begin(), values.end());
+                return (values[repeats / 2 - 1] + values[repeats / 2]) * 0.5;
+            };
+            std::printf("prefix=%d bytes=%zu median_save_ms=%.3f median_restore_ms=%.3f "
+                        "median_sum_ms=%.3f next=%d bf16_digest=%016llx EXACT\n",
+                        n, ref.total_bytes(), median(saves), median(restores), median(totals),
+                        actual.id, digest);
+        }
+    }
+
     static void recycle(const ModelWeights& weights, Bank& bank, PagedKvPool& pool,
                         const Panel& panel, const Trace& expected) {
         Model* slots[] = {&bank[0], &bank[1], &bank[2]};
         int32_t input[3] = {100, 101, 102}, output[3] = {-1, -1, -1};
         for (auto& m : bank) m.reset_state();
+        // Releasing a worker should leave consecutive physical pages usable
+        // in a single copy, including after several different-sized requests.
+        Tokens released;
+        require(pool.allocate_blocks(pool.total_blocks, released), "Leaked pages before recycle");
+        std::rotate(released.begin(), released.begin() + 1, released.end());
+        for (int count : {pool.total_blocks, 5, 9, pool.total_blocks}) {
+            pool.release_blocks(released);
+            require(pool.allocate_blocks(count, released), "Could not reuse released pages");
+            for (int i = 0; i < count; ++i)
+                require(released[i] == i, "Lost contiguous pages on reuse");
+        }
+        pool.release_blocks(released);
         // A failure at the last follower must not advance any participant.
         Tokens held;
         require(pool.allocate_blocks(pool.total_blocks - 2, held), "Could not reserve guard pages");
@@ -389,10 +485,11 @@ struct VerifierTest {
 int main(int argc, char** argv) try {
     using namespace qwen4;
     const bool snapshots = argc >= 4 && std::string(argv[argc-1]) == "--snapshots";
-    const int positional = argc - int(snapshots);
+    const bool bench = argc >= 4 && std::string(argv[argc-1]) == "--bench-snapshots";
+    const int positional = argc - int(snapshots || bench);
     const bool dense = positional == 4;
-    require(positional == 3 || (dense && *argv[3] && std::string(argv[3]) != "--snapshots"),
-            "Usage: test_paged_replay PACK.qbin PANEL_IDS [dense.w8] [--snapshots]");
+    require(positional == 3 || (dense && *argv[3] && !std::string(argv[3]).starts_with("--")),
+            "Usage: test_paged_replay PACK.qbin PANEL_IDS [dense.w8] [--snapshots|--bench-snapshots]");
     const auto panel = load_panel(argv[2], vocab);
     ModelWeights weights;
     require(weights.load_from_qbin(argv[1], false, dense ? argv[3] : ""), "Weight load failed");
@@ -400,6 +497,10 @@ int main(int argc, char** argv) try {
             std::all_of(weights.layers.begin(), weights.layers.end(), [&](const auto& layer) {
                 return layer.attention_w8 == dense && layer.shared_w8 == dense;
             }), "Unexpected pack or overlay");
+    if (bench) {
+        VerifierTest::bench_snapshots(weights, panel, dense);
+        return 0;
+    }
     std::printf("Qwen4 K8V5 radix ctx=%d chunk=%d dense8=%d no draft, four forced histories\n",
                 ctx, chunk, dense);
     return VerifierTest::exercise(weights, panel, snapshots) ? 0 : 1;

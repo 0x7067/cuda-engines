@@ -35,9 +35,22 @@ void launch_w4a16_linear(
 // Optional W4 scratch for 1..8 rows. Provide at least this many
 // floats, 16-byte aligned and disjoint from inputs, output and split sums.
 inline constexpr int MARLIN_W4_WORKSPACE_FLOATS = 136 * (8 + 4 * 32 * 4);
+// For an N slice, pass the full projection width as split_k_parent_n to
+// retain the same K partition and reduction order as the unsliced launch.
 void launch_w4a16_marlin(
     const __nv_bfloat16* x, const uint32_t* W_marlin, const uint16_t* scales_marlin,
-    __nv_bfloat16* out, int M, int N, int K, cudaStream_t s, float* workspace = nullptr);
+    __nv_bfloat16* out, int M, int N, int K, cudaStream_t s, float* workspace = nullptr,
+    int split_k_parent_n = 0);
+
+// For M > 32, reuse a single scaled FP16 copy of each row group across
+// all N tiles. Scratch must be disjoint, 16-byte aligned and at least this
+// large. K is a multiple of 128 as for the packed weights.
+inline constexpr size_t marlin_w4_prefill_bytes(int M, int K) {
+    return size_t((M + 63) / 64) * (K / 128) * 64 * (128 * sizeof(uint16_t) + sizeof(float));
+}
+void launch_w4a16_marlin_prefill(
+    const __nv_bfloat16* x, const uint32_t* W_marlin, const uint16_t* scales_marlin,
+    __nv_bfloat16* out, int M, int N, int K, cudaStream_t s, void* scratch);
 
 // W8A16 (INT8 packed 4/u32, offset 128, group_size 128, F16 scales)
 void launch_w8a16_linear(
@@ -251,6 +264,19 @@ void launch_argmax_bf16(
     float* scratch_vals, int32_t* scratch_idxs, cudaStream_t s);
 
 // GPU Sampling & Lossless Speculative Rejection Sampling
+struct GpuSampleParams {
+    float inv_temp;
+    int top_k;
+    float top_p;
+    float min_p;
+};
+
+// Same softmax and filters as below, with the selection made on device
+// for CUDA graph replay. Requires M * 16384 scratch floats.
+void launch_sampling_probs_bf16(
+    const __nv_bfloat16* logits, float* probs_out, int M, int V,
+    const GpuSampleParams* d_params, float* d_scratch, cudaStream_t s);
+
 void launch_apply_penalties_bf16(
     __nv_bfloat16* logits, int M, int V,
     const int32_t* d_seen_tokens, int num_seen,

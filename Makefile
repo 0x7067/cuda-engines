@@ -15,6 +15,13 @@ tests:
 	$(MAKE) -C qwen -j$$(nproc) tests
 	$(MAKE) -C qwen4 -j$$(nproc) tests
 	$(MAKE) -C inkling -j$$(nproc) tests
+	$(MAKE) qwen/build/test_tokenizers
+
+qwen/build/tokenizer.o qwen4/build/tokenizer.o inkling/build/tokenizer.o: %/build/tokenizer.o: %/src/tokenizer.cpp %/src/tokenizer.hpp %/src/json.hpp common/bpe.hpp common/json.hpp common/tokenizer_json.hpp
+	$(MAKE) -C $* build/tokenizer.o
+
+qwen/build/test_tokenizers: common/test_tokenizers.cpp qwen/build/tokenizer.o qwen4/build/tokenizer.o inkling/build/tokenizer.o
+	$(CXX) -O3 -fno-math-errno -std=c++20 -Wall -Wextra $^ -o $@
 
 # Guard against duplicating or directly indexing __constant__ WHT4 LUTs in kernels.
 check-static:
@@ -25,6 +32,8 @@ check-static:
 	@echo "Static checks PASS (single WHT4 source of truth, zero direct constant-LUT indexing)"
 
 check: check-static tests
+	./qwen/build/test_tokenizers
+	./qwen/build/test_vision_preprocess
 	bash qwen4/tests/test_swift_profiles.sh
 	python3 -B qwen4/experiments/swift-gptq/test_heretic.py
 	python3 -B scripts/test_with_gpu.py
@@ -32,28 +41,44 @@ check: check-static tests
 	./qwen/build/test_parsers
 	./qwen/build/test_kernels
 	./qwen/build/test_decode_exact
+	./qwen/build/test_gqa_replay
+	./qwen/build/test_sampling_replay
+	./qwen/build/test_filter
 	./qwen/build/test_marlin_w4
 	./qwen/build/test_marlin_w8
 	./qwen/build/test_batch_retirement
 	./qwen/build/test_dflash2
+	./qwen/build/test_dflash_attention
 	./qwen4/build/test_stream_writer
 	./qwen4/build/test_serving
 	./qwen4/build/test_parsers
+	./qwen4/build/test_vision_preprocess
 	./qwen4/build/test_vision
 	./qwen4/build/test_vision_linear
+	./qwen4/build/test_vision_attention
 	./qwen4/build/test_kernels
 	./qwen4/build/test_decode_reductions
 	./qwen4/build/test_router
 	./qwen4/build/test_moe_decode
+	./qwen4/build/test_moe_prefill
 	./qwen4/build/test_gdn_m1
 	./qwen4/build/test_qsa_selection
 	./qwen4/build/test_sample_host
 	./qwen4/build/qwen4-cuda --self-test
+	./inkling/build/test_arena_upload
+	./inkling/build/test_ibin
+	./inkling/build/test_http_errors
 	./inkling/build/test_kernels
 	./inkling/build/test_norm_reuse
+	./inkling/build/test_vision_preprocess
+	./inkling/build/test_vision_attention
 	./inkling/build/test_sampling
+	./inkling/build/test_linear
+	./inkling/build/test_attention_replay
 	./inkling/build/test_route
 	./inkling/build/test_attn_res
+	./inkling/build/test_markov
+	./inkling/build/test_experts
 	./inkling/build/test_dspark_verify
 
 clean:
@@ -65,14 +90,15 @@ SANITIZER ?= compute-sanitizer
 .PHONY: check-racecheck
 check-racecheck:
 	@set -eu; log=$$(mktemp); trap 'rm -f "$$log"' EXIT; \
-	$(MAKE) -C qwen build/test_reduction_reuse build/test_decode_exact build/test_marlin_w4 build/test_marlin_w8 build/test_dflash2; \
-	$(MAKE) -C qwen4 build/test_qsa_selection build/test_gdn_m1 build/test_router; \
-	$(MAKE) -C inkling build/test_reduction_reuse build/test_norm_reuse build/test_sampling build/test_attn_res build/test_route; \
+	$(MAKE) -C qwen build/test_reduction_reuse build/test_decode_exact build/test_marlin_w4 build/test_marlin_w8 build/test_dflash2 build/test_filter; \
+	$(MAKE) -C qwen4 build/test_vision_attention build/test_qsa_selection build/test_gdn_m1 build/test_router build/test_kernels build/test_decode_reductions build/test_moe_decode build/test_moe_prefill; \
+	$(MAKE) -C inkling build/test_reduction_reuse build/test_norm_reuse build/test_vision_attention build/test_sampling build/test_attn_res build/test_route build/test_experts build/test_linear; \
 	for test in qwen/build/test_reduction_reuse inkling/build/test_reduction_reuse \
-		inkling/build/test_norm_reuse inkling/build/test_sampling inkling/build/test_attn_res inkling/build/test_route qwen/build/test_decode_exact \
-		qwen/build/test_marlin_w4 qwen/build/test_marlin_w8 qwen/build/test_dflash2 qwen4/build/test_qsa_selection qwen4/build/test_gdn_m1 qwen4/build/test_router; do \
+		inkling/build/test_norm_reuse inkling/build/test_vision_attention inkling/build/test_sampling inkling/build/test_attn_res inkling/build/test_route qwen/build/test_decode_exact \
+		qwen/build/test_marlin_w4 qwen/build/test_marlin_w8 qwen/build/test_dflash2 qwen/build/test_filter qwen4/build/test_vision_attention qwen4/build/test_qsa_selection qwen4/build/test_gdn_m1 qwen4/build/test_router qwen4/build/test_kernels qwen4/build/test_decode_reductions \
+		qwen4/build/test_moe_decode qwen4/build/test_moe_prefill inkling/build/test_experts inkling/build/test_linear; do \
 		set -- "$$test"; \
-		case "$$test" in qwen/build/test_decode_exact|qwen/build/test_marlin_w[48]|qwen4/build/test_qsa_selection|qwen4/build/test_gdn_m1|inkling/build/test_attn_res) set -- "$$test" --racecheck;; esac; \
+		case "$$test" in inkling/build/test_sampling|inkling/build/test_linear|inkling/build/test_vision_attention|qwen4/build/test_vision_attention) set -- "$$test" --racecheck;; inkling/build/test_experts) set -- "$$test" --tiny;; qwen4/build/test_decode_reductions) set -- "$$test" --racecheck-ple;; qwen/build/test_decode_exact|qwen/build/test_filter|qwen4/build/test_moe_decode|qwen4/build/test_moe_prefill|qwen/build/test_marlin_w[48]|qwen4/build/test_qsa_selection|qwen4/build/test_gdn_m1|qwen4/build/test_kernels|inkling/build/test_attn_res) set -- "$$test" --racecheck;; esac; \
 		"$(SANITIZER)" --tool racecheck --error-exitcode 1 --print-limit 20 \
 			"$$@" >"$$log" 2>&1 || { cat "$$log"; exit 1; }; \
 		cat "$$log"; grep -Eq 'RACECHECK SUMMARY: 0 hazards.*0 errors, 0 warnings' "$$log"; \
@@ -410,12 +436,28 @@ check-portable:
 		PREFILL_DIR="$(EVIDENCE)/prefill" VISION_DIR="$(EVIDENCE)/vision"
 
 # Opt-in external backend. The core build remains offline.
-.PHONY: glimmer glimmer-gguf glimmer-turbo check-glimmer check-glimmer-http
+.PHONY: glimmer glimmer-gguf glimmer-turbo check-glimmer check-glimmer-http check-glimmer-turbo
 glimmer:
 	bash glimmer/strata/build.sh
 
 glimmer-turbo:
 	GLIMMER_TURBO=1 bash glimmer/build.sh
+
+# CPU-only tests against the current patched sources. Recompile on every run
+# so updates to any transitive llama.cpp header are always included.
+check-glimmer-turbo:
+	$(PYTHON) -B glimmer/turbo/test_bench_amuse.py
+	@set -eu; src=glimmer/build/llama-turbo; \
+		if ! git -C "$$src" apply --reverse --check --include=common/sampling.cpp \
+			--include=src/llama-kv-cells.h --include=src/llama-kv-state.h \
+			"$(CURDIR)/glimmer/turbo/glimmer-serving.patch"; then \
+			echo "Missing or stale Glimmer Turbo sources. Run make glimmer-turbo first." >&2; exit 2; \
+		fi; \
+		testbin=$$(mktemp); trap 'rm -f "$$testbin"' EXIT; \
+		$(CXX) -std=c++20 -O2 -fno-math-errno -ffunction-sections -fdata-sections -Wl,--gc-sections \
+			-I"$$src/common" -I"$$src/src" -I"$$src/include" -I"$$src/vendor" -I"$$src/ggml/include" \
+			glimmer/turbo/test_serving.cpp -o "$$testbin"; \
+		"$$testbin"
 
 glimmer-gguf:
 	bash glimmer/build.sh

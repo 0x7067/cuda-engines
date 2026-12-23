@@ -4,6 +4,7 @@
 #include "tokenizer.hpp"
 #include "vision.hpp"
 #include "weights.hpp"
+#include "../../common/bench_tokens.hpp"
 
 #include <algorithm>
 #include <charconv>
@@ -29,9 +30,11 @@ static int inference_error(const char* operation) {
 
 // Cross the first sparse row (2,052 tokens) inside a verification graph.
 // Feed known greedy drafts, then force a rejection to check rollback as well.
-static bool check_sparse_replay(Qwen4Model& model) {
-    std::vector<int32_t> prompt(2050);
-    for (int i = 0; i < 2050; ++i) prompt[i] = 100 + i;
+static bool check_sparse_replay(Qwen4Model& model, bool boundaries = false) {
+    constexpr int width = 8;
+    const int prefix = ModelConfig::IDX_MAX_SELECTED - (boundaries ? width : 1);
+    std::vector<int32_t> prompt(prefix);
+    for (int i = 0; i < prefix; ++i) prompt[i] = 100 + i;
     model.reset_state();
     int32_t first = model.forward_tokens(prompt.data(), prompt.size());
     if (first < 0) return false;
@@ -45,19 +48,30 @@ static bool check_sparse_replay(Qwen4Model& model) {
         expected.push_back(token);
         if (token == ModelConfig::EOS_TOKEN_ID) break;
     }
-    if (expected.size() < 8) return false;
-    for (int reject : {7, 2}) {
+    if (expected.size() < (boundaries ? 16 : 8)) return false;
+    // Synthetic weights cannot emit EOS. Replay the last dense span, first
+    // mixed span, fully sparse span and the earlier dense graph after restore.
+    for (int offset : {0, 1, 8, 0}) {
+      for (int reject : {7, 2}) {
         if (!model.restore_state_snapshot(snap)) return false;
-        std::vector<int32_t> drafts(expected.begin(), expected.begin() + 7);
+        int32_t current = first;
+        for (int i = 0; i < offset; ++i) {
+            current = model.forward_tokens(&current, 1);
+            if (current != expected[i]) return false;
+        }
+        auto begin = expected.begin() + offset;
+        std::vector<int32_t> drafts(begin, begin + 7);
         if (reject < 7) drafts[reject] ^= 1;
-        auto actual = model.verify_draft_tokens_greedy(first, drafts);
+        auto actual = model.verify_draft_tokens_greedy(current, drafts);
         if (!valid_step(actual) || actual.size() != static_cast<size_t>(reject + 1)) return false;
-        while (actual.size() < expected.size()) {
+        while (offset + actual.size() < expected.size()) {
             const int32_t next = model.forward_tokens(&actual.back(), 1);
             if (next < 0) return false;
             actual.push_back(next);
         }
-        if (actual != expected) return false;
+        if (!std::equal(actual.begin(), actual.end(), begin, expected.end())) return false;
+      }
+      if (!boundaries) break;
     }
     return true;
 }
@@ -183,7 +197,7 @@ static int run_self_test() {
     }
 
     Qwen4Model sparse;
-    if (!sparse.init(w, 2112, 128, KvCacheMode::WHT4, true) || !check_sparse_replay(sparse)) {
+    if (!sparse.init(w, 2112, 128, KvCacheMode::WHT4, true) || !check_sparse_replay(sparse, true)) {
         fprintf(stderr, "Radix sparse verification or rollback mismatch\n");
         return 1;
     }
@@ -658,7 +672,8 @@ int main(int argc, char** argv) {
                        pp, ms, 1000.0 * pp / std::max(ms, 1e-3), last);
 
                 if ((pp == 128 || pp == 4096 || pp == 16384 || pp == 32768 || pp == 65536 || pp == 131072) && pp + 129 <= ctx) {
-                    int tg = 128;
+                    constexpr int tg = 128;
+                    int32_t decoded[tg];
                     int32_t cur = last;
                     cur = model.forward_tokens(&cur, 1);  // warmup decode graph
                     if (cur < 0) return inference_error("Benchmark decode warmup");
@@ -666,11 +681,13 @@ int main(int argc, char** argv) {
                     for (int s = 0; s < tg; ++s) {
                         cur = model.forward_tokens(&cur, 1);
                         if (cur < 0) return inference_error("Benchmark decode");
+                        decoded[s] = cur;
                     }
                     auto d1 = std::chrono::steady_clock::now();
                     double dms = std::chrono::duration<double, std::milli>(d1 - d0).count();
-                    printf("  DECODE  ctx=%-6d tg=%d (mtp=0) : %7.2f ms (%6.2f ms/tok, %6.1f tok/s) [tok=%d]\n",
-                           pp, tg, dms, dms / tg, 1000.0 * tg / std::max(dms, 1e-3), cur);
+                    printf("  DECODE  ctx=%-6d tg=%d (mtp=0) : %7.2f ms (%6.2f ms/tok, %6.1f tok/s) [tok=%d] hash=%016llx\n",
+                           pp, tg, dms, dms / tg, 1000.0 * tg / std::max(dms, 1e-3), cur,
+                           cuda_engines::token_digest(decoded));
                 }
             }
 
@@ -733,12 +750,10 @@ int main(int argc, char** argv) {
                             if (depth == 0) base_out = seq;
                             else exact = (seq == base_out);
                             suite_ok = suite_ok && exact;
-                            uint64_t h = 14695981039346656037ULL;
-                            for (int32_t id : seq) { h ^= static_cast<uint64_t>(id); h *= 1099511628211ULL; }
                             printf("  MTP %-4s depth=%d : %3zu tok in %5.2fs (%6.1f tok/s, %4.2f tok/step) parity=%s hash=%016llx\n",
                                    names[pi], depth, seq.size(), gs, seq.size() / std::max(gs, 1e-6),
                                    steps > 0 ? static_cast<double>(seq.size()) / steps : 1.0,
-                                   exact ? "EXACT" : "MISMATCH!", static_cast<unsigned long long>(h));
+                                   exact ? "EXACT" : "MISMATCH!", cuda_engines::token_digest(seq));
                         }
                         if (dflash2.loaded()) {
                             for (int df_d : {1, 2, 3, 4, 7}) {
@@ -764,12 +779,10 @@ int main(int argc, char** argv) {
                                 double gs = std::chrono::duration<double>(g1 - g0).count();
                                 bool exact = (seq == base_out);
                                 suite_ok = suite_ok && exact;
-                                uint64_t h = 14695981039346656037ULL;
-                                for (int32_t id : seq) { h ^= static_cast<uint64_t>(id); h *= 1099511628211ULL; }
                                 printf("  DF2 %-4s draft=%d : %3zu tok in %5.2fs (%6.1f tok/s, %4.2f tok/step) parity=%s hash=%016llx\n",
                                        names[pi], df_d, seq.size(), gs, seq.size() / std::max(gs, 1e-6),
                                        steps > 0 ? static_cast<double>(seq.size()) / steps : 1.0,
-                                       exact ? "EXACT" : "MISMATCH!", static_cast<unsigned long long>(h));
+                                       exact ? "EXACT" : "MISMATCH!", cuda_engines::token_digest(seq));
                             }
                         }
                     }

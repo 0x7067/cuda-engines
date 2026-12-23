@@ -85,18 +85,18 @@ public:
     void commit_taps(const __nv_bfloat16* d_taps, int n, int pos_start, cudaStream_t s);
 
     // Draft num_draft (1..block_size-1) tokens starting after anchor_tok at position pos.
-    // Feed the verifier directly on stream s. Read the returned pinned IDs
-    // only after synchronizing that stream and before enqueuing another draft.
-    const int32_t* enqueue_draft(int32_t anchor_tok, int pos, const ModelWeights& target_w,
-                                 __nv_bfloat16* d_shared_logits, int num_draft,
-                                 cudaStream_t s, int32_t* d_verify_ids);
+    // Returns nullptr on failure. The caller must drain stream s even on
+    // failure, and read the pinned IDs only after successful synchronization.
+    [[nodiscard]] const int32_t* enqueue_draft(
+        int32_t anchor_tok, int pos, const ModelWeights& target_w,
+        __nv_bfloat16* d_shared_logits, int num_draft, cudaStream_t s, int32_t* d_verify_ids);
 
     // Ring snapshot/restore for prefix cache
     size_t ring_bytes() const {
         return static_cast<size_t>(cfg_.num_layers) * 2 * cfg_.ring_cap * cfg_.num_kv_heads * cfg_.head_dim * sizeof(__nv_bfloat16);
     }
-    void snapshot_rings(void* dst_dev_or_host, cudaMemcpyKind kind, cudaStream_t s) const;
-    void restore_rings(const void* src_dev_or_host, cudaMemcpyKind kind, cudaStream_t s);
+    [[nodiscard]] bool snapshot_rings(void* dst_dev_or_host, cudaMemcpyKind kind, cudaStream_t s) const;
+    [[nodiscard]] bool restore_rings(const void* src_dev_or_host, cudaMemcpyKind kind, cudaStream_t s);
 
 private:
     bool loaded_ = false;
@@ -105,6 +105,7 @@ private:
     int max_commit_chunk_ = 512;
 
     bool init_state();
+    void clear_draft_graph(int depth);
     int proposal_vocab() const { return shortlist_ ? std::min(98304, cfg_.vocab_size) : cfg_.vocab_size; }
 
     // Device projections are W4. Norms and selector codebooks are BF16.

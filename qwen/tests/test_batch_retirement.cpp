@@ -9,12 +9,99 @@
 #include <bit>
 #include <cstring>
 #include <numeric>
+#include <limits>
+#include <stdexcept>
 
 namespace qwen {
 using verifier_test::Tokens;
 using verifier_test::require;
 
 struct VerifierTest {
+    static void admission() {
+        QwenEngine m(QwenEngine::Batching::Single);
+        Tokens out;
+        auto invalid = [&](const GenParams& gp) {
+            for (bool concurrent : {false,true}) {
+                try {
+                    if (concurrent) m.generate_concurrent({}, gp, out);
+                    else m.generate({}, gp, out);
+                } catch (const std::invalid_argument&) { continue; }
+                throw std::runtime_error("Admitted invalid sampling parameters");
+            }
+        };
+        GenParams{}.validate_sampling();
+        for (float bad : {std::numeric_limits<float>::quiet_NaN(),
+                          std::numeric_limits<float>::infinity(),
+                          std::numeric_limits<float>::denorm_min()}) {
+            GenParams gp;
+            gp.temperature = bad;
+            invalid(gp);
+            gp.temperature = 0.f;
+            gp.repetition_penalty = bad;
+            invalid(gp);
+        }
+        GenParams zero;
+        zero.repetition_penalty = 0.f;
+        invalid(zero);
+        for (int row : {-1, 8}) {
+            try { m.top_logprobs(1, row); }
+            catch (const std::out_of_range&) { continue; }
+            throw std::runtime_error("Read outside the verifier logits");
+        }
+        try { m.forward_tokens(nullptr, 9, true, true); }
+        catch (const std::invalid_argument&) {
+            require(m.cur_pos() == 0, "Oversized verifier mutated state");
+            std::puts("Qwen sampling and verifier bounds PASS");
+            return;
+        }
+        throw std::runtime_error("Admitted oversized verifier input");
+    }
+
+    static void cancelled_admission() {
+        // A one-token prompt is deliberately too long for this context.
+        // Entering prefill would throw, without requiring model weights.
+        QwenEngine m;
+        m.max_ctx_ = 1;
+        const Tokens prompt{42};
+        Tokens output{99};
+        auto fail = []() -> bool { throw std::domain_error("admission failed"); };
+        auto stats = m.generate_concurrent(prompt, {}, output, nullptr, [] { return false; });
+        require(output.empty() && !stats.prompt_tokens && !stats.gen_tokens,
+                "Cancelled solo request reached prefill");
+        bool caught = false;
+        try {
+            m.generate_concurrent(prompt, {}, output, nullptr, fail);
+        } catch (const std::domain_error&) {
+            caught = true;
+        }
+        require(caught, "Solo admission error not returned to caller");
+        m.stop_scheduler();
+
+        // Queue both before starting the scheduler to force direct batch
+        // admission. A throwing callback must leave the second runnable.
+        m.num_batch_slots_ = 2;
+        QwenEngine::ConcurrentReq req[2];
+        Tokens outputs[2]{{99}, {99}};
+        for (int i = 0; i < 2; ++i) {
+            req[i].prompt_tokens = &prompt;
+            req[i].out_tokens = &outputs[i];
+            m.pending_reqs_.push_back(&req[i]);
+            ++m.pending_count_;
+        }
+        req[0].on_admit = fail;
+        req[1].on_admit = [] { return false; };
+        m.start_scheduler_if_needed();
+        m.stop_scheduler();
+        require(req[0].done && req[0].error && outputs[0].empty(), "Batch admission error lost");
+        try {
+            std::rethrow_exception(req[0].error);
+        } catch (const std::domain_error&) {}
+        require(req[1].done && !req[1].error && !req[1].stats.prompt_tokens &&
+                outputs[1].empty() && m.pending_count_.load() == 0,
+                "Cancelled batch request reached prefill or remained queued");
+        std::puts("Qwen queued cancellation and admission exceptions PASS");
+    }
+
     static void uniform_endpoint() {
         // With five MTP drafts draw seven decides acceptance of the first.
         // Its 53-bit numerator is 2^53 - 1, which rounded to 1.0f.
@@ -108,7 +195,7 @@ struct VerifierTest {
                     return result.output[0].size() < 2;
                 };
             if (i == 1 && second_deferred)
-                req[i].on_admit = [&] { *second_deferred = req[0].done; };
+                req[i].on_admit = [&] { *second_deferred = req[0].done; return true; };
             if (!enqueue_on_first || i == 0) {
                 m.pending_reqs_.push_back(&req[i]);
                 ++m.pending_count_;
@@ -219,7 +306,10 @@ struct VerifierTest {
         std::vector<float> ssm;
     };
 
-    static Snapshot snapshot(const QwenEngine& m, const Tokens& key) {
+    static Snapshot snapshot(QwenEngine& m, const Tokens& key) {
+        m.wait_ckpt_inflight();
+        require(m.prefix_cache_count() == static_cast<int>(m.prefix_checkpoints_.size()),
+                "Published checkpoint count differs after retirement");
         for (const auto& ck : m.prefix_checkpoints_) {
             if (ck.tokens != key) continue;
             Snapshot out;
@@ -373,11 +463,18 @@ struct VerifierTest {
 } // namespace qwen
 
 int main(int argc, char** argv) try {
+    qwen::VerifierTest::admission();
+    qwen::VerifierTest::cancelled_admission();
     qwen::VerifierTest::uniform_endpoint();
     qwen::VerifierTest::boundaries();
+    qwen::CacheLifetimeTest::page_index();
     if (argc == 1) return 0;
+    if (argc == 2 && std::strcmp(argv[1], "--bench-pages") == 0) {
+        qwen::CacheLifetimeTest::bench_pages();
+        return 0;
+    }
     verifier_test::require(argc == 3 || argc == 4,
-        "Usage: test_batch_retirement [PACK.qbin panel.i32.txt [bf16|int8|wht4]]");
+        "Usage: test_batch_retirement [--bench-pages | PACK.qbin panel.i32.txt [bf16|int8|wht4]]");
     const std::string mode = argc == 4 ? argv[3] : "bf16";
     verifier_test::require(mode == "bf16" || mode == "int8" || mode == "wht4", "Unknown KV type");
     const auto kv = mode == "bf16" ? qwen::KvCacheType::BF16 :

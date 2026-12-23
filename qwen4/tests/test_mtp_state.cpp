@@ -253,7 +253,7 @@ static void run(const ModelWeights& w, const Tokens& ids) {
             m.state().cur_pos == page + int(keep) && pool.free_blocks.empty(), "MTP verification drift");
     t.pages({3, 1});
     guards(pool, false);
-    // LIFO remaps logical pages [3,1] to [1,3] at a one-token partial page.
+    // Physical order remaps [3,1] to [1,3] at a one-token partial page.
     m.reset_state();
     t.restore(partial);
     t.pages({1, 3});

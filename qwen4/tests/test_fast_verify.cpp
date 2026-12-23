@@ -80,8 +80,8 @@ struct VerifierTest {
         sync();
         if (fast == m.fast_verify_) return;
         for (int i=2; i<=depth+1; ++i) {
-            std::swap(exec[i], m.verify_graph_exec_[i]);
-            std::swap(graph[i], m.verify_graph_[i]);
+            std::swap(exec[i], m.verify_graphs_[true][i].exec);
+            std::swap(graph[i], m.verify_graphs_[true][i].graph);
         }
         m.fast_verify_ = fast;
     }
@@ -140,8 +140,8 @@ struct VerifierTest {
         require(ids == trial.serial, "Default DFlash disagrees with serial greedy reference");
         select(true);
         run(trial.prompt, trial.fast, steps, &fast);
-        require(exec[depth+1] && m.verify_graph_exec_[depth+1] &&
-                exec[depth+1] != m.verify_graph_exec_[depth+1], "Missing distinct verifier graphs");
+        require(exec[depth+1] && m.verify_graphs_[true][depth+1].exec &&
+                exec[depth+1] != m.verify_graphs_[true][depth+1].exec, "Missing distinct verifier graphs");
         require(normal[0] == fast[0], "Prefill drifted");
         const int common = int(std::mismatch(ids.begin(), ids.end(), trial.fast.begin()).first - ids.begin());
         const int sameHistory = std::min(common + 1, limit);

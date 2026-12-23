@@ -8,6 +8,8 @@
 #include <atomic>
 #include <cstdint>
 #include <functional>
+#include <list>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <vector>
@@ -103,36 +105,32 @@ private:
     struct SequenceState {
         std::vector<int32_t> tokens;
         std::vector<uint64_t> image_hashes;
-        std::vector<int32_t> global_pages;
+        int reserved_pages = 0;
+        // Only canonical prefill chunks from position zero qualify for exact retry.
+        bool canonical_prompt = false;
         // Rolling conv states & local SWA KV ring buffers live directly on GPU for active sequence
     };
 
     struct SavedSession {
         std::vector<int32_t> tokens;
         std::vector<uint64_t> image_hashes;
-        int num_pages = 0;
-        std::vector<uint8_t> global_kv_data;  // 8 * 2 * num_pages * PAGE_SIZE * 8 * 64 bytes (WHT-KV4)
-        std::vector<uint8_t> global_kv_scale; // 8 * 2 * num_pages * PAGE_SIZE * 8 * 2 bytes (FP16 scales)
-        std::vector<uint8_t> draft_gkv;       // 2 * num_pages * PAGE_SIZE * 8 * 128 bytes (FP8, if dspark)
-        std::vector<uint8_t> local_kv;        // 40 * 2 * active_swa * 8 * 128 * 2 bytes (BF16)
-        std::vector<uint8_t> draft_lkv;       // 4 * active_dswa * 8 * 128 * 2 bytes (BF16, if dspark)
-        std::vector<uint8_t> hidden_conv;
-        std::vector<uint8_t> kv_conv;
-        std::vector<uint8_t> last_dflare;     // 4 * 2304 * 2 bytes
-        uint64_t lru_tick = 0;
-        size_t total_bytes() const {
-            return global_kv_data.size() + global_kv_scale.size() + draft_gkv.size() +
-                   local_kv.size() + draft_lkv.size() + hidden_conv.size() +
-                   kv_conv.size() + last_dflare.size();
-        }
+        bool canonical_prompt = false;
+        size_t bytes = 0;
+        std::unique_ptr<uint8_t[]> data;
     };
 
-    void copy_d2h_staged(void* dst_host, const void* src_dev, size_t bytes);
-    void copy_h2d_staged(void* dst_dev, const void* src_host, size_t bytes);
-    void save_current_session_to_host();
-    bool restore_best_session_from_host(const std::vector<int32_t>& prompt_ids,
-                                        const std::vector<uint64_t>& cur_image_hashes,
-                                        int& out_common);
+    // A row is the active slice of a device slab. Host rows are packed.
+    struct SessionRegion {
+        uint8_t* device;
+        size_t width, rows, pitch;
+    };
+    __nv_bfloat16* prompt_last_hidden(size_t length);
+    void project_last_hidden(const __nv_bfloat16* row);
+    std::vector<SessionRegion> session_regions(size_t length, bool canonical_prompt);
+    bool transfer_session(const std::vector<SessionRegion>& regions, uint8_t* host, cudaMemcpyKind kind);
+    void save_current_session_to_host(const SavedSession* keep = nullptr);
+    int reuse_prefix(const std::vector<int32_t>& prompt_ids,
+                     const std::vector<uint64_t>& cur_image_hashes);
 
     bool allocate_kv_and_workspace();
     void free_all();
@@ -140,9 +138,12 @@ private:
     void reset_sequence();
     bool ensure_pages_for_len(int needed_len);
     void stage_inputs(const int32_t* tokens, int count, int position);
+    void generate_locked(const std::vector<int32_t>& prompt_ids, const GenerateParams& params,
+                         const std::function<bool(int32_t)>& on_token,
+                         const std::vector<PreprocessedImage>* images, GenerateResult& res);
 
     // Core target forward pass for tokens[0..T-1] starting at `start_pos`
-    // Computes logits_f32 [T, VOCAB_SIZE] (softcapped) on GPU and captures 4 DFlare taps [4, T, H]
+    // Capture DFlare taps if drafting. Only compute the requested vocabulary rows.
     // When `record_verify_hist` is true (T <= 8), records conv histories for zero-cost rollback!
     struct ImgSpan {
         int chunk_offset;   // token index within current chunk [0..T-1]
@@ -150,13 +151,14 @@ private:
         int count;
     };
 
+    enum class Logits { None, Last, All };
     void forward_target(const int32_t* h_tokens, int T, int start_pos,
-                        bool compute_all_logits, bool record_verify_hist = false,
+                        Logits logits, bool record_verify_hist = false,
                         const __nv_bfloat16* d_img_embeds = nullptr,
                         const std::vector<ImgSpan>* img_spans = nullptr,
                         bool use_graph = true);
     void forward_target_body(int T, int start_pos, const int32_t* d_start_pos,
-                             bool compute_all_logits, bool record_verify_hist,
+                             Logits logits, bool record_verify_hist,
                              const __nv_bfloat16* d_img_embeds = nullptr,
                              const std::vector<ImgSpan>* img_spans = nullptr);
 
@@ -173,10 +175,6 @@ private:
 
     // Zero-cost exact conv-state commit after speculative verification (`commit_count` in 1..8)
     void commit_conv_verify(int commit_count);
-
-    // Sample one token on CPU from FP32 logits [unpadded_vocab]
-    int32_t sample_token(const float* logits, const GenerateParams& params,
-                         const std::vector<int32_t>& history, uint64_t& rng_state);
 
     InklingWeights weights_;
     VisionEncoder vision_;
@@ -228,8 +226,7 @@ private:
     uint8_t* draft_global_k_fp8_ = nullptr;
     uint8_t* draft_global_v_fp8_ = nullptr;
 
-    // Device page table & dynamic step metadata for CUDA Graph replay
-    int32_t* d_page_table_ = nullptr;
+    // Dynamic step metadata for CUDA Graph replay
     int32_t* d_token_ids_ = nullptr;
     int32_t* d_step_pos_ = nullptr;
     int32_t* d_argmax_ = nullptr;
@@ -253,8 +250,6 @@ private:
     __nv_bfloat16* ws_ctrl_hid_ = nullptr;       // [3, MAX_T, 64]
     float* ws_ctrl_gf_ = nullptr;                // [3, MAX_T, 4608]
     __nv_bfloat16* ws_qkvr_ = nullptr;           // [MAX_T, 8600]
-    __nv_bfloat16* ws_k_sep_ = nullptr;          // [MAX_T, 1024]
-    __nv_bfloat16* ws_v_sep_ = nullptr;          // [MAX_T, 1024]
     __nv_bfloat16* ws_k_dyn_ = nullptr;          // [MAX_T, 32]
     __nv_bfloat16* ws_v_dyn_ = nullptr;          // [MAX_T, 32]
     __nv_bfloat16* ws_q_clip_ = nullptr;         // [MAX_T, 3072]
@@ -293,7 +288,8 @@ private:
     // Pinned host staging for logits, tokens, and pipelined session save/restore (64 MiB ring)
     static constexpr int STAGE_SLOTS = 4;
     static constexpr size_t STAGE_CHUNK_BYTES = 16ull * 1024 * 1024;
-    float* h_logits_ = nullptr;                  // [8, VOCAB_SIZE]
+    struct HostSampling;
+    HostSampling* h_sampling_ = nullptr;
     struct Input {
         int32_t tokens[MAX_PREFILL_CHUNK];
         int32_t position;
@@ -308,10 +304,9 @@ private:
     cudaEvent_t stage_events_[STAGE_SLOTS] = {};
 
     SequenceState seq_;
-    std::vector<SavedSession> saved_sessions_;
+    std::list<SavedSession> saved_sessions_;  // MRU first, stable iterators across evictions
     size_t host_kv_budget_bytes_ = 12ull * 1024 * 1024 * 1024;
     size_t host_kv_used_bytes_ = 0;
-    uint64_t host_lru_clock_ = 0;
 };
 
 }  // namespace inkling

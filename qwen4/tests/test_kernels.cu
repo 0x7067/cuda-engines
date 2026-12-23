@@ -1,5 +1,6 @@
 #include "../src/kernels.cuh"
 #include "../src/config.hpp"
+#include "../../common/test_causal_conv.cuh"
 // Exercise the private draft kernels without exporting test hooks.
 #include "../src/dflash2.cu"
 
@@ -372,6 +373,117 @@ static void test_ple_ngram_and_conv() {
 // ============================================================================
 // 3. Test GDN (16K/32V) + Sigmoid RMSNormGated
 // ============================================================================
+
+// Preserve the K2 reduction tree while giving each thread both halves of
+// its state column. No shared memory or cross-warp handoff in this reference.
+static __device__ float k2_inv_norm(const __nv_bfloat16* x) {
+    const int lane = threadIdx.x & 31;
+    float sum = 0.f;
+    for (int half = 0; half < 2; ++half) {
+        const int i = half * 32 + lane;
+        float lo = __bfloat162float(x[i]), hi = __bfloat162float(x[i + 64]);
+        float part = lo * lo + hi * hi;
+        for (int offset = 16; offset; offset >>= 1)
+            part += __shfl_xor_sync(0xffffffffu, part, offset);
+        sum += part;
+    }
+    return rsqrtf(sum + 1e-6f);
+}
+
+static __global__ void k2_reference(const __nv_bfloat16* qkv, const __nv_bfloat16* a,
+                                    const __nv_bfloat16* b, const float* log_a, const float* bias,
+                                    float* state, __nv_bfloat16* out, int tokens, int nv) {
+    const int hv = blockIdx.x, v = threadIdx.x;
+    float* column = state + hv * 128 * 128 + v;
+    for (int t = 0; t < tokens; ++t) {
+        const int row = t * nv + hv;
+        const auto* x = qkv + t * 2 * nv * 128;
+        const auto* q = x + (hv / 2) * 128;
+        const auto* k = q + (nv / 2) * 128;
+        const float value = __bfloat162float(x[(nv + hv) * 128 + v]);
+        const float q_scale = k2_inv_norm(q) * 0.08838834764831845f;
+        const float k_scale = k2_inv_norm(k);
+        const float dt = __bfloat162float(a[row]) + bias[hv];
+        const float decay = expf(-expf(log_a[hv]) * (dt > 20.f ? dt : log1pf(expf(dt))));
+        const float beta = __frcp_rn(1.f + __expf(-__bfloat162float(b[row])));
+        float mem = 0.f, result = 0.f;
+        for (int base = 0; base < 128; base += 64) {
+            float dot = 0.f;
+            for (int i = base; i < base + 64; ++i) {
+                float& cell = column[i * 128];
+                cell = __fmul_rn(cell, decay);
+                dot = fmaf(cell, __bfloat162float(k[i]) * k_scale, dot);
+            }
+            mem += dot;
+        }
+        const float delta = (value - mem) * beta;
+        for (int base = 0; base < 128; base += 64) {
+            float dot = 0.f;
+            for (int i = base; i < base + 64; ++i) {
+                float& cell = column[i * 128];
+                cell = fmaf(__bfloat162float(k[i]) * k_scale, delta, cell);
+                dot = fmaf(cell, __bfloat162float(q[i]) * q_scale, dot);
+            }
+            result += dot;
+        }
+        out[row * 128 + v] = __float2bfloat16(result);
+    }
+}
+
+static void test_gdn_k2(int tokens, int nk) {
+    const int nv = 2 * nk, stride = (2 * nk + nv) * 128;
+    std::mt19937 rng(983);
+    std::vector<uint16_t> qkv(tokens * stride), a(tokens * nv), b(a.size()), ref_out(tokens * nv * 128);
+    std::vector<float> log_a(nv, -1.f), bias(nv, 0.1f), initial(nv * 128 * 128);
+    fill_rand_bf16(qkv, rng);
+    fill_rand_bf16(a, rng);
+    fill_rand_bf16(b, rng);
+    std::uniform_real_distribution<float> dist(-0.1f, 0.1f);
+    for (auto& s : initial) s = dist(rng);
+    auto upload = [](auto*& ptr, const auto& src) {
+        CUDA_CHECK(cudaMalloc(&ptr, src.size() * sizeof(*ptr)));
+        CUDA_CHECK(cudaMemcpy(ptr, src.data(), src.size() * sizeof(*ptr), cudaMemcpyHostToDevice));
+    };
+    __nv_bfloat16 *dqkv, *da, *db, *out;
+    float *dlog, *dbias, *state, *decay, *knorm, *delta;
+    upload(dqkv, qkv); upload(da, a); upload(db, b);
+    upload(dlog, log_a); upload(dbias, bias); upload(state, initial);
+    const size_t state_bytes = initial.size() * sizeof(float), out_bytes = ref_out.size() * sizeof(uint16_t);
+    CUDA_CHECK(cudaMalloc(&out, out_bytes));
+    CUDA_CHECK(cudaMalloc(&decay, tokens * nv * sizeof(float)));
+    CUDA_CHECK(cudaMalloc(&knorm, tokens * nk * 128 * sizeof(float)));
+    CUDA_CHECK(cudaMalloc(&delta, tokens * nv * 128 * sizeof(float)));
+    k2_reference<<<nv, 128>>>(dqkv, da, db, dlog, dbias, state, out, tokens, nv);
+    CUDA_CHECK(cudaGetLastError());
+    std::vector<float> ref_state(initial.size()), got_state(initial.size());
+    std::vector<uint16_t> got_out(ref_out.size());
+    CUDA_CHECK(cudaMemcpy(ref_out.data(), out, out_bytes, cudaMemcpyDeviceToHost));
+    CUDA_CHECK(cudaMemcpy(ref_state.data(), state, state_bytes, cudaMemcpyDeviceToHost));
+    for (bool compact : {false, true}) {
+        CUDA_CHECK(cudaMemcpy(state, initial.data(), state_bytes, cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemset(out, 0xff, out_bytes));
+        launch_gated_deltanet_recurrent(dqkv, da, db, dlog, dbias, state, out, tokens, nk, nv, 128,
+                                       compact ? decay : nullptr, compact ? knorm : nullptr,
+                                       compact ? delta : nullptr, 0, stride);
+        CUDA_CHECK(cudaGetLastError());
+        if (compact) {
+            launch_commit_compact_gdn(state, decay, knorm, delta, state, nk, nv, 128, tokens, 0);
+            CUDA_CHECK(cudaGetLastError());
+        }
+        CUDA_CHECK(cudaMemcpy(got_out.data(), out, out_bytes, cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaMemcpy(got_state.data(), state, state_bytes, cudaMemcpyDeviceToHost));
+        const bool bad_state = std::memcmp(got_state.data(), ref_state.data(), state_bytes) != 0;
+        if (got_out != ref_out || bad_state) {
+            std::fprintf(stderr, "GDN K2 mismatch T=%d K=%d compact=%d output=%d state=%d\n",
+                         tokens, nk, compact, got_out != ref_out, bad_state);
+            std::exit(1);
+        }
+    }
+    for (auto* p : {dqkv, da, db, out}) CUDA_CHECK(cudaFree(p));
+    for (auto* p : {dlog, dbias, state, decay, knorm, delta}) CUDA_CHECK(cudaFree(p));
+    std::printf("GDN K2 T=%d K=%d V=%d direct and compact states and outputs EXACT\n", tokens, nk, nv);
+}
+
 static void test_gdn_sigmoid_gate() {
     printf("[3/6] Testing GDN (16K/32V) + Sigmoid RMSNormGated... ");
     std::mt19937 rng(7);
@@ -464,9 +576,10 @@ static void test_gdn_sigmoid_gate() {
         printf("FAIL\n"); exit(1);
     }
 
-    // Verify chunkwise WY Tensor Core GDN vs sequential FP32 recurrence (non-multiple of 64 + sub-batching)
-    {
-        constexpr int TC = 130;
+    // Compare WY with FP32 recurrence, then require byte equality between
+    // disjoint and reused QKV layouts. At 130 rows both layouts sub-batch
+    // with a ragged tail. At 512 rows the split changes from 448+64 to 512.
+    for (int TC : {130, 512}) {
         std::vector<uint16_t> hq(TC * QKV), ha(TC * NV), hb(TC * NV);
         std::vector<float> h_s0(NV * D * D);
         fill_rand_bf16(hq, rng, 0.4f);
@@ -475,18 +588,21 @@ static void test_gdn_sigmoid_gate() {
         std::uniform_real_distribution<float> dist_s(-0.1f, 0.1f);
         for (auto& x : h_s0) x = dist_s(rng);
 
-        __nv_bfloat16 *dq, *da, *db, *dc_rec, *dc_chk;
+        __nv_bfloat16 *dq, *da, *db, *dc_rec;
         float *ds_rec, *ds_chk;
-        void* d_ws;
-        constexpr size_t ws_bytes = 12ULL * 1024 * 1024;
-        CUDA_CHECK(cudaMalloc(&dq, TC * QKV * 2));
+        // Same temporary arena as Qwen4Model, with a live Z row for each token.
+        const size_t arena = size_t(TC) * ModelConfig::TOP_K * ModelConfig::HIDDEN_SIZE * sizeof(float);
+        CUDA_CHECK(cudaMalloc(&dq, arena));
+        auto* dz = dq + TC * QKV;
+        auto* dc_chk = dz + TC * VDIM;
+        auto* norm = dc_chk + TC * VDIM;
+        auto available = [&](const __nv_bfloat16* p) { return arena - size_t(p - dq) * sizeof(*p); };
+        CUDA_CHECK(cudaMemset(dz, 0x5a, TC * VDIM * 2));
         CUDA_CHECK(cudaMalloc(&da, TC * NV * 2));
         CUDA_CHECK(cudaMalloc(&db, TC * NV * 2));
         CUDA_CHECK(cudaMalloc(&dc_rec, TC * VDIM * 2));
-        CUDA_CHECK(cudaMalloc(&dc_chk, TC * VDIM * 2));
         CUDA_CHECK(cudaMalloc(&ds_rec, NV * D * D * 4));
         CUDA_CHECK(cudaMalloc(&ds_chk, NV * D * D * 4));
-        CUDA_CHECK(cudaMalloc(&d_ws, ws_bytes));
         CUDA_CHECK(cudaMemcpy(dq, hq.data(), TC * QKV * 2, cudaMemcpyHostToDevice));
         CUDA_CHECK(cudaMemcpy(da, ha.data(), TC * NV * 2, cudaMemcpyHostToDevice));
         CUDA_CHECK(cudaMemcpy(db, hb.data(), TC * NV * 2, cudaMemcpyHostToDevice));
@@ -494,7 +610,7 @@ static void test_gdn_sigmoid_gate() {
         CUDA_CHECK(cudaMemcpy(ds_chk, h_s0.data(), NV * D * D * 4, cudaMemcpyHostToDevice));
 
         launch_gated_deltanet_recurrent(dq, da, db, d_Alog, d_dt, ds_rec, dc_rec, TC, NK, NV, D, nullptr, nullptr, nullptr, 0);
-        launch_gated_deltanet_chunkwise(dq, da, db, d_Alog, d_dt, ds_chk, dc_chk, TC, QKV, d_ws, ws_bytes, 0);
+        launch_gated_deltanet_chunkwise(dq, da, db, d_Alog, d_dt, ds_chk, dc_chk, TC, QKV, norm, available(norm), 0);
         CUDA_CHECK(cudaDeviceSynchronize());
 
         std::vector<uint16_t> out_rec(TC * VDIM), out_chk(TC * VDIM);
@@ -525,8 +641,22 @@ static void test_gdn_sigmoid_gate() {
         if (cos_o < 0.9995 || cos_s < 0.9995) {
             printf("FAIL\n"); exit(1);
         }
-        cudaFree(dq); cudaFree(da); cudaFree(db); cudaFree(dc_rec); cudaFree(dc_chk);
-        cudaFree(ds_rec); cudaFree(ds_chk); cudaFree(d_ws);
+        CUDA_CHECK(cudaMemcpy(ds_chk, h_s0.data(), NV * D * D * 4, cudaMemcpyHostToDevice));
+        launch_gated_deltanet_chunkwise(dq, da, db, d_Alog, d_dt, ds_chk, dq, TC, QKV, dc_chk, available(dc_chk), 0);
+        CUDA_CHECK(cudaGetLastError());
+        std::vector<uint16_t> reused(TC * VDIM), gate(TC * VDIM);
+        std::vector<float> state(NV * D * D);
+        CUDA_CHECK(cudaMemcpy(reused.data(), dq, TC * VDIM * 2, cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaMemcpy(gate.data(), dz, TC * VDIM * 2, cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaMemcpy(state.data(), ds_chk, NV * D * D * 4, cudaMemcpyDeviceToHost));
+        if (reused != out_chk || std::memcmp(state.data(), st_chk.data(), state.size() * sizeof(float)) ||
+            !std::all_of(gate.begin(), gate.end(), [](uint16_t x) { return x == 0x5a5a; })) {
+            std::fprintf(stderr, "WY workspace reuse changed output, FP32 state or gate at T=%d\n", TC);
+            std::exit(1);
+        }
+        std::printf("WY reuse T=%d EXACT ", TC);
+        cudaFree(dq); cudaFree(da); cudaFree(db); cudaFree(dc_rec);
+        cudaFree(ds_rec); cudaFree(ds_chk);
     }
     printf("PASS\n");
 
@@ -1193,6 +1323,142 @@ static void test_swift_decode_fusion() {
     printf("Swift W8 fused GDN, QSA and mixed MoE decode EXACT\n");
 }
 
+// Compare the exact verifier with independent single-row projections and
+// the previous four-node graph. Time both graphs on the same inputs.
+static void test_swift_verify_inputs(bool bench) {
+    using B = __nv_bfloat16;
+    using C = ModelConfig;
+    constexpr int H = C::HIDDEN_SIZE, V = C::LIN_V_HEADS, capacity = 9;
+    constexpr int channels = C::LIN_QKV_DIM + C::LIN_VAL_DIM;
+    static_assert(channels >= C::ATTN_Q_GATE_DIM + 2 * C::ATTN_KV_DIM + C::IDX_QK_DIM);
+    std::mt19937 rng(9047);
+    std::vector<uint16_t> x(capacity * H), ab(2 * V * H), scale(channels * H / 128);
+    std::vector<uint32_t> packed(channels * H / 4);
+    fill_rand_bf16(x, rng);
+    fill_rand_bf16(ab, rng, 0.03f);
+    for (auto& word : packed) word = rng();
+    for (auto& sc : scale) sc = f32_to_f16((1 + rng() % 2048) / 1048576.0f);
+    auto upload = [](auto*& p, const auto& src) {
+        CUDA_CHECK(cudaMalloc(&p, src.size() * sizeof(*p)));
+        CUDA_CHECK(cudaMemcpy(p, src.data(), src.size() * sizeof(*p), cudaMemcpyHostToDevice));
+    };
+    B *dx, *out;
+    uint32_t* dw;
+    uint16_t *ds, *dab;
+    upload(dx, x); upload(dw, packed); upload(ds, scale); upload(dab, ab);
+    // Leave space after each result to detect writes past the active rows.
+    constexpr int guard = 16, size = capacity * (channels + 2 * V) + 5 * guard;
+    std::vector<uint16_t> ref(size), got(size);
+    CUDA_CHECK(cudaMalloc(&out, size * sizeof(B)));
+    cudaStream_t stream;
+    CUDA_CHECK(cudaStreamCreate(&stream));
+    auto check = [&](bool gdn, int rows, bool exact, bool native) {
+        const char* name = gdn ? "GDN" : "QSA";
+        const int n[] = {(gdn ? C::LIN_QKV_DIM : C::ATTN_Q_GATE_DIM) - int(!native),
+                         gdn ? C::LIN_VAL_DIM : C::ATTN_KV_DIM,
+                         gdn ? V : C::ATTN_KV_DIM, gdn ? V : C::IDX_QK_DIM};
+        B* y[4];
+        const uint32_t* w[4];
+        const uint16_t* s[4];
+        int offset = 0;
+        for (int j = 0; j < 4; ++j) {
+            y[j] = out + (j + 1) * guard + capacity * offset;
+            if (!gdn || j < 2) {
+                w[j] = dw + offset * (H / 4);
+                s[j] = ds + offset * (H / 128);
+            }
+            offset += n[j];
+        }
+        auto split = [&](int tile) {
+            for (int t = 0; t < rows; t += tile) {
+                for (int j = 0; j < 4; ++j) {
+                    if (gdn && j >= 2)
+                        launch_bf16_linear(dx + t*H, dab + (j-2)*V*H, y[j] + t*V, tile, V, H, stream);
+                    else
+                        launch_w8a16_linear(dx + t*H, w[j], s[j], y[j] + t*n[j], tile, n[j], H, stream, exact);
+                }
+            }
+        };
+        auto fused = [&] {
+            if (gdn)
+                launch_gdn_in_proj_fused(dx, w[0], s[0], y[0], n[0], w[1], s[1], y[1], n[1],
+                    dab, y[2], V, dab + V*H, y[3], V, rows, H, stream, nullptr, nullptr, exact, true);
+            else
+                launch_qsa_qkv_idx_fused(dx, w[0], s[0], y[0], n[0], w[1], s[1], y[1], n[1],
+                    w[2], s[2], y[2], n[2], w[3], s[3], y[3], n[3], rows, H, stream, exact, true);
+        };
+        auto read = [&](auto& host) {
+            CUDA_CHECK(cudaGetLastError());
+            CUDA_CHECK(cudaMemcpyAsync(host.data(), out, size * sizeof(B), cudaMemcpyDeviceToHost, stream));
+            CUDA_CHECK(cudaStreamSynchronize(stream));
+        };
+        CUDA_CHECK(cudaMemsetAsync(out, 0xff, size * sizeof(B), stream));
+        // Fast verification deliberately uses different projection kernels.
+        split(exact ? 1 : rows);
+        read(ref);
+        for (int j = 0; j < 4; ++j) {
+            for (int i = 0; i < rows * n[j]; ++i) {
+                if (!std::isfinite(bf16_to_f32_host(ref[y[j] - out + i]))) {
+                    fprintf(stderr, "%s projection %d nonfinite reference at %d\n", name, j, i);
+                    exit(1);
+                }
+            }
+        }
+        const int calls = bench && native && exact && rows <= 8 ? 8 : 1;
+        cudaGraphExec_t exec[2];
+        for (int variant = 0; variant < 2; ++variant) {
+            CUDA_CHECK(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal));
+            for (int i = 0; i < calls; ++i) {
+                if (variant) fused();
+                else split(rows);
+            }
+            cudaGraph_t graph;
+            CUDA_CHECK(cudaStreamEndCapture(stream, &graph));
+            CUDA_CHECK(cudaGraphInstantiate(&exec[variant], graph, nullptr, nullptr, 0));
+            CUDA_CHECK(cudaGraphDestroy(graph));
+            CUDA_CHECK(cudaMemsetAsync(out, 0xff, size * sizeof(B), stream));
+            CUDA_CHECK(cudaGraphLaunch(exec[variant], stream));
+            read(got);
+            if (got != ref) {
+                fprintf(stderr, "%s W8 rows=%d exact=%d native=%d fused=%d mismatch at %td\n",
+                        name, rows, exact, native, variant, std::mismatch(ref.begin(), ref.end(), got.begin()).first - ref.begin());
+                exit(1);
+            }
+        }
+        if (calls > 1) {
+            cudaEvent_t start, stop;
+            CUDA_CHECK(cudaEventCreate(&start));
+            CUDA_CHECK(cudaEventCreate(&stop));
+            for (int pair = -2; pair < 16; ++pair) {
+                for (int order = 0; order < 2; ++order) {
+                    int variant = order ^ (pair & 1);
+                    CUDA_CHECK(cudaEventRecord(start, stream));
+                    CUDA_CHECK(cudaGraphLaunch(exec[variant], stream));
+                    CUDA_CHECK(cudaEventRecord(stop, stream));
+                    CUDA_CHECK(cudaEventSynchronize(stop));
+                    float ms;
+                    CUDA_CHECK(cudaEventElapsedTime(&ms, start, stop));
+                    if (pair >= 0)
+                        printf("w8_inputs kind=%s rows=%d pair=%d order=%d fused=%d calls=%d us=%.6f\n",
+                               name, rows, pair, order, variant, calls, ms * 1000. / calls);
+                }
+            }
+            CUDA_CHECK(cudaEventDestroy(start)); CUDA_CHECK(cudaEventDestroy(stop));
+        }
+        for (auto g : exec) CUDA_CHECK(cudaGraphExecDestroy(g));
+    };
+    for (bool gdn : {true, false}) {
+        for (int rows = 2; rows <= 8; ++rows) check(gdn, rows, true, true);
+        check(gdn, 5, false, true); // fast verification
+        check(gdn, 3, true, false); // ragged channel count
+        check(gdn, 9, true, true);  // more than one eight-row tile
+    }
+    CUDA_CHECK(cudaStreamDestroy(stream));
+    CUDA_CHECK(cudaFree(dx)); CUDA_CHECK(cudaFree(dw)); CUDA_CHECK(cudaFree(ds));
+    CUDA_CHECK(cudaFree(dab)); CUDA_CHECK(cudaFree(out));
+    puts("Swift W8 GDN and QSA input projections, rows 2..8 and split fallbacks EXACT");
+}
+
 // See proofs/Qwen4DraftKey.lean. Compare every BF16 encoding, including
 // NaN payloads and subnormals, before timing either implementation.
 struct ReferenceKey {
@@ -1391,14 +1657,33 @@ static void test_draft_window() {
 }
 
 int main(int argc, char** argv) {
+    if (argc == 2 && !strcmp(argv[1], "--racecheck")) {
+        test_gdn_k2(16, 1);
+        return 0;
+    }
+    if (argc == 2 && !strcmp(argv[1], "--bench-w8-inputs")) {
+        test_swift_verify_inputs(true);
+        return 0;
+    }
+    bool bench_conv = argc == 2 && !strcmp(argv[1], "--bench-conv");
+    if (bench_conv || argc == 1) {
+        cuda_engines::conv_test::run<8192, true>(8192,
+            [](auto* x, auto* st, const auto* w, int t) {
+                launch_causal_conv1d_silu(x, st, w, t, 8192, nullptr, nullptr);
+            }, bench_conv);
+        if (bench_conv) return 0;
+    }
     test_keys();
     bool bench = argc == 2 && !strcmp(argv[1], "--bench-keys");
     test_draft_top16(bench);
     if (bench) return 0;
     test_draft_window();
     test_swift_decode_fusion();
+    test_swift_verify_inputs(false);
     test_hyper_connections();
     test_ple_ngram_and_conv();
+    test_gdn_k2(16, 1);
+    test_gdn_k2(31, 16);
     test_gdn_sigmoid_gate();
     test_qsa_verifier_tail();
     test_qsa_indexer_and_sparse_gqa();

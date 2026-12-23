@@ -1,5 +1,7 @@
 # Glimmer turbo for SM86
 
+[December 2026 RTX 3090 measurements, parity checks and reproduction commands](../../PERFORMANCE-3090.md)
+
 The three upstream patches are vendored unchanged from
 [NevermindNilas/glimmer-turbo](https://github.com/NevermindNilas/glimmer-turbo/tree/37769c21b5dd7a5bb2115a127153a37ac525bb2d/patches)
 at `37769c21b5dd7a5bb2115a127153a37ac525bb2d` for

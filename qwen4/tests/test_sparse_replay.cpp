@@ -106,7 +106,8 @@ struct VerifierTest {
 
     explicit VerifierTest(Qwen4Model& model) : m(model), host(m.state_.num_full) {
         require(!active && !m.radix_qsa_ && !m.decode_graphs_[false][false].graph &&
-                !m.decode_graphs_[false][true].graph && !m.verify_graph_[width] &&
+                !m.decode_graphs_[false][true].graph && !m.verify_graphs_[false][width].graph &&
+                !m.verify_graphs_[true][width].graph &&
                 m.state_.max_blocks == stride && !host.empty(), "Expected fresh binary graphs");
         device = static_cast<Layer*>(m.alloc_scratch(host.size() * sizeof(Layer)));
         require(device != nullptr, "No capture space");
@@ -119,7 +120,7 @@ struct VerifierTest {
                   int rows, const int* ids, const int* counts, __nv_bfloat16* out, cudaStream_t stream) {
         const auto& state = m.state_;
         require(rows == 1 || rows == width, "Unexpected graph shape");
-        int i = visits[rows][rows == 1 && state.cur_pos < S]++;
+        int i = visits[rows][state.cur_pos + rows <= S]++;
         require(i < state.num_full && stream == m.stream_ &&
                 k == static_cast<uint8_t*>(state.k_cache) + i * state.kv_layer_bytes_k &&
                 v == static_cast<uint8_t*>(state.v_cache) + i * state.kv_layer_bytes_v &&
@@ -143,7 +144,7 @@ struct VerifierTest {
 
     void read(int rows, int pos) {
         check(cudaGetLastError());
-        require(visits[rows][rows == 1 && pos < S] == int(host.size()), "Missing QSA hook in test model object");
+        require(visits[rows][pos + rows <= S] == int(host.size()), "Missing QSA hook in test model object");
         check(cudaMemcpyAsync(host.data(), device, host.size() * sizeof(Layer),
                               cudaMemcpyDeviceToHost, m.stream_));
         check(cudaStreamSynchronize(m.stream_));

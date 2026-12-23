@@ -1,7 +1,9 @@
 #include "model.hpp"
 #include "kernels.cuh"
+#include "../../common/causal_conv.cuh"
 
 #include <algorithm>
+#include <bit>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -10,8 +12,25 @@
 #include <limits>
 #include <numeric>
 #include <stdexcept>
+#include <tuple>
 
 namespace qwen {
+
+bool GenParams::valid_temperature(float value) {
+    return std::isfinite(value) && (value <= 0.f || std::isfinite(1.f / value));
+}
+
+// Validate before admission. NaN fails both the positive-temperature
+// upload guard and the greedy guard, leaving graph parameters undefined.
+void GenParams::validate_sampling() const {
+    if (!valid_temperature(temperature))
+        throw std::invalid_argument("Invalid sampling temperature or reciprocal");
+    if (!std::isfinite(top_p) || !std::isfinite(min_p) || !std::isfinite(presence_penalty))
+        throw std::invalid_argument("Sampling parameters must be finite");
+    if (!(repetition_penalty > 0.f) || !std::isfinite(repetition_penalty) ||
+        !std::isfinite(1.f / repetition_penalty))
+        throw std::invalid_argument("Repetition penalty and reciprocal must be positive and finite");
+}
 
 namespace {
 
@@ -29,10 +48,18 @@ namespace {
 // next user of the workspace. Captured graphs retain the device pointer.
 struct W4Dispatch {
     float* workspace;
+    __nv_bfloat16* gate_up = nullptr;
+    __nv_bfloat16* qkvz = nullptr;
 
     void operator()(const ModelWeights& w, const QuantLinear& ql,
                     const __nv_bfloat16* x, __nv_bfloat16* out, int M, cudaStream_t s) const {
-        if (w.is_marlin) {
+        // Gate/up consumes the normalized hidden state after QKVZ has
+        // retired. Every other projection can reuse the gate/up allocation,
+        // including down, which consumes the separate SwiGLU result.
+        if (w.is_marlin && M > 32 && gate_up) {
+            launch_w4a16_marlin_prefill(x, ql.packed, ql.scale, out, M, ql.N, ql.K,
+                                         s, out == gate_up ? qkvz : gate_up);
+        } else if (w.is_marlin) {
             launch_w4a16_marlin(x, ql.packed, ql.scale, out, M, ql.N, ql.K, s, workspace);
         } else {
             launch_w4a16_linear(x, ql.packed, ql.scale, out, M, ql.N, ql.K, s);
@@ -121,7 +148,7 @@ void* QwenEngine::alloc_dev(size_t bytes) {
     return p;
 }
 
-void QwenEngine::free_runtime_buffers() {
+void QwenEngine::free_graphs() {
     auto destroy_graph = [](cudaGraphExec_t& g) {
         if (g) { cudaGraphExecDestroy(g); g = nullptr; }
     };
@@ -132,6 +159,7 @@ void QwenEngine::free_runtime_buffers() {
         destroy_graph(graph_ver_sample_[i]);
         destroy_graph(graph_ver_reject_mtp_[i]);
         destroy_graph(graph_ver_reject_suf_[i]);
+        destroy_graph(graph_ver_reject_dflash_[i]);
         destroy_graph(graph_mtp_sync_greedy_[i]);
         destroy_graph(graph_mtp_sync_sample_[i]);
     }
@@ -146,6 +174,12 @@ void QwenEngine::free_runtime_buffers() {
             destroy_graph(graph_batch_spec_greedy_[bkt][i]);
         }
     }
+}
+
+void QwenEngine::free_runtime_buffers() {
+    runtime_ready_ = false;
+    free_graphs();
+    dflash2_.unload();
     d_pos_batch_ = nullptr;
     d_mtp_batch_toks_ = nullptr;
     d_mtp_batch_pos_ = nullptr;
@@ -156,8 +190,8 @@ void QwenEngine::free_runtime_buffers() {
     d_batch_bonus_tok_ = nullptr;
     d_batch_draft_u_ = nullptr;
     d_batch_spec_u_ = nullptr;
-    mtp_sample_graph_key_.valid = false;
-    ver_sample_graph_key_.valid = false;
+    d_sample_params_ = nullptr;
+    d_df_taps_ = nullptr;
 
     free_host_kv_pool();
 
@@ -182,6 +216,7 @@ void QwenEngine::free_runtime_buffers() {
     d_gdn_knorm_ = nullptr;
     d_gdn_delta_ = nullptr;
     kv_blocks_.clear();
+    kv_pool_index_.clear();
     active_blocks_.clear();
     active_tokens_.clear();
     d_block_table_ = nullptr;
@@ -214,43 +249,11 @@ void QwenEngine::free_runtime_buffers() {
     d_one_f32_ = nullptr;
     d_spec_u_ = nullptr;
     d_spec_accepted_ = nullptr;
-    d_ckpt_conv_stg_ = nullptr;
-    d_ckpt_ssm_stg_ = nullptr;
-    d_ckpt_hid_stg_ = nullptr;
+    d_ckpt_staging_ = nullptr;
     reset_suffix_index();
     runtime_vram_bytes_ = 0;
     m_kv_used_.store(0);
     m_kv_total_.store(0);
-}
-
-void QwenEngine::destroy_mtp_sample_graphs() {
-    for (int i = 0; i <= MAX_SPEC_K; ++i) {
-        if (graph_mtp_draft_sample_[i]) {
-            cudaGraphExecDestroy(graph_mtp_draft_sample_[i]);
-            graph_mtp_draft_sample_[i] = nullptr;
-        }
-    }
-    for (int i = 0; i <= MAX_T_VER; ++i) {
-        if (graph_mtp_sync_sample_[i]) {
-            cudaGraphExecDestroy(graph_mtp_sync_sample_[i]);
-            graph_mtp_sync_sample_[i] = nullptr;
-        }
-    }
-    mtp_sample_graph_key_.valid = false;
-}
-
-void QwenEngine::destroy_ver_sample_graphs() {
-    for (int i = 0; i <= MAX_T_VER; ++i) {
-        if (graph_ver_reject_mtp_[i]) {
-            cudaGraphExecDestroy(graph_ver_reject_mtp_[i]);
-            graph_ver_reject_mtp_[i] = nullptr;
-        }
-        if (graph_ver_reject_suf_[i]) {
-            cudaGraphExecDestroy(graph_ver_reject_suf_[i]);
-            graph_ver_reject_suf_[i] = nullptr;
-        }
-    }
-    ver_sample_graph_key_.valid = false;
 }
 
 void QwenEngine::wait_ckpt_inflight() {
@@ -303,12 +306,50 @@ void QwenEngine::update_suffix_index() {
     suffix_indexed_len_ = len;
 }
 
-void QwenEngine::update_live_kv_gauges() const {
-    uint64_t used = 0;
-    for (const auto& b : kv_blocks_) {
-        if (b.is_active() || b.sealed) ++used;
+// Leaves start at N, including when N is not a power of two. The root
+// supplies both the next victim and the occupancy gauge in constant time.
+void QwenEngine::update_kv_pool_node(int node) {
+    auto& out = kv_pool_index_[node];
+    if (node >= num_kv_blocks_) {
+        const int id = node - num_kv_blocks_;
+        const auto& b = kv_blocks_[id];
+        out = {b.is_active() ? -1 : id, b.is_active() || b.sealed};
+        return;
     }
-    m_kv_used_.store(used, std::memory_order_relaxed);
+    const auto left = kv_pool_index_[2 * node];
+    const auto right = kv_pool_index_[2 * node + 1];
+    auto key = [this](int id) {
+        const auto& b = kv_blocks_[id];
+        // Zero ticks win first. Prefer unsealed pages, then LRU and lowest ID.
+        return std::tuple{b.sealed && b.last_used_tick != 0, b.last_used_tick, id};
+    };
+    out.used = left.used + right.used;
+    out.victim = left.victim;
+    if (left.victim < 0 || (right.victim >= 0 && key(right.victim) < key(left.victim)))
+        out.victim = right.victim;
+}
+
+void QwenEngine::rebuild_kv_pool_index() {
+    kv_pool_index_.resize(2 * kv_blocks_.size());
+    for (int i = int(kv_pool_index_.size()) - 1; i > 0; --i) update_kv_pool_node(i);
+    m_kv_used_.store(kv_blocks_.empty() ? 0 : kv_pool_index_[1].used, std::memory_order_relaxed);
+}
+
+// Keep whole-prefix release and restore linear. Rebuild when the paths
+// from the changed leaves would visit about as many nodes as a full pass.
+bool QwenEngine::prefer_kv_rebuild(size_t changes) const {
+    return changes * std::bit_width(unsigned(num_kv_blocks_)) >= kv_pool_index_.size();
+}
+
+// Active pages cannot be selected and always count as used. Sealing or
+// touching one needs no update until its last reference goes away.
+void QwenEngine::refresh_kv_block(int32_t block) {
+    for (int i = num_kv_blocks_ + block; i; i >>= 1) update_kv_pool_node(i);
+    m_kv_used_.store(kv_pool_index_[1].used, std::memory_order_relaxed);
+}
+
+void QwenEngine::release_kv_block(int32_t block, bool defer_refresh) {
+    if (--kv_blocks_[block].ref_count == 0 && !defer_refresh) refresh_kv_block(block);
 }
 
 EngineMetricsSnapshot QwenEngine::metrics_snapshot() const {
@@ -336,12 +377,9 @@ EngineMetricsSnapshot QwenEngine::metrics_snapshot() const {
 
 void QwenEngine::clear_prefix_cache() {
     wait_ckpt_inflight();
-    for (auto& ck : prefix_checkpoints_) {
-        if (ck.conv_host) cudaFreeHost(ck.conv_host);
-        if (ck.ssm_host) cudaFreeHost(ck.ssm_host);
-        if (ck.last_hid_host) cudaFreeHost(ck.last_hid_host);
-    }
     prefix_checkpoints_.clear();
+    publish_prefix_count();
+    checkpoints_need_pruning_ = false;
     for (auto& blk : kv_blocks_) {
         blk.sealed = false;
         blk.epoch++;
@@ -353,7 +391,7 @@ void QwenEngine::clear_prefix_cache() {
         hs.epoch++;
     }
     m_host_kv_used_.store(0, std::memory_order_relaxed);
-    update_live_kv_gauges();
+    rebuild_kv_pool_index();
 }
 
 void QwenEngine::init_host_kv_pool() {
@@ -438,9 +476,20 @@ int32_t QwenEngine::alloc_host_kv_slot() {
     return vic;
 }
 
-bool QwenEngine::alloc_runtime_buffers(bool need_mtp_buffers) {
+void QwenEngine::prepare_target_load() {
+    // Drain both streams and drop captures before the loaders replace weights.
+    stop_scheduler();
+    if (stream_) CUDA_CHECK(cudaStreamSynchronize(stream_));
     clear_prefix_cache();
     free_runtime_buffers();
+    cur_pos_ = 0;
+    image_cache_ids_.clear();
+    // The new pack may omit MTP or use a different fused layout.
+    w_.mtp = {};
+    w_.layers.clear();
+}
+
+bool QwenEngine::alloc_runtime_buffers(bool need_mtp_buffers) {
     init_kernel_attributes();
     if (!stream_) CUDA_CHECK(cudaStreamCreate(&stream_));
     if (!ckpt_stream_) CUDA_CHECK(cudaStreamCreateWithFlags(&ckpt_stream_, cudaStreamNonBlocking));
@@ -451,6 +500,7 @@ bool QwenEngine::alloc_runtime_buffers(bool need_mtp_buffers) {
     num_kv_blocks_ = (max_ctx_ + KV_BLOCK_SIZE - 1) / KV_BLOCK_SIZE;
     int kv_slots = num_kv_blocks_ * KV_BLOCK_SIZE;
     kv_blocks_.resize(num_kv_blocks_);
+    rebuild_kv_pool_index();
     d_block_table_ = static_cast<int32_t*>(alloc_dev(num_kv_blocks_ * sizeof(int32_t)));
     m_kv_total_.store(static_cast<uint64_t>(num_kv_blocks_), std::memory_order_relaxed);
 
@@ -538,6 +588,8 @@ bool QwenEngine::alloc_runtime_buffers(bool need_mtp_buffers) {
 
     // Short GDN batches prepare 4,192 floats per step before the MLP.
     static_assert(MAX_T_VER * 4192 * sizeof(float) <= MAX_CHUNK * 34816 * sizeof(__nv_bfloat16));
+    static_assert(marlin_w4_prefill_bytes(MAX_CHUNK, 17408) <= MAX_CHUNK * 34816 * sizeof(__nv_bfloat16));
+    static_assert(marlin_w4_prefill_bytes(MAX_CHUNK, 5120) <= MAX_CHUNK * 16384 * sizeof(__nv_bfloat16));
     d_mlp_gate_up_ = static_cast<__nv_bfloat16*>(alloc_dev(MAX_CHUNK * 34816ULL * sizeof(__nv_bfloat16)));
     if (need_unfused_attn_mlp) {
         d_mlp_gate_ = static_cast<__nv_bfloat16*>(alloc_dev(MAX_CHUNK * 17408ULL * sizeof(__nv_bfloat16)));
@@ -545,14 +597,18 @@ bool QwenEngine::alloc_runtime_buffers(bool need_mtp_buffers) {
     }
     d_mlp_act_ = static_cast<__nv_bfloat16*>(alloc_dev(MAX_CHUNK * 17408ULL * sizeof(__nv_bfloat16)));
 
-    d_logits_ = static_cast<__nv_bfloat16*>(alloc_dev(static_cast<size_t>(MAX_BATCH_SPEC_ROWS) * ModelConfig::VOCAB_SIZE * sizeof(__nv_bfloat16)));
+    const bool batch = batching_ == Batching::Automatic;
+    // Single-sequence verification still needs the anchor and all seven draft rows.
+    const size_t rows = batch ? MAX_BATCH_SPEC_ROWS : MAX_T_VER;
+    d_logits_ = static_cast<__nv_bfloat16*>(alloc_dev(rows * ModelConfig::VOCAB_SIZE * sizeof(__nv_bfloat16)));
     d_logits_f32_ = static_cast<float*>(alloc_dev(ModelConfig::VOCAB_SIZE * sizeof(float)));
-    d_argmax_out_ = static_cast<int32_t*>(alloc_dev(MAX_BATCH_SPEC_ROWS * sizeof(int32_t)));
-    d_argmax_vals_ = static_cast<float*>(alloc_dev(MAX_BATCH_SPEC_ROWS * 256 * sizeof(float)));
-    d_argmax_idxs_ = static_cast<int32_t*>(alloc_dev(MAX_BATCH_SPEC_ROWS * 256 * sizeof(int32_t)));
+    d_argmax_out_ = static_cast<int32_t*>(alloc_dev(rows * sizeof(int32_t)));
+    d_argmax_vals_ = static_cast<float*>(alloc_dev(rows * 256 * sizeof(float)));
+    d_argmax_idxs_ = static_cast<int32_t*>(alloc_dev(rows * 256 * sizeof(int32_t)));
     d_probs_f32_ = static_cast<float*>(alloc_dev(static_cast<size_t>(MAX_T_VER) * ModelConfig::VOCAB_SIZE * sizeof(float)));
     d_residual_row_ = static_cast<float*>(alloc_dev(ModelConfig::VOCAB_SIZE * sizeof(float)));
     d_sample_scratch_ = static_cast<float*>(alloc_dev(static_cast<size_t>(MAX_T_VER) * 16384 * sizeof(float)));
+    d_sample_params_ = static_cast<GpuSampleParams*>(alloc_dev(sizeof(GpuSampleParams)));
     d_sample_tok_ = static_cast<int32_t*>(alloc_dev(sizeof(int32_t)));
     d_sample_prob_ = static_cast<float*>(alloc_dev(sizeof(float)));
     d_ver_p_ = static_cast<float*>(alloc_dev(MAX_SPEC_K * sizeof(float)));
@@ -560,9 +616,7 @@ bool QwenEngine::alloc_runtime_buffers(bool need_mtp_buffers) {
     d_spec_accepted_ = static_cast<int32_t*>(alloc_dev(sizeof(int32_t)));
     d_seen_toks_ = static_cast<int32_t*>(alloc_dev(ModelConfig::VOCAB_SIZE * sizeof(int32_t)));
     if (prefix_cache_slots_ > 0) {
-        d_ckpt_conv_stg_ = static_cast<__nv_bfloat16*>(alloc_dev(ModelConfig::NUM_LINEAR * 10240ULL * 3 * sizeof(__nv_bfloat16)));
-        d_ckpt_ssm_stg_ = static_cast<float*>(alloc_dev(ModelConfig::NUM_LINEAR * 48ULL * 128 * 128 * sizeof(float)));
-        d_ckpt_hid_stg_ = static_cast<__nv_bfloat16*>(alloc_dev(5120ULL * sizeof(__nv_bfloat16)));
+        d_ckpt_staging_ = static_cast<uint8_t*>(alloc_dev(CKPT_BYTES));
     }
     seen_mask_.assign(ModelConfig::VOCAB_SIZE, 0);
     unique_seen_toks_.clear();
@@ -587,17 +641,20 @@ bool QwenEngine::alloc_runtime_buffers(bool need_mtp_buffers) {
         d_mtp_cat_ = static_cast<__nv_bfloat16*>(alloc_dev(MAX_CHUNK * 10240ULL * sizeof(__nv_bfloat16)));
         d_mtp_hid_ = static_cast<__nv_bfloat16*>(alloc_dev(MAX_CHUNK * 5120ULL * sizeof(__nv_bfloat16)));
         d_mtp_out_ = static_cast<__nv_bfloat16*>(alloc_dev(MAX_CHUNK * 5120ULL * sizeof(__nv_bfloat16)));
-        d_mtp_logits_ = static_cast<__nv_bfloat16*>(alloc_dev(static_cast<size_t>(MAX_BATCH_SLOTS) * ModelConfig::MTP_DRAFT_VOCAB * sizeof(__nv_bfloat16)));
+        const size_t slots = batch ? MAX_BATCH_SLOTS : 1;
+        d_mtp_logits_ = static_cast<__nv_bfloat16*>(alloc_dev(slots * ModelConfig::MTP_DRAFT_VOCAB * sizeof(__nv_bfloat16)));
         d_mtp_probs_f32_ = static_cast<float*>(alloc_dev(static_cast<size_t>(MAX_SPEC_K) * ModelConfig::MTP_DRAFT_VOCAB * sizeof(float)));
-        d_mtp_batch_toks_ = static_cast<int32_t*>(alloc_dev(MAX_BATCH_SLOTS * sizeof(int32_t)));
-        d_mtp_batch_pos_ = static_cast<int32_t*>(alloc_dev(MAX_BATCH_SLOTS * sizeof(int32_t)));
-        d_mtp_batch_hids_ = static_cast<__nv_bfloat16*>(alloc_dev(MAX_BATCH_SLOTS * 5120ULL * sizeof(__nv_bfloat16)));
-        d_mtp_batch_probs_ = static_cast<float*>(alloc_dev(static_cast<size_t>(MAX_BATCH_SLOTS) * MAX_BATCH_SPEC_K * ModelConfig::MTP_DRAFT_VOCAB * sizeof(float)));
-        d_mtp_batch_dprobs_ = static_cast<float*>(alloc_dev(static_cast<size_t>(MAX_BATCH_SLOTS) * MAX_BATCH_SPEC_K * sizeof(float)));
-        d_batch_accepted_ = static_cast<int32_t*>(alloc_dev(MAX_BATCH_SLOTS * sizeof(int32_t)));
-        d_batch_bonus_tok_ = static_cast<int32_t*>(alloc_dev(MAX_BATCH_SLOTS * sizeof(int32_t)));
-        d_batch_draft_u_ = static_cast<float*>(alloc_dev(static_cast<size_t>(MAX_BATCH_SLOTS) * MAX_BATCH_SPEC_K * sizeof(float)));
-        d_batch_spec_u_ = static_cast<float*>(alloc_dev(static_cast<size_t>(MAX_BATCH_SLOTS) * (MAX_BATCH_SPEC_K + 1) * sizeof(float)));
+        if (batch) {
+            d_mtp_batch_toks_ = static_cast<int32_t*>(alloc_dev(slots * sizeof(int32_t)));
+            d_mtp_batch_pos_ = static_cast<int32_t*>(alloc_dev(slots * sizeof(int32_t)));
+            d_mtp_batch_hids_ = static_cast<__nv_bfloat16*>(alloc_dev(slots * 5120 * sizeof(__nv_bfloat16)));
+            d_mtp_batch_probs_ = static_cast<float*>(alloc_dev(slots * MAX_BATCH_SPEC_K * ModelConfig::MTP_DRAFT_VOCAB * sizeof(float)));
+            d_mtp_batch_dprobs_ = static_cast<float*>(alloc_dev(slots * MAX_BATCH_SPEC_K * sizeof(float)));
+            d_batch_accepted_ = static_cast<int32_t*>(alloc_dev(slots * sizeof(int32_t)));
+            d_batch_bonus_tok_ = static_cast<int32_t*>(alloc_dev(slots * sizeof(int32_t)));
+            d_batch_draft_u_ = static_cast<float*>(alloc_dev(slots * MAX_BATCH_SPEC_K * sizeof(float)));
+            d_batch_spec_u_ = static_cast<float*>(alloc_dev(slots * (MAX_BATCH_SPEC_K + 1) * sizeof(float)));
+        }
         d_mtp_tok_in_ = static_cast<int32_t*>(alloc_dev(sizeof(int32_t)));
         d_mtp_sync_toks_ = static_cast<int32_t*>(alloc_dev(MAX_T_VER * sizeof(int32_t)));
         d_mtp_pos_in_ = static_cast<int32_t*>(alloc_dev(sizeof(int32_t)));
@@ -631,7 +688,7 @@ bool QwenEngine::alloc_runtime_buffers(bool need_mtp_buffers) {
         s0.ssm_state = ssm_state_;
         batch_slots_.push_back(std::move(s0));
     }
-    {
+    if (batch) {
         constexpr size_t conv_bytes = ModelConfig::NUM_LINEAR * 10240ULL * 3 * sizeof(__nv_bfloat16);
         constexpr size_t ssm_bytes = ModelConfig::NUM_LINEAR * 48ULL * 128 * 128 * sizeof(float);
         constexpr size_t hid_bytes = 5120ULL * sizeof(__nv_bfloat16);
@@ -672,6 +729,7 @@ bool QwenEngine::alloc_runtime_buffers(bool need_mtp_buffers) {
     }
 
     reset_state();
+    runtime_ready_ = true;
     std::fprintf(stderr, "Allocated runtime buffers (ctx=%d, blocks=%d, kv=%s, prefix_slots=%d, batch_slots=%d, runtime VRAM=%.2f GiB)\n",
                  max_ctx_, num_kv_blocks_, kv_cache_type_name(kv_type_),
                  prefix_cache_slots_, num_batch_slots_, runtime_vram_bytes_ / double(1ULL << 30));
@@ -682,6 +740,7 @@ bool QwenEngine::init_from_safetensors(const std::string& model_dir, int max_ctx
                                        bool embed_uva, bool load_mtp,
                                        KvCacheType kv_type, int prefix_cache_slots,
                                        double host_kv_gb) {
+    prepare_target_load();
     max_ctx_ = max_ctx;
     kv_type_ = kv_type;
     prefix_cache_slots_ = std::max(0, prefix_cache_slots);
@@ -700,6 +759,7 @@ bool QwenEngine::init_from_qbin(const std::string& qbin_path, int max_ctx,
                                 bool embed_uva, bool load_mtp,
                                 KvCacheType kv_type, int prefix_cache_slots,
                                 double host_kv_gb) {
+    prepare_target_load();
     max_ctx_ = max_ctx;
     kv_type_ = kv_type;
     prefix_cache_slots_ = std::max(0, prefix_cache_slots);
@@ -713,15 +773,6 @@ bool QwenEngine::init_from_qbin(const std::string& qbin_path, int max_ctx,
         return false;
     }
     return alloc_runtime_buffers(load_mtp);
-}
-
-void QwenEngine::clear_active_block_flags() {
-    for (int32_t b : active_blocks_) {
-        if (b >= 0 && b < num_kv_blocks_ && kv_blocks_[b].ref_count > 0) {
-            kv_blocks_[b].ref_count--;
-        }
-    }
-    active_blocks_.clear();
 }
 
 bool QwenEngine::spill_coldest_vram_blocks_to_host(int max_pages) {
@@ -755,6 +806,7 @@ bool QwenEngine::spill_coldest_vram_blocks_to_host(int max_pages) {
             kv_blocks_[bid].sealed = false;
             kv_blocks_[bid].epoch++;
             kv_blocks_[bid].last_used_tick = 0;
+            refresh_kv_block(bid);
             continue;
         }
         to_spill.push_back(bid);
@@ -800,9 +852,11 @@ bool QwenEngine::spill_coldest_vram_blocks_to_host(int max_pages) {
         kv_blocks_[vram_bid].sealed = false;
         kv_blocks_[vram_bid].epoch++;
         kv_blocks_[vram_bid].last_used_tick = 0;
+        refresh_kv_block(vram_bid);
     }
+    // Reuse of a host slot can invalidate references in older checkpoints.
+    checkpoints_need_pruning_ = true;
     prune_invalid_checkpoints();
-    update_live_kv_gauges();
     return true;
 }
 
@@ -838,12 +892,15 @@ QwenEngine::PrefixCheckpoint* QwenEngine::acquire_prefix_blocks(
     cp->lru_tick = ++lru_clock_;
     // The resident pins and alloc_kv_block's initial references become the
     // caller's ownership. A failed allocation must release both kinds.
+    const bool rebuild = prefer_kv_rebuild(acquired.size() - missing.size());
     for (int32_t b : acquired) {
         if (b < 0) continue;
         kv_blocks_[b].ref_count++;
         kv_blocks_[b].sealed = true;
         kv_blocks_[b].last_used_tick = cp->lru_tick;
+        if (!rebuild && kv_blocks_[b].ref_count == 1) refresh_kv_block(b);
     }
+    if (rebuild) rebuild_kv_pool_index();
     if (missing.empty()) {
         blocks.swap(acquired);
         return cp;
@@ -928,36 +985,10 @@ QwenEngine::PrefixCheckpoint* QwenEngine::acquire_prefix_blocks(
 }
 
 int32_t QwenEngine::alloc_kv_block(int32_t replacing) {
-    auto find_unsealed_or_free = [&]() -> int32_t {
-        int32_t victim = -1;
-        int64_t best_tick = std::numeric_limits<int64_t>::max();
-        for (int i = 0; i < num_kv_blocks_; ++i) {
-            if (kv_blocks_[i].is_active()) continue;
-            if (kv_blocks_[i].last_used_tick == 0) return i;
-            if (!kv_blocks_[i].sealed && kv_blocks_[i].last_used_tick < best_tick) {
-                best_tick = kv_blocks_[i].last_used_tick;
-                victim = i;
-            }
-        }
-        return victim;
-    };
-
-    int32_t victim = find_unsealed_or_free();
-    if (victim < 0 && host_kv_max_slots_ > 0) {
-        if (spill_coldest_vram_blocks_to_host(MAX_SPILL_BATCH)) {
-            victim = find_unsealed_or_free();
-        }
-    }
-    if (victim < 0) {
-        int64_t best_tick = std::numeric_limits<int64_t>::max();
-        for (int i = 0; i < num_kv_blocks_; ++i) {
-            if (kv_blocks_[i].is_active()) continue;
-            if (kv_blocks_[i].last_used_tick < best_tick) {
-                best_tick = kv_blocks_[i].last_used_tick;
-                victim = i;
-            }
-        }
-    }
+    int32_t victim = kv_pool_index_[1].victim;
+    if (victim >= 0 && kv_blocks_[victim].sealed && kv_blocks_[victim].last_used_tick &&
+        host_kv_max_slots_ > 0 && spill_coldest_vram_blocks_to_host(MAX_SPILL_BATCH))
+        victim = kv_pool_index_[1].victim;
     // At exact capacity there is no free page for a temporary copy.
     // A sole owner can keep its bytes and invalidate detached snapshots
     // by changing the epoch. Never overwrite another live owner's page.
@@ -966,11 +997,14 @@ int32_t QwenEngine::alloc_kv_block(int32_t replacing) {
     if (victim < 0) {
         throw std::runtime_error("KV block pool exhausted");
     }
+    // Only a sealed page can occur in a valid checkpoint. Reusing free
+    // pages during prefill leaves all checkpoint epochs intact.
+    if (kv_blocks_[victim].sealed) checkpoints_need_pruning_ = true;
     kv_blocks_[victim].epoch++;
     kv_blocks_[victim].sealed = false;
     kv_blocks_[victim].ref_count = 1;
     kv_blocks_[victim].last_used_tick = ++lru_clock_;
-    update_live_kv_gauges();
+    refresh_kv_block(victim);
     return victim;
 }
 
@@ -1048,7 +1082,7 @@ void QwenEngine::ensure_blocks_writable(int pos_start, int count, bool include_m
             int32_t new_b = alloc_kv_block(cur_b);
             if (new_b != cur_b) {
                 copy_kv_page_dev(cur_b, new_b);
-                kv_blocks_[cur_b].ref_count--;
+                release_kv_block(cur_b);
             }
             active_blocks_[lb] = new_b;
             mark_dirty(lb);
@@ -1062,9 +1096,26 @@ void QwenEngine::ensure_blocks_writable(int pos_start, int count, bool include_m
 }
 
 bool QwenEngine::load_dflash2(const std::string& path) {
+    if (!runtime_ready_ || dflash2_.loaded()) return false;
+    // A retired batch can still leave state in slot zero, which aliases
+    // the solo arenas. Join before switching the scheduler to one slot.
+    const bool scheduled = sched_thread_.joinable();
+    if (scheduled) stop_scheduler();
     if (!dflash2_.load(path, MAX_CHUNK)) return false;
-    d_df_taps_ = static_cast<__nv_bfloat16*>(alloc_dev(MAX_CHUNK * 5ULL * 5120 * 2));
+    try {
+        d_df_taps_ = static_cast<__nv_bfloat16*>(alloc_dev(MAX_CHUNK * 5ULL * 5120 * 2));
+    } catch (...) {
+        dflash2_.unload();
+        throw;
+    }
     num_batch_slots_ = 1;
+    // Graphs outlive reset_state(). Even with an empty prefix, captures
+    // predating attachment omit the five tap copies in run_target_layers().
+    free_graphs();
+    if (scheduled || cur_pos_ || !active_blocks_.empty() || !prefix_checkpoints_.empty()) {
+        clear_prefix_cache();
+        reset_state();
+    }
     return true;
 }
 
@@ -1078,7 +1129,7 @@ void QwenEngine::reset_state() {
     mtp_last_synced_tok_ = -1;
     active_tokens_.clear();
     reset_suffix_index();
-    clear_active_block_flags();
+    release_slot_blocks(active_blocks_);
     for (int32_t id : unique_seen_toks_) {
         if (id >= 0 && id < ModelConfig::VOCAB_SIZE) seen_mask_[id] = 0;
     }
@@ -1088,7 +1139,6 @@ void QwenEngine::reset_state() {
     CUDA_CHECK(cudaMemsetAsync(ssm_state_buf_, 0,
                                ModelConfig::NUM_LINEAR * 48ULL * 128 * 128 * sizeof(float), stream_));
     CUDA_CHECK(cudaStreamSynchronize(stream_));
-    update_live_kv_gauges();
 }
 
 void QwenEngine::mark_seen_token(int32_t tok) {
@@ -1119,7 +1169,7 @@ void QwenEngine::upload_new_seen_tokens(int& uploaded_count) {
 }
 
 void QwenEngine::prune_invalid_checkpoints() {
-    wait_ckpt_inflight();
+    if (!checkpoints_need_pruning_) return;
     for (size_t i = 0; i < prefix_checkpoints_.size();) {
         const auto& ck = prefix_checkpoints_[i];
         bool ok = !ck.block_ids.empty() && (ck.block_ids.size() == ck.block_epochs.size());
@@ -1138,15 +1188,18 @@ void QwenEngine::prune_invalid_checkpoints() {
             }
         }
         if (!ok) {
-            if (prefix_checkpoints_[i].conv_host) cudaFreeHost(prefix_checkpoints_[i].conv_host);
-            if (prefix_checkpoints_[i].ssm_host) cudaFreeHost(prefix_checkpoints_[i].ssm_host);
-            if (prefix_checkpoints_[i].last_hid_host) cudaFreeHost(prefix_checkpoints_[i].last_hid_host);
-            prefix_checkpoints_[i] = std::move(prefix_checkpoints_.back());
+            // The DMA writes only pinned activation buffers. Metadata is
+            // independent, but the buffers must stay alive until it finishes.
+            wait_ckpt_inflight();
+            if (i + 1 != prefix_checkpoints_.size())
+                prefix_checkpoints_[i] = std::move(prefix_checkpoints_.back());
             prefix_checkpoints_.pop_back();
+            publish_prefix_count();
         } else {
             ++i;
         }
     }
+    checkpoints_need_pruning_ = false;
 }
 
 void QwenEngine::save_prefix_checkpoint(const std::vector<int32_t>& tokens_prefix, bool has_mtp_kv,
@@ -1163,7 +1216,6 @@ void QwenEngine::save_prefix_checkpoint(const std::vector<int32_t>& tokens_prefi
         kv_blocks_[bids[i]].last_used_tick = tick;
         bepochs[i] = kv_blocks_[bids[i]].epoch;
     }
-    update_live_kv_gauges();
 
     // An equal token key can come from a different prefill. Reuse the
     // activation snapshot only if it still describes these exact KV pages.
@@ -1199,49 +1251,7 @@ void QwenEngine::save_prefix_checkpoint(const std::vector<int32_t>& tokens_prefi
         }
     }
 
-    constexpr size_t conv_bytes = ModelConfig::NUM_LINEAR * 10240ULL * 3 * sizeof(__nv_bfloat16);
-    constexpr size_t ssm_bytes = ModelConfig::NUM_LINEAR * 48ULL * 128 * 128 * sizeof(float);
     PrefixCheckpoint ck;
-    ck.id = next_ckpt_id_++;
-    if (reuse_idx >= 0) {
-        ck.conv_host = prefix_checkpoints_[reuse_idx].conv_host;
-        ck.ssm_host = prefix_checkpoints_[reuse_idx].ssm_host;
-        ck.last_hid_host = prefix_checkpoints_[reuse_idx].last_hid_host;
-        prefix_checkpoints_.erase(prefix_checkpoints_.begin() + reuse_idx);
-    } else if (static_cast<int>(prefix_checkpoints_.size()) >= prefix_cache_slots_) {
-        // Respect pinned_keep: evict oldest non-pinned checkpoint first; only evict pinned if all are pinned
-        int vic = -1;
-        for (size_t i = 0; i < prefix_checkpoints_.size(); ++i) {
-            if (!prefix_checkpoints_[i].pinned_keep) {
-                if (vic < 0 || prefix_checkpoints_[i].lru_tick < prefix_checkpoints_[vic].lru_tick) {
-                    vic = static_cast<int>(i);
-                }
-            }
-        }
-        if (vic < 0) {
-            vic = 0;
-            for (size_t i = 1; i < prefix_checkpoints_.size(); ++i) {
-                if (prefix_checkpoints_[i].lru_tick < prefix_checkpoints_[vic].lru_tick) {
-                    vic = static_cast<int>(i);
-                }
-            }
-        }
-        wait_ckpt_inflight();
-        ck.conv_host = prefix_checkpoints_[vic].conv_host;
-        ck.ssm_host = prefix_checkpoints_[vic].ssm_host;
-        ck.last_hid_host = prefix_checkpoints_[vic].last_hid_host;
-        prefix_checkpoints_.erase(prefix_checkpoints_.begin() + vic);
-    } else {
-        CUDA_CHECK(cudaHostAlloc(&ck.conv_host, conv_bytes, cudaHostAllocDefault));
-        CUDA_CHECK(cudaHostAlloc(&ck.ssm_host, ssm_bytes, cudaHostAllocDefault));
-        CUDA_CHECK(cudaHostAlloc(&ck.last_hid_host, 5120ULL * sizeof(__nv_bfloat16), cudaHostAllocDefault));
-    }
-
-    if (dflash2_.loaded()) {
-        ck.dflash_rings.resize(dflash2_.ring_bytes());
-        dflash2_.snapshot_rings(ck.dflash_rings.data(), cudaMemcpyDeviceToHost, stream_);
-        CUDA_CHECK(cudaStreamSynchronize(stream_));
-    }
     ck.tokens = tokens_prefix;
     ck.block_ids = std::move(bids);
     ck.block_epochs = std::move(bepochs);
@@ -1249,26 +1259,67 @@ void QwenEngine::save_prefix_checkpoint(const std::vector<int32_t>& tokens_prefi
     ck.rope_delta = live_rope_delta_;
     ck.has_mtp_kv = has_mtp_kv;
     ck.pinned_keep = pinned_keep;
-    if (d_ckpt_conv_stg_ && d_ckpt_ssm_stg_ && d_ckpt_hid_stg_ && ckpt_stream_) {
-        // Overlap 147 MiB PCIe D2H with next prefill chunk via fast D2D snapshot + async ckpt_stream_
-        wait_ckpt_inflight();
-        CUDA_CHECK(cudaMemcpyAsync(d_ckpt_conv_stg_, conv_state_buf_, conv_bytes, cudaMemcpyDeviceToDevice, stream_));
-        CUDA_CHECK(cudaMemcpyAsync(d_ckpt_ssm_stg_, ssm_state_buf_, ssm_bytes, cudaMemcpyDeviceToDevice, stream_));
-        CUDA_CHECK(cudaMemcpyAsync(d_ckpt_hid_stg_, d_cur_last_hid_, 5120ULL * sizeof(__nv_bfloat16), cudaMemcpyDeviceToDevice, stream_));
+    publish_checkpoint(std::move(ck), reuse_idx, 0, dflash2_.loaded() ? dflash2_.ring_bytes() : 0);
+}
+
+void QwenEngine::publish_checkpoint(PrefixCheckpoint&& ck, int reuse, int slot, size_t ring_bytes) {
+    // A single staging buffer services both solo and batched generation.
+    // The previous destination must also stay pinned until its copy completes.
+    wait_ckpt_inflight();
+    if (reuse < 0 && int(prefix_checkpoints_.size()) >= prefix_cache_slots_) {
+        // Prefer the oldest unpinned entry, otherwise the oldest pinned one.
+        auto it = std::min_element(prefix_checkpoints_.begin(), prefix_checkpoints_.end(),
+            [](const PrefixCheckpoint& a, const PrefixCheckpoint& b) {
+                return std::tie(a.pinned_keep, a.lru_tick) < std::tie(b.pinned_keep, b.lru_tick);
+            });
+        reuse = int(it - prefix_checkpoints_.begin());
+    }
+    if (reuse < 0 || prefix_checkpoints_[reuse].dflash_rings.size() != ring_bytes) {
+        uint8_t* storage = nullptr;
+        CUDA_CHECK(cudaMallocHost(&storage, CKPT_BYTES + ring_bytes));
+        ck.storage.reset(storage);
+    } else {
+        ck.storage = std::move(prefix_checkpoints_[reuse].storage);
+    }
+    if (reuse >= 0) {
+        prefix_checkpoints_.erase(prefix_checkpoints_.begin() + reuse);
+        publish_prefix_count();
+    } else if (prefix_checkpoints_.size() == prefix_checkpoints_.capacity()) {
+        // Complete potentially throwing host allocations before launching DMA.
+        prefix_checkpoints_.reserve(std::max<size_t>(2, 2 * prefix_checkpoints_.size()));
+    }
+    ck.id = next_ckpt_id_++;
+    uint8_t* dst = ck.storage.get();
+    ck.conv_host = reinterpret_cast<__nv_bfloat16*>(dst);
+    ck.ssm_host = reinterpret_cast<float*>(dst + CKPT_CONV);
+    ck.last_hid_host = reinterpret_cast<__nv_bfloat16*>(dst + CKPT_CONV + CKPT_SSM);
+    ck.dflash_rings = std::span<uint8_t>(dst + CKPT_BYTES, ring_bytes);
+    const auto& src = batch_slots_[slot]; // slot zero aliases the solo buffers
+    try {
+        // Copy rings before another draft can mutate them. The ready event
+        // covers this transfer without a pageable bounce or a CPU stream sync.
+        if (ring_bytes)
+            dflash2_.snapshot_rings(ck.dflash_rings.data(), cudaMemcpyDeviceToHost, stream_);
+        auto stage = [&](size_t offset, const void* ptr, size_t bytes) {
+            CUDA_CHECK(cudaMemcpyAsync(d_ckpt_staging_ + offset, ptr, bytes,
+                                       cudaMemcpyDeviceToDevice, stream_));
+        };
+        stage(0, src.conv_buf, CKPT_CONV);
+        stage(CKPT_CONV, src.ssm_buf, CKPT_SSM);
+        stage(CKPT_CONV + CKPT_SSM, src.d_last_hid, CKPT_HID);
         CUDA_CHECK(cudaEventRecord(ckpt_ready_ev_, stream_));
         CUDA_CHECK(cudaStreamWaitEvent(ckpt_stream_, ckpt_ready_ev_, 0));
-        CUDA_CHECK(cudaMemcpyAsync(ck.conv_host, d_ckpt_conv_stg_, conv_bytes, cudaMemcpyDeviceToHost, ckpt_stream_));
-        CUDA_CHECK(cudaMemcpyAsync(ck.ssm_host, d_ckpt_ssm_stg_, ssm_bytes, cudaMemcpyDeviceToHost, ckpt_stream_));
-        CUDA_CHECK(cudaMemcpyAsync(ck.last_hid_host, d_ckpt_hid_stg_, 5120ULL * sizeof(__nv_bfloat16), cudaMemcpyDeviceToHost, ckpt_stream_));
+        CUDA_CHECK(cudaMemcpyAsync(dst, d_ckpt_staging_, CKPT_BYTES, cudaMemcpyDeviceToHost, ckpt_stream_));
         CUDA_CHECK(cudaEventRecord(ckpt_done_ev_, ckpt_stream_));
         ckpt_inflight_ = true;
-    } else {
-        CUDA_CHECK(cudaMemcpyAsync(ck.conv_host, conv_state_buf_, conv_bytes, cudaMemcpyDeviceToHost, stream_));
-        CUDA_CHECK(cudaMemcpyAsync(ck.ssm_host, ssm_state_buf_, ssm_bytes, cudaMemcpyDeviceToHost, stream_));
-        CUDA_CHECK(cudaMemcpyAsync(ck.last_hid_host, d_cur_last_hid_, 5120ULL * sizeof(__nv_bfloat16), cudaMemcpyDeviceToHost, stream_));
-        CUDA_CHECK(cudaStreamSynchronize(stream_));
+    } catch (...) {
+        // The local allocation may already be the target of a queued copy.
+        cudaStreamSynchronize(stream_);
+        cudaStreamSynchronize(ckpt_stream_);
+        throw;
     }
     prefix_checkpoints_.push_back(std::move(ck));
+    publish_prefix_count();
 }
 
 void QwenEngine::restore_prefix_checkpoint(uint64_t ckpt_id) try {
@@ -1294,7 +1345,6 @@ void QwenEngine::restore_prefix_checkpoint(uint64_t ckpt_id) try {
 
     sync_block_table_range(0, static_cast<int>(active_blocks_.size()));
     CUDA_CHECK(cudaStreamSynchronize(stream_));
-    update_live_kv_gauges();
 
     cur_pos_ = static_cast<int>(cp->tokens.size());
     live_rope_delta_ = cp->rope_delta;
@@ -1310,7 +1360,7 @@ void QwenEngine::restore_prefix_checkpoint(uint64_t ckpt_id) try {
 }
 
 void QwenEngine::run_target_layers(int T, int pos_start, bool use_d_pos, bool save_compact, const int3* positions) {
-    const W4Dispatch dispatch_w4a16{d_gqa_split_};
+    const W4Dispatch dispatch_w4a16{d_gqa_split_, d_mlp_gate_up_, d_lin_qkvz_};
     const int32_t* d_pos_arg = use_d_pos ? d_pos_ : nullptr;
     int kv_hint = use_d_pos ? max_ctx_ : (pos_start + T);
 
@@ -1357,14 +1407,18 @@ void QwenEngine::run_target_layers(int T, int pos_start, bool use_d_pos, bool sa
             }
             launch_gdn_projections(d_norm_, lin.in_proj_a, lin.in_proj_b, d_lin_a_, d_lin_b_, T, stream_);
 
-            launch_causal_conv1d_silu(qkv_ptr, conv_state_[lin_idx], lin.conv1d_w,
-                                      T, c_raw, stream_, qkv_stride);
             if (T >= 32 && !save_compact) {
+                // Full-attention storage is idle in linear layers. Keep Z
+                // live in the original projection until the gated norm.
+                cuda_engines::launch_causal_conv_prefill<10240, false>(
+                    qkv_ptr, qkv_stride, conv_state_[lin_idx], lin.conv1d_w, d_full_qkv_, T, stream_);
                 launch_gated_deltanet_chunkwise(
-                    qkv_ptr, d_lin_a_, d_lin_b_, lin.A_log, lin.dt_bias,
-                    ssm_state_[lin_idx], d_lin_core_, T, qkv_stride,
+                    d_full_qkv_, d_lin_a_, d_lin_b_, lin.A_log, lin.dt_bias,
+                    ssm_state_[lin_idx], d_lin_core_, T, 10240,
                     d_mlp_gate_up_, stream_);
             } else {
+                launch_causal_conv1d_silu(qkv_ptr, conv_state_[lin_idx], lin.conv1d_w,
+                                          T, c_raw, stream_, qkv_stride);
                 launch_gated_deltanet_recurrent(
                     qkv_ptr, d_lin_a_, d_lin_b_, lin.A_log, lin.dt_bias,
                     ssm_state_[lin_idx], d_lin_core_, T, c_dec, c_kn, c_dt,
@@ -1496,31 +1550,29 @@ void QwenEngine::run_target_ver_graph(int T_ver, bool greedy) {
     CUDA_CHECK(cudaGraphLaunch(ge, stream_));
 }
 
-void QwenEngine::run_ver_reject_sample_graph(int T_ver, bool is_suffix, const GenParams& params) {
-    SampleGraphKey key{true, 1.0f / params.temperature, params.top_k, params.top_p, params.min_p};
-    if (!(ver_sample_graph_key_ == key)) {
-        destroy_ver_sample_graphs();
-        ver_sample_graph_key_ = key;
-    }
-    cudaGraphExec_t& ge = is_suffix ? graph_ver_reject_suf_[T_ver] : graph_ver_reject_mtp_[T_ver];
+void QwenEngine::run_ver_reject_sample_graph(int T_ver, bool is_suffix) {
+    const bool dflash = !is_suffix && dflash2_.loaded();
+    cudaGraphExec_t& ge = is_suffix ? graph_ver_reject_suf_[T_ver] :
+                          dflash ? graph_ver_reject_dflash_[T_ver] : graph_ver_reject_mtp_[T_ver];
     if (!ge) {
         int K_eff = T_ver - 1;
         CUDA_CHECK(cudaStreamBeginCapture(stream_, cudaStreamCaptureModeGlobal));
-        launch_softmax_probs_bf16(d_logits_, d_probs_f32_, T_ver, ModelConfig::VOCAB_SIZE,
-                                  key.inv_temp, key.min_p, d_sample_scratch_, stream_);
-        if (key.top_p < 0.9999f || (key.top_k > 0 && key.top_k < ModelConfig::VOCAB_SIZE)) {
-            launch_topk_topp_filter_probs(d_probs_f32_, T_ver, ModelConfig::VOCAB_SIZE,
-                                          key.top_k, key.top_p, d_sample_scratch_, stream_);
+        launch_sampling_probs_bf16(d_logits_, d_probs_f32_, T_ver, ModelConfig::VOCAB_SIZE,
+                                   d_sample_params_, d_sample_scratch_, stream_);
+        if (dflash) {
+            dflash2_.reject(d_probs_f32_, d_tok_ids_ + 1, K_eff, d_spec_u_,
+                            d_spec_accepted_, d_residual_row_, stream_);
+        } else {
+            launch_spec_accept_decide(d_probs_f32_, d_tok_ids_ + 1,
+                                      is_suffix ? nullptr : d_draft_probs_,
+                                      d_spec_u_, K_eff, ModelConfig::VOCAB_SIZE,
+                                      is_suffix, d_spec_accepted_, stream_);
+            launch_spec_build_bonus_row(d_probs_f32_, d_mtp_probs_f32_,
+                                        w_.mtp.loaded ? w_.mtp.draft_vocab_ids : nullptr,
+                                        d_tok_ids_ + 1, d_spec_accepted_,
+                                        K_eff, ModelConfig::VOCAB_SIZE, ModelConfig::MTP_DRAFT_VOCAB,
+                                        is_suffix, d_residual_row_, stream_);
         }
-        launch_spec_accept_decide(d_probs_f32_, d_tok_ids_ + 1,
-                                  is_suffix ? nullptr : d_draft_probs_,
-                                  d_spec_u_, K_eff, ModelConfig::VOCAB_SIZE,
-                                  is_suffix, d_spec_accepted_, stream_);
-        launch_spec_build_bonus_row(d_probs_f32_, d_mtp_probs_f32_,
-                                    w_.mtp.loaded ? w_.mtp.draft_vocab_ids : nullptr,
-                                    d_tok_ids_ + 1, d_spec_accepted_,
-                                    K_eff, ModelConfig::VOCAB_SIZE, ModelConfig::MTP_DRAFT_VOCAB,
-                                    is_suffix, d_residual_row_, stream_);
         launch_sample_from_probs(d_residual_row_, d_probs_f32_, ModelConfig::VOCAB_SIZE, 0.0f,
                                  d_spec_u_ + K_eff, d_sample_tok_, d_sample_prob_,
                                  d_sample_scratch_, stream_, d_spec_accepted_);
@@ -1651,26 +1703,16 @@ void QwenEngine::run_mtp_draft_greedy_graph(int K) {
     CUDA_CHECK(cudaGraphLaunch(ge, stream_));
 }
 
-void QwenEngine::run_mtp_draft_sample_graph(int K, const GenParams& params) {
+void QwenEngine::run_mtp_draft_sample_graph(int K) {
     if (K < 2) return;
-    SampleGraphKey want{true, 1.0f / params.temperature, params.top_k, params.top_p, params.min_p};
-    if (mtp_sample_graph_key_.valid && !(mtp_sample_graph_key_ == want)) {
-        destroy_mtp_sample_graphs();
-    }
-    mtp_sample_graph_key_ = want;
-
     cudaGraphExec_t& ge = graph_mtp_draft_sample_[K];
     if (!ge) {
         CUDA_CHECK(cudaStreamBeginCapture(stream_, cudaStreamCaptureModeGlobal));
         for (int d = 1; d < K; ++d) {
             emit_mtp_t1_ops();
             float* q_row = d_mtp_probs_f32_ + static_cast<int64_t>(d) * ModelConfig::MTP_DRAFT_VOCAB;
-            launch_softmax_probs_bf16(d_mtp_logits_, q_row, 1, ModelConfig::MTP_DRAFT_VOCAB,
-                                      want.inv_temp, want.min_p, d_sample_scratch_, stream_);
-            if (want.top_p < 0.9999f || (want.top_k > 0 && want.top_k < ModelConfig::MTP_DRAFT_VOCAB)) {
-                launch_topk_topp_filter_probs(q_row, 1, ModelConfig::MTP_DRAFT_VOCAB,
-                                              want.top_k, want.top_p, d_sample_scratch_, stream_);
-            }
+            launch_sampling_probs_bf16(d_mtp_logits_, q_row, 1, ModelConfig::MTP_DRAFT_VOCAB,
+                                       d_sample_params_, d_sample_scratch_, stream_);
             launch_sample_from_probs(q_row, nullptr, ModelConfig::MTP_DRAFT_VOCAB, 0.0f,
                                      d_draft_u_ + d, d_sample_tok_, d_draft_probs_ + d,
                                      d_sample_scratch_, stream_);
@@ -1691,16 +1733,7 @@ void QwenEngine::run_mtp_draft_sample_graph(int K, const GenParams& params) {
     CUDA_CHECK(cudaGraphLaunch(ge, stream_));
 }
 
-void QwenEngine::run_mtp_sync_graph(int keep_steps, const GenParams* samp) {
-    bool sampled = (samp != nullptr && samp->temperature > 0.0f);
-    if (sampled) {
-        SampleGraphKey want{true, 1.0f / samp->temperature, samp->top_k, samp->top_p, samp->min_p};
-        if (mtp_sample_graph_key_.valid && !(mtp_sample_graph_key_ == want)) {
-            destroy_mtp_sample_graphs();
-        }
-        mtp_sample_graph_key_ = want;
-    }
-
+void QwenEngine::run_mtp_sync_graph(int keep_steps, bool sampled) {
     cudaGraphExec_t& ge = sampled ? graph_mtp_sync_sample_[keep_steps]
                                   : graph_mtp_sync_greedy_[keep_steps];
     if (!ge) {
@@ -1712,12 +1745,8 @@ void QwenEngine::run_mtp_sync_graph(int keep_steps, const GenParams* samp) {
         dispatch_w8a16(w_, w_.mtp.draft_lm_head, d_mtp_hid_in_, d_mtp_logits_, 1, stream_);
         if (sampled) {
             float* q_row = d_mtp_probs_f32_;
-            launch_softmax_probs_bf16(d_mtp_logits_, q_row, 1, ModelConfig::MTP_DRAFT_VOCAB,
-                                      1.0f / samp->temperature, samp->min_p, d_sample_scratch_, stream_);
-            if (samp->top_p < 0.9999f || (samp->top_k > 0 && samp->top_k < ModelConfig::MTP_DRAFT_VOCAB)) {
-                launch_topk_topp_filter_probs(q_row, 1, ModelConfig::MTP_DRAFT_VOCAB,
-                                              samp->top_k, samp->top_p, d_sample_scratch_, stream_);
-            }
+            launch_sampling_probs_bf16(d_mtp_logits_, q_row, 1, ModelConfig::MTP_DRAFT_VOCAB,
+                                       d_sample_params_, d_sample_scratch_, stream_);
             launch_sample_from_probs(q_row, nullptr, ModelConfig::MTP_DRAFT_VOCAB, 0.0f,
                                      d_draft_u_, d_sample_tok_, d_draft_probs_,
                                      d_sample_scratch_, stream_);
@@ -1781,6 +1810,8 @@ void QwenEngine::run_mtp_forward_and_draft(
 }
 
 std::vector<float> QwenEngine::read_logits_row(int row_idx) const {
+    if (row_idx < 0 || row_idx >= MAX_T_VER)
+        throw std::out_of_range("Logit row exceeds verifier capacity");
     const __nv_bfloat16* row = d_logits_ + static_cast<int64_t>(row_idx) * ModelConfig::VOCAB_SIZE;
     launch_bf16_to_f32(row, d_logits_f32_, ModelConfig::VOCAB_SIZE, stream_);
     std::vector<float> logits(ModelConfig::VOCAB_SIZE);
@@ -1819,6 +1850,8 @@ TokenLogprob QwenEngine::compute_row_token_logprob(int row_idx, int32_t chosen_t
 void QwenEngine::forward_tokens(const int32_t* h_tokens, int T, bool compute_last_logits,
                                 bool all_logits, const std::vector<PreprocessedImage>* images) {
     if (T <= 0) return;
+    if (compute_last_logits && all_logits && T > MAX_T_VER)
+        throw std::invalid_argument("All logits require a single verifier block of at most eight tokens");
     if (cur_pos_ + T > max_ctx_) {
         throw std::runtime_error("Context length exceeded max_ctx");
     }
@@ -1854,7 +1887,7 @@ void QwenEngine::forward_tokens(const int32_t* h_tokens, int T, bool compute_las
                                    5120ULL * sizeof(__nv_bfloat16), cudaMemcpyDeviceToDevice, stream_));
 
         if (is_last_chunk && compute_last_logits) {
-            if (all_logits && c <= MAX_T_VER) {
+            if (all_logits) {
                 dispatch_w8a16(w_, w_.lm_head, d_last_hid_, d_logits_, c, stream_);
             } else {
                 const auto* last_row = d_last_hid_ + static_cast<int64_t>(c - 1) * 5120;
@@ -1912,6 +1945,7 @@ GenStats QwenEngine::generate(
     const GenParams& params,
     std::vector<int32_t>& out_tokens,
     const std::function<bool(int32_t tok, const std::string& text_chunk)>& on_piece) {
+    params.validate_sampling();
     return generate_internal(prompt_tokens, params, out_tokens, on_piece, nullptr);
 }
 
@@ -1992,6 +2026,15 @@ GenStats QwenEngine::generate_internal(
     if (cur_pos_ == 0 || use_mtp == 0) {
         mtp_kv_valid_len_ = 0;
         mtp_last_synced_tok_ = -1;
+    }
+
+    // Solo speculative graphs share this stream and a stable device
+    // address. Upload settings once before prefill, outside graph capture.
+    GpuSampleParams sampling{};
+    if (params.temperature > 0.0f && has_spec_mode) {
+        sampling = {1.0f / params.temperature, params.top_k, params.top_p, params.min_p};
+        CUDA_CHECK(cudaMemcpyAsync(d_sample_params_, &sampling, sizeof(sampling),
+                                   cudaMemcpyHostToDevice, stream_));
     }
 
     int seen_uploaded = 0;
@@ -2117,7 +2160,7 @@ GenStats QwenEngine::generate_internal(
                     float u0 = rand_uniform01(rng);
                     CUDA_CHECK(cudaMemcpyAsync(d_draft_u_, &u0, sizeof(float), cudaMemcpyHostToDevice, stream_));
                 }
-                run_mtp_sync_graph(1, (params.temperature > 0.0f) ? &params : nullptr);
+                run_mtp_sync_graph(1, params.temperature > 0.0f);
                 mtp_kv_valid_len_ = cur_pos_;
                 mtp_last_synced_tok_ = next_tok;
             }
@@ -2249,7 +2292,7 @@ GenStats QwenEngine::generate_internal(
                 float u0 = rand_uniform01(rng);
                 CUDA_CHECK(cudaMemcpyAsync(d_draft_u_, &u0, sizeof(float), cudaMemcpyHostToDevice, stream_));
             }
-            run_mtp_sync_graph(1, (params.temperature > 0.0f) ? &params : nullptr);
+            run_mtp_sync_graph(1, params.temperature > 0.0f);
             mtp_kv_valid_len_ = cur_pos_;
             mtp_last_synced_tok_ = next_tok;
         }
@@ -2466,13 +2509,9 @@ GenStats QwenEngine::generate_internal(
                 if (params.temperature > 0.0f)
                     for (int position = 0; position < K_eff; ++position)
                         draft_uniforms[position] = rand_uniform01(rng);
-                dflash2_.draft(next_tok, pos_before, w_, d_logits_, K_eff, stream_, drafts,
-                              params.temperature, draft_uniforms);
-                int32_t verify_tokens[MAX_T_VER];
-                verify_tokens[0] = next_tok;
-                std::copy(drafts, drafts + K_eff, verify_tokens + 1);
-                CUDA_CHECK(cudaMemcpyAsync(d_tok_ids_, verify_tokens, T_ver * sizeof(int32_t), cudaMemcpyHostToDevice, stream_));
-                CUDA_CHECK(cudaMemcpyAsync(d_pos_, &pos_before, sizeof(int32_t), cudaMemcpyHostToDevice, stream_));
+                dflash2_.draft_into(next_tok, pos_before, w_, {d_logits_, d_tok_ids_, d_pos_},
+                                    K_eff, stream_, params.temperature, draft_uniforms);
+                if (prof) CUDA_CHECK(cudaStreamSynchronize(stream_));
                 stats.draft_proposed += K_eff;
                 m_draft_proposed_.fetch_add(K_eff, std::memory_order_relaxed);
                 for (int position = 0; position < K_eff; ++position) {
@@ -2497,7 +2536,7 @@ GenStats QwenEngine::generate_internal(
                         CUDA_CHECK(cudaMemcpyAsync(d_draft_u_ + 1, h_u + 1, (K_eff - 1) * sizeof(float),
                                                    cudaMemcpyHostToDevice, stream_));
                     }
-                    run_mtp_draft_sample_graph(K_eff, params);
+                    run_mtp_draft_sample_graph(K_eff);
                 }
                 if (prof) {
                     CUDA_CHECK(cudaStreamSynchronize(stream_));
@@ -2513,14 +2552,9 @@ GenStats QwenEngine::generate_internal(
 
             bool greedy = (params.temperature <= 0.0f);
             run_target_ver_graph(T_ver, greedy);
-            if (!step_suffix) {
-                CUDA_CHECK(cudaMemcpyAsync(drafts, d_tok_ids_ + 1, K_eff * sizeof(int32_t),
-                                           cudaMemcpyDeviceToHost, stream_));
-            }
             if (greedy) {
                 CUDA_CHECK(cudaMemcpyAsync(target_picks, d_argmax_out_, T_ver * sizeof(int32_t),
                                            cudaMemcpyDeviceToHost, stream_));
-                CUDA_CHECK(cudaStreamSynchronize(stream_));
             } else {
                 // Single-sync GPU speculative rejection + residual bonus sampling!
                 float h_spec_u[MAX_SPEC_K + 1];
@@ -2538,52 +2572,18 @@ GenStats QwenEngine::generate_internal(
                     dflash2_.penalize_verify(d_logits_, d_tok_ids_, T_ver, d_seen_toks_, seen,
                         params.repetition_penalty, params.presence_penalty, stream_);
                 }
-                if (use_dflash) {
-                    launch_softmax_probs_bf16(d_logits_, d_probs_f32_, T_ver, ModelConfig::VOCAB_SIZE,
-                        1.0f / params.temperature, params.min_p, d_sample_scratch_, stream_);
-                    if (params.top_p < 0.9999f || (params.top_k > 0 && params.top_k < ModelConfig::VOCAB_SIZE))
-                        launch_topk_topp_filter_probs(d_probs_f32_, T_ver, ModelConfig::VOCAB_SIZE,
-                            params.top_k, params.top_p, d_sample_scratch_, stream_);
-                    if (step_suffix) {
-                        launch_spec_accept_decide(d_probs_f32_, d_tok_ids_ + 1, nullptr,
-                            d_spec_u_, K_eff, ModelConfig::VOCAB_SIZE, true, d_spec_accepted_, stream_);
-                        launch_spec_build_bonus_row(d_probs_f32_, nullptr, nullptr, d_tok_ids_ + 1,
-                            d_spec_accepted_, K_eff, ModelConfig::VOCAB_SIZE, ModelConfig::MTP_DRAFT_VOCAB,
-                            true, d_residual_row_, stream_);
-                    } else {
-                        dflash2_.reject(d_probs_f32_, K_eff, d_spec_u_, d_spec_accepted_, d_residual_row_, stream_);
-                    }
-                    launch_sample_from_probs(d_residual_row_, d_probs_f32_, ModelConfig::VOCAB_SIZE, 0.0f,
-                        d_spec_u_ + K_eff, d_sample_tok_, d_sample_prob_, d_sample_scratch_, stream_, d_spec_accepted_);
-                } else if (need_penalties) {
-                    launch_softmax_probs_bf16(d_logits_, d_probs_f32_, T_ver, ModelConfig::VOCAB_SIZE,
-                                              1.0f / params.temperature, params.min_p,
-                                              d_sample_scratch_, stream_);
-                    if (params.top_p < 0.9999f || (params.top_k > 0 && params.top_k < ModelConfig::VOCAB_SIZE)) {
-                        launch_topk_topp_filter_probs(d_probs_f32_, T_ver, ModelConfig::VOCAB_SIZE,
-                                                      params.top_k, params.top_p, d_sample_scratch_, stream_);
-                    }
-                    launch_spec_accept_decide(d_probs_f32_, d_tok_ids_ + 1,
-                                              step_suffix ? nullptr : d_draft_probs_,
-                                              d_spec_u_, K_eff, ModelConfig::VOCAB_SIZE,
-                                              step_suffix, d_spec_accepted_, stream_);
-                    launch_spec_build_bonus_row(d_probs_f32_, d_mtp_probs_f32_,
-                                                w_.mtp.loaded ? w_.mtp.draft_vocab_ids : nullptr,
-                                                d_tok_ids_ + 1, d_spec_accepted_,
-                                                K_eff, ModelConfig::VOCAB_SIZE, ModelConfig::MTP_DRAFT_VOCAB,
-                                                step_suffix, d_residual_row_, stream_);
-                    launch_sample_from_probs(d_residual_row_, d_probs_f32_, ModelConfig::VOCAB_SIZE, 0.0f,
-                                             d_spec_u_ + K_eff, d_sample_tok_, d_sample_prob_,
-                                             d_sample_scratch_, stream_, d_spec_accepted_);
-                } else {
-                    run_ver_reject_sample_graph(T_ver, step_suffix, params);
-                }
+                // Prefix and per-row penalties have already modified d_logits_.
+                run_ver_reject_sample_graph(T_ver, step_suffix);
                 CUDA_CHECK(cudaMemcpyAsync(&gpu_accepted, d_spec_accepted_, sizeof(int32_t),
                                            cudaMemcpyDeviceToHost, stream_));
                 CUDA_CHECK(cudaMemcpyAsync(&gpu_bonus_tok, d_sample_tok_, sizeof(int32_t),
                                            cudaMemcpyDeviceToHost, stream_));
-                CUDA_CHECK(cudaStreamSynchronize(stream_));
             }
+            if (!step_suffix) {
+                CUDA_CHECK(cudaMemcpyAsync(drafts, d_tok_ids_ + 1, K_eff * sizeof(int32_t),
+                                           cudaMemcpyDeviceToHost, stream_));
+            }
+            CUDA_CHECK(cudaStreamSynchronize(stream_));
             auto tp2 = std::chrono::steady_clock::now();
             if (prof) {
                 prof_draft += std::chrono::duration<double, std::milli>(tp1 - tp0).count();
@@ -2712,7 +2712,7 @@ GenStats QwenEngine::generate_internal(
                     float u0 = rand_uniform01(rng);
                     CUDA_CHECK(cudaMemcpyAsync(d_draft_u_, &u0, sizeof(float), cudaMemcpyHostToDevice, stream_));
                 }
-                run_mtp_sync_graph(keep_steps, greedy ? nullptr : &params);
+                run_mtp_sync_graph(keep_steps, !greedy);
                 mtp_kv_valid_len_ = cur_pos_;
                 mtp_last_synced_tok_ = next_tok;
             }
@@ -2760,13 +2760,14 @@ void QwenEngine::sync_slot_block_table(int slot, const std::vector<int32_t>& blo
 }
 
 void QwenEngine::release_slot_blocks(std::vector<int32_t>& blocks) {
+    const bool rebuild = prefer_kv_rebuild(blocks.size());
     for (int32_t b : blocks) {
         if (b >= 0 && b < num_kv_blocks_ && kv_blocks_[b].ref_count > 0) {
-            kv_blocks_[b].ref_count--;
+            release_kv_block(b, rebuild);
         }
     }
     blocks.clear();
-    update_live_kv_gauges();
+    if (rebuild) rebuild_kv_pool_index();
 }
 
 void QwenEngine::ensure_blocks_writable_slot(int slot, std::vector<int32_t>& blocks,
@@ -2798,7 +2799,7 @@ void QwenEngine::ensure_blocks_writable_slot(int slot, std::vector<int32_t>& blo
             int32_t new_b = alloc_kv_block(cur_b);
             if (new_b != cur_b) {
                 copy_kv_page_dev(cur_b, new_b);
-                kv_blocks_[cur_b].ref_count--;
+                release_kv_block(cur_b);
             }
             blocks[lb] = new_b;
             mark_dirty(lb);
@@ -2830,7 +2831,6 @@ bool QwenEngine::restore_prefix_to_slot(int slot, uint64_t ckpt_id,
                                    5120ULL * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice, stream_));
     }
     CUDA_CHECK(cudaStreamSynchronize(stream_));
-    update_live_kv_gauges();
 
     out_pos = static_cast<int>(cp->tokens.size());
     out_tokens = cp->tokens;
@@ -2843,7 +2843,6 @@ void QwenEngine::save_prefix_from_slot(int slot, const std::vector<int32_t>& tok
     int need_blocks = (static_cast<int>(tokens.size()) + KV_BLOCK_SIZE - 1) / KV_BLOCK_SIZE;
     if (need_blocks > static_cast<int>(blocks.size())) return;
 
-    wait_ckpt_inflight();
     std::vector<int32_t> bids(blocks.begin(), blocks.begin() + need_blocks);
     std::vector<uint64_t> beps(need_blocks);
     int64_t tick = ++lru_clock_;
@@ -2869,39 +2868,7 @@ void QwenEngine::save_prefix_from_slot(int slot, const std::vector<int32_t>& tok
         break;
     }
 
-    constexpr size_t conv_bytes = ModelConfig::NUM_LINEAR * 10240ULL * 3 * sizeof(__nv_bfloat16);
-    constexpr size_t ssm_bytes = ModelConfig::NUM_LINEAR * 48ULL * 128 * 128 * sizeof(float);
-    constexpr size_t hid_bytes = 5120ULL * sizeof(__nv_bfloat16);
-
     PrefixCheckpoint ck;
-    if (vic < 0 && static_cast<int>(prefix_checkpoints_.size()) >= prefix_cache_slots_) {
-        int64_t oldest = std::numeric_limits<int64_t>::max();
-        for (int i = 0; i < static_cast<int>(prefix_checkpoints_.size()); ++i) {
-            if (!prefix_checkpoints_[i].pinned_keep && prefix_checkpoints_[i].lru_tick < oldest) {
-                oldest = prefix_checkpoints_[i].lru_tick;
-                vic = i;
-            }
-        }
-        if (vic < 0) {
-            for (int i = 0; i < static_cast<int>(prefix_checkpoints_.size()); ++i) {
-                if (prefix_checkpoints_[i].lru_tick < oldest) {
-                    oldest = prefix_checkpoints_[i].lru_tick;
-                    vic = i;
-                }
-            }
-        }
-    }
-    if (vic >= 0) {
-        ck.conv_host = prefix_checkpoints_[vic].conv_host;
-        ck.ssm_host = prefix_checkpoints_[vic].ssm_host;
-        ck.last_hid_host = prefix_checkpoints_[vic].last_hid_host;
-        prefix_checkpoints_.erase(prefix_checkpoints_.begin() + vic);
-    }
-    if (!ck.conv_host) CUDA_CHECK(cudaMallocHost(&ck.conv_host, conv_bytes));
-    if (!ck.ssm_host) CUDA_CHECK(cudaMallocHost(&ck.ssm_host, ssm_bytes));
-    if (!ck.last_hid_host) CUDA_CHECK(cudaMallocHost(&ck.last_hid_host, hid_bytes));
-
-    ck.id = next_ckpt_id_++;
     ck.tokens = tokens;
     ck.block_ids = std::move(bids);
     ck.block_epochs = std::move(beps);
@@ -2909,17 +2876,11 @@ void QwenEngine::save_prefix_from_slot(int slot, const std::vector<int32_t>& tok
     ck.has_mtp_kv = has_mtp_kv;
     ck.pinned_keep = pinned_keep;
 
-    CUDA_CHECK(cudaMemcpyAsync(ck.conv_host, batch_slots_[slot].conv_buf, conv_bytes, cudaMemcpyDeviceToHost, stream_));
-    CUDA_CHECK(cudaMemcpyAsync(ck.ssm_host, batch_slots_[slot].ssm_buf, ssm_bytes, cudaMemcpyDeviceToHost, stream_));
-    CUDA_CHECK(cudaMemcpyAsync(ck.last_hid_host, batch_slots_[slot].d_last_hid,
-                               hid_bytes, cudaMemcpyDeviceToHost, stream_));
-    CUDA_CHECK(cudaStreamSynchronize(stream_));
-    prefix_checkpoints_.push_back(std::move(ck));
-    update_live_kv_gauges();
+    publish_checkpoint(std::move(ck), vic, slot, 0);
 }
 
 void QwenEngine::run_target_layers_slot(int slot, int T, int pos_start) {
-    const W4Dispatch dispatch_w4a16{d_gqa_split_};
+    const W4Dispatch dispatch_w4a16{d_gqa_split_, d_mlp_gate_up_, d_lin_qkvz_};
     const auto& sa = batch_slots_[slot];
     int kv_hint = pos_start + T;
     int lin_idx = 0;
@@ -2951,17 +2912,17 @@ void QwenEngine::run_target_layers_slot(int slot, int T, int pos_start) {
                 qkv_ptr = d_lin_qkv_;
                 z_ptr = d_lin_z_;
             }
-            launch_bf16_linear(d_norm_, lin.in_proj_a, d_lin_a_, T, 48, 5120, stream_);
-            launch_bf16_linear(d_norm_, lin.in_proj_b, d_lin_b_, T, 48, 5120, stream_);
-
-            launch_causal_conv1d_silu(qkv_ptr, sa.conv_state[lin_idx], lin.conv1d_w,
-                                      T, nullptr, stream_, qkv_stride);
+            launch_gdn_projections(d_norm_, lin.in_proj_a, lin.in_proj_b, d_lin_a_, d_lin_b_, T, stream_);
             if (T >= 32) {
+                cuda_engines::launch_causal_conv_prefill<10240, false>(
+                    qkv_ptr, qkv_stride, sa.conv_state[lin_idx], lin.conv1d_w, d_full_qkv_, T, stream_);
                 launch_gated_deltanet_chunkwise(
-                    qkv_ptr, d_lin_a_, d_lin_b_, lin.A_log, lin.dt_bias,
-                    sa.ssm_state[lin_idx], d_lin_core_, T, qkv_stride,
+                    d_full_qkv_, d_lin_a_, d_lin_b_, lin.A_log, lin.dt_bias,
+                    sa.ssm_state[lin_idx], d_lin_core_, T, 10240,
                     d_mlp_gate_up_, stream_);
             } else {
+                launch_causal_conv1d_silu(qkv_ptr, sa.conv_state[lin_idx], lin.conv1d_w,
+                                          T, nullptr, stream_, qkv_stride);
                 launch_gated_deltanet_recurrent(
                     qkv_ptr, d_lin_a_, d_lin_b_, lin.A_log, lin.dt_bias,
                     sa.ssm_state[lin_idx], d_lin_core_, T, nullptr, nullptr, nullptr,
@@ -3724,7 +3685,8 @@ GenStats QwenEngine::generate_concurrent(
     const GenParams& params,
     std::vector<int32_t>& out_tokens,
     const std::function<bool(int32_t tok, const std::string& text_chunk)>& on_piece,
-    const std::function<void()>& on_admit) {
+    const std::function<bool()>& on_admit) {
+    params.validate_sampling();
     start_scheduler_if_needed();
     ConcurrentReq req;
     req.prompt_tokens = &prompt_tokens;
@@ -3914,11 +3876,19 @@ void QwenEngine::scheduler_loop() {
         return r;
     };
 
+    // Both admission paths call this inside their request exception handler.
+    // A cancelled waiter has not touched the model or acquired any KV pages.
+    auto admit = [&](ConcurrentReq* req) {
+        req->out_tokens->clear();
+        if (!req->on_admit || req->on_admit()) return true;
+        finish_req(req, GenStats{}, nullptr);
+        return false;
+    };
+
     auto admit_to_slot = [&](ConcurrentReq* req, int s) -> bool {
         ActiveSlot as;
         as.slot_id = s;
         as.req = req;
-        as.req->out_tokens->clear();
         as.stats.prompt_tokens = static_cast<int>(req->prompt_tokens->size());
         as.rng = req->params.seed;
         as.has_mtp_kv = w_.mtp.loaded && req->params.mtp_steps > 0;
@@ -3926,9 +3896,9 @@ void QwenEngine::scheduler_loop() {
         for (const auto& st : req->params.stop_sequences) {
             if (st.size() > as.max_stop_len) as.max_stop_len = st.size();
         }
-        if (req->on_admit) req->on_admit();
 
         try {
+            if (!admit(req)) return false;
             const auto& prompt = *req->prompt_tokens;
             int N = static_cast<int>(prompt.size());
             if (prompt.empty() || req->params.max_tokens <= 0) {
@@ -4057,9 +4027,9 @@ void QwenEngine::scheduler_loop() {
 
             // Preserve solo speculation until a second request can actually run.
             if (!start_batch) {
-                if (req->on_admit) req->on_admit();
                 SoloHandoff handoff;
                 try {
+                    if (!admit(req)) continue;
                     GenStats st = generate_internal(*req->prompt_tokens, req->params, *req->out_tokens,
                                                     req->on_piece,
                                                     batchable ? &handoff : nullptr);

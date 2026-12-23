@@ -1,4 +1,7 @@
 #include "vision.hpp"
+#include "../../common/vision_linear.cuh"
+#include "../../common/vision_preprocess.hpp"
+#include "vision_attention.cuh"
 #include "kernels.cuh"
 #include "safetensors.hpp"
 
@@ -7,10 +10,12 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <climits>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <fstream>
+#include <memory>
 #include <unordered_map>
 
 #define STB_IMAGE_IMPLEMENTATION
@@ -215,199 +220,6 @@ __global__ void vision_add_bias_rope_kernel(
     k[base + d1] = __float2bfloat16_rn(k1 * c1 + k0 * s1);
 }
 
-__device__ __forceinline__ void vision_mma_m16n8k16_bf16_f32(
-    float& d0, float& d1, float& d2, float& d3,
-    uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
-    uint32_t b0, uint32_t b1) {
-    asm volatile(
-        "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
-        "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};\n"
-        : "+f"(d0), "+f"(d1), "+f"(d2), "+f"(d3)
-        : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
-}
-
-// Fused SM86 BF16 Tensor Core FlashAttention for Inkling ViT (HEAD_DIM=64, bidirectional):
-// BM=64 queries x BN=32 keys, 4 warps (128 threads, 16 queries/warp), online softmax in registers.
-__global__ void __launch_bounds__(128, 4) vision_bidir_attn_kernel(
-    const __nv_bfloat16* __restrict__ Q,  // [S, 16, 64]
-    const __nv_bfloat16* __restrict__ K,  // [S, 16, 64]
-    const __nv_bfloat16* __restrict__ V,  // [S, 16, 64]
-    __nv_bfloat16* __restrict__ O,        // [S, 16, 64]
-    int S) {
-    constexpr int D = VisionConfig::HIDDEN;
-    constexpr int HD = VisionConfig::HEAD_DIM;  // 64
-    constexpr float SCALE = 0.125f;             // 1 / sqrt(64)
-
-    const int q0 = blockIdx.x * 64;
-    const int head = blockIdx.y;
-    if (q0 >= S || head >= VisionConfig::NUM_HEADS) return;
-
-    const int tid = threadIdx.x;
-    const int warp = tid >> 5;
-    const int lane = tid & 31;
-    const int gid = lane >> 2;
-    const int tp = lane & 3;
-    const int m0 = warp * 16;
-
-    alignas(16) __shared__ __nv_bfloat16 s_Q[64][72];
-    alignas(16) __shared__ __nv_bfloat16 s_K[32][72];
-    alignas(16) __shared__ __nv_bfloat16 s_VT[64][40];
-
-    // Load Q tile [64, 64] once (512 uint4s -> 4 per thread)
-#pragma unroll
-    for (int i = 0; i < 4; ++i) {
-        int idx = tid + i * 128;
-        int r = idx >> 3;         // 0..63
-        int d8 = (idx & 7) * 8;   // 0..56 step 8
-        int qr = q0 + r;
-        uint4 v = (qr < S)
-            ? *reinterpret_cast<const uint4*>(Q + static_cast<size_t>(qr) * D + head * HD + d8)
-            : make_uint4(0u, 0u, 0u, 0u);
-        *reinterpret_cast<uint4*>(&s_Q[r][d8]) = v;
-    }
-    __syncthreads();
-
-    float o_acc[8][4] = {};
-    float m_row0 = -INFINITY, m_row1 = -INFINITY;
-    float l_row0 = 0.0f, l_row1 = 0.0f;
-
-    for (int k0 = 0; k0 < S; k0 += 32) {
-        // Load K [32, 64] and transposed V [64, 32] (256 uint4s -> 2 per thread)
-#pragma unroll
-        for (int i = 0; i < 2; ++i) {
-            int idx = tid + i * 128;
-            int r = idx >> 3;        // 0..31
-            int d8 = (idx & 7) * 8;  // 0..56 step 8
-            int kr = k0 + r;
-            uint4 kv = (kr < S)
-                ? *reinterpret_cast<const uint4*>(K + static_cast<size_t>(kr) * D + head * HD + d8)
-                : make_uint4(0u, 0u, 0u, 0u);
-            uint4 vv = (kr < S)
-                ? *reinterpret_cast<const uint4*>(V + static_cast<size_t>(kr) * D + head * HD + d8)
-                : make_uint4(0u, 0u, 0u, 0u);
-            *reinterpret_cast<uint4*>(&s_K[r][d8]) = kv;
-            const __nv_bfloat16* vb = reinterpret_cast<const __nv_bfloat16*>(&vv);
-#pragma unroll
-            for (int j = 0; j < 8; ++j) s_VT[d8 + j][r] = vb[j];
-        }
-        __syncthreads();
-
-        // 1. S = Q @ K^T [16, 32] per warp (D=64 -> 4 K-steps of 16)
-        float sc[4][4] = {};
-#pragma unroll
-        for (int kt = 0; kt < 4; ++kt) {
-            int d0 = kt * 16;
-            uint32_t qa[4];
-            qa[0] = *reinterpret_cast<const uint32_t*>(&s_Q[m0 + gid][d0 + tp * 2]);
-            qa[1] = *reinterpret_cast<const uint32_t*>(&s_Q[m0 + gid + 8][d0 + tp * 2]);
-            qa[2] = *reinterpret_cast<const uint32_t*>(&s_Q[m0 + gid][d0 + 8 + tp * 2]);
-            qa[3] = *reinterpret_cast<const uint32_t*>(&s_Q[m0 + gid + 8][d0 + 8 + tp * 2]);
-#pragma unroll
-            for (int nt = 0; nt < 4; ++nt) {
-                uint32_t kb[2];
-                kb[0] = *reinterpret_cast<const uint32_t*>(&s_K[nt * 8 + gid][d0 + tp * 2]);
-                kb[1] = *reinterpret_cast<const uint32_t*>(&s_K[nt * 8 + gid][d0 + 8 + tp * 2]);
-                vision_mma_m16n8k16_bf16_f32(sc[nt][0], sc[nt][1], sc[nt][2], sc[nt][3],
-                                             qa[0], qa[1], qa[2], qa[3], kb[0], kb[1]);
-            }
-        }
-
-        // 2. Online softmax in registers across 4-lane group (tp = 0..3)
-        float rm0 = -INFINITY, rm1 = -INFINITY;
-#pragma unroll
-        for (int nt = 0; nt < 4; ++nt) {
-            int c0 = k0 + nt * 8 + tp * 2;
-            int c1 = c0 + 1;
-            sc[nt][0] = (c0 < S) ? (sc[nt][0] * SCALE) : -INFINITY;
-            sc[nt][1] = (c1 < S) ? (sc[nt][1] * SCALE) : -INFINITY;
-            sc[nt][2] = (c0 < S) ? (sc[nt][2] * SCALE) : -INFINITY;
-            sc[nt][3] = (c1 < S) ? (sc[nt][3] * SCALE) : -INFINITY;
-            rm0 = fmaxf(rm0, fmaxf(sc[nt][0], sc[nt][1]));
-            rm1 = fmaxf(rm1, fmaxf(sc[nt][2], sc[nt][3]));
-        }
-        rm0 = fmaxf(rm0, __shfl_xor_sync(0xFFFFFFFFu, rm0, 1));
-        rm0 = fmaxf(rm0, __shfl_xor_sync(0xFFFFFFFFu, rm0, 2));
-        rm1 = fmaxf(rm1, __shfl_xor_sync(0xFFFFFFFFu, rm1, 1));
-        rm1 = fmaxf(rm1, __shfl_xor_sync(0xFFFFFFFFu, rm1, 2));
-
-        float m_new0 = fmaxf(m_row0, rm0);
-        float m_new1 = fmaxf(m_row1, rm1);
-        float alpha0 = (m_row0 == -INFINITY) ? 0.0f : expf(m_row0 - m_new0);
-        float alpha1 = (m_row1 == -INFINITY) ? 0.0f : expf(m_row1 - m_new1);
-#pragma unroll
-        for (int nt = 0; nt < 8; ++nt) {
-            o_acc[nt][0] *= alpha0;
-            o_acc[nt][1] *= alpha0;
-            o_acc[nt][2] *= alpha1;
-            o_acc[nt][3] *= alpha1;
-        }
-
-        float rs0 = 0.0f, rs1 = 0.0f;
-        uint32_t p_lo[4], p_hi[4];
-#pragma unroll
-        for (int nt = 0; nt < 4; ++nt) {
-            int c0 = k0 + nt * 8 + tp * 2;
-            int c1 = c0 + 1;
-            float p00 = (c0 < S) ? expf(sc[nt][0] - m_new0) : 0.0f;
-            float p01 = (c1 < S) ? expf(sc[nt][1] - m_new0) : 0.0f;
-            float p10 = (c0 < S) ? expf(sc[nt][2] - m_new1) : 0.0f;
-            float p11 = (c1 < S) ? expf(sc[nt][3] - m_new1) : 0.0f;
-            rs0 += p00 + p01;
-            rs1 += p10 + p11;
-            __nv_bfloat162 b0 = __floats2bfloat162_rn(p00, p01);
-            __nv_bfloat162 b1 = __floats2bfloat162_rn(p10, p11);
-            uint32_t u0 = *reinterpret_cast<const uint32_t*>(&b0);
-            uint32_t u1 = *reinterpret_cast<const uint32_t*>(&b1);
-            if (nt == 0) { p_lo[0] = u0; p_lo[1] = u1; }
-            else if (nt == 1) { p_lo[2] = u0; p_lo[3] = u1; }
-            else if (nt == 2) { p_hi[0] = u0; p_hi[1] = u1; }
-            else { p_hi[2] = u0; p_hi[3] = u1; }
-        }
-        rs0 += __shfl_xor_sync(0xFFFFFFFFu, rs0, 1);
-        rs0 += __shfl_xor_sync(0xFFFFFFFFu, rs0, 2);
-        rs1 += __shfl_xor_sync(0xFFFFFFFFu, rs1, 1);
-        rs1 += __shfl_xor_sync(0xFFFFFFFFu, rs1, 2);
-        l_row0 = l_row0 * alpha0 + rs0;
-        l_row1 = l_row1 * alpha1 + rs1;
-        m_row0 = m_new0;
-        m_row1 = m_new1;
-
-        // 3. O += P @ V (D=64 -> 8 N-tiles, BN=32 -> 2 K-steps of 16)
-#pragma unroll
-        for (int nt = 0; nt < 8; ++nt) {
-            int dr = nt * 8 + gid;
-            uint32_t vb0 = *reinterpret_cast<const uint32_t*>(&s_VT[dr][tp * 2]);
-            uint32_t vb1 = *reinterpret_cast<const uint32_t*>(&s_VT[dr][8 + tp * 2]);
-            vision_mma_m16n8k16_bf16_f32(o_acc[nt][0], o_acc[nt][1], o_acc[nt][2], o_acc[nt][3],
-                                         p_lo[0], p_lo[1], p_lo[2], p_lo[3], vb0, vb1);
-            uint32_t vb2 = *reinterpret_cast<const uint32_t*>(&s_VT[dr][16 + tp * 2]);
-            uint32_t vb3 = *reinterpret_cast<const uint32_t*>(&s_VT[dr][24 + tp * 2]);
-            vision_mma_m16n8k16_bf16_f32(o_acc[nt][0], o_acc[nt][1], o_acc[nt][2], o_acc[nt][3],
-                                         p_hi[0], p_hi[1], p_hi[2], p_hi[3], vb2, vb3);
-        }
-        __syncthreads();
-    }
-
-    const float inv_l0 = (l_row0 > 0.0f) ? (1.0f / l_row0) : 0.0f;
-    const float inv_l1 = (l_row1 > 0.0f) ? (1.0f / l_row1) : 0.0f;
-    const int r0 = q0 + m0 + gid;
-    const int r1 = r0 + 8;
-#pragma unroll
-    for (int nt = 0; nt < 8; ++nt) {
-        int d0 = nt * 8 + tp * 2;
-        if (r0 < S) {
-            __nv_bfloat162 p0 = __floats2bfloat162_rn(o_acc[nt][0] * inv_l0, o_acc[nt][1] * inv_l0);
-            *reinterpret_cast<uint32_t*>(O + static_cast<size_t>(r0) * D + head * HD + d0) =
-                *reinterpret_cast<const uint32_t*>(&p0);
-        }
-        if (r1 < S) {
-            __nv_bfloat162 p1 = __floats2bfloat162_rn(o_acc[nt][2] * inv_l1, o_acc[nt][3] * inv_l1);
-            *reinterpret_cast<uint32_t*>(O + static_cast<size_t>(r1) * D + head * HD + d0) =
-                *reinterpret_cast<const uint32_t*>(&p1);
-        }
-    }
-}
-
 __global__ void vision_bias_layerscale_res_kernel(
     __nv_bfloat16* __restrict__ residual,
     const __nv_bfloat16* __restrict__ x,
@@ -448,42 +260,17 @@ __global__ void vision_gelu_bias_kernel(
 bool decode_and_preprocess_image_bytes(const uint8_t* data, size_t len,
                                        PreprocessedImage& out, std::string& err) {
     int w = 0, h = 0, comp = 0;
-    unsigned char* raw = stbi_load_from_memory(data, static_cast<int>(len), &w, &h, &comp, 0);
+    std::unique_ptr<uint8_t, decltype(&stbi_image_free)> raw(
+        data && len && len <= INT_MAX ? stbi_load_from_memory(data, int(len), &w, &h, &comp, 0) : nullptr,
+        stbi_image_free);
     if (!raw || w <= 0 || h <= 0) {
-        if (raw) stbi_image_free(raw);
         err = "failed to decode image bytes (supported: PNG, JPEG, BMP, GIF, TGA)";
         return false;
     }
 
-    // Convert to RGB [h, w, 3] with exact Inkling2 8x8 checkerboard alpha compositing
-    std::vector<uint8_t> rgb(static_cast<size_t>(h) * w * 3);
-    for (int y = 0; y < h; ++y) {
-        for (int x = 0; x < w; ++x) {
-            size_t dst = (static_cast<size_t>(y) * w + x) * 3;
-            size_t src = (static_cast<size_t>(y) * w + x) * comp;
-            if (comp == 3) {
-                rgb[dst + 0] = raw[src + 0];
-                rgb[dst + 1] = raw[src + 1];
-                rgb[dst + 2] = raw[src + 2];
-            } else if (comp == 1) {
-                rgb[dst + 0] = rgb[dst + 1] = rgb[dst + 2] = raw[src];
-            } else {
-                int r = raw[src + 0];
-                int g = (comp == 4) ? raw[src + 1] : raw[src + 0];
-                int b = (comp == 4) ? raw[src + 2] : raw[src + 0];
-                int a = (comp == 4) ? raw[src + 3] : raw[src + 1];
-                int bg = (((y / 8) + (x / 8)) % 2 == 0) ? 204 : 153;
-                rgb[dst + 0] = static_cast<uint8_t>((r * a + bg * (255 - a) + 127) / 255);
-                rgb[dst + 1] = static_cast<uint8_t>((g * a + bg * (255 - a) + 127) / 255);
-                rgb[dst + 2] = static_cast<uint8_t>((b * a + bg * (255 - a) + 127) / 255);
-            }
-        }
-    }
-    stbi_image_free(raw);
-
-    constexpr int TILE = VisionConfig::TILE_SIZE;    // 40
-    constexpr int PATCH = VisionConfig::PATCH_SIZE;  // 20
-    constexpr int MERGE = VisionConfig::MERGE_SIZE;  // 2
+    constexpr int TILE = VisionConfig::TILE_SIZE;
+    constexpr int MERGE = VisionConfig::MERGE_SIZE;
+    static_assert(TILE == 40 && MERGE == 2 && VisionConfig::PATCH_DIM == 20 * 20 * 3);
     int rows = (h + TILE - 1) / TILE;
     int cols = (w + TILE - 1) / TILE;
     int num_tokens = rows * cols;
@@ -493,37 +280,8 @@ bool decode_and_preprocess_image_bytes(const uint8_t* data, size_t len,
     out.cols = cols;
     out.patches_bf16.resize(static_cast<size_t>(num_patches) * VisionConfig::PATCH_DIM);
 
-    constexpr float SCALE = 2.0f / 255.0f;
-    const __nv_bfloat16 pad_val = __float2bfloat16_rn(-1.0f * SCALE - 1.0f);
-
-    for (int br = 0; br < rows; ++br) {
-        for (int bc = 0; bc < cols; ++bc) {
-            for (int ir = 0; ir < MERGE; ++ir) {
-                for (int ic = 0; ic < MERGE; ++ic) {
-                    int patch_idx = (br * cols + bc) * 4 + (ir * 2 + ic);
-                    __nv_bfloat16* dst = out.patches_bf16.data()
-                                       + static_cast<size_t>(patch_idx) * VisionConfig::PATCH_DIM;
-                    for (int py = 0; py < PATCH; ++py) {
-                        int y = br * TILE + ir * PATCH + py;
-                        for (int px = 0; px < PATCH; ++px) {
-                            int x = bc * TILE + ic * PATCH + px;
-                            int off = (py * PATCH + px) * 3;
-                            if (y < h && x < w) {
-                                size_t s = (static_cast<size_t>(y) * w + x) * 3;
-                                dst[off + 0] = __float2bfloat16_rn(rgb[s + 0] * SCALE - 1.0f);
-                                dst[off + 1] = __float2bfloat16_rn(rgb[s + 1] * SCALE - 1.0f);
-                                dst[off + 2] = __float2bfloat16_rn(rgb[s + 2] * SCALE - 1.0f);
-                            } else {
-                                dst[off + 0] = pad_val;
-                                dst[off + 1] = pad_val;
-                                dst[off + 2] = pad_val;
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
+    cuda_engines::vision::pack_inkling(raw.get(), comp, w, h, rows, cols, out.patches_bf16.data());
+    raw.reset();
 
     // Precompute bilinear interpolation taps/weights into 32x32 pos_embed
     int H_p = rows * MERGE;
@@ -540,6 +298,20 @@ bool decode_and_preprocess_image_bytes(const uint8_t* data, size_t len,
     float inv_freq[16];
     for (int k = 0; k < 16; ++k) {
         inv_freq[k] = 1.0f / std::pow(VisionConfig::ROPE_THETA, (2.0f * k) / 32.0f);
+    }
+
+    // Rows and columns share the same one-based angles. Compute each once
+    // per axis coordinate, retaining the original single-precision products.
+    struct Angles { float cosine[32], sine[32]; };
+    static_assert(VisionConfig::HEAD_DIM == 64);
+    std::vector<Angles> angles(std::max(W_p, H_p));
+    for (size_t i = 0; i < angles.size(); ++i) {
+        for (int k = 0; k < 16; ++k) {
+            const float t = static_cast<float>(i + 1) * inv_freq[k];
+            auto& a = angles[i];
+            a.cosine[2 * k] = a.cosine[2 * k + 1] = std::cos(t);
+            a.sine[2 * k] = a.sine[2 * k + 1] = std::sin(t);
+        }
     }
 
     for (int br = 0; br < rows; ++br) {
@@ -578,19 +350,10 @@ bool decode_and_preprocess_image_bytes(const uint8_t* data, size_t len,
                     // RoPE: 1-indexed (r+1, c+1), concat([freq_w, freq_h]).repeat_interleave(2)
                     float* c_row = out.rope_cos.data() + static_cast<size_t>(p + 1) * VisionConfig::HEAD_DIM;
                     float* s_row = out.rope_sin.data() + static_cast<size_t>(p + 1) * VisionConfig::HEAD_DIM;
-                    float pos_w = static_cast<float>(c + 1);
-                    float pos_h = static_cast<float>(r + 1);
-                    for (int k = 0; k < 16; ++k) {
-                        float tw = pos_w * inv_freq[k];
-                        float cw = std::cos(tw), sw = std::sin(tw);
-                        c_row[2 * k] = c_row[2 * k + 1] = cw;
-                        s_row[2 * k] = s_row[2 * k + 1] = sw;
-
-                        float th = pos_h * inv_freq[k];
-                        float ch = std::cos(th), sh = std::sin(th);
-                        c_row[32 + 2 * k] = c_row[32 + 2 * k + 1] = ch;
-                        s_row[32 + 2 * k] = s_row[32 + 2 * k + 1] = sh;
-                    }
+                    std::copy_n(angles[c].cosine, 32, c_row);
+                    std::copy_n(angles[c].sine, 32, s_row);
+                    std::copy_n(angles[r].cosine, 32, c_row + 32);
+                    std::copy_n(angles[r].sine, 32, s_row + 32);
                 }
             }
         }
@@ -930,10 +693,24 @@ bool VisionEncoder::encode_image(const PreprocessedImage& img,
     cudaMemcpyAsync(d_sin, img.rope_sin.data(),
                     img.rope_sin.size() * sizeof(float), cudaMemcpyHostToDevice, stream);
 
+    using B = __nv_bfloat16;
+    auto linear = [&](const B* x, const B* w, B* y, int m, int n, int k,
+                      const B* bias = nullptr, bool activate = false) {
+        // Keep the original GEMV reduction for tiny images and scalar
+        // stores when the caller's output cannot hold aligned BF16 pairs.
+        if (m > 8 && !(reinterpret_cast<uintptr_t>(y) & 3)) {
+            cuda_engines::vision::linear<false>(x, w, bias, y, m, n, k, stream, activate);
+            return;
+        }
+        launch_bf16_gemm(x, w, y, nullptr, m, n, k, k, n, stream);
+        if (activate)
+            vision_gelu_bias_kernel<<<(m*n+255)/256, 256, 0, stream>>>(y, bias, m, n);
+        else if (bias)
+            vision_add_bias_bf16_kernel<<<(m*n+255)/256, 256, 0, stream>>>(y, bias, m, n);
+    };
+
     // 1. Patch embedding: [num_patches, 1200] @ [1024, 1200]^T -> d_norm [num_patches, 1024]
-    launch_bf16_gemm(d_patches, patch_embed_w_, d_norm, nullptr,
-                     num_patches, D, VisionConfig::PATCH_DIM,
-                     VisionConfig::PATCH_DIM, D, stream);
+    linear(d_patches, patch_embed_w_, d_norm, num_patches, D, VisionConfig::PATCH_DIM);
 
     // 2. Add bilinearly interpolated pos_embed & prepend CLS token -> d_h [S, 1024]
     vision_add_pos_cls_kernel<<<S, 256, 0, stream>>>(
@@ -947,7 +724,6 @@ bool VisionEncoder::encode_image(const PreprocessedImage& img,
 
     const int blocks_sd = (S * D + 255) / 256;
     const int blocks_pairs = (S * (D / 2) + 255) / 256;
-    const int blocks_sinter = (S * INTER + 255) / 256;
 
     // 4. 23 ViT encoder layers
     for (int l = 0; l < VisionConfig::NUM_LAYERS; ++l) {
@@ -955,42 +731,37 @@ bool VisionEncoder::encode_image(const PreprocessedImage& img,
         vision_layernorm_kernel<<<S, 256, 0, stream>>>(
             d_h, lw.ln_1_w, lw.ln_1_b, d_norm, S, D, VisionConfig::LN_EPS);
 
-        launch_bf16_gemm(d_norm, lw.q_w, d_q, nullptr, S, D, D, D, D, stream);
-        launch_bf16_gemm(d_norm, lw.k_w, d_k, nullptr, S, D, D, D, D, stream);
-        launch_bf16_gemm(d_norm, lw.v_w, d_v, nullptr, S, D, D, D, D, stream);
+        linear(d_norm, lw.q_w, d_q, S, D, D);
+        linear(d_norm, lw.k_w, d_k, S, D, D);
+        linear(d_norm, lw.v_w, d_v, S, D, D, lw.v_b);
 
         vision_add_bias_rope_kernel<<<blocks_pairs, 256, 0, stream>>>(
             d_q, d_k, lw.q_b, lw.k_b, d_cos, d_sin, S);
-        vision_add_bias_bf16_kernel<<<blocks_sd, 256, 0, stream>>>(d_v, lw.v_b, S, D);
 
-        dim3 attn_grid((S + 63) / 64, VisionConfig::NUM_HEADS);
-        vision_bidir_attn_kernel<<<attn_grid, 128, 0, stream>>>(d_q, d_k, d_v, d_attn, S);
+        vision_attention::launch(d_q, d_k, d_v, d_attn, S, stream);
 
-        launch_bf16_gemm(d_attn, lw.o_w, d_norm, nullptr, S, D, D, D, D, stream);
+        linear(d_attn, lw.o_w, d_norm, S, D, D);
         vision_bias_layerscale_res_kernel<<<blocks_sd, 256, 0, stream>>>(
             d_h, d_norm, lw.o_b, lw.ls_1, S, D);
 
         // MLP
         vision_layernorm_kernel<<<S, 256, 0, stream>>>(
             d_h, lw.ln_2_w, lw.ln_2_b, d_norm, S, D, VisionConfig::LN_EPS);
-        launch_bf16_gemm(d_norm, lw.fc1_w, d_mlp, nullptr, S, INTER, D, D, INTER, stream);
-        vision_gelu_bias_kernel<<<blocks_sinter, 256, 0, stream>>>(d_mlp, lw.fc1_b, S, INTER);
-        launch_bf16_gemm(d_mlp, lw.fc2_w, d_norm, nullptr, S, D, INTER, INTER, D, stream);
+        linear(d_norm, lw.fc1_w, d_mlp, S, INTER, D, lw.fc1_b, true);
+        linear(d_mlp, lw.fc2_w, d_norm, S, D, INTER);
         vision_bias_layerscale_res_kernel<<<blocks_sd, 256, 0, stream>>>(
             d_h, d_norm, lw.fc2_b, lw.ls_2, S, D);
     }
 
     // 5. Drop CLS token (d_h + D) -> reshape [num_tokens, 4096] -> Merger MLP -> [num_tokens, 2304]
     const __nv_bfloat16* d_patch_out = d_h + D;
-    launch_bf16_gemm(d_patch_out, proj_in_w_, d_mlp, nullptr,
-                     num_tokens, VisionConfig::MERGER_HIDDEN, VisionConfig::MERGER_IN,
-                     VisionConfig::MERGER_IN, VisionConfig::MERGER_HIDDEN, stream);
+    linear(d_patch_out, proj_in_w_, d_mlp, num_tokens,
+           VisionConfig::MERGER_HIDDEN, VisionConfig::MERGER_IN);
     int blocks_m = (num_tokens * VisionConfig::MERGER_HIDDEN + 255) / 256;
     vision_gelu_bias_kernel<<<blocks_m, 256, 0, stream>>>(
         d_mlp, nullptr, num_tokens, VisionConfig::MERGER_HIDDEN);
-    launch_bf16_gemm(d_mlp, proj_out_w_, d_out_embeds, nullptr,
-                     num_tokens, VisionConfig::TEXT_HIDDEN, VisionConfig::MERGER_HIDDEN,
-                     VisionConfig::MERGER_HIDDEN, VisionConfig::TEXT_HIDDEN, stream);
+    linear(d_mlp, proj_out_w_, d_out_embeds, num_tokens,
+           VisionConfig::TEXT_HIDDEN, VisionConfig::MERGER_HIDDEN);
 
     cudaStreamSynchronize(stream);
     cudaFree(ws);

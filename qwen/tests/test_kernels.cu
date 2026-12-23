@@ -1,5 +1,6 @@
 #include "kernels.cuh"
 #include "weights.hpp"
+#include "../../common/test_causal_conv.cuh"
 
 #include <algorithm>
 #include <cmath>
@@ -238,7 +239,15 @@ bool test_mrope(cudaStream_t stream, int format) {
 
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
+    bool bench_conv = argc == 2 && !std::strcmp(argv[1], "--bench-conv");
+    for (int stride : {10240, 16384}) {
+        cuda_engines::conv_test::run<10240, false>(stride,
+            [stride](auto* x, auto* st, const auto* w, int t) {
+                qwen::launch_causal_conv1d_silu(x, st, w, t, nullptr, nullptr, stride);
+            }, bench_conv);
+    }
+    if (bench_conv) return 0;
     cudaStream_t stream = nullptr;
     CUDA_CHECK(cudaStreamCreate(&stream));
     uint32_t rng = 0x98765432u;

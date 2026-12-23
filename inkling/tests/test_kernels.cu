@@ -1,4 +1,5 @@
 #include "kernels.cuh"
+#include "nvfp4.cuh"
 #include "weights.hpp"
 
 #include <cmath>
@@ -29,6 +30,44 @@ float e2m1_cpu(uint8_t nib) {
         -0.0f, -0.5f, -1.0f, -1.5f, -2.0f, -3.0f, -4.0f, -6.0f
     };
     return LUT[nib & 0xFu];
+}
+
+// Every four-nibble word, including negative zero in every position, and
+// every finite E4M3 scale. Use scalar IEEE arithmetic as an independent oracle.
+__global__ void check_unpack(int* errors) {
+    const uint32_t q = blockIdx.x * blockDim.x + threadIdx.x;
+    const uint32_t code = blockIdx.y;
+    if ((code & 127) == 127) return;
+    const float mag[8] = {0, .5f, 1, 1.5f, 2, 3, 4, 6};
+    const int exp = (code >> 3) & 15, frac = code & 7;
+    float scale = exp ? ldexpf(1.f + frac / 8.f, exp - 7) : frac / 512.f;
+    if (code & 128) scale = -scale;
+    float f[4];
+    __nv_bfloat162 pairs[2];
+    inkling::nvfp4::unpack4(q, f);
+    inkling::nvfp4::scale4(q, scale, pairs);
+    #pragma unroll
+    for (int k = 0; k < 4; ++k) {
+        unsigned nib = q >> (k * 4);
+        float x = mag[nib & 7];
+        if (nib & 8) x = -x;
+        const auto got = k & 1 ? pairs[k / 2].y : pairs[k / 2].x;
+        if (__float_as_uint(f[k]) != __float_as_uint(x) ||
+            __bfloat16_as_ushort(got) != __bfloat16_as_ushort(__float2bfloat16_rn(x * scale)))
+            atomicAdd(errors, 1);
+    }
+}
+
+bool test_nvfp4_unpack() {
+    int* d = nullptr;
+    if (cudaMalloc(&d, sizeof(int)) != cudaSuccess || cudaMemset(d, 0, sizeof(int)) != cudaSuccess)
+        return false;
+    check_unpack<<<dim3(256, 256), 256>>>(d);
+    int errors = -1;
+    bool ok = cudaMemcpy(&errors, d, sizeof(int), cudaMemcpyDeviceToHost) == cudaSuccess && !errors;
+    cudaFree(d);
+    std::printf("NVFP4 65536 words x 254 finite scales incl. signed zeros: %d bit mismatches\n", errors);
+    return ok;
 }
 
 bool test_bf16_gemm() {
@@ -629,7 +668,7 @@ bool test_rel_attention_mma() {
         // graphs. An FP32 tolerance can hide a change in a BF16 bit here.
         int32_t* dPosition = nullptr;
         if (cudaMalloc(&dPosition, sizeof(int32_t)) != cudaSuccess) return false;
-        auto decode = [&](int first, int offset, int rows, __nv_bfloat16* output) {
+        auto decode = [&](int first, int offset, int rows, __nv_bfloat16* output, const int32_t* table) {
             int32_t position = first + offset;
             if (cudaMemcpy(dPosition, &position, sizeof(position), cudaMemcpyHostToDevice) != cudaSuccess)
                 return false;
@@ -638,16 +677,16 @@ bool test_rel_attention_mma() {
                 is_local ? nullptr : dK_scale,
                 is_local ? static_cast<void*>(dV_bf16) : static_cast<void*>(dV_wht4),
                 is_local ? nullptr : dV_scale, dRB + offset * H * 1024,
-                dGate + offset * H * D, H * D, dSink + offset * H, H, dPT,
+                dGate + offset * H * D, H * D, dSink + offset * H, H, table,
                 PAGE_SIZE, SWA_CAP, is_local != 0, rows, 0, dOut, dSplitOut, dSplitLse, 0, dPosition);
             return cudaGetLastError() == cudaSuccess &&
                 cudaMemcpy(output, dOut, rows * H * D * 2, cudaMemcpyDeviceToHost) == cudaSuccess;
         };
         std::vector<__nv_bfloat16> serial(8 * H * D), verify(serial.size());
         for (int first : {0, 18, 49, 127, 251, 511, 1000, 1020, TOTAL_KV - 8}) {
-            if (!decode(first, 0, 8, verify.data())) return false;
+            if (!decode(first, 0, 8, verify.data(), dPT)) return false;
             for (int i = 0; i < 8; ++i)
-                if (!decode(first, i, 1, serial.data() + i * H * D)) return false;
+                if (!decode(first, i, 1, serial.data() + i * H * D, dPT)) return false;
             if (std::memcmp(serial.data(), verify.data(), serial.size() * 2)) {
                 for (size_t i = 0; i < serial.size(); ++i) {
                     if (!std::memcmp(&serial[i], &verify[i], 2)) continue;
@@ -659,6 +698,23 @@ bool test_rel_attention_mma() {
                 cudaFree(dPosition);
                 return false;
             }
+        }
+        if (!is_local) {
+            std::vector<int32_t> identity(NUM_PAGES);
+            for (int i = 0; i < NUM_PAGES; ++i) identity[i] = i;
+            const size_t bytes = identity.size() * sizeof(int32_t);
+            if (cudaMemcpy(dPT, identity.data(), bytes, cudaMemcpyHostToDevice) != cudaSuccess)
+                return false;
+            for (int first : {0, 15, 251, 1020, TOTAL_KV - 8}) {
+                if (!decode(first, 0, 8, verify.data(), dPT) ||
+                    !decode(first, 0, 8, serial.data(), nullptr) ||
+                    std::memcmp(serial.data(), verify.data(), serial.size() * 2)) {
+                    std::fprintf(stderr, "Linear global KV differs from identity map at %d\n", first);
+                    return false;
+                }
+            }
+            if (cudaMemcpy(dPT, hPT.data(), bytes, cudaMemcpyHostToDevice) != cudaSuccess)
+                return false;
         }
         cudaFree(dPosition);
 
@@ -816,6 +872,7 @@ bool test_wht4_16k_decode_perf() {
 }  // namespace
 
 int main() {
+    if (!test_nvfp4_unpack()) return 1;
     if (!test_bf16_gemm()) return 1;
     if (!test_nvfp4_moe()) return 1;
     if (!test_moe_mma_grouped()) return 1;

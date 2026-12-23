@@ -1,4 +1,6 @@
 #include "weights.hpp"
+#include "../../common/arena_upload.hpp"
+#include "kernels.cuh"
 #include "json.hpp"
 #include "safetensors.hpp"
 
@@ -11,10 +13,12 @@
 #include <fcntl.h>
 #include <filesystem>
 #include <fstream>
+#include <memory>
 #include <sstream>
 #include <stdexcept>
 #include <sys/stat.h>
 #include <thread>
+#include <type_traits>
 #include <unistd.h>
 #include <unordered_map>
 #include <vector>
@@ -48,21 +52,6 @@ bool write_all(int fd, const void* src, size_t n) {
             return false;
         }
         done += static_cast<size_t>(w);
-    }
-    return true;
-}
-
-bool read_all_at(int fd, void* dst, size_t n, uint64_t off) {
-    uint8_t* p = static_cast<uint8_t*>(dst);
-    size_t done = 0;
-    while (done < n) {
-        ssize_t r = ::pread(fd, p + done, std::min<size_t>(n - done, 1u << 28),
-                            static_cast<off_t>(off + done));
-        if (r <= 0) {
-            if (r < 0 && errno == EINTR) continue;
-            return false;
-        }
-        done += static_cast<size_t>(r);
     }
     return true;
 }
@@ -140,6 +129,141 @@ struct IbinHeader {
     uint32_t has_draft;
     uint32_t reserved;
 };
+
+// Even a target-only load must account for the original GPU arena before UVA.
+bool valid_ibin_header(const IbinHeader& hdr, uint64_t file_size) {
+    const uint64_t directory_end = sizeof(hdr) + uint64_t(hdr.num_entries) * sizeof(IbinEntry);
+    return !std::memcmp(hdr.magic, IBIN_MAGIC, 8) && hdr.version == IBIN_VERSION &&
+           hdr.data_offset >= directory_end && hdr.data_offset <= file_size &&
+           hdr.gpu_arena_bytes <= file_size - hdr.data_offset &&
+           hdr.host_uva_bytes <= file_size - hdr.data_offset - hdr.gpu_arena_bytes;
+}
+
+// Describe each pointer once, using element counts. Validate the directory
+// before allocating either arena, then bind the same fields after loading.
+template<class Visit>
+void visit_ibin_weights(InklingWeights& w, bool draft, Visit visit) {
+    using C = InklingConfig;
+    constexpr int H = C::HIDDEN, V = C::VOCAB_SIZE, R = C::MARKOV_RANK;
+    auto linear = [&](Int8Linear& m, const std::string& name, int rows, int cols) {
+        visit(m.weight, name + ".q", size_t(rows) * cols);
+        visit(m.scale, name + ".s", rows);
+        m.rows = rows;
+        m.cols = cols;
+    };
+    visit(w.embed_uva, "embed", size_t(V) * H, 1);
+    visit(w.embed_norm, "embed_norm", H);
+    visit(w.final_norm, "final_norm", H);
+    linear(w.lm_head, "lm_head", V, H);
+    visit(w.output_query, "out_q", H);
+    visit(w.message_queries, "msg_q", C::NUM_CORE_LAYERS * 4 * H);
+    for (int i = 0; i < C::NUM_LAYERS; ++i) {
+        auto& l = w.layers[i];
+        l.is_local = C::is_local_layer(i);
+        l.is_mxfp8 = C::is_mxfp8_layer(i);
+        l.is_core = C::is_core_layer(i);
+        const int streams = l.is_local ? 1 : 3;
+        if (i) visit(w.attn_queries[i - 1], "attn_q." + std::to_string(i - 1), streams * H);
+        visit(w.mlp_queries[i], "mlp_q." + std::to_string(i), H);
+        const std::string p = "L" + std::to_string(i) + ".";
+        visit(l.qkvr_weight, p + "qkvr", C::QKVR_DIM * H);
+        visit(l.wo_ud, p + "wo", C::Q_DIM * H);
+        visit(l.q_scale, p + "qs", C::Q_DIM);
+        visit(l.r_scale, p + "rs", C::R_DIM);
+        visit(l.rel_logits_proj, p + "rproj", C::REL_EXTENT * C::D_REL);
+        visit(l.k_sconv_w, p + "ksconv", C::KV_DIM * C::SCONV_W);
+        visit(l.v_sconv_w, p + "vsconv", C::KV_DIM * C::SCONV_W);
+        if (!l.is_local) {
+            visit(l.k_sconv_proj, p + "kproj", 32 * H);
+            visit(l.v_sconv_proj, p + "vproj", 32 * H);
+        }
+        visit(l.attn_sconv_w, p + "asconv", H * C::SCONV_W);
+        visit(l.mlp_sconv_w, p + "msconv", H * C::SCONV_W);
+        visit(l.attn_norm, p + "anorm", streams * H);
+        visit(l.mlp_norm, p + "mnorm", H);
+        visit(l.gate_weight, p + "gw", C::NUM_EXPERTS * H);
+        visit(l.gate_bias, p + "gb", C::NUM_EXPERTS);
+        constexpr size_t up = size_t(C::NUM_EXPERTS) * C::GATE_UP_DIM * H;
+        constexpr size_t down = size_t(C::NUM_EXPERTS) * H * C::INTER_SIZE;
+        const int packing = l.is_mxfp8 ? 1 : 2;
+        const int group = l.is_mxfp8 ? 32 : 16;
+        visit(l.w13_weight, p + "w13", up / packing);
+        visit(l.w13_scale, p + "w13s", up / group);
+        visit(l.w2_weight, p + "w2", down / packing);
+        visit(l.w2_scale, p + "w2s", down / group);
+        if (!l.is_mxfp8) {
+            visit(l.w13_global_scale, p + "w13g", C::NUM_EXPERTS);
+            visit(l.w2_global_scale, p + "w2g", C::NUM_EXPERTS);
+        }
+        if (l.is_core) {
+            visit(l.ctrl_down, p + "cdown", 4 * C::GATE_RANK * 2 * H);
+            visit(l.ctrl_gain_forget, p + "cgf", 4 * 2 * H * C::GATE_RANK);
+        }
+    }
+    w.draft.present = draft;
+    if (!draft) return;
+    auto& d = w.draft;
+    visit(d.norm, "D.norm", H);
+    visit(d.mask_embed, "D.mask", H);
+    visit(d.fuse_alpha, "D.falpha", (C::DRAFT_LAYERS + 1) * C::NUM_DFLARE_TAPS);
+    visit(d.markov_dflare_norm, "D.mdnorm", H);
+    visit(d.rnn_proj_step_tiles, "D.rnns", 3 * R * 2 * R);
+    visit(d.rnn_proj_ctx, "D.rnnc", 3 * R * 2 * H);
+    visit(d.rnn_proj_bias, "D.rnnb", 3 * R);
+    linear(d.fold_weight, "D.fold", V, R);
+    visit(d.fold_bias, "D.fold.b", V);
+    visit(d.markov_w1_uva, "D.mw1", size_t(V) * R, 1);
+    for (int i = 0; i < C::DRAFT_LAYERS; ++i) {
+        auto& l = d.layers[i];
+        const std::string p = "D" + std::to_string(i) + ".";
+        visit(l.input_layernorm, p + "inorm", H);
+        visit(l.post_attention_layernorm, p + "pnorm", H);
+        visit(l.dflare_norm, p + "dnorm", H);
+        visit(l.q_norm, p + "qnorm", C::HEAD_DIM);
+        visit(l.k_norm, p + "knorm", C::HEAD_DIM);
+        visit(l.k_norm_ctx, p + "knormc", C::HEAD_DIM);
+        linear(l.qkv_proj, p + "qkv", C::Q_DIM + 2 * C::KV_DIM, H);
+        linear(l.kv_proj_ctx, p + "kvc", 2 * C::KV_DIM, H);
+        linear(l.o_proj, p + "o", H, C::Q_DIM);
+        linear(l.gate_up_proj, p + "gu", 2 * C::DRAFT_INTER, H);
+        linear(l.down_proj, p + "dn", H, C::DRAFT_INTER);
+    }
+}
+
+using IbinTable = std::unordered_map<std::string, IbinEntry>;
+
+bool index_ibin(const IbinHeader& hdr, std::vector<IbinEntry>& entries, bool load_draft,
+                IbinTable& table, uint64_t (&end)[2]) {
+    // A tiled D.rnns is written back in place. No two tensors can own
+    // overlapping bytes, even if the directory is reordered or interleaved.
+    std::sort(entries.begin(), entries.end(), [](const IbinEntry& a, const IbinEntry& b) {
+        return a.arena != b.arena ? a.arena < b.arena : a.offset < b.offset;
+    });
+    uint64_t previous[2] = {};
+    table.reserve(entries.size());
+    for (const auto& e : entries) {
+        const uint64_t capacity = e.arena == 0 ? hdr.gpu_arena_bytes : hdr.host_uva_bytes;
+        if (e.arena > 1 || e.offset % alignof(uint4) || e.offset < previous[e.arena] ||
+            e.offset > capacity || !e.byte_size || e.byte_size > capacity - e.offset ||
+            !std::memchr(e.name, '\0', sizeof(e.name)) || !table.emplace(e.name, e).second)
+            return false;
+        previous[e.arena] = e.offset + e.byte_size;
+        if (load_draft || e.name[0] != 'D') end[e.arena] = previous[e.arena];
+    }
+    InklingWeights layout;
+    bool valid = true;
+    visit_ibin_weights(layout, hdr.has_draft != 0, [&](auto*& field, const std::string& name,
+                                                       size_t count, int arena = 0) {
+        if (!valid) return;
+        auto it = table.find(name);
+        if (it == table.end() || it->second.arena != arena ||
+            it->second.byte_size != count * sizeof(*field)) {
+            std::fprintf(stderr, "[weights] Missing or invalid tensor: %s\n", name.c_str());
+            valid = false;
+        }
+    });
+    return valid;
+}
 
 struct ArenaBuilder {
     uint8_t arena_id = 0;
@@ -610,7 +734,7 @@ bool InklingWeights::pack_from_hf(const std::string& hf_dir, const std::string& 
     return true;
 }
 
-bool InklingWeights::load_ibin(const std::string& ibin_path) {
+bool InklingWeights::load_ibin(const std::string& ibin_path, bool load_draft) {
     int fd = ::open(ibin_path.c_str(), O_RDONLY);
     if (fd < 0) {
         std::fprintf(stderr, "[weights] Failed to open %s\n", ibin_path.c_str());
@@ -618,225 +742,83 @@ bool InklingWeights::load_ibin(const std::string& ibin_path) {
     }
 
     IbinHeader hdr{};
-    if (!read_all_at(fd, &hdr, sizeof(hdr), 0) ||
-        std::memcmp(hdr.magic, IBIN_MAGIC, 8) != 0 ||
-        hdr.version != IBIN_VERSION) {
+    struct stat st{};
+    if (!cuda_engines::read_at(fd, &hdr, sizeof(hdr), 0) || ::fstat(fd, &st) != 0 ||
+        !valid_ibin_header(hdr, st.st_size)) {
         ::close(fd);
         std::fprintf(stderr, "[weights] Invalid ibin header: %s\n", ibin_path.c_str());
         return false;
     }
 
     std::vector<IbinEntry> entries(hdr.num_entries);
-    if (!read_all_at(fd, entries.data(), entries.size() * sizeof(IbinEntry), sizeof(hdr))) {
+    if (!cuda_engines::read_at(fd, entries.data(), entries.size() * sizeof(IbinEntry), sizeof(hdr))) {
         ::close(fd);
         return false;
     }
 
-    gpu_arena_bytes = hdr.gpu_arena_bytes;
-    host_uva_bytes = hdr.host_uva_bytes;
+    // Preserve the on-disk arena bases even if a v1 pack interleaves draft
+    // and target tensors. Only trim unused tails after validating all lengths.
+    IbinTable table;
+    uint64_t end[2] = {};
+    const bool with_draft = load_draft && hdr.has_draft != 0;
+    if (!index_ibin(hdr, entries, with_draft, table, end)) {
+        ::close(fd);
+        std::fprintf(stderr, "[weights] Invalid ibin directory: %s\n", ibin_path.c_str());
+        return false;
+    }
+    const size_t gpu_bytes = std::min<uint64_t>(hdr.gpu_arena_bytes, align_up(end[0]));
+    const size_t host_bytes = std::min<uint64_t>(hdr.host_uva_bytes, align_up(end[1]));
+    const uint64_t host_offset = hdr.data_offset + hdr.gpu_arena_bytes;
 
-    if (cudaMalloc(&gpu_arena, gpu_arena_bytes) != cudaSuccess) {
+    void* gpu = nullptr;
+    void* host = nullptr;
+    if (cudaMalloc(&gpu, gpu_bytes) != cudaSuccess) {
         ::close(fd);
         std::fprintf(stderr, "[weights] cudaMalloc(%.2f GiB) failed\n",
-                     gpu_arena_bytes / (1024.0 * 1024.0 * 1024.0));
+                     gpu_bytes / (1024.0 * 1024.0 * 1024.0));
         return false;
     }
-    if (cudaHostAlloc(&host_uva_arena, host_uva_bytes, cudaHostAllocMapped) != cudaSuccess) {
+    std::unique_ptr<void, decltype(&cudaFree)> gpu_owner(gpu, &cudaFree);
+    if (cudaHostAlloc(&host, host_bytes, cudaHostAllocMapped) != cudaSuccess) {
         ::close(fd);
         std::fprintf(stderr, "[weights] cudaHostAlloc(%.2f MiB) failed\n",
-                     host_uva_bytes / (1024.0 * 1024.0));
+                     host_bytes / (1024.0 * 1024.0));
         return false;
     }
+    std::unique_ptr<void, decltype(&cudaFreeHost)> host_owner(host, &cudaFreeHost);
 
-    // Hint kernel readahead for the full contiguous payload
-    ::posix_fadvise(fd, static_cast<off_t>(hdr.data_offset),
-                    static_cast<off_t>(gpu_arena_bytes + host_uva_bytes),
-                    POSIX_FADV_WILLNEED | POSIX_FADV_SEQUENTIAL);
+    // The omitted GPU suffix can leave a gap before the host arena.
+    ::posix_fadvise(fd, 0, 0, POSIX_FADV_SEQUENTIAL);
+    ::posix_fadvise(fd, hdr.data_offset, gpu_bytes, POSIX_FADV_WILLNEED);
+    ::posix_fadvise(fd, host_offset, host_bytes, POSIX_FADV_WILLNEED);
 
-    // Parallel 4-worker pread helper (pread is thread-safe on a shared fd)
-    auto pread_parallel = [&](void* dst, size_t nbytes, uint64_t file_off) -> bool {
-        constexpr int NWORKERS = 4;
-        if (nbytes < 8ull * 1024 * 1024) {
-            return read_all_at(fd, dst, nbytes, file_off);
-        }
-        size_t slice = (nbytes + NWORKERS - 1) / NWORKERS;
-        slice = (slice + 4095) & ~size_t(4095);
-        std::thread workers[NWORKERS];
-        bool ok[NWORKERS] = {true, true, true, true};
-        for (int w = 0; w < NWORKERS; ++w) {
-            size_t s0 = static_cast<size_t>(w) * slice;
-            if (s0 >= nbytes) continue;
-            size_t len = std::min(slice, nbytes - s0);
-            workers[w] = std::thread([&, w, s0, len]() {
-                ok[w] = read_all_at(fd, static_cast<uint8_t*>(dst) + s0, len, file_off + s0);
-            });
-        }
-        bool all_ok = true;
-        for (int w = 0; w < NWORKERS; ++w) {
-            if (workers[w].joinable()) workers[w].join();
-            all_ok = all_ok && ok[w];
-        }
-        return all_ok;
-    };
-
-    // Double-buffered async H2D streaming: overlaps 4-thread NVMe pread with PCIe DMA!
-    constexpr size_t CHUNK = 64ull * 1024 * 1024;
-    void* stage[2] = {nullptr, nullptr};
-    cudaStream_t copy_stream = nullptr;
-    cudaEvent_t done_ev[2] = {nullptr, nullptr};
-    if (cudaHostAlloc(&stage[0], CHUNK, cudaHostAllocDefault) != cudaSuccess ||
-        cudaHostAlloc(&stage[1], CHUNK, cudaHostAllocDefault) != cudaSuccess ||
-        cudaStreamCreateWithFlags(&copy_stream, cudaStreamNonBlocking) != cudaSuccess ||
-        cudaEventCreateWithFlags(&done_ev[0], cudaEventDisableTiming) != cudaSuccess ||
-        cudaEventCreateWithFlags(&done_ev[1], cudaEventDisableTiming) != cudaSuccess) {
-        if (stage[0]) cudaFreeHost(stage[0]);
-        if (stage[1]) cudaFreeHost(stage[1]);
-        ::close(fd);
-        return false;
-    }
-    int buf_idx = 0;
-    bool buf_busy[2] = {false, false};
-    for (uint64_t off = 0; off < gpu_arena_bytes; off += CHUNK) {
-        size_t n = static_cast<size_t>(std::min<uint64_t>(CHUNK, gpu_arena_bytes - off));
-        if (buf_busy[buf_idx]) cudaEventSynchronize(done_ev[buf_idx]);
-        if (!pread_parallel(stage[buf_idx], n, hdr.data_offset + off)) {
-            cudaStreamSynchronize(copy_stream);
-            cudaEventDestroy(done_ev[0]); cudaEventDestroy(done_ev[1]);
-            cudaStreamDestroy(copy_stream);
-            cudaFreeHost(stage[0]); cudaFreeHost(stage[1]);
-            ::close(fd);
-            return false;
-        }
-        cudaMemcpyAsync(static_cast<uint8_t*>(gpu_arena) + off, stage[buf_idx], n,
-                        cudaMemcpyHostToDevice, copy_stream);
-        cudaEventRecord(done_ev[buf_idx], copy_stream);
-        buf_busy[buf_idx] = true;
-        buf_idx ^= 1;
-    }
-    cudaStreamSynchronize(copy_stream);
-    cudaEventDestroy(done_ev[0]);
-    cudaEventDestroy(done_ev[1]);
-    cudaStreamDestroy(copy_stream);
-    cudaFreeHost(stage[0]);
-    cudaFreeHost(stage[1]);
-
-    // Load UVA host arena directly into pinned memory in parallel
-    if (!pread_parallel(host_uva_arena, host_uva_bytes, hdr.data_offset + gpu_arena_bytes)) {
-        ::close(fd);
-        return false;
-    }
+    const bool loaded = cuda_engines::load_arenas(fd, {
+        {gpu, gpu_bytes, hdr.data_offset, true},
+        {host, host_bytes, host_offset, false},
+    });
     ::close(fd);
+    if (!loaded) return false;
 
-    // Map pointers
-    std::unordered_map<std::string, IbinEntry> table;
-    table.reserve(entries.size() * 2);
-    for (const auto& e : entries) table.emplace(std::string(e.name), e);
-
-    auto get_gpu = [&](const std::string& name) -> void* {
-        auto it = table.find(name);
-        if (it == table.end() || it->second.arena != 0) {
-            throw std::runtime_error("Missing GPU tensor in ibin: " + name);
-        }
-        return static_cast<uint8_t*>(gpu_arena) + it->second.offset;
-    };
-    auto get_uva = [&](const std::string& name) -> void* {
-        auto it = table.find(name);
-        if (it == table.end() || it->second.arena != 1) {
-            throw std::runtime_error("Missing UVA tensor in ibin: " + name);
-        }
-        return static_cast<uint8_t*>(host_uva_arena) + it->second.offset;
-    };
-    auto get_i8 = [&](const std::string& prefix, int rows, int cols) -> Int8Linear {
-        Int8Linear m;
-        m.weight = static_cast<int8_t*>(get_gpu(prefix + ".q"));
-        m.scale = static_cast<float*>(get_gpu(prefix + ".s"));
-        m.rows = rows;
-        m.cols = cols;
-        return m;
-    };
-
-    embed_uva = static_cast<__nv_bfloat16*>(get_uva("embed"));
-    embed_norm = static_cast<__nv_bfloat16*>(get_gpu("embed_norm"));
-    final_norm = static_cast<__nv_bfloat16*>(get_gpu("final_norm"));
-    lm_head = get_i8("lm_head", InklingConfig::VOCAB_SIZE, InklingConfig::HIDDEN);
-
-    for (int i = 0; i < InklingConfig::NUM_LAYERS - 1; ++i) {
-        attn_queries[i] = static_cast<float*>(get_gpu("attn_q." + std::to_string(i)));
+    if (with_draft) {
+        const auto& entry = table.at("D.rnns");
+        auto* step = reinterpret_cast<__nv_bfloat16*>(static_cast<uint8_t*>(gpu) + entry.offset);
+        __nv_bfloat16* tiles = nullptr;
+        if (cudaMalloc(&tiles, entry.byte_size) != cudaSuccess) return false;
+        launch_tile_markov_step(step, tiles, 0);
+        const bool ok = cudaGetLastError() == cudaSuccess &&
+                        cudaMemcpy(step, tiles, entry.byte_size, cudaMemcpyDeviceToDevice) == cudaSuccess;
+        if (cudaFree(tiles) != cudaSuccess || !ok) return false;
     }
-    for (int i = 0; i < InklingConfig::NUM_LAYERS; ++i) {
-        mlp_queries[i] = static_cast<float*>(get_gpu("mlp_q." + std::to_string(i)));
-    }
-    output_query = static_cast<float*>(get_gpu("out_q"));
-    message_queries = static_cast<float*>(get_gpu("msg_q"));
-
-    for (int i = 0; i < InklingConfig::NUM_LAYERS; ++i) {
-        auto& lw = layers[i];
-        std::string op = "L" + std::to_string(i) + ".";
-        lw.is_local = InklingConfig::is_local_layer(i);
-        lw.is_mxfp8 = InklingConfig::is_mxfp8_layer(i);
-        lw.is_core = InklingConfig::is_core_layer(i);
-
-        lw.qkvr_weight = static_cast<__nv_bfloat16*>(get_gpu(op + "qkvr"));
-        lw.wo_ud = static_cast<__nv_bfloat16*>(get_gpu(op + "wo"));
-        lw.q_scale = static_cast<__nv_bfloat16*>(get_gpu(op + "qs"));
-        lw.r_scale = static_cast<__nv_bfloat16*>(get_gpu(op + "rs"));
-        lw.rel_logits_proj = static_cast<__nv_bfloat16*>(get_gpu(op + "rproj"));
-        lw.k_sconv_w = static_cast<__nv_bfloat16*>(get_gpu(op + "ksconv"));
-        lw.v_sconv_w = static_cast<__nv_bfloat16*>(get_gpu(op + "vsconv"));
-        if (!lw.is_local) {
-            lw.k_sconv_proj = static_cast<__nv_bfloat16*>(get_gpu(op + "kproj"));
-            lw.v_sconv_proj = static_cast<__nv_bfloat16*>(get_gpu(op + "vproj"));
-        }
-        lw.attn_sconv_w = static_cast<__nv_bfloat16*>(get_gpu(op + "asconv"));
-        lw.mlp_sconv_w = static_cast<__nv_bfloat16*>(get_gpu(op + "msconv"));
-        lw.attn_norm = static_cast<__nv_bfloat16*>(get_gpu(op + "anorm"));
-        lw.mlp_norm = static_cast<__nv_bfloat16*>(get_gpu(op + "mnorm"));
-        lw.gate_weight = static_cast<__nv_bfloat16*>(get_gpu(op + "gw"));
-        lw.gate_bias = static_cast<float*>(get_gpu(op + "gb"));
-
-        lw.w13_weight = static_cast<uint8_t*>(get_gpu(op + "w13"));
-        lw.w13_scale = static_cast<uint8_t*>(get_gpu(op + "w13s"));
-        lw.w2_weight = static_cast<uint8_t*>(get_gpu(op + "w2"));
-        lw.w2_scale = static_cast<uint8_t*>(get_gpu(op + "w2s"));
-        if (!lw.is_mxfp8) {
-            lw.w13_global_scale = static_cast<float*>(get_gpu(op + "w13g"));
-            lw.w2_global_scale = static_cast<float*>(get_gpu(op + "w2g"));
-        }
-        if (lw.is_core) {
-            lw.ctrl_down = static_cast<__nv_bfloat16*>(get_gpu(op + "cdown"));
-            lw.ctrl_gain_forget = static_cast<__nv_bfloat16*>(get_gpu(op + "cgf"));
-        }
-    }
-
-    draft.present = (hdr.has_draft != 0);
-    if (draft.present) {
-        draft.norm = static_cast<__nv_bfloat16*>(get_gpu("D.norm"));
-        draft.mask_embed = static_cast<__nv_bfloat16*>(get_gpu("D.mask"));
-        draft.fuse_alpha = static_cast<float*>(get_gpu("D.falpha"));
-        draft.markov_dflare_norm = static_cast<__nv_bfloat16*>(get_gpu("D.mdnorm"));
-        draft.rnn_proj_step = static_cast<__nv_bfloat16*>(get_gpu("D.rnns"));
-        draft.rnn_proj_ctx = static_cast<__nv_bfloat16*>(get_gpu("D.rnnc"));
-        draft.rnn_proj_bias = static_cast<float*>(get_gpu("D.rnnb"));
-        draft.fold_weight = get_i8("D.fold", InklingConfig::VOCAB_SIZE, InklingConfig::MARKOV_RANK);
-        draft.fold_bias = static_cast<float*>(get_gpu("D.fold.b"));
-        draft.markov_w1_uva = static_cast<__nv_bfloat16*>(get_uva("D.mw1"));
-
-        for (int i = 0; i < InklingConfig::DRAFT_LAYERS; ++i) {
-            auto& dl = draft.layers[i];
-            std::string op = "D" + std::to_string(i) + ".";
-            dl.input_layernorm = static_cast<__nv_bfloat16*>(get_gpu(op + "inorm"));
-            dl.post_attention_layernorm = static_cast<__nv_bfloat16*>(get_gpu(op + "pnorm"));
-            dl.dflare_norm = static_cast<__nv_bfloat16*>(get_gpu(op + "dnorm"));
-            dl.q_norm = static_cast<__nv_bfloat16*>(get_gpu(op + "qnorm"));
-            dl.k_norm = static_cast<__nv_bfloat16*>(get_gpu(op + "knorm"));
-            dl.k_norm_ctx = static_cast<__nv_bfloat16*>(get_gpu(op + "knormc"));
-            dl.qkv_proj = get_i8(op + "qkv", 5120, InklingConfig::HIDDEN);
-            dl.kv_proj_ctx = get_i8(op + "kvc", 2048, InklingConfig::HIDDEN);
-            dl.o_proj = get_i8(op + "o", InklingConfig::HIDDEN, 3072);
-            dl.gate_up_proj = get_i8(op + "gu", 2 * InklingConfig::DRAFT_INTER, InklingConfig::HIDDEN);
-            dl.down_proj = get_i8(op + "dn", InklingConfig::HIDDEN, InklingConfig::DRAFT_INTER);
-        }
-    }
+    visit_ibin_weights(*this, with_draft, [&](auto*& field, const std::string& name,
+                                             size_t, int arena = 0) {
+        using Pointer = std::remove_reference_t<decltype(field)>;
+        auto* base = static_cast<uint8_t*>(arena == 0 ? gpu : host);
+        field = reinterpret_cast<Pointer>(base + table.at(name).offset);
+    });
+    gpu_arena = gpu_owner.release();
+    gpu_arena_bytes = gpu_bytes;
+    host_uva_arena = host_owner.release();
+    host_uva_bytes = host_bytes;
 
     return true;
 }

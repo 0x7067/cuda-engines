@@ -13,7 +13,7 @@ int main(int argc, char** argv) try {
     const bool reverse = direction == "reverse";
     const bool draft = std::string(argv[3]) != "-";
     const auto rows = verifier_test::load_panel(argv[2], qwen::ModelConfig::VOCAB_SIZE);
-    qwen::QwenEngine engine;
+    qwen::QwenEngine engine(qwen::QwenEngine::Batching::Single);
     require(engine.init_from_qbin(argv[1], 4096, true, false, qwen::KvCacheType::BF16, 0),
             "Target load failed");
     if (draft) require(engine.load_dflash2(argv[3]), "DFlash load failed");

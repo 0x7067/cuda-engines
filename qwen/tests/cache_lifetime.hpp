@@ -4,6 +4,7 @@
 #include "../../common/test_verifier.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <limits>
 
 namespace qwen {
@@ -11,6 +12,116 @@ namespace qwen {
 // Run before the scheduler starts, with a dedicated model and host spill enabled.
 struct CacheLifetimeTest {
     using Tokens = verifier_test::Tokens;
+
+    // Independent linear scan of the VRAM-only policy, including ties.
+    static int scan(const std::vector<QwenEngine::KvBlock>& pages) {
+        int cold = -1, sealed = -1;
+        for (int i = 0; i < int(pages.size()); ++i) {
+            const auto& b = pages[i];
+            if (b.ref_count) continue;
+            if (!b.last_used_tick) return i;
+            auto& best = b.sealed ? sealed : cold;
+            if (best < 0 || b.last_used_tick < pages[best].last_used_tick) best = i;
+        }
+        return cold < 0 ? sealed : cold;
+    }
+
+    static uint64_t occupancy(const std::vector<QwenEngine::KvBlock>& pages) {
+        return std::count_if(pages.begin(), pages.end(),
+                             [](const auto& b) { return b.ref_count || b.sealed; });
+    }
+
+    // No CUDA context or weights needed. Include ragged pools, shared owners,
+    // tied ticks, retired checkpoints and exact-capacity reuse.
+    static void page_index() {
+        using verifier_test::require;
+        QwenEngine m;
+        for (int n : {1, 5, 63, 128, 257}) {
+            m.num_kv_blocks_ = n;
+            m.kv_blocks_.assign(n, {});
+            m.rebuild_kv_pool_index();
+            auto check = [&] {
+                require(m.metrics_snapshot().kv_blocks_used == occupancy(m.kv_blocks_),
+                        "KV occupancy differs from page scan");
+            };
+            for (int cycle = 0; cycle < 4; ++cycle) {
+                for (int j = 0; j < n; ++j) {
+                    const int id = scan(m.kv_blocks_);
+                    require(id >= 0, "No unowned test page");
+                    const auto epoch = m.kv_blocks_[id].epoch;
+                    const auto tick = m.lru_clock_;
+                    require(m.alloc_kv_block() == id, "KV victim differs from page scan");
+                    const auto& b = m.kv_blocks_[id];
+                    require(!b.sealed && b.ref_count == 1 && b.epoch == epoch + 1 &&
+                            b.last_used_tick == tick + 1, "KV ownership or epoch mismatch");
+                    check();
+                }
+                m.kv_blocks_.front().sealed = true;
+                require(m.alloc_kv_block(0) == 0, "Sole owner could not reuse its page");
+                for (int i = n - 1; i >= 0; --i) {
+                    auto& b = m.kv_blocks_[i];
+                    b.sealed = (i + cycle) % 3 == 0;
+                    b.last_used_tick = 1 + (i * 17 + cycle) % 7;
+                    ++b.ref_count;
+                    m.release_kv_block(i);
+                    check();
+                    m.release_kv_block(i);
+                    check();
+                }
+                if (cycle == 2) m.clear_prefix_cache();
+            }
+            // Exercise both incremental and bulk updates with a full prefix.
+            m.clear_prefix_cache();
+            auto& ck = m.prefix_checkpoints_.emplace_back();
+            ck.id = 1;
+            for (int i = 0; i < n; ++i) {
+                const int id = m.alloc_kv_block();
+                m.kv_blocks_[id].sealed = true;
+                ck.block_ids.push_back(id);
+                ck.block_epochs.push_back(m.kv_blocks_[id].epoch);
+            }
+            auto blocks = ck.block_ids;
+            m.release_slot_blocks(blocks);
+            check();
+            require(m.acquire_prefix_blocks(ck.id, blocks) && blocks == ck.block_ids &&
+                    m.kv_pool_index_[1].victim < 0, "Restored pages could be evicted");
+            check();
+            m.release_slot_blocks(blocks);
+            m.clear_prefix_cache();
+            check();
+        }
+        std::puts("Qwen KV page selection, epochs and occupancy EXACT");
+    }
+
+    static void bench_pages() {
+        using Clock = std::chrono::steady_clock;
+        constexpr int n = 262144 / 16;
+        QwenEngine m;
+        m.num_kv_blocks_ = n;
+        m.kv_blocks_.resize(n);
+        auto ref = m.kv_blocks_;
+        uint64_t expected = 0, actual = 0;
+        const auto start = Clock::now();
+        for (int j = 0; j < n; ++j) {
+            const int id = scan(ref);
+            auto& b = ref[id];
+            b.ref_count = 1;
+            ++b.epoch;
+            b.last_used_tick = j + 1;
+            expected += (id + 1) * occupancy(ref);
+        }
+        const auto mid = Clock::now();
+        m.rebuild_kv_pool_index();
+        for (int j = 0; j < n; ++j) {
+            const int id = m.alloc_kv_block();
+            actual += (id + 1) * m.m_kv_used_.load(std::memory_order_relaxed);
+        }
+        const auto end = Clock::now();
+        verifier_test::require(actual == expected, "KV cold fill disagrees with scan");
+        using Millis = std::chrono::duration<double, std::milli>;
+        std::printf("Qwen CPU cold fill %d pages, linear scan %.3f ms, index build + fill %.3f ms\n",
+                    n, Millis(mid - start).count(), Millis(end - mid).count());
+    }
 
     static void mark(QwenEngine& m, int slot, int tag) {
         auto& s = m.batch_slots_[slot];
@@ -22,7 +133,7 @@ struct CacheLifetimeTest {
 
     static bool coherent(QwenEngine& m, const Tokens& blocks, int tag) {
         m.wait_ckpt_inflight();
-        if (m.prefix_checkpoints_.size() != 1) return false;
+        if (m.prefix_checkpoints_.size() != 1 || m.prefix_cache_count() != 1) return false;
         const auto& ck = m.prefix_checkpoints_.front();
         auto first = [](const void* p) { return *static_cast<const unsigned char*>(p); };
         return ck.pinned_keep && ck.block_ids == blocks &&
@@ -65,7 +176,8 @@ struct CacheLifetimeTest {
         m.ensure_blocks_writable(63, 1, false);
         require(m.active_blocks_.back() == tail && m.kv_blocks_[tail].ref_count == 1 &&
                 m.kv_blocks_[tail].epoch != epoch && !m.kv_blocks_[tail].sealed &&
-                m.prefix_checkpoints_.empty(), "Full pool retained a stale snapshot");
+                m.prefix_checkpoints_.empty() && m.prefix_cache_count() == 0 && !m.ckpt_inflight_,
+                "Full pool retained a stale or in-flight snapshot");
         m.release_slot_blocks(others);
         m.reset_state();
         require(references(m) == 0, "Exact fit leaked a page");
@@ -95,6 +207,10 @@ struct CacheLifetimeTest {
         // Re-save the same token key with a different page and distinct
         // activation bytes. Only an unchanged page map may reuse the snapshot.
         auto first = fresh();
+        const bool pending = m.ckpt_inflight_;
+        m.ensure_blocks_writable_slot(1, blocks, 0, 1);
+        m.release_slot_blocks(blocks);
+        check(!pending || m.ckpt_inflight_, "Allocating a free page drained checkpoint DMA");
         m.save_prefix_checkpoint(key, false);
         check(m.find_prefix_ckpt(first) && coherent(m, m.active_blocks_, 10),
               "Same-page solo save replaced the checkpoint");

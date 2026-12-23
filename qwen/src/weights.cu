@@ -1,8 +1,8 @@
 #include "weights.hpp"
+#include "../../common/arena_upload.hpp"
 #include "safetensors.hpp"
 
 #include <algorithm>
-#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -173,20 +173,6 @@ bool write_all(int fd, const void* buf, size_t n) {
             return false;
         }
         done += static_cast<size_t>(w);
-    }
-    return true;
-}
-
-bool pread_all(int fd, void* buf, size_t n, uint64_t off) {
-    uint8_t* p = static_cast<uint8_t*>(buf);
-    size_t done = 0;
-    while (done < n) {
-        ssize_t r = ::pread(fd, p + done, n - done, static_cast<off_t>(off + done));
-        if (r <= 0) {
-            if (r < 0 && errno == EINTR) continue;
-            return false;
-        }
-        done += static_cast<size_t>(r);
     }
     return true;
 }
@@ -745,7 +731,7 @@ bool ModelWeights::load_from_qbin(const std::string& qbin_path, bool embed_uva, 
     if (fd < 0) return false;
 
     QbinHeader hdr{};
-    if (!pread_all(fd, &hdr, sizeof(hdr), 0) || hdr.magic != QBIN_MAGIC ||
+    if (!cuda_engines::read_at(fd, &hdr, sizeof(hdr), 0) || hdr.magic != QBIN_MAGIC ||
         (hdr.version != 1 && hdr.version != QBIN_VERSION)) {
         ::close(fd);
         return false;
@@ -754,13 +740,13 @@ bool ModelWeights::load_from_qbin(const std::string& qbin_path, bool embed_uva, 
     is_marlin = (hdr.version >= 2) && ((hdr.flags & 4u) != 0);
 
     std::vector<QbinTensorEntry> entries(hdr.num_entries);
-    if (!pread_all(fd, entries.data(), entries.size() * sizeof(QbinTensorEntry), sizeof(QbinHeader))) {
+    if (!cuda_engines::read_at(fd, entries.data(), entries.size() * sizeof(QbinTensorEntry), sizeof(QbinHeader))) {
         ::close(fd);
         return false;
     }
 
     out_tokenizer_blob.resize(hdr.tokenizer_size);
-    if (!pread_all(fd, out_tokenizer_blob.data(), hdr.tokenizer_size, hdr.tokenizer_offset)) {
+    if (!cuda_engines::read_at(fd, out_tokenizer_blob.data(), hdr.tokenizer_size, hdr.tokenizer_offset)) {
         ::close(fd);
         return false;
     }
@@ -807,81 +793,14 @@ bool ModelWeights::load_from_qbin(const std::string& qbin_path, bool embed_uva, 
         arena_bytes = align256(arena_bytes);
     }
     uint8_t* arena = static_cast<uint8_t*>(alloc_device(arena_bytes));
-    constexpr size_t CHUNK = 32ULL * 1024 * 1024;
-    constexpr int N_WORKERS = 4;
-    std::atomic<size_t> next_off{0};
-    std::atomic<bool> io_err{false};
-
-    std::thread embed_thr([&]() {
-        try {
-            if (embed_uva) {
-                if (!pread_all(fd, emb_dst_p, hdr.embed_packed_size, hdr.embed_offset) ||
-                    !pread_all(fd, emb_dst_s, hdr.embed_scale_size,
-                               hdr.embed_offset + hdr.embed_packed_size)) {
-                    io_err.store(true);
-                }
-            } else {
-                PinnedStaging estg(CHUNK);
-                cudaStream_t es = nullptr;
-                CUDA_CHECK(cudaStreamCreate(&es));
-                auto stream_upload = [&](uint64_t foff, size_t total, void* dst_dev) -> bool {
-                    size_t done = 0;
-                    while (done < total) {
-                        size_t n = std::min(CHUNK, total - done);
-                        if (!pread_all(fd, estg.ptr, n, foff + done)) return false;
-                        CUDA_CHECK(cudaMemcpyAsync(static_cast<uint8_t*>(dst_dev) + done,
-                                                   estg.ptr, n, cudaMemcpyHostToDevice, es));
-                        CUDA_CHECK(cudaStreamSynchronize(es));
-                        done += n;
-                    }
-                    return true;
-                };
-                if (!stream_upload(hdr.embed_offset, hdr.embed_packed_size, emb_dst_p) ||
-                    !stream_upload(hdr.embed_offset + hdr.embed_packed_size,
-                                   hdr.embed_scale_size, emb_dst_s)) {
-                    io_err.store(true);
-                }
-                CUDA_CHECK(cudaStreamDestroy(es));
-            }
-        } catch (...) {
-            io_err.store(true);
-        }
+    const bool loaded = cuda_engines::load_arenas(fd, {
+        {arena, arena_bytes, hdr.vram_offset, true},
+        {emb_dst_p, hdr.embed_packed_size, hdr.embed_offset, !embed_uva},
+        {emb_dst_s, hdr.embed_scale_size, hdr.embed_offset + hdr.embed_packed_size, !embed_uva},
     });
-
-    std::vector<std::thread> workers;
-    workers.reserve(N_WORKERS);
-    for (int w = 0; w < N_WORKERS; ++w) {
-        workers.emplace_back([&]() {
-            try {
-                PinnedStaging stg0(CHUNK), stg1(CHUNK);
-                cudaStream_t ws = nullptr;
-                CUDA_CHECK(cudaStreamCreate(&ws));
-                int iter = 0;
-                while (!io_err.load()) {
-                    size_t off = next_off.fetch_add(CHUNK);
-                    if (off >= arena_bytes) break;
-                    size_t n = std::min(CHUNK, arena_bytes - off);
-                    uint8_t* buf = (iter & 1) ? stg1.ptr : stg0.ptr;
-                    if (!pread_all(fd, buf, n, hdr.vram_offset + off)) {
-                        io_err.store(true);
-                        break;
-                    }
-                    if (iter > 0) CUDA_CHECK(cudaStreamSynchronize(ws));
-                    CUDA_CHECK(cudaMemcpyAsync(arena + off, buf, n, cudaMemcpyHostToDevice, ws));
-                    ++iter;
-                }
-                CUDA_CHECK(cudaStreamSynchronize(ws));
-                CUDA_CHECK(cudaStreamDestroy(ws));
-            } catch (...) {
-                io_err.store(true);
-            }
-        });
-    }
-
-    embed_thr.join();
-    for (auto& th : workers) th.join();
     ::close(fd);
-    if (io_err.load()) {
+    if (!loaded) {
+        free_all();
         return false;
     }
 

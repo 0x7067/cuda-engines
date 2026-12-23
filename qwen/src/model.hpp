@@ -15,7 +15,9 @@
 #include <deque>
 #include <exception>
 #include <functional>
+#include <memory>
 #include <mutex>
+#include <span>
 #include <string>
 #include <thread>
 #include <utility>
@@ -44,6 +46,9 @@ struct TokenLogprob {
 };
 
 struct GenParams {
+    static bool valid_temperature(float value);
+    void validate_sampling() const;
+
     int max_tokens = 256;
     float temperature = 0.0f;
     float top_p = 1.0f;
@@ -104,8 +109,12 @@ struct EngineMetricsSnapshot {
 
 class QwenEngine {
 public:
+    enum class Batching { Automatic, Single };
+    explicit QwenEngine(Batching batching = Batching::Automatic) : batching_(batching) {}
     ~QwenEngine();
 
+    // Initialize between requests. Reloading discards cached state and
+    // detaches DFlash. Reattach it after successful initialization.
     bool init_from_safetensors(const std::string& model_dir, int max_ctx,
                                bool embed_uva, bool load_mtp,
                                KvCacheType kv_type = KvCacheType::BF16,
@@ -117,6 +126,8 @@ public:
                         int prefix_cache_slots = 16,
                         double host_kv_gb = 0.0);
 
+    // Attach between requests after target initialization. Success discards
+    // any live or cached prefix because it lacks the drafter's KV history.
     bool load_dflash2(const std::string& path);
     bool has_dflash2() const { return dflash2_.loaded(); }
     bool load_vision(const std::string& path) { return vision_.load_vbin(path); }
@@ -125,7 +136,8 @@ public:
     void clear_prefix_cache();
 
     // Forward `tokens` starting at `cur_pos_`, advancing `cur_pos_` by tokens.size().
-    // If `compute_logits` is true, computes logits for the LAST token (or all tokens if all_logits=true).
+    // With compute_last_logits compute the final row, or every row for
+    // all_logits=true (at most eight tokens, the verifier capacity).
     void forward_tokens(const int32_t* h_tokens, int T, bool compute_last_logits,
                         bool all_logits = false, const std::vector<PreprocessedImage>* images = nullptr);
 
@@ -137,11 +149,12 @@ public:
     // Thread-safe continuous-batching entrypoint for concurrent HTTP requests.
     // Runs solo requests on the zero-overhead MTP-5+suffix CUDA-graph fast path,
     // and seamlessly transitions to M=2..4 batched decode when concurrent requests arrive.
+    // Returning false from on_admit cancels a queued request before prefill.
     GenStats generate_concurrent(const std::vector<int32_t>& prompt_tokens,
                                  const GenParams& params,
                                  std::vector<int32_t>& out_tokens,
                                  const std::function<bool(int32_t tok, const std::string& text_chunk)>& on_piece = nullptr,
-                                 const std::function<void()>& on_admit = nullptr);
+                                 const std::function<bool()>& on_admit = nullptr);
 
     // Full vocabulary after a forward with compute_last_logits=true, all_logits=false.
     std::vector<float> last_logits() const { return read_logits_row(0); }
@@ -156,7 +169,7 @@ public:
     int max_batch_slots() const { return num_batch_slots_; }
     KvCacheType kv_type() const { return kv_type_; }
     size_t runtime_vram_bytes() const { return runtime_vram_bytes_; }
-    int prefix_cache_count() const { return static_cast<int>(prefix_checkpoints_.size()); }
+    int prefix_cache_count() const { return m_prefix_count_.load(std::memory_order_relaxed); }
     EngineMetricsSnapshot metrics_snapshot() const;
 
 private:
@@ -228,6 +241,11 @@ private:
         bool is_active() const { return ref_count > 0; }
     };
 
+    struct KvPoolNode {
+        int32_t victim = -1;  // Preferred inactive page, or -1 if all are owned.
+        int32_t used = 0;     // Active or sealed pages in this subtree.
+    };
+
     struct BatchSlotArena {
         __nv_bfloat16* conv_buf = nullptr;       // [48, 10240, 3] BF16
         float* ssm_buf = nullptr;                // [48, 48, 128, 128] FP32
@@ -246,7 +264,7 @@ private:
         GenParams params;
         std::vector<int32_t>* out_tokens = nullptr;
         std::function<bool(int32_t, const std::string&)> on_piece;
-        std::function<void()> on_admit;
+        std::function<bool()> on_admit;
         GenStats stats;
         std::exception_ptr error;
         bool done = false;
@@ -280,7 +298,9 @@ private:
         std::vector<uint64_t> block_epochs;
         int64_t lru_tick = 0;
         int rope_delta = 0;
-        std::vector<uint8_t> dflash_rings;
+        // One pinned allocation shared by the activation and optional draft views.
+        std::unique_ptr<uint8_t, decltype(&cudaFreeHost)> storage{nullptr, &cudaFreeHost};
+        std::span<uint8_t> dflash_rings;
         bool has_mtp_kv = false;
         bool pinned_keep = false;
         __nv_bfloat16* conv_host = nullptr;     // [48, 10240, 3] pinned host
@@ -288,18 +308,8 @@ private:
         __nv_bfloat16* last_hid_host = nullptr; // [5120] pinned host
     };
 
-    struct SampleGraphKey {
-        bool valid = false;
-        float inv_temp = 0.0f;
-        int top_k = -1;
-        float top_p = 1.0f;
-        float min_p = 0.0f;
-        bool operator==(const SampleGraphKey& o) const {
-            return valid && o.valid && inv_temp == o.inv_temp &&
-                   top_k == o.top_k && top_p == o.top_p && min_p == o.min_p;
-        }
-    };
-
+    const Batching batching_;
+    bool runtime_ready_ = false;
     Tokenizer tok_;
     ModelWeights w_;
     DFlash2Drafter dflash2_;
@@ -316,10 +326,12 @@ private:
     uint64_t next_ckpt_id_ = 1;
     size_t runtime_vram_bytes_ = 0;
     std::vector<KvBlock> kv_blocks_;
+    std::vector<KvPoolNode> kv_pool_index_;
     std::vector<int32_t> active_blocks_;
     std::vector<int32_t> active_tokens_;
     int32_t* d_block_table_ = nullptr;
     std::vector<PrefixCheckpoint> prefix_checkpoints_;
+    bool checkpoints_need_pruning_ = false;
     std::vector<int32_t> think_close_toks_;
 
     // Host-RAM KV spill pool
@@ -340,6 +352,10 @@ private:
     std::atomic<uint64_t> m_host_kv_total_{0};
     std::atomic<uint64_t> m_host_spills_{0};
     std::atomic<uint64_t> m_host_restores_{0};
+    std::atomic<int> m_prefix_count_{0};
+    void publish_prefix_count() {
+        m_prefix_count_.store(static_cast<int>(prefix_checkpoints_.size()), std::memory_order_relaxed);
+    }
     std::atomic<uint64_t> m_prefix_queries_{0};
     std::atomic<uint64_t> m_prefix_hits_{0};
     std::atomic<uint64_t> m_gen_tokens_live_{0};
@@ -360,14 +376,13 @@ private:
     cudaGraphExec_t graph_ver_greedy_[MAX_T_VER + 1] = {};
     cudaGraphExec_t graph_ver_sample_[MAX_T_VER + 1] = {};
     cudaGraphExec_t graph_ver_reject_mtp_[MAX_T_VER + 1] = {};
+    cudaGraphExec_t graph_ver_reject_dflash_[MAX_T_VER + 1] = {};
     cudaGraphExec_t graph_ver_reject_suf_[MAX_T_VER + 1] = {};
     cudaGraphExec_t graph_mtp_t1_ = nullptr;
     cudaGraphExec_t graph_mtp_draft_greedy_[MAX_SPEC_K + 1] = {};
     cudaGraphExec_t graph_mtp_draft_sample_[MAX_SPEC_K + 1] = {};
     cudaGraphExec_t graph_mtp_sync_greedy_[MAX_T_VER + 1] = {};
     cudaGraphExec_t graph_mtp_sync_sample_[MAX_T_VER + 1] = {};
-    SampleGraphKey mtp_sample_graph_key_;
-    SampleGraphKey ver_sample_graph_key_;
 
     // Paged KV Cache (16 full-attn layers + 1 MTP layer): BF16 or INT8+FP16 scale
     std::vector<__nv_bfloat16*> k_cache_;
@@ -439,6 +454,7 @@ private:
     float* d_mtp_probs_f32_ = nullptr;       // [MAX_SPEC_K * MTP_DRAFT_VOCAB]
     float* d_residual_row_ = nullptr;        // [VOCAB_SIZE]
     float* d_sample_scratch_ = nullptr;      // [MAX_T_VER * 16384]
+    GpuSampleParams* d_sample_params_ = nullptr; // shared by solo sampled graphs
     int32_t* d_sample_tok_ = nullptr;        // [1]
     float* d_sample_prob_ = nullptr;         // [1]
     float* d_ver_p_ = nullptr;               // [MAX_SPEC_K]
@@ -446,10 +462,12 @@ private:
     int32_t* d_spec_accepted_ = nullptr;     // [1]
     int32_t* d_seen_toks_ = nullptr;         // [VOCAB_SIZE], deduplicated
 
-    // Async prefix-checkpoint device staging buffers (overlaps 147 MiB PCIe D2H with next prefill chunk)
-    __nv_bfloat16* d_ckpt_conv_stg_ = nullptr;
-    float* d_ckpt_ssm_stg_ = nullptr;
-    __nv_bfloat16* d_ckpt_hid_stg_ = nullptr;
+    // One contiguous device snapshot for the asynchronous activation download.
+    static constexpr size_t CKPT_CONV = ModelConfig::NUM_LINEAR * 10240ULL * 3 * sizeof(__nv_bfloat16);
+    static constexpr size_t CKPT_SSM = ModelConfig::NUM_LINEAR * 48ULL * 128 * 128 * sizeof(float);
+    static constexpr size_t CKPT_HID = ModelConfig::HIDDEN_SIZE * sizeof(__nv_bfloat16);
+    static constexpr size_t CKPT_BYTES = CKPT_CONV + CKPT_SSM + CKPT_HID;
+    uint8_t* d_ckpt_staging_ = nullptr;
 
     // O(1) 5-gram suffix index covering full max_ctx_ (172K)
     static constexpr uint32_t SUFFIX_HT_SIZE = 1u << 18;
@@ -465,7 +483,7 @@ private:
     __nv_bfloat16* d_mtp_cat_ = nullptr;     // [MAX_CHUNK, 10240]
     __nv_bfloat16* d_mtp_hid_ = nullptr;     // [MAX_CHUNK, 5120]
     __nv_bfloat16* d_mtp_out_ = nullptr;     // [MAX_CHUNK, 5120]
-    __nv_bfloat16* d_mtp_logits_ = nullptr;  // [40960]
+    __nv_bfloat16* d_mtp_logits_ = nullptr;  // [allocated slots, 40960]
     int32_t* d_mtp_tok_in_ = nullptr;        // [1]
     int32_t* d_mtp_sync_toks_ = nullptr;     // [MAX_T_VER]
     int32_t* d_mtp_pos_in_ = nullptr;        // [1]
@@ -476,16 +494,21 @@ private:
 
     std::vector<void*> engine_allocs_;
     void* alloc_dev(size_t bytes);
+    void prepare_target_load();
     bool alloc_runtime_buffers(bool need_mtp_buffers);
+    void free_graphs();
     void free_runtime_buffers();
-    void destroy_mtp_sample_graphs();
-    void destroy_ver_sample_graphs();
     void wait_ckpt_inflight();
+    void publish_checkpoint(PrefixCheckpoint&& ck, int reuse, int slot, size_t ring_bytes);
     void reset_suffix_index();
     void update_suffix_index();
 
     // Paged KV block pool, Host-RAM spill, & multi-session prefix checkpoint management
-    void clear_active_block_flags();
+    void rebuild_kv_pool_index();
+    bool prefer_kv_rebuild(size_t changes) const;
+    void update_kv_pool_node(int node);
+    void refresh_kv_block(int32_t block);
+    void release_kv_block(int32_t block, bool defer_refresh = false);
     void init_host_kv_pool();
     void free_host_kv_pool();
     uint8_t* host_slot_ptr(int32_t slot);
@@ -501,7 +524,6 @@ private:
                                 bool pinned_keep = false);
     void restore_prefix_checkpoint(uint64_t ckpt_id);
     void prune_invalid_checkpoints();
-    void update_live_kv_gauges() const;
     void mark_seen_token(int32_t tok);
     void upload_new_seen_tokens(int& uploaded_count);
     void sync_seen_tokens_from_prefix(const std::vector<int32_t>& prefix);
@@ -516,13 +538,13 @@ private:
                            const int3* positions = nullptr);
     void run_target_t1_graph();
     void run_target_ver_graph(int T_ver, bool greedy);
-    void run_ver_reject_sample_graph(int T_ver, bool is_suffix, const GenParams& params);
+    void run_ver_reject_sample_graph(int T_ver, bool is_suffix);
     void emit_mtp_forward_ops(int T, const int32_t* d_toks, const __nv_bfloat16* d_prev_hids,
                               const int32_t* d_pos_arr, int host_pos_start, const ImagePrefill* vision_input = nullptr);
     void emit_mtp_t1_ops();
     void run_mtp_draft_greedy_graph(int K);
-    void run_mtp_draft_sample_graph(int K, const GenParams& params);
-    void run_mtp_sync_graph(int keep_steps, const GenParams* samp);
+    void run_mtp_draft_sample_graph(int K);
+    void run_mtp_sync_graph(int keep_steps, bool sampled);
     void run_mtp_forward_and_draft(const int32_t* h_toks, const __nv_bfloat16* d_prev_hids,
                                    int T, int pos_start, const GenParams* samp,
                                    uint64_t* rng_state, int draft_slot,
