@@ -31,7 +31,7 @@ patch --batch --fuzz=0 -d "$tree" -p1 < strata/gate.patch
 patch --batch --fuzz=0 -d "$tree" -p1 < strata/load.patch
 src=$tree/engine/src/glimmer15
 cp project.cuh "$src/runner/glimmer-project.cuh"
-cp strata/suffix.hpp strata/load_pair.hpp "$src/runner/"
+cp strata/sampling.cuh strata/suffix.hpp strata/load_pair.hpp "$src/runner/"
 
 # Use the upstream kernel recipes and dependencies. Skip GPU probes and
 # benchmark binaries. Compile only the patched runner with the serving flags.
@@ -39,7 +39,7 @@ cat >> "$src/CMakeLists.txt" <<'CMAKE'
 
 file(GLOB runner_headers CONFIGURE_DEPENDS runner/*.hpp runner/*.h runner/*.cuh)
 add_custom_command(OUTPUT resident.o
-  COMMAND ${NVCC} ${flags} -O3 -Xcompiler=-fopenmp -c
+  COMMAND ${NVCC} ${flags} --ptxas-options=-v -O3 -Xcompiler=-fopenmp -c
           ${CMAKE_CURRENT_SOURCE_DIR}/runner/glimmer_runner.cu -o resident.o
   DEPENDS runner/glimmer_runner.cu ${runner_headers} ${de_headers} ${pp_headers}
           glimmer/kernels/linear.cuh glimmer/weights/weights.hpp glimmer/target/target_engine.hpp)

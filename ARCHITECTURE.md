@@ -40,9 +40,15 @@ The request thread attempts nonblocking sends while generating. It retains at mo
 
 `make check` exercises partial writes, cancellation and two synthetic WHT4 workers with stalled sockets. A third request must complete before either reader resumes. For a private full-model comparison, run `python3 qwen4/tests/check_serving.py PORT REFERENCE.json --record` on the control and repeat without `--record` on the candidate. The check compares decoded text, finish reasons and token counts. It does not compare token IDs.
 
+## Qwen4 connection admission and timing
+
+The accept loop reserves one permit per connection before starting a client thread. `--max-inflight` defaults to 64 and must be at least 1. All routes share the limit. Excess connections receive HTTP 429 with a JSON error and close immediately. Header and body reads time out after 30 seconds of inactivity. The permit lasts through socket close, while the GPU worker becomes available before the final stream drain.
+
+Each completed chat handler writes one `chat_complete` JSON line to stderr. `waiting` counts requests waiting for a worker at acquisition attempt, including this request if blocked. `queue_ms` measures time blocked for a worker. `ttft_ms` measures time from handler entry after HTTP input through the first non-EOS completion token, including queueing and prefill. It is null when no completion token was generated. These measurements exclude network delivery and leave JSON and SSE responses unchanged.
+
 ## Remaining work ranked by impact
 
-1. Qwen4 still creates one detached thread per client. Bound admission separately from GPU concurrency and measure queue time and first-token latency under sustained load.
+1. Measure Qwen4 queue time, first-token latency and rejection rates under sustained load.
 2. Qwen4's token-ID response parser is tested separately from the text grammar used by HTTP. Before changing the live protocol, replay real tokenizer fixtures for literal tags, reasoning transitions, bare functions and tool arguments in both transports. Inkling's HTTP handler also lacks the Qwen text-stop option. Its control-token grammar needs separate tests.
 3. Real-weight validation should replay the same prompt corpus with greedy, MTP, suffix and DFlash 2, including the last eight positions of context. Compare emitted IDs and the next request after cache restore. Record graph capture time separately from steady-state decode. Synthetic MTP parity alone cannot establish full-model parity or throughput.
 

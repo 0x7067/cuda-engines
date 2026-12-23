@@ -22,9 +22,40 @@ TEXT = "/v1/completions"
 NATIVE_FIELDS = {
     "model", "messages", "prompt", "temperature", "stream", "stream_options",
     "max_tokens", "max_completion_tokens", "n", "user", "reasoning_effort",
-    "seed", "top_p", "frequency_penalty", "presence_penalty", "stop", "tools",
+    "seed", "top_p", "top_k", "min_p", "frequency_penalty", "presence_penalty", "stop", "tools",
     "tool_choice", "logprobs", "response_format", "parallel_tool_calls",
 }
+
+
+def sampling_fields(body):
+    def option(name, default):
+        value = body.get(name)
+        return default if value is None else value
+
+    def real(name, default, maximum):
+        value = option(name, default)
+        if type(value) not in (int, float) or not 0 <= value <= maximum:
+            raise Unsupported(f"invalid {name}")
+        if 0 < value < 2**-149:
+            raise Unsupported(f"{name} is too small for float32")
+        return float(value)
+
+    temperature = real("temperature", 0, float.fromhex("0x1.fffffep127"))
+    top_p = real("top_p", 1, 1)
+    min_p = real("min_p", 0, 1)
+    top_k = option("top_k", 0)
+    seed = option("seed", 0)
+    if not top_p:
+        raise Unsupported("top_p must be positive")
+    if type(top_k) is not int or top_k < 0:
+        raise Unsupported("top_k must be a nonnegative integer")
+    if type(seed) is not int or not -(1 << 63) <= seed < (1 << 63):
+        raise Unsupported("seed must be a signed 64-bit integer")
+    if not temperature:
+        return {}
+    # Values beyond the native int range necessarily cover the entire vocabulary.
+    return dict(temperature=temperature, top_p=top_p, min_p=min_p,
+                top_k=top_k if top_k < (1 << 31) else 0, seed=seed)
 
 
 def prepare(codec, body, chat):
@@ -32,8 +63,7 @@ def prepare(codec, body, chat):
         raise ValueError("expected a JSON object")
     if any(k not in NATIVE_FIELDS and v is not None for k, v in body.items()):
         raise Unsupported("unsupported completion fields")
-    if body.get("temperature") not in (None, 0) or body.get("top_p") not in (None, 1):
-        raise Unsupported("Strata requires greedy decoding (temperature 0, top_p 1)")
+    sampling = sampling_fields(body)
     if (body.get("n") not in (None, 1) or body.get("logprobs") not in (None, False)
             or any(body.get(k) not in (None, 0) for k in ("frequency_penalty", "presence_penalty"))):
         raise Unsupported("expected one completion without penalties or logprobs")
@@ -69,14 +99,14 @@ def prepare(codec, body, chat):
         limit = min(32768, available)
     if not 1 <= limit <= available:
         raise Unsupported(f"prompt plus output must fit {CAPACITY - 16} tokens")
-    return ids, limit, stops
+    return ids, limit, stops, sampling
 
 
 def error(status, message):
     return web.json_response({"error": {"message": message, "code": status}}, status=status)
 
 
-async def generate(request, alias, body, codec, worker, lane, ids, limit, stops):
+async def generate(request, alias, body, codec, worker, lane, ids, limit, stops, sampling):
     chat = request.path == CHAT
     streaming = body.get("stream", False)
     decoder = codec.stream(chat)
@@ -103,7 +133,7 @@ async def generate(request, alias, body, codec, worker, lane, ids, limit, stops)
     async def event(payload):
         await response.write(b"data: " + json.dumps(payload, separators=(",", ":")).encode() + b"\n\n")
 
-    async with worker.request(lane, ids, limit) as queue:
+    async with worker.request(lane, ids, limit, sampling) as queue:
         if streaming:
             response = web.StreamResponse(headers={**headers, "Content-Type": "text/event-stream",
                                                    "Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
@@ -216,13 +246,13 @@ def application(alias, codec, pool):
                 body = json.loads(await request.read())
                 if isinstance(body, dict) and body.get("model", alias) != alias:
                     return error(404, "unknown model")
-                ids, limit, stops = await asyncio.to_thread(prepare, codec, body, request.path == CHAT)
+                ids, limit, stops, sampling = await asyncio.to_thread(prepare, codec, body, request.path == CHAT)
             except Unsupported as exc:
                 return error(400, str(exc) or "unsupported Strata option")
             except (ValueError, RecursionError):
                 return error(400, "invalid Glimmer completion request")
             async with pool.lease(len(ids) + limit + 16) as (worker, lane):
-                return await generate(request, alias, body, codec, worker, lane, ids, limit, stops)
+                return await generate(request, alias, body, codec, worker, lane, ids, limit, stops, sampling)
         except (Unavailable, asyncio.TimeoutError, BrokenPipeError) as exc:
             print(f"Glimmer worker unavailable ({type(exc).__name__})", file=sys.stderr)
             return error(503, "Glimmer worker unavailable")

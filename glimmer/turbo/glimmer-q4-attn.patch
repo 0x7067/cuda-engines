@@ -1,0 +1,265 @@
+diff --git i/ggml/src/ggml-cuda/fattn.cu w/ggml/src/ggml-cuda/fattn.cu
+index 10baeaf..e50fe55 100644
+--- i/ggml/src/ggml-cuda/fattn.cu
++++ w/ggml/src/ggml-cuda/fattn.cu
+@@ -10,6 +10,7 @@
+ #include "dflash2.cuh"
+ #include "ggml-lprof.h"
+ #include "fattn.cuh"
++#include "smallops-fattn-q4.cuh"
+ 
+ template <int ncols1>
+ __launch_bounds__(FATTN_KQ_STRIDE/2, 1)
+@@ -1180,15 +1181,40 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
+     return tile_kernel;
+ }
+ 
+-static void ggml_cuda_flash_attn_ext_check_compact_mask(const ggml_tensor * dst) {
+-    if (dst->src[8] != nullptr) {
+-        GGML_ABORT("compact attention mask requires the fused smallops attention path");
+-    }
++static bool compact_q4_supported(const ggml_tensor * dst) {
++    const auto * q = dst->src[0];
++    const auto * k = dst->src[1];
++    const auto * v = dst->src[2];
++    return dst->src[8] && dst->src[9] && !dst->src[3] && !dst->src[4] && !dst->src[5] &&
++        !ggml_flash_attn_ext_has_bias(dst) && ggml_get_op_params_f32(dst, 1) == 0 &&
++        ggml_get_op_params_f32(dst, 2) == 0 && q->type == GGML_TYPE_F32 &&
++        k->type == GGML_TYPE_Q4_0 && v->type == GGML_TYPE_Q4_0 &&
++        (q->ne[0] == 128 || q->ne[0] == 256) && q->ne[0] == k->ne[0] &&
++        ggml_are_same_shape(k, v) && q->ne[2] % k->ne[2] == 0 && q->ne[3] == 1 && k->ne[3] == 1 &&
++        q->nb[0] == sizeof(float) && k->nb[0] == 18 && v->nb[0] == 18 && ggml_is_contiguous(dst);
++}
++
++static void compact_q4(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
++    const auto * q = dst->src[0];
++    const auto * k = dst->src[1];
++    const int nk = k->ne[1], nq = q->ne[1], nh = q->ne[2];
++    // Grouped warps still write one partial per query head and split.
++    // Cap scratch by output rows even when 16 heads share one CTA.
++    const int splits = std::min((nk + 127)/128, std::max(1, 32768/(nq*nh)));
++    ggml_cuda_pool_alloc<float> scratch(ctx.pool(), size_t(nq)*nh*splits*(q->ne[0]+2));
++    auto view = [](const ggml_tensor * t) {
++        return q4_view{(const char *) t->data, t->nb[1], t->nb[2]};
++    };
++    const auto launch = q->ne[0] == 128 ? q4_attention<128> : q4_attention<256>;
++    launch(ctx.stream(), view(q), view(k), view(dst->src[2]),
++           (const int *) dst->src[8]->data, (const int *) dst->src[9]->data,
++           ggml_get_op_params_i32(dst, 5), nk, nq, nh, nh/k->ne[2], ggml_get_op_params_f32(dst, 0),
++           splits, scratch.ptr, (float *) dst->data);
+ }
+ 
+ size_t ggml_cuda_flash_attn_ext_get_alloc_size(int device, const ggml_tensor * dst) {
+     GGML_ASSERT(dst->op == GGML_OP_FLASH_ATTN_EXT);
+-    // compact mask nodes are always fused into smallops; the generic FA kernel never runs them
++    // Both compact paths read packed KV directly.
+     if (dst->src[8] != nullptr) {
+         return ggml_nbytes(dst);
+     }
+@@ -1230,8 +1256,12 @@ size_t ggml_cuda_flash_attn_ext_get_alloc_size(int device, const ggml_tensor * d
+ }
+ 
+ void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+-    ggml_cuda_flash_attn_ext_check_compact_mask(dst);
+     ggml_cuda_set_device(ctx.device);
++    if (dst->src[8]) {
++        GGML_ASSERT(compact_q4_supported(dst)); // Q8 nodes must have fused into smallops.
++        compact_q4(ctx, dst);
++        return;
++    }
+     if ((ggml_draftopt() & 64) && ggml_cuda_dflash2_attn_supported(dst)) {
+         ggml_cuda_dflash2_attn(ctx, dst);
+         return;
+@@ -1252,5 +1282,5 @@ void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst
+ }
+ 
+ bool ggml_cuda_flash_attn_ext_supported(int device, const ggml_tensor * dst) {
+-    return ggml_cuda_get_best_fattn_kernel(device, dst) != BEST_FATTN_KERNEL_NONE;
++    return compact_q4_supported(dst) || ggml_cuda_get_best_fattn_kernel(device, dst) != BEST_FATTN_KERNEL_NONE;
+ }
+diff --git i/ggml/src/ggml-cuda/smallops-fattn-q4.cuh w/ggml/src/ggml-cuda/smallops-fattn-q4.cuh
+new file mode 100644
+index 0000000..d8c503a
+--- /dev/null
++++ w/ggml/src/ggml-cuda/smallops-fattn-q4.cuh
+@@ -0,0 +1,127 @@
++#pragma once
++#include <cuda_fp16.h>
++#include <cuda_runtime.h>
++#include <cfloat>
++
++static __device__ __forceinline__ bool so_keep_position(int p, int q, int swa) {
++    return p >= 0 && p <= q && (swa <= 0 || q - p < swa);
++}
++
++struct q4_view {
++    const char * data;
++    size_t row, head;
++
++    __device__ const char * at(int r, int h) const {
++        return data + r*row + h*head;
++    }
++};
++
++// A warp reads one block_q4_0 per iteration. The two half-warps
++// use opposite nibbles of the same 16 bytes following the fp16 scale.
++static __device__ __forceinline__ float so_q4_lane(const char * row, int b, int lane) {
++    const char * block = row + 18*b;
++    const unsigned byte = (unsigned char) block[2 + lane%16];
++    return __half2float(*reinterpret_cast<const half *>(block)) * (int((byte >> (4*(lane/16))) & 15) - 8);
++}
++
++// For groups divisible by 16, four warps share a partition. Each warp
++// decodes disjoint 32-element blocks for all 16 heads. Otherwise each
++// warp works on an independent split.
++// Each warp owns H adjacent query heads in one KV partition. Keep the
++// original reduction order per head and reuse each decoded lane across H.
++template<int D, int H, bool share = false>
++static __global__ void so_q4_partial(q4_view q, q4_view k, q4_view v, const int * kp, const int * qp,
++        int swa, int nk, int nh, int group, float scale, int splits, float * scratch) {
++    const int s = share ? blockIdx.z : blockIdx.z*blockDim.y + threadIdx.y;
++    if (s >= splits) return;
++    const int lane = threadIdx.x, first = (share ? blockIdx.x*4 + threadIdx.y : blockIdx.x)*H;
++    const int r = first/nh, h = first%nh, kv = h/group;
++    const int pos = qp[r];
++    constexpr int B = D/32;
++    float acc[H][B] = {}, query[H][B], m[H], z[H] = {};
++#pragma unroll
++    for (int t = 0; t < H; ++t) {
++        m[t] = -FLT_MAX;
++#pragma unroll
++        for (int b = 0; b < B; ++b) {
++            query[t][b] = reinterpret_cast<const float *>(q.at(r, h+t))[32*b + lane];
++        }
++    }
++    const int span = (nk + splits - 1)/splits;
++    for (int i = s*span; i < min(nk, (s+1)*span); ++i) {
++        if (!so_keep_position(kp[i], pos, swa)) continue;
++        __shared__ float keys[share ? D : 1], values[share ? D : 1];
++        if constexpr (share) {
++            // Position filtering is CTA-uniform. Finish reading the previous
++            // row before overwriting it, then publish all blocks together.
++            __syncthreads();
++#pragma unroll
++            for (int b = threadIdx.y; b < B; b += 4) {
++                keys[32*b + lane] = so_q4_lane(k.at(i, kv), b, lane);
++                values[32*b + lane] = so_q4_lane(v.at(i, kv), b, lane);
++            }
++            __syncthreads();
++        }
++        float dot[H] = {}, a[H], w[H];
++#pragma unroll
++        for (int b = 0; b < B; ++b) {
++            const float key = share ? keys[32*b + lane] : so_q4_lane(k.at(i, kv), b, lane);
++#pragma unroll
++            for (int t = 0; t < H; ++t) dot[t] += query[t][b]*key;
++        }
++#pragma unroll
++        for (int t = 0; t < H; ++t) {
++#pragma unroll
++            for (int d = 16; d; d >>= 1) dot[t] += __shfl_xor_sync(0xffffffff, dot[t], d);
++            const float score = dot[t]*scale, next = fmaxf(m[t], score);
++            a[t] = __expf(m[t]-next);
++            w[t] = __expf(score-next);
++            z[t] = z[t]*a[t] + w[t];
++            m[t] = next;
++        }
++#pragma unroll
++        for (int b = 0; b < B; ++b) {
++            const float value = share ? values[32*b + lane] : so_q4_lane(v.at(i, kv), b, lane);
++#pragma unroll
++            for (int t = 0; t < H; ++t) acc[t][b] = acc[t][b]*a[t] + w[t]*value;
++        }
++    }
++#pragma unroll
++    for (int t = 0; t < H; ++t) {
++        float * part = scratch + (size_t(first+t)*splits + s)*(D+2);
++#pragma unroll
++        for (int b = 0; b < B; ++b) part[32*b + lane] = acc[t][b];
++        if (!lane) {
++            part[D] = m[t];
++            part[D+1] = z[t];
++        }
++    }
++}
++
++template<int D>
++static __global__ void so_q4_merge(const float * scratch, int splits, float * out) {
++    const float * part = scratch + size_t(blockIdx.x)*splits*(D+2);
++    float m = -FLT_MAX, z = 0, sum = 0;
++    for (int s = 0; s < splits; ++s, part += D+2) {
++        if (!part[D+1]) continue;
++        const float next = fmaxf(m, part[D]);
++        const float a = __expf(m-next), w = __expf(part[D]-next);
++        sum = sum*a + w*part[threadIdx.x];
++        z = z*a + w*part[D+1];
++        m = next;
++    }
++    out[size_t(blockIdx.x)*D + threadIdx.x] = z ? sum/z : 0;
++}
++
++template<int D>
++static void q4_attention(cudaStream_t stream, q4_view q, q4_view k, q4_view v, const int * kp, const int * qp,
++        int swa, int nk, int nq, int nh, int group, float scale, int splits, float * scratch, float * out) {
++    // Flatten heads and queries on the unrestricted grid axis for large prefills.
++    // Only tile complete groups so no warp straddles KV heads.
++    const int heads = group % 16 == 0 ? 16 : group % 4 == 0 ? 4 : 1;
++    const auto partial = heads == 16 ? so_q4_partial<D, 4, true> :
++                         heads == 4  ? so_q4_partial<D, 4> : so_q4_partial<D, 1>;
++    partial<<<dim3(nq*(nh/heads), 1, heads == 16 ? splits : (splits+3)/4), dim3(32,4), 0, stream>>>(
++        q, k, v, kp, qp, swa, nk, nh, group, scale, splits, scratch);
++    so_q4_merge<D><<<nq*nh, D, 0, stream>>>(scratch, splits, out);
++}
+diff --git i/ggml/src/ggml-cuda/smallops-fattn.cuh w/ggml/src/ggml-cuda/smallops-fattn.cuh
+index 963dbc4..064dbaf 100644
+--- i/ggml/src/ggml-cuda/smallops-fattn.cuh
++++ w/ggml/src/ggml-cuda/smallops-fattn.cuh
+@@ -5,6 +5,7 @@
+ // A block handles W query rows on one chunk of the cache and writes partial sums, smallops_attn_combine adds them up.
+ 
+ #include "common.cuh"
++#include "smallops-fattn-q4.cuh"
+ #include "cp-async.cuh"
+ 
+ #include <algorithm>
+@@ -246,8 +247,8 @@ static __device__ __forceinline__ void so_attn_impl(
+             const int32_t * kp = kv_pos + kb*SO_NB + 2*lane;
+             const int32_t p0 = __ldg(kp);
+             const int32_t p1 = __ldg(kp + 1);
+-            const bool k0 = p0 >= 0 && p0 <= qpos && (n_swa <= 0 || qpos - p0 < n_swa);
+-            const bool k1 = p1 >= 0 && p1 <= qpos && (n_swa <= 0 || qpos - p1 < n_swa);
++            const bool k0 = so_keep_position(p0, qpos, n_swa);
++            const bool k1 = so_keep_position(p1, qpos, n_swa);
+             keep_lo = __ballot_sync(0xFFFFFFFFu, k0);
+             keep_hi = __ballot_sync(0xFFFFFFFFu, k1);
+         }
+diff --git i/src/llama-graph.cpp w/src/llama-graph.cpp
+index 5ee2971..4f29f06 100644
+--- i/src/llama-graph.cpp
++++ w/src/llama-graph.cpp
+@@ -4273,8 +4273,8 @@ llm_graph_input_attn_kv_iswa * llm_graph_context::build_attn_inp_kv_iswa() const
+ 
+     auto inp = std::make_unique<llm_graph_input_attn_kv_iswa>(hparams, cparams, mctx_cur);
+ 
+-    // the compact position mask is only fused for Muse Glimmer (see smallops attention)
+-    const bool allow_compact = model.arch == LLM_ARCH_MUSE_GLIMMER;
++    // Muse Glimmer uses fused Q8 attention or direct Q4 attention with the same position inputs.
++    const bool allow_compact = model.arch == LLM_ARCH_MUSE_GLIMMER && !hparams.attn_soft_cap && hparams.f_max_alibi_bias == 0.0f;
+ 
+     {
+         inp->self_k_idxs = mctx_cur->get_base()->build_input_k_idxs(ctx0, ubatch);
+diff --git i/src/llama-kv-cache.cpp w/src/llama-kv-cache.cpp
+index 1efe7e7..f4e3288 100644
+--- i/src/llama-kv-cache.cpp
++++ w/src/llama-kv-cache.cpp
+@@ -1412,7 +1412,9 @@ bool llama_kv_cache::can_use_compact_mask(const llama_ubatch & ubatch, bool flas
+     }
+     return flash_attn && causal_attn && !hparams.use_alibi && !ubatch.is_pos_2d() && ubatch.tree_parent == nullptr &&
+         n_stream == 1 && ubatch.n_seqs_unq == 1 && n_rot_k > 0 && n_rot_v > 0 &&
+-        type_k() == GGML_TYPE_Q8_0 && type_v() == GGML_TYPE_Q8_0 &&
++        ((type_k() == GGML_TYPE_Q8_0 && type_v() == GGML_TYPE_Q8_0) ||
++         (type_k() == GGML_TYPE_Q4_0 && type_v() == GGML_TYPE_Q4_0 && ubatch.n_tokens <= 32 &&
++          n_embd_head_k_all == n_embd_head_v_all && (n_embd_head_k_all == 128 || n_embd_head_k_all == 256))) &&
+         (swa_type == LLAMA_SWA_TYPE_NONE || swa_type == LLAMA_SWA_TYPE_STANDARD);
+ }
+ 

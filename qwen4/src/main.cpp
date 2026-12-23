@@ -210,6 +210,7 @@ static void print_usage(const char* prog) {
            "  --reasoning-budget <N>      Force </think> after N thinking tokens (default: 0 = unlimited)\n"
            "  --host <addr>               Server bind host (default: 0.0.0.0)\n"
            "  --served-model-name <name>  Model ID returned by HTTP endpoints\n"
+           "  --max-inflight <N>          Maximum admitted connections (default: 64)\n"
            "  --port <port>               Server port (default: 8080)\n"
            "  --prompt <text>             Generate response for a user prompt (uses Qwen4 chat encoder)\n"
            "  --sample                    Sample --prompt with chat defaults (otherwise greedy)\n"
@@ -255,6 +256,7 @@ int main(int argc, char** argv) {
     std::string effort = "high", served_name;
     std::string host = "0.0.0.0";
     int port = 8080;
+    int max_inflight = ServerConfig{}.max_inflight;
     int ctx = 32768;
     int bench_steps = 0;
     int mtp_steps = ServerConfig{}.default_mtp_steps;
@@ -298,6 +300,14 @@ int main(int argc, char** argv) {
             host = argv[++i];
         } else if (arg == "--served-model-name" && i + 1 < argc) {
             served_name = argv[++i];
+        } else if (arg == "--max-inflight") {
+            const char* value = i + 1 < argc ? argv[++i] : "";
+            const char* end = value + std::strlen(value);
+            auto result = std::from_chars(value, end, max_inflight);
+            if (result.ec != std::errc{} || result.ptr != end || max_inflight < 1) {
+                fprintf(stderr, "--max-inflight requires an integer >= 1\n");
+                return 1;
+            }
         } else if (arg == "--port" && i + 1 < argc) {
             port = std::atoi(argv[++i]);
         } else if ((arg == "--vision" || arg == "--vision-host") && i + 1 < argc) {
@@ -483,6 +493,7 @@ int main(int argc, char** argv) {
             scfg.default_effort = effort;
             scfg.host = host;
             scfg.port = port;
+            scfg.max_inflight = max_inflight;
             scfg.default_mtp_steps = mtp_steps;
             scfg.dflash2_drafts = dflash2_drafts;
             scfg.spec_suffix = spec_suffix;

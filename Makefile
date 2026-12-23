@@ -410,9 +410,12 @@ check-portable:
 		PREFILL_DIR="$(EVIDENCE)/prefill" VISION_DIR="$(EVIDENCE)/vision"
 
 # Opt-in external backend. The core build remains offline.
-.PHONY: glimmer glimmer-gguf check-glimmer check-glimmer-http
+.PHONY: glimmer glimmer-gguf glimmer-turbo check-glimmer check-glimmer-http
 glimmer:
 	bash glimmer/strata/build.sh
+
+glimmer-turbo:
+	GLIMMER_TURBO=1 bash glimmer/build.sh
 
 glimmer-gguf:
 	bash glimmer/build.sh

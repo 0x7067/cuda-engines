@@ -4,6 +4,9 @@ set -euo pipefail
 cd "$(dirname "$0")"
 base=/data/development/llama-serving/glimmer-cuda
 runner=build/llama-server
+if [[ ${GLIMMER_TURBO:-0} == 1 ]]; then
+    runner=build/llama-server-turbo
+fi
 test -x "$runner"
 test -r "$base/edit-3dad515a57dd.f32"
 test -r "$base/target-ded20b3bb3e9.gguf"

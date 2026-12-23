@@ -90,14 +90,14 @@ class Native:
                 queue.put_nowait(None)
 
     @asynccontextmanager
-    async def request(self, lane, ids, limit):
+    async def request(self, lane, ids, limit, sampling=None):
         if not self.healthy or lane in self.queues:
             raise Unavailable("Strata worker unavailable")
         queue = self.queues[lane] = asyncio.Queue()
         done = self.done[lane] = asyncio.Event()
         writer = self.process.stdin
         try:
-            body = json.dumps(dict(ids=ids, max_tokens=limit), separators=(",", ":"))
+            body = json.dumps(dict(ids=ids, max_tokens=limit, **(sampling or {})), separators=(",", ":"))
             writer.write(f"{lane} {body}\n".encode())
             await writer.drain()
             yield queue

@@ -12,8 +12,21 @@ starts llama.cpp. Unsupported generation options return HTTP 400 before
 leasing a lane. Unknown endpoints return 404. The separate GGUF build
 remains available for historical benchmark comparisons.
 
-* POST to `/v1/chat/completions` or `/v1/completions` with zero or omitted
-  temperature. Reasoning effort defaults to low. Allow 16 verifier positions
+Both endpoints support native sampled DFlash-2 verification. A positive
+temperature enables [sampling](sampling.cuh) with `top_p` (default 1),
+`min_p` (0), `top_k` (0) and signed 64-bit `seed` (0). Each sampling lane
+lazily allocates 16 × 202,048 FP32 logits and keeps device parameters at a
+stable address so requests can reuse sampled decode graphs.
+
+The last prompt row predicts the first token at the prompt length. Each
+verification round samples all 16 target rows using the seed and absolute
+output positions. The commit kernel accepts matching DFlash-2 proposals
+and emits the target sample at the first mismatch. Sampled requests skip
+suffix proposals. Zero or omitted temperature keeps the greedy graphs
+and fused head hits.
+
+* POST to `/v1/chat/completions` or `/v1/completions`.
+  Reasoning effort defaults to low. Allow 16 verifier positions
   per request. Prompt plus output must fit 1,048,560 tokens.
   Omitted output limits use the smaller of 32,768 and the remaining space.
   Set an explicit output budget to generate longer responses.
@@ -33,7 +46,7 @@ remains available for historical benchmark comparisons.
   schema before execution. Malformed calls produce an error. Forced choices,
   strict schemas, disabling parallel calls and combining tools with stops
   are unsupported.
-* Sampling, penalties, grammar-constrained JSON, longer contexts and
+* Penalties, grammar-constrained JSON, longer contexts and
   llama.cpp-specific endpoints are unavailable. Clients relying on those
   features need the previous release. The [benchmark](../STRATA.md)
   explains why serial Strata is the parity reference.
@@ -384,7 +397,7 @@ python3 -B glimmer/strata/check_serving.py http://127.0.0.1:5902 muse-glimmer-1.
 The [serving check](check_serving.py) compares eight concurrent chat streams
 against isolated answers, checks UTF-8 and raw token accounting, cancels an
 active stream and checks lane reuse. It checks a 65,537-token prompt, short-lane recovery, native UTF-8 stops, verifies that
-sampling and oversized prompts fail before generation, and replays a short
+negative temperatures and oversized prompts fail before generation, and replays a short
 request after the errors. Run `make check-glimmer-http` with aiohttp
 installed for deterministic HTTP tests using synthetic worker responses.
 

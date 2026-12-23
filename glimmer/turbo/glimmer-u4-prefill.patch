@@ -1,0 +1,18 @@
+--- a/ggml/src/ggml-cuda/u4.cu
++++ b/ggml/src/ggml-cuda/u4.cu
+@@ -112,6 +112,15 @@
+ 
+ template <int P>
+ static u4_kernel<P> u4_select(const ggml_cuda_u4_plan & plan) {
++    // SM86: 20 blocks of 336 rows per token set for these two projections.
++    // Keep the original 32-token activation layout and serial K accumulation.
++    if constexpr (P == 3) {
++        if (plan.ncol == 512 && (plan.nu == 78 || plan.nu == 16) &&
++                plan.mats.n == 1 && plan.mats.tiles[0] == 6656/16 &&
++                !plan.mats.n_units && !plan.swiglu && !plan.lora_a) {
++            return u4_get_kernel<P, 4, 3, 1, 7, true, false, false>();
++        }
++    }
+     return plan.mats.n_units ? u4_get_kernel<P, 2, 4, 4, 1, true, false, false, true>() : u4_select<P>(plan.ncol, plan.swiglu, plan.lora_a != nullptr);
+ }
+ 

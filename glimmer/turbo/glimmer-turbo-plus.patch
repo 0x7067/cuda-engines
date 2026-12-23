@@ -1,0 +1,85 @@
+diff --git i/src/llama-kv-cache-iswa.cpp w/src/llama-kv-cache-iswa.cpp
+index 4feab9e..777ca36 100644
+--- i/src/llama-kv-cache-iswa.cpp
++++ w/src/llama-kv-cache-iswa.cpp
+@@ -6,6 +6,8 @@
+ 
+ #include <algorithm>
+ #include <cassert>
++#include <cstdlib>
++#include <cstring>
+ 
+ //
+ // llama_kv_cache_iswa
+@@ -92,8 +94,15 @@ llama_kv_cache_iswa::llama_kv_cache_iswa(
+         mem_other_swa = static_cast<llama_kv_cache_iswa *>(mem_other)->get_swa();
+     }
+ 
++    const char * env = std::getenv("GLIMMER_HYBRID_KV");
++    const bool hybrid = hparams.n_swa > 0 && env && std::strcmp(env, "1") == 0;
++    if (hybrid) {
++        LLAMA_LOG_INFO("%s: GLIMMER_HYBRID_KV=1 global K/V=q4_0, SWA K=%s V=%s\n",
++                __func__, ggml_type_name(type_k), ggml_type_name(type_v));
++    }
++
+     kv_base = std::make_unique<llama_kv_cache>(
+-            model, no_alloc, hparams, type_k, type_v,
++            model, no_alloc, hparams, hybrid ? GGML_TYPE_Q4_0 : type_k, hybrid ? GGML_TYPE_Q4_0 : type_v,
+             v_trans, offload, unified, size_base, n_seq_max,
+             0, LLAMA_SWA_TYPE_NONE, mem_other_base, filter_base, reuse, share);
+ 
+diff --git i/tools/server/server-context.cpp w/tools/server/server-context.cpp
+index 888ab07..f6a7b32 100644
+--- i/tools/server/server-context.cpp
++++ w/tools/server/server-context.cpp
+@@ -4190,6 +4190,10 @@ private:
+         std::vector<server_slot *> generating;
+         std::vector<server_slot *> drafting;
+ 
++        const auto n_processing = std::count_if(slots.begin(), slots.end(),
++                [](const server_slot & slot) { return slot.is_processing(); });
++        bool tree_selected = false;
++
+         // determine which slots are generating and drafting
+         iterate(slots, [&](server_slot & slot) {
+             if (slot.state != SLOT_STATE_GENERATING || slot.task->type == SERVER_TASK_TYPE_TTS || slot.task->type == SERVER_TASK_TYPE_REALTIME) {
+@@ -4246,10 +4250,14 @@ private:
+ 
+                         // a tree has one batch entry per node and is committed by cell, which needs a KV cache for itself
+                         const int32_t n_tree = common_draft_tree_n();
+-                        const bool use_tree = n_tree > 0 && slots.size() == 1 && slot.n_ctx - slot.prompt.n_tokens() > n_tree &&
++                        const bool use_tree = n_tree > 0 &&
++                            (slots.size() == 1 || (params_base.kv_unified && n_processing == 1)) &&
++                            (uint32_t) n_tree < llama_n_ubatch(ctx_tgt) &&
++                            slot.n_ctx - slot.prompt.n_tokens() > n_tree &&
+                             ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_PART && ctx_dft_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_PART &&
+                             common_speculative_get_synth_probs(spec.get()).empty();
+ 
++                        tree_selected |= use_tree;
+                         const auto & ent = slot.spec_entropy;
+                         const size_t n_ent = std::min<size_t>(ent.size(), 8);
+ 
+@@ -4351,7 +4359,7 @@ private:
+         auto & alora_disabled_id = batch.alora_disabled_id;
+ 
+         // next, batch any pending prompts without exceeding n_batch
+-        if (params_base.cont_batching || batch.size() == 0) {
++        if (!tree_selected && (params_base.cont_batching || batch.size() == 0)) {
+             bool add_ok = true; // false means the batch is full, skip remaining slots
+ 
+             iterate(slots, [&](server_slot & slot) {
+@@ -5193,7 +5201,13 @@ private:
+             {
+                 std::string err;
+ 
+-                if (n_batch == 1 && ret == 1) {
++                // Parent indices require one intact verification batch.
++                const bool tree = std::any_of(batch.tokens.begin(), batch.tokens.end(),
++                        [](const auto & token) { return token.tree_parent >= 0; });
++                if (tree && ret == 1 && try_clear_idle_slots()) {
++                    return false;
++                }
++                if (tree || (n_batch == 1 && ret == 1)) {
+                     // TODO: try to terminate only the largest active slot/sequence and continue with the rest
+                     //       need to remove the tokens from the current batch too
+                     err = "Context size has been exceeded.";

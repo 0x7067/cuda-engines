@@ -89,7 +89,7 @@
 +        lanes[0].backup=nullptr;
          for(int i=1;i<resident::slots;i++){
              auto& lane=lanes[i];
-             lane.early={};lane.full={};lane.tail={};lane.decode={};
+             lane.early={};lane.full={};lane.tail={};lane.decode={};lane.decode_sampled={};
 +            lane.prefix={};
 +            lane.backup=nullptr;
              lane.rank.reset();

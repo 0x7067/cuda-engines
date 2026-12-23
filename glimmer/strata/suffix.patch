@@ -40,20 +40,20 @@
          prompt=int(request.ids.size());
          limit=request.limit;
 +        copied=false;
-+        if(lookup_enabled)suffix.start(request.ids,limit);
++        if(lookup_enabled&&!rank->sampled)suffix.start(request.ids,limit);
          if(backup && prompt>=d::W+128){
              // Short prefill uses the full request bucket. Recompute if the
 @@ -76,4 +81,5 @@
          require(count>=1&&count<=16&&generated+count<=limit,"invalid resident output length");
          for(int i=0;i<count;i++)require(unsigned(ids[i])<V,"invalid resident token");
-+        if(lookup_enabled)suffix.accept(ids,count,copied);
++        if(lookup_enabled&&!rank->sampled)suffix.accept(ids,count,copied);
          generated+=count;
          const int last=ids[count-1];
 @@ -149,8 +155,19 @@
          size_t slot=0;
          for(int n=512;n<width;n*=2)++slot;
--        auto& graph=decode.at(slot);
-+        copied=lookup_enabled && limit-generated>=4 && suffix.predict();
+-        auto& graph=(r.sampled?decode_sampled:decode).at(slot);
++        copied=lookup_enabled && !r.sampled && limit-generated>=4 && suffix.predict();
 +        if(copied){
 +            // Per-lane host storage survives until collect_decode syncs.
 +            static_assert(sizeof(suffix.proposal)==16*sizeof(int));
@@ -64,7 +64,7 @@
 +                copy_graph.bucket=width;
 +            }
 +        }
-+        auto& graph=copied?copy_graph.graph:decode.at(slot);
++        auto& graph=copied?copy_graph.graph:(r.sampled?decode_sampled:decode).at(slot);
          if(!graph){
              engine(width,false);
 -            r.capture(graph,[&]{r.round(false);});
@@ -73,7 +73,7 @@
          CU(graph->replay(r.stream));
 @@ -198,4 +215,5 @@
              auto& lane=lanes[i];
-             lane.early={};lane.full={};lane.tail={};lane.decode={};
+             lane.early={};lane.full={};lane.tail={};lane.decode={};lane.decode_sampled={};
 +            lane.copy_graph={};
              lane.prefix={};
              lane.backup=nullptr;

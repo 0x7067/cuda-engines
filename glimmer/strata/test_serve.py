@@ -28,15 +28,39 @@ class AdapterTests(AioHTTPTestCase):
         return application(STOCK, self.codec, self.pool)
 
     @asynccontextmanager
-    async def request(self, lane, ids, limit):
+    async def request(self, lane, ids, limit, sampling):
+        self.sampling = sampling
         self.limits.append((lane, limit))
         q = asyncio.Queue()
         for i in range(0, len(self.tokens), 8):
             q.put_nowait(dict(ids=self.tokens[i:i+8], done=i+8 >= len(self.tokens)))
         yield q
 
+    async def test_sampling(self):
+        self.tokens = [42]
+        defaults = dict(temperature=.7, top_p=1., min_p=0., top_k=0, seed=0)
+        custom = dict(temperature=2., top_p=.8, min_p=1., top_k=8, seed=-(1 << 63))
+        for args, expected in [(dict(temperature=.7), defaults), (custom, custom),
+                               (dict(custom, temperature=0), {}),
+                               (dict(custom, temperature=None), {})]:
+            response = await self.client.post(TEXT, json=dict(prompt="x", **args))
+            self.assertEqual(response.status, 200)
+            await response.read()
+            self.assertEqual(self.sampling, expected)
+
+    async def test_invalid_sampling(self):
+        for field, values in dict(temperature=[True, "1", float("nan"), float("inf")],
+                                  top_p=[0, 1.01, False], top_k=[-1, 1.5, True],
+                                  min_p=[-.1, 2], seed=[1 << 63, -(1 << 63)-1, 1., False],
+                                  frequency_penalty=[1], presence_penalty=[-1]).items():
+            for value in values:
+                response = await self.client.post(TEXT, json={"prompt": "x", field: value})
+                self.assertEqual(response.status, 400, (field, value))
+                await response.read()
+        self.assertEqual(self.limits, [])
+
     async def test_no_fallback(self):
-        for args in (dict(temperature=.7), dict(response_format={"type": "json_object"}),
+        for args in (dict(temperature=-.7), dict(response_format={"type": "json_object"}),
                      dict(stop=[""]), dict(prompt=[1]*16, max_tokens=CAPACITY-31)):
             response = await self.client.post(TEXT, json={"prompt": "x", **args})
             self.assertEqual(response.status, 400)

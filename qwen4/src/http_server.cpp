@@ -20,6 +20,7 @@
 #include <optional>
 #include <string>
 #include <thread>
+#include <utility>
 #include <unordered_map>
 #include <vector>
 
@@ -190,6 +191,8 @@ struct Workers {
     std::vector<BatchSlot*> pending;
     std::vector<ServerState*> extra;  // optional workers 1..N-1 (when >1 extra worker)
 
+    int waiting = 0;  // protected by mutex
+
     int num_workers() const {
         if (!extra.empty()) return std::min(1 + static_cast<int>(extra.size()), Qwen4Model::MAX_BATCH_DECODE);
         return secondary ? 2 : 1;
@@ -313,9 +316,28 @@ PrefixCacheSlot* best_host_prefix(ServerState& st, const std::vector<int32_t>& i
     return best;
 }
 
+struct RequestMetrics {
+    using Clock = std::chrono::steady_clock;
+    using Millis = std::chrono::duration<double, std::milli>;
+    Clock::time_point start = Clock::now();
+    double queue_ms = 0;
+    int waiting = 0;
+    std::optional<double> ttft_ms;
+    std::string id;
+
+    void first_token(Clock::time_point now) {
+        if (!ttft_ms) ttft_ms = Millis(now - start).count();
+    }
+
+    void log() const {
+        fprintf(stderr, R"({"event":"chat_complete","id":"%s","queue_ms":%.3f,"waiting":%d,"ttft_ms":%s})" "\n",
+                id.c_str(), queue_ms, waiting, ttft_ms ? std::to_string(*ttft_ms).c_str() : "null");
+    }
+};
+
 class WorkerLease {
 public:
-    WorkerLease(Workers& pool, bool primary_only, const std::vector<int32_t>* ids = nullptr) : pool_(pool) {
+    WorkerLease(Workers& pool, RequestMetrics& metrics, bool primary_only, const std::vector<int32_t>* ids = nullptr) : pool_(pool) {
         std::unique_lock lock(pool_.mutex);
         const int nw = pool_.num_workers();
         auto find_free = [&]() -> int {
@@ -325,7 +347,14 @@ public:
             }
             return -1;
         };
-        pool_.available.wait(lock, [&] { return find_free() >= 0; });
+        metrics.waiting = pool_.waiting;
+        if (find_free() < 0) {
+            const auto queued = RequestMetrics::Clock::now();
+            metrics.waiting = ++pool_.waiting;
+            pool_.available.wait(lock, [&] { return find_free() >= 0; });
+            --pool_.waiting;
+            metrics.queue_ms = RequestMetrics::Millis(RequestMetrics::Clock::now() - queued).count();
+        }
         index_ = find_free();
         // Never inspect a busy worker. Prefer exact retries, then the longest
         // usable checkpoint across all currently idle workers.
@@ -393,6 +422,7 @@ private:
 };
 
 void handle_chat_completions(int fd, Workers& pool, const std::string& body) {
+    struct LoggedRequest : RequestMetrics { ~LoggedRequest() { log(); } } metrics;
     JsonValue req;
     try {
         req = parse_json(body);
@@ -458,7 +488,7 @@ void handle_chat_completions(int fd, Workers& pool, const std::string& body) {
                                 return;
                             }
                             // Bound image decoding and its temporary memory to the vision worker.
-                            if (!lease) lease.emplace(pool, true);
+                            if (!lease) lease.emplace(pool, metrics, true);
                             PreprocessedImage img;
                             std::string err;
                             if (!decode_and_preprocess_image_url(url, img, err)) {
@@ -534,7 +564,7 @@ void handle_chat_completions(int fd, Workers& pool, const std::string& body) {
         prompt_ids = pool.primary.tokenizer.encode(flat, /*parse_special=*/true);
     }
 
-    if (!lease) lease.emplace(pool, false, &prompt_ids);
+    if (!lease) lease.emplace(pool, metrics, false, &prompt_ids);
     auto& st = lease->state();
     int reasoning_budget = st.cfg.default_reasoning_budget;
     if (const auto* rb = req.get("reasoning_budget"); rb && rb->is_number()) {
@@ -576,7 +606,8 @@ void handle_chat_completions(int fd, Workers& pool, const std::string& body) {
     }
 
     const uint64_t req_id_num = pool.primary.req_counter.fetch_add(1);
-    const std::string req_id = "chatcmpl-qwen4-" + std::to_string(req_id_num);
+    auto& req_id = metrics.id;
+    req_id = "chatcmpl-qwen4-" + std::to_string(req_id_num);
     const int64_t created = std::chrono::duration_cast<std::chrono::seconds>(
                                 std::chrono::system_clock::now().time_since_epoch())
                                 .count();
@@ -814,6 +845,7 @@ void handle_chat_completions(int fd, Workers& pool, const std::string& body) {
             stopped = true;
             return;
         }
+        if (!completion_tokens) metrics.first_token(RequestMetrics::Clock::now());
         gen_history.push_back(token);
         if (use_suffix) suffix_matcher.push(token);
         if (needs_sampling) st.model.mark_sampling_seen(token);
@@ -952,7 +984,50 @@ void handle_chat_completions(int fd, Workers& pool, const std::string& body) {
     send_json_response(fd, 200, "OK", resp);
 }
 
-void handle_client(int fd, Workers* pool) {
+class AdmissionGate {
+    std::mutex mutex_;
+    int remaining_;
+public:
+    explicit AdmissionGate(int limit) : remaining_(limit) {}
+
+    class Permit {
+        friend class AdmissionGate;
+        AdmissionGate* gate_;
+        explicit Permit(AdmissionGate* gate) : gate_(gate) {}
+    public:
+        Permit(Permit&& other) noexcept : gate_(std::exchange(other.gate_, nullptr)) {}
+        ~Permit() {
+            if (gate_) {
+                std::lock_guard lock(gate_->mutex_);
+                ++gate_->remaining_;
+            }
+        }
+    };
+
+    std::optional<Permit> try_acquire() {
+        std::lock_guard lock(mutex_);
+        if (remaining_ <= 0) return std::nullopt;
+        --remaining_;
+        return Permit(this);
+    }
+};
+
+std::optional<AdmissionGate::Permit> admit_client(int fd, AdmissionGate& gate) {
+    auto permit = gate.try_acquire();
+    if (!permit) {
+        send_json_response(fd, 429, "Too Many Requests", R"({"error":{"message":"server at capacity"}})");
+        ::shutdown(fd, SHUT_WR);
+        ::close(fd);
+    }
+    return permit;
+}
+
+void handle_client(int fd, Workers* pool, AdmissionGate::Permit) {
+    const timeval timeout{30, 0};
+    if (::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout)) != 0) {
+        ::close(fd);
+        return;
+    }
     auto* st = &pool->primary;
     std::string method, path, body;
     if (read_http_request(fd, method, path, body)) {
@@ -1034,10 +1109,17 @@ bool run_http_server(Qwen4Model& model, const Tokenizer& tokenizer,
     }
     ServerState* sec = extra_ptrs.empty() ? nullptr : extra_ptrs[0];
     Workers pool{st, sec, {}, {}, {}, 1, {}, {}, 0, {}, extra_ptrs};
+    AdmissionGate gate(cfg.max_inflight);
     while (true) {
         int cli = ::accept(srv, nullptr, nullptr);
         if (cli < 0) continue;
-        std::thread(handle_client, cli, &pool).detach();
+        auto permit = admit_client(cli, gate);
+        if (!permit) continue;
+        try {
+            std::thread(handle_client, cli, &pool, std::move(*permit)).detach();
+        } catch (const std::system_error&) {
+            ::close(cli);
+        }
     }
     ::close(srv);
     return true;

@@ -135,7 +135,8 @@ static void check_paged_requests(const ModelWeights& weights, const Tokenizer& t
     auto* saved = best_host_prefix(primary, prompt, 0);
     assert(saved && saved->snap.cur_pos == aligned && int(saved->tokens.size()) == aligned);
     {
-        WorkerLease reserve(shared, true);
+        RequestMetrics metrics;
+        WorkerLease reserve(shared, metrics, true);
         assert(success(0) == cold);
     }
     unavailable(dispatch(shared, 0, 2, 0, false));  // Failed append after restore also releases all pages.
@@ -160,7 +161,8 @@ static void check_chunk_replay(Workers& pool) {
     warm(a, x);
     // The other idle worker can keep a second long conversation.
     {
-        WorkerLease lease(pool, false, &y);
+        RequestMetrics metrics;
+        WorkerLease lease(pool, metrics, false, &y);
         assert(&lease.state().model == &b);
         warm(b, y);
     }
@@ -169,7 +171,8 @@ static void check_chunk_replay(Workers& pool) {
         auto original = i ? y : x;
         auto longer = original;
         longer.insert(longer.end(), 35, 303);
-        WorkerLease lease(pool, false, &longer);
+        RequestMetrics metrics;
+        WorkerLease lease(pool, metrics, false, &longer);
         assert(&lease.state().model == &m);
         assert(!m.replay_chunk(std::vector<int32_t>(64, original[0])));
         auto changed = longer;
@@ -357,8 +360,56 @@ static void check_sampled_verification(Qwen4Model& model) {
     puts("PASS [seeded verification, penalties and RNG after acceptance or rejection EXACT]");
 }
 
+static void check_admission() {
+    AdmissionGate gate(2);
+    auto first = gate.try_acquire();
+    assert(first);
+    {
+        auto second = gate.try_acquire();
+        assert(second);
+        auto held = std::move(*second);
+        second.reset();
+        assert(!gate.try_acquire());
+        int fd[2];
+        assert(socketpair(AF_UNIX, SOCK_STREAM, 0, fd) == 0);
+        assert(!admit_client(fd[0], gate));
+        const auto reply = drain(fd[1]);
+        assert(reply.starts_with("HTTP/1.1 429 Too Many Requests\r\n"));
+        assert(reply.find("Content-Type: application/json") != std::string::npos);
+        assert(parse_json(reply.substr(reply.find("\r\n\r\n") + 4)).get("error"));
+    }
+    auto replacement = gate.try_acquire();
+    assert(replacement && !gate.try_acquire());
+}
+
+static void check_metrics(Workers& pool) {
+    RequestMetrics immediate, queued;
+    std::optional<WorkerLease> held;
+    held.emplace(pool, immediate, true);
+    assert(immediate.queue_ms == 0 && immediate.waiting == 0 && !immediate.ttft_ms);
+    auto waiter = std::async(std::launch::async, [&] {
+        WorkerLease lease(pool, queued, true);
+    });
+    // Observe the blocked waiter under the pool lock before releasing the worker.
+    for (;;) {
+        {
+            std::lock_guard lock(pool.mutex);
+            if (pool.waiting == 1) break;
+        }
+        std::this_thread::yield();
+    }
+    held.reset();
+    waiter.get();
+    assert(pool.waiting == 0 && queued.waiting == 1 && queued.queue_ms > 0);
+    assert(!queued.ttft_ms);
+    queued.first_token(queued.start + 7ms);
+    queued.first_token(queued.start + 12ms);
+    assert(queued.ttft_ms == 7.0);
+}
+
 int main() {
     alarm(60);
+    check_admission();
     ModelWeights weights;
     assert(weights.init_synthetic(4, 16, 4096, 64, false));
     check_multimodal_rejection(weights);
@@ -384,6 +435,7 @@ int main() {
     ServerState secondary{b, tokenizer, nullptr, cfg, {1}, {}};
     secondary.cfg.prefix_cache_slots = 0;
     Workers pool{primary, &secondary, {}, {}, {}, 1, {}, {}, 0, {}, {}};
+    check_metrics(pool);
     check_greedy_verification(a);
     check_sampled_verification(a);
     check_chunk_replay(pool);

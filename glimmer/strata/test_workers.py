@@ -172,7 +172,10 @@ class PoolTests(unittest.IsolatedAsyncioTestCase):
         stdout.feed_data(b'{"lane":2,"ids":[],"done":true,"error":"cancelled"}\n')
         with self.assertRaises(asyncio.CancelledError):
             await asyncio.wait_for(req, 2)
-        async with worker.request(2, [29], 1) as stream:
+        sampling = dict(temperature=.7, top_p=.9, min_p=.1, top_k=4, seed=-1)
+        async with worker.request(2, [29], 1, sampling) as stream:
+            self.assertEqual(await sent.get(), b'2 {"ids":[29],"max_tokens":1,"temperature":0.7,'
+                                               b'"top_p":0.9,"min_p":0.1,"top_k":4,"seed":-1}\n')
             stdout.feed_data(b'{"lane":2,"ids":[666],"done":true}\n')
             self.assertEqual((await asyncio.wait_for(stream.get(), 2))["ids"], [666])
         stdout.feed_eof()

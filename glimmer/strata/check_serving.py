@@ -218,7 +218,7 @@ def run(args):
     for stream in (False, True):
         stopped = client.generate(prompt=UTF8 * 16, stop=[" 東京\nca"], max_tokens=24, stream=stream)
         check(stopped[0] == "café 🌐" and stopped[2] == "stop", "UTF-8 stop failed")
-    for params in (dict(prompt=CODE, temperature=0.6), dict(prompt=[28] * 1048576, temperature=0)):
+    for params in (dict(prompt=CODE, temperature=-0.6), dict(prompt=[28] * 1048576, temperature=0)):
         body = dict(model=args.model, max_tokens=16, **params)
         with client.request(TEXT, body, expected=400) as response:
             check(json.load(response)["error"]["message"], "missing rejection reason")
