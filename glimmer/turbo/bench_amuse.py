@@ -2,6 +2,7 @@
 import argparse
 import hashlib
 import json
+import sys
 from pathlib import Path
 from urllib.request import Request, urlopen
 
@@ -59,7 +60,7 @@ def main():
                 reference[row["task"]] = row["digest"]
     sampled_ms = sampled_steps = 0
     generate(args.url, "Reply OK.", 42, 32)
-    for seed in args.seeds:
+    for index, seed in enumerate(args.seeds, 1):
         count = 384 if seed else 64
         elapsed = 0
         for name, prompt in PROMPTS:
@@ -68,9 +69,12 @@ def main():
             if not seed and args.reference and reference.get(name) != digest:
                 raise ValueError(f"greedy token mismatch or missing reference for {name}")
             print(json.dumps(dict(seed=seed, task=name, digest=digest, timings=timing)), flush=True)
+        steps = (count - 1) * len(PROMPTS)
+        print(f"[{index}/{len(args.seeds)}] seed {seed}: {1000 * steps / elapsed:.1f} tok/s",
+              file=sys.stderr, flush=True)
         if seed:
             # The first token comes from the prompt batch.
-            sampled_steps += (count - 1) * len(PROMPTS)
+            sampled_steps += steps
             sampled_ms += elapsed
         elif args.reference:
             print(json.dumps(dict(greedy="EXACT")))
