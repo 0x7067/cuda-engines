@@ -27,6 +27,8 @@ make check         # run check-static + all core CPU/GPU unit tests + qwen4 --se
 make clean         # remove build/ in all three engines
 ```
 
+Compile and run `make check` on AX's RTX 3080 instead of this host's 3090. Call `sandbox_run` with `hand='gpu-box'`, `timeoutSeconds=900` and `make CUDA_ROOT=$CUDA_ROOT check`. The sandbox has CUDA 13.2 but no model packs, and only 10 GB of GPU memory. Run full-model commands and anything you will report as a 3090 number on `denguinho-server`.
+
 Additional engine-specific test targets not in `make check`:
 - `qwen/`: `./qwen/build/test_tokenizer`, `./qwen/build/test_loader`, `./qwen/build/test_gemm`, `./qwen/build/test_vision`, `./qwen/build/qwen-cuda --self-test`
 - `inkling/`: `make -C inkling cpu-tests` (`test_tokenizer`, `test_parsers`, `test_loader`), `./inkling/build/inkling-cuda --self-test`

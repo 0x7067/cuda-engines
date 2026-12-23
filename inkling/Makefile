@@ -1,4 +1,4 @@
-CUDA_ROOT := /data/development/llama-serving/inkling-2-mini/vllm-ampere-runtime/6e9d1cce3ead-f8b29fab4/usr/local/cuda-13.2
+CUDA_ROOT := /data/models/inkling-2/vllm-ampere/6e9d1cce3ead-f8b29fab4/usr/local/cuda-13.2
 NVCC      := $(CUDA_ROOT)/bin/nvcc
 CXX       := g++
 
