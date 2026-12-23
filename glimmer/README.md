@@ -1,8 +1,10 @@
 # Muse Glimmer 1.5 30B on the RTX 3090
 
+See [Glimmer turbo](turbo/README.md) for the current 1M profiles and Amuse benchmarks.
+
 ## 384K serving
 
-Both live aliases run the same llama.cpp server on denguinho-server.
+Both historical aliases ran the same llama.cpp server on denguinho-server.
 `muse-glimmer-1.5-30b-uncensored` additionally loads 104 OpenUncensored
 projections. Three slots share 393,216 tokens including generation.
 The server uses Flash Attention, Q4_0 keys and values, 2,048-token
