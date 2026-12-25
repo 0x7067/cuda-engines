@@ -16,7 +16,7 @@ struct ServerConfig {
     std::string model_name = "Qwen4-35B-A3B";
     std::string default_effort = "high";
     int default_mtp_steps = 1;
-    int dflash2_drafts = 4;
+    int dflash2_drafts = 5;
     bool spec_suffix = false;
     bool reuse_prefix = false;
     int prefix_cache_slots = 16;

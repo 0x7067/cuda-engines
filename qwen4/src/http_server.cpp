@@ -905,8 +905,8 @@ void handle_chat_completions(int fd, Workers& pool, const std::string& body) {
             if (suffix_cooldown > 0) --suffix_cooldown;
             if (int drafts = schedule.next(depth)) {
                 emitted = needs_sampling
-                    ? st.model.decode_step_dflash2_sampled(cur_tok, drafts, sp, gen_history, rng)
-                    : st.model.decode_step_dflash2_greedy(cur_tok, drafts);
+                    ? st.model.decode_step_dflash2_sampled(cur_tok, drafts, sp, gen_history, rng, &schedule)
+                    : st.model.decode_step_dflash2_greedy(cur_tok, drafts, &schedule);
                 schedule.observe(static_cast<int>(emitted.size()));
             } else if (depth && use_mtp) {
                 emitted = st.model.decode_step_mtp_greedy(cur_tok, std::min(depth, st.cfg.default_mtp_steps));

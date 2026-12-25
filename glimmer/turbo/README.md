@@ -11,7 +11,8 @@ at `e922afc6eaafefa3aafe1ef5a806643171b46841`.
 Run `make glimmer-turbo` from the repository root. The build applies
 `glimmer-turbo.patch`, `glimmer-w8-attn.patch`, `glimmer-mask-free-attn.patch`,
 then the local `glimmer-turbo-plus.patch`, `glimmer-q4-attn.patch`,
-`glimmer-u4-prefill.patch`, `../prefix.patch` and `../writer.patch`.
+`glimmer-u4-prefill.patch`, `../prefix.patch`, `../writer.patch`,
+`glimmer-serving.patch` and `glimmer-lora.patch`.
 It publishes `glimmer/build/llama-server-turbo` separately from the default build.
 Diagnostic kernels are incompatible with turbo. Use
 `GLIMMER_TURBO=1 bash glimmer/stage.sh` to stage the verified binary.
@@ -24,6 +25,40 @@ Diagnostic kernels are incompatible with turbo. Use
   values in the split SWA cache. Sliding-window layers retain the requested
   types, for example `-ctk q8_0 -ctv q8_0`. The cache logs both choices.
   Leave the variable unset for upstream precision.
+
+* Pass a fine-tune with `--lora` on the original quantized weights instead of
+  merging it. See [Runtime adapters](#runtime-adapters).
+
+## Runtime adapters
+
+`glimmer-lora.patch` adds one F16 adapter (even rank up to 32) to the Q4_U
+matmuls. Two small tensor core kernels compute the low-rank delta from the
+activations the matmul already quantized, and the matmul adds it before its
+activation function, so every fusion still applies. Other adapters, several at
+once and rank-1 F32 adapters use the generic nodes, which are slower.
+
+Merging the Fable adapter into the INT4 weights loses it. The rounding error of
+the merged file is 14 to 49 times the size of the adapter's own change, and
+rounding to the 4-bit grid removes the change entirely. Mean absolute log
+probability differences between the fused and the generic path were about 0.01,
+against about 0.05 for leaving the adapter out. Three of four greedy digests
+were identical.
+
+RTX 3090, 2026-12-25, hybrid 1M KV, three slots, 15 drafts, 32-node trees. Runs
+alternated merged, adapter, adapter, merged with seeds 42 to 46 sampled and
+seed 0 greedy. Both runs of each profile produced the same digests.
+
+| Muse with Fable | Merged weights | Original weights and `--lora` |
+|---|---:|---:|
+| Sampled tok/s | 129.2 to 131.3 | 162.3 to 162.4 |
+| Greedy tok/s | 46.2 | 52.6 |
+| 12,829-token prefill tok/s | 1,365 | 1,525 to 1,536 |
+| Decode after it, tok/s | 207 | 291 to 297 |
+| GPU memory | 22,498 MiB | 21,666 MiB |
+
+Single runs with seed 42: Amuse went from 124.5 to 160.5 tok/s and Muse
+OpenUncensored (`GLIMMER_EDIT` with the adapter) from 129.4 to 152.4. Without
+an adapter the original Muse weights reach about 174 tok/s.
 
 ## Amuse Glummer 30B v1
 

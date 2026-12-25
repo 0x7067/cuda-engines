@@ -18,42 +18,70 @@ inline int draft_limit(int remaining, bool thinking = false, int budget = 0, int
     return std::clamp(remaining - 1, 0, 7);
 }
 
-// Swift's two-proposal step breaks even at about two emitted tokens on
-// SM86. Give a successful run a small credit, then pause after sustained
-// misses. No state is shared across requests, cached prompts or workers.
+// Picks how many drafts each step verifies. The drafter always proposes
+// depth() tokens in one pass, because its own cost barely depends on depth.
+// Every verified row costs target time, so only rows that are likely to be
+// reached are worth it. Any choice emits the same tokens.
+//
+// Costs are Swift W8 step times on an RTX 3090. Only their ratios matter.
+// No state is shared across requests, cached prompts or workers.
 class DraftSchedule {
 public:
     explicit DraftSchedule(int depth) : depth_(depth) {}
 
+    int depth() const { return depth_; }
+
+    // Most drafts this step may verify. Zero skips the drafter.
     int next(int limit) {
         if (pause_ > 0) {
             --pause_;
             return 0;
         }
-        // Avoid capturing a one-off graph at the generation boundary.
-        if (depth_ == 2 && limit < 2) return 0;
         return std::min(limit, depth_);
     }
 
-    void observe(int emitted) {
-        if (depth_ == 2) {
-            credit_ = std::min(4, credit_ + emitted - 2);
-            if (credit_ <= -2) {
-                pause_ = 24;
-                credit_ = 0;
+    // confidence[i] is the drafter's probability for draft i given the drafts
+    // before it. Maximize expected tokens minus the value of the time spent.
+    int choose(const float* confidence, int limit) {
+        float reach = 1.0f, gain = 0.0f, best = 0.0f;
+        verified_ = 0;
+        for (int k = 1; k <= limit; ++k) {
+            reach *= confidence[k - 1];
+            gain += reach;
+            const float value = gain - TOKENS_PER_MS * extra_ms(k);
+            if (value > best) {
+                best = value;
+                verified_ = k;
             }
-        } else {
-            // Retain the existing gate for other Qwen4 checkpoints.
-            mean_ = 0.6f * mean_ + 0.4f * emitted;
-            if (mean_ < 3.0f && emitted < 3) pause_ = 16;
+        }
+        return verified_;
+    }
+
+    // Compare each step with plain decoding over the same time. Back off when
+    // drafting keeps losing, including when its confidence is misleading.
+    void observe(int emitted) {
+        credit_ = std::min(4.0f, credit_ + (emitted - 1) - (DRAFT_MS + extra_ms(verified_)) / PLAIN_MS);
+        if (credit_ <= -3.0f) {
+            pause_ = backoff_;
+            backoff_ = std::min(64, 2 * backoff_);
+            credit_ = -2.0f;
+        } else if (credit_ > 0.0f) {
+            backoff_ = 8;
         }
     }
 
 private:
+    static constexpr float PLAIN_MS = 4.8f, DRAFT_MS = 1.3f;
+    static constexpr float TOKENS_PER_MS = 0.36f;
+
+    // Time to verify k drafts beyond a plain step.
+    static constexpr float extra_ms(int k) { return k > 0 ? 0.55f + 1.2f * (k - 1) : 0.0f; }
+
     int depth_;
+    int verified_ = 0;
     int pause_ = 0;
-    int credit_ = 1;
-    float mean_ = 4.0f;
+    int backoff_ = 8;
+    float credit_ = 1.0f;
 };
 
 }  // namespace qwen4

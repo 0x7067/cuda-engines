@@ -1611,7 +1611,7 @@ static void test_draft_top16(bool bench) {
 static void test_draft_window() {
     constexpr int T = 3, H = 16, KV = 2, D = 128, window = 2048, cap = window + 64;
     std::mt19937 rng(817);
-    std::vector<uint16_t> q(T*H*D), k(cap*KV*D), v(k.size()), result(q.size());
+    std::vector<uint16_t> q(T*H*D), k(cap*KV*D), v(k.size()), result(8*H*D);  // fragments hold eight rows
     fill_rand_bf16(q, rng);
     fill_rand_bf16(k, rng);
     fill_rand_bf16(v, rng);
@@ -1627,7 +1627,7 @@ static void test_draft_window() {
     for (int base : {0, 30, cap-1, cap+15, 262140}) {
         CUDA_CHECK(cudaMemcpy(pos, &base, sizeof(int), cudaMemcpyHostToDevice));
         dflash2_gqa_window_attn_kernel<<<dim3(H,T), 32*DRAFT_WARPS>>>(
-            dq, dk, dv, out, T, 0, pos, window, cap, H, KV, true);
+            dq, H*D, dk, dv, out, T, 0, pos, window, cap, H, KV, true);
         CUDA_CHECK(cudaMemcpy(result.data(), out, result.size()*2, cudaMemcpyDeviceToHost));
         for (int t = 0; t < T; ++t) for (int h = 0; h < H; ++h) {
             const int qoff = (t*H+h)*D;
@@ -1643,7 +1643,7 @@ static void test_draft_window() {
             }
             for (int i = 0; i < D; ++i) {
                 double expected = acc[i]/sum;
-                double got = bf16_to_f32_host(result[qoff+i]);
+                double got = bf16_to_f32_host(result[draft_x_index(t, h*D+i, H*D)]);
                 if (!std::isfinite(got) || std::abs(got-expected) > 0.004*std::abs(expected) + 1e-6) {
                     fprintf(stderr, "Draft window mismatch pos=%d row=%d head=%d lane=%d\n", base, t, h, i);
                     std::exit(1);
@@ -1654,6 +1654,90 @@ static void test_draft_window() {
     for (auto* ptr : {dq, dk, dv, out}) CUDA_CHECK(cudaFree(ptr));
     CUDA_CHECK(cudaFree(pos));
     puts("DFlash 2 three-row GQA vs CPU, start, wrap and 256K boundary PASS");
+}
+
+// The fragment kernels against a plain FP64 product of the same W4 weights.
+static void test_draft_linear() {
+    constexpr int N = 128, K = 2048, FF = N, G = 16;
+    std::mt19937 rng(4091);
+    std::vector<uint32_t> w[2];
+    std::vector<uint16_t> sc[2];
+    std::vector<uint32_t> tiles[2];
+    std::vector<uint16_t> tile_scales[2];
+    for (int m = 0; m < 2; ++m) {
+        w[m].resize(N*K/8);
+        for (auto& v : w[m]) v = rng();
+        for (int i = 0; i < N*K/128; ++i) sc[m].push_back(__half_as_ushort(__float2half(0.001f + rng()%100*1e-4f)));
+        pack_draft_w4(w[m].data(), sc[m].data(), N, K, tiles[m], tile_scales[m]);
+    }
+    auto device = [](const void* src, size_t bytes) {
+        void* ptr = nullptr;
+        CUDA_CHECK(cudaMalloc(&ptr, bytes));
+        CUDA_CHECK(cudaMemcpy(ptr, src, bytes, cudaMemcpyHostToDevice));
+        return ptr;
+    };
+    DraftLinear d[2];
+    for (int m = 0; m < 2; ++m)
+        d[m] = {static_cast<uint4*>(device(tiles[m].data(), tiles[m].size()*4)),
+                static_cast<half2*>(device(tile_scales[m].data(), tile_scales[m].size()*2)), N/16, K/128};
+    for (int T : {1, 3, 8, 21}) {
+        const int R = (T + 7)/8*8;
+        std::vector<uint16_t> x(T*K), xf(R*K), dyn(T*2*N/G), base(2*N), res(R*N);
+        fill_rand_bf16(x, rng);
+        fill_rand_bf16(dyn, rng);
+        fill_rand_bf16(base, rng);
+        fill_rand_bf16(res, rng);
+        for (int t = 0; t < T; ++t) for (int k = 0; k < K; ++k) xf[draft_x_index(t, k, K)] = x[t*K+k];
+        std::vector<double> y[2];
+        for (int m = 0; m < 2; ++m) for (int t = 0; t < T; ++t) for (int n = 0; n < N; ++n) {
+            double v = 0;
+            for (int k = 0; k < K; ++k)
+                v += (int(w[m][n*(K/8)+k/8] >> (k%8*4) & 15) - 8) *
+                     double(__half2float(__ushort_as_half(sc[m][n*(K/128)+k/128]))) * bf16_to_f32_host(x[t*K+k]);
+            y[m].push_back(v);
+        }
+        auto* dx = static_cast<__nv_bfloat16*>(device(x.data(), x.size()*2));
+        auto* dxf = static_cast<__nv_bfloat16*>(device(xf.data(), xf.size()*2));
+        auto* dd = static_cast<__nv_bfloat16*>(device(dyn.data(), dyn.size()*2));
+        auto* db = static_cast<__nv_bfloat16*>(device(base.data(), base.size()*2));
+        auto* out = static_cast<__nv_bfloat16*>(device(res.data(), res.size()*2));
+        auto check = [&](const char* name, auto index, auto expected, double slack) {
+            std::vector<uint16_t> got(res.size());
+            CUDA_CHECK(cudaMemcpy(got.data(), out, got.size()*2, cudaMemcpyDeviceToHost));
+            for (int t = 0; t < T; ++t) for (int n = 0; n < N; ++n) {
+                const double e = expected(t, n), v = bf16_to_f32_host(got[index(t, n)]);
+                if (!(std::abs(v-e) <= 0.006*std::abs(e) + slack)) {
+                    fprintf(stderr, "Draft linear %s T=%d token=%d row=%d: %g, expected %g\n", name, T, t, n, v, e);
+                    std::exit(1);
+                }
+            }
+        };
+        auto rows = [&](int t, int n) { return size_t(t)*N+n; };
+        auto product = [&](int t, int n) { return y[0][t*N+n]; };
+        launch_draft_linear<4, 4, true>(dxf, d[0], out, T, 0);
+        check("fragments", rows, product, 1e-4);
+        launch_draft_linear<8, 4, false>(dx, d[0], out, T, 0);
+        check("rows", rows, product, 1e-4);
+        if (T > 8) continue;
+        draft_linear_kernel<4, 2, DraftOut::Swiglu><<<dim3(1, N/16), 128>>>(
+            dxf, d[0], d[1].w, d[1].s, out, DraftConv{}, T);
+        check("swiglu", [&](int t, int n) { return draft_x_index(t, n, FF); }, [&](int t, int n) {
+            const double g = product(t, n);
+            return g/(1+std::exp(-g))*y[1][t*N+n];
+        }, 1e-3);
+        CUDA_CHECK(cudaMemcpy(out, res.data(), res.size()*2, cudaMemcpyHostToDevice));
+        draft_linear_kernel<4, 4, DraftOut::Conv><<<dim3(1, N/16), 128>>>(
+            dxf, d[0], nullptr, nullptr, out, DraftConv{dd, db, 2*N/G, N/G, G}, T);
+        auto b = [&](const std::vector<uint16_t>& v, size_t i) { return double(bf16_to_f32_host(v[i])); };
+        check("conv", rows, [&](int t, int n) {
+            const int l = t*2*N/G + n/G;
+            double v = b(res, t*N+n) + (b(base, n) + b(dyn, l))*product(t, n);
+            if (t) v += (b(base, N+n) + b(dyn, l+N/G))*product(t-1, n);
+            return v;
+        }, 2e-2);
+        for (auto* p : {dx, dxf, dd, db, out}) CUDA_CHECK(cudaFree(p));
+    }
+    puts("DFlash 2 fragment projections vs CPU, rows, SwiGLU and convolution PASS");
 }
 
 int main(int argc, char** argv) {
@@ -1678,6 +1762,7 @@ int main(int argc, char** argv) {
     test_draft_top16(bench);
     if (bench) return 0;
     test_draft_window();
+    test_draft_linear();
     test_swift_decode_fusion();
     test_swift_verify_inputs(false);
     test_hyper_connections();

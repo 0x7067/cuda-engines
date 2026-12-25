@@ -1894,15 +1894,16 @@ std::vector<int32_t> Qwen4Model::verify_draft_tokens_sampled(
     return verify_draft_tokens_impl(cur_token, drafts, &sp, &gen_history, rng);
 }
 
-std::vector<int32_t> Qwen4Model::decode_step_dflash2_greedy(int32_t cur_token, int num_draft) {
+std::vector<int32_t> Qwen4Model::decode_step_dflash2_greedy(int32_t cur_token, int num_draft,
+                                                            DraftSchedule* schedule) {
     uint64_t dummy_rng = 0;
-    return verify_draft_tokens_impl(cur_token, {}, nullptr, nullptr, dummy_rng, num_draft);
+    return verify_draft_tokens_impl(cur_token, {}, nullptr, nullptr, dummy_rng, num_draft, schedule);
 }
 
 std::vector<int32_t> Qwen4Model::decode_step_dflash2_sampled(
     int32_t cur_token, int num_draft, const SamplingParams& sp,
-    const std::vector<int32_t>& gen_history, uint64_t& rng) {
-    return verify_draft_tokens_impl(cur_token, {}, &sp, &gen_history, rng, num_draft);
+    const std::vector<int32_t>& gen_history, uint64_t& rng, DraftSchedule* schedule) {
+    return verify_draft_tokens_impl(cur_token, {}, &sp, &gen_history, rng, num_draft, schedule);
 }
 
 // An accepted prefix can be read directly from the device on the same
@@ -1913,15 +1914,28 @@ static __global__ void mark_draft_seen(uint8_t* mask, const int32_t* id, int voc
 
 std::vector<int32_t> Qwen4Model::verify_draft_tokens_impl(
     int32_t cur_token, const std::vector<int32_t>& drafts, const SamplingParams* sp,
-    const std::vector<int32_t>* gen_history, uint64_t& rng, int dflash_depth) {
+    const std::vector<int32_t>* gen_history, uint64_t& rng, int dflash_depth, DraftSchedule* schedule) {
     const bool neural = dflash_depth > 0 && dflash2_;
     const int count = neural ? std::min(dflash_depth, dflash2_->max_drafts()) : int(drafts.size());
-    const int T = 1 + std::min(count, MAX_MTP_VERIFY - 1);
+    int T = 1 + std::min(count, MAX_MTP_VERIFY - 1);
+    const int pos_start = state_.cur_pos;
+    const int32_t* proposed = drafts.data();
+    if (neural && T > 1) {
+        const int depth = schedule ? std::clamp(schedule->depth(), T - 1, dflash2_->max_drafts()) : T - 1;
+        const DraftProposal* proposal =
+            dflash2_->enqueue_draft(cur_token, pos_start, *w_, d_logits_, depth, stream_, d_tok_ids_ + 1);
+        if (!proposal || (schedule && cudaStreamSynchronize(stream_) != cudaSuccess)) {
+            cudaStreamSynchronize(stream_);
+            cudaGetLastError();
+            return {};
+        }
+        proposed = proposal->ids;
+        if (schedule) T = 1 + schedule->choose(proposal->confidence, T - 1);
+    }
     if (T == 1) {
         if (!sp) return {forward_tokens(&cur_token, 1)};
         return {forward_token_and_sample(cur_token, *sp, *gen_history, rng)};
     }
-    const int pos_start = state_.cur_pos;
     if (T > max_chunk_ || !ensure_paged_blocks(pos_start + T)) return {};
 
     // Only reuse the ordered prefix when every proposed row fits. Even one
@@ -1942,14 +1956,9 @@ std::vector<int32_t> Qwen4Model::verify_draft_tokens_impl(
     if (cudaMemcpyAsync(d_cur_pos_, &pos_start, sizeof(int32_t), cudaMemcpyHostToDevice, stream_) != cudaSuccess ||
         cudaMemcpyAsync(d_tok_ids_, &cur_token, sizeof(int32_t), cudaMemcpyHostToDevice, stream_) != cudaSuccess)
         return failed();
-    const int32_t* proposed = drafts.data();
-    if (neural) {
-        proposed = dflash2_->enqueue_draft(cur_token, pos_start, *w_, d_logits_, T - 1, stream_, d_tok_ids_ + 1);
-        if (!proposed) return failed();
-    } else if (cudaMemcpyAsync(d_tok_ids_ + 1, proposed, (T - 1) * sizeof(int32_t),
-                               cudaMemcpyHostToDevice, stream_) != cudaSuccess) {
+    if (!neural && cudaMemcpyAsync(d_tok_ids_ + 1, proposed, (T - 1) * sizeof(int32_t),
+                                   cudaMemcpyHostToDevice, stream_) != cudaSuccess)
         return failed();
-    }
 
     if (!entry.exec) {
         if (cudaStreamBeginCapture(stream_, cudaStreamCaptureModeRelaxed) != cudaSuccess)
@@ -2084,8 +2093,9 @@ std::vector<int32_t> Qwen4Model::verify_draft_tokens_impl(
                                    state_.num_full, MAX_MTP_VERIFY, pos_start, n_accept,
                                    d_rope_delta_, stream_);
 
+    std::copy_n(next_ctx, 2, ple_ctx_host_);
     if (n_accept < T) {
-        if (cudaMemcpyAsync(state_.ple_ctx_ids, next_ctx, sizeof(next_ctx), cudaMemcpyHostToDevice, stream_) != cudaSuccess)
+        if (cudaMemcpyAsync(state_.ple_ctx_ids, ple_ctx_host_, sizeof(ple_ctx_host_), cudaMemcpyHostToDevice, stream_) != cudaSuccess)
             return failed();
         launch_commit_compact_conv(d_ple_conv_bak_, d_ple_conv_raw_, state_.ple_conv_state,
                                    ModelConfig::HC_HIDDEN_SIZE, ModelConfig::PLE_CONV_STATE_LEN, n_accept, stream_);
@@ -2095,9 +2105,8 @@ std::vector<int32_t> Qwen4Model::verify_draft_tokens_impl(
     if (dflash2_ && dflash2_->loaded()) {
         dflash2_->commit_taps(d_df_taps_, n_accept, pos_start, stream_);
     }
-    if (cudaGetLastError() != cudaSuccess || cudaStreamSynchronize(stream_) != cudaSuccess) return failed();
+    if (cudaGetLastError() != cudaSuccess) return failed();
     state_.cur_pos = pos_start + n_accept;
-    std::copy_n(next_ctx, 2, ple_ctx_host_);
     rng = step_rng;
     return emitted;
 }

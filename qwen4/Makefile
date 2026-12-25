@@ -24,7 +24,7 @@ $(BUILD_DIR)/safetensors.o: src/safetensors.cpp src/safetensors.hpp src/json.hpp
 $(BUILD_DIR)/tokenizer.o: src/tokenizer.cpp src/tokenizer.hpp src/json.hpp ../common/json.hpp ../common/bpe.hpp ../common/tokenizer_json.hpp | $(BUILD_DIR)
 	$(CXX) $(CXXFLAGS) -c "$<" -o "$@"
 
-$(BUILD_DIR)/kernels.o: src/kernels.cu src/kernels.cuh src/config.hpp ../common/wht4.cuh | $(BUILD_DIR)
+$(BUILD_DIR)/kernels.o: src/kernels.cu src/kernels.cuh src/mma.cuh src/config.hpp ../common/wht4.cuh | $(BUILD_DIR)
 	$(NVCC) $(NVCCFLAGS) -c "$<" -o "$@"
 
 $(BUILD_DIR)/vision.o: src/vision.cu ../common/qwen_vision_attention.cuh ../common/vision_linear.cuh ../common/bf16_tile.cuh src/vision.hpp src/safetensors.hpp ../common/vision_preprocess.hpp ../qwen/third_party/stb_image.h | $(BUILD_DIR)
@@ -33,7 +33,7 @@ $(BUILD_DIR)/vision.o: src/vision.cu ../common/qwen_vision_attention.cuh ../comm
 $(BUILD_DIR)/weights.o: src/weights.cu src/weights.hpp src/config.hpp src/safetensors.hpp | $(BUILD_DIR)
 	$(NVCC) $(NVCCFLAGS) -c "$<" -o "$@"
 
-$(BUILD_DIR)/model.o: src/model.cu src/model.hpp src/dflash2.hpp src/config.hpp src/weights.hpp src/kernels.cuh ../common/causal_conv.cuh | $(BUILD_DIR)
+$(BUILD_DIR)/model.o: src/model.cu src/model.hpp src/generation.hpp src/dflash2.hpp src/config.hpp src/weights.hpp src/kernels.cuh ../common/causal_conv.cuh | $(BUILD_DIR)
 	$(NVCC) $(NVCCFLAGS) -c "$<" -o "$@"
 
 # Only this test object intercepts sparse GQA to capture both selectors on
@@ -51,7 +51,7 @@ $(addprefix $(BUILD_DIR)/,$(REPLAY_PROBES)): $(BUILD_DIR)/%: tests/%.cpp ../comm
 $(BUILD_DIR)/test_qsa_selection $(BUILD_DIR)/test_gdn_m1: $(BUILD_DIR)/%: tests/%.cu $(BUILD_DIR)/kernels.o src/config.hpp src/kernels.cuh | $(BUILD_DIR)
 	$(NVCC) $(NVCCFLAGS) -Isrc $< $(BUILD_DIR)/kernels.o -o "$@" $(LDFLAGS)
 
-$(BUILD_DIR)/dflash2.o: src/dflash2.cu src/dflash2.hpp src/config.hpp src/weights.hpp src/kernels.cuh src/json.hpp ../common/json.hpp | $(BUILD_DIR)
+$(BUILD_DIR)/dflash2.o: src/dflash2.cu src/dflash2.hpp src/dflash2_linear.cuh src/mma.cuh src/config.hpp src/weights.hpp src/kernels.cuh src/json.hpp ../common/json.hpp | $(BUILD_DIR)
 	$(NVCC) $(NVCCFLAGS) -c "$<" -o "$@"
 
 $(BUILD_DIR)/http_server.o: src/http_server.cpp ../common/stream_writer.hpp ../common/http_clients.hpp src/generation.hpp src/response.hpp src/http_server.hpp src/model.hpp src/dflash2.hpp src/tokenizer.hpp src/vision.hpp src/parsers.hpp ../common/qwen_parsers.hpp src/json.hpp ../common/json.hpp | $(BUILD_DIR)
@@ -63,7 +63,7 @@ $(BUILD_DIR)/main.o: src/main.cpp src/generation.hpp src/http_server.hpp src/mod
 $(BUILD_DIR)/qwen4-cuda: $(BUILD_DIR)/main.o $(BUILD_DIR)/http_server.o $(BUILD_DIR)/model.o $(BUILD_DIR)/dflash2.o $(BUILD_DIR)/weights.o $(BUILD_DIR)/kernels.o $(BUILD_DIR)/vision.o $(BUILD_DIR)/safetensors.o $(BUILD_DIR)/tokenizer.o | $(BUILD_DIR)
 	$(NVCC) -arch=sm_86 -cudart static $^ -o "$@" $(LDFLAGS)
 
-$(BUILD_DIR)/test_kernels: tests/test_kernels.cu $(BUILD_DIR)/kernels.o src/dflash2.cu src/dflash2.hpp src/weights.hpp src/json.hpp ../common/json.hpp ../common/causal_conv.cuh ../common/test_causal_conv.cuh | $(BUILD_DIR)
+$(BUILD_DIR)/test_kernels: tests/test_kernels.cu $(BUILD_DIR)/kernels.o src/dflash2.cu src/dflash2.hpp src/dflash2_linear.cuh src/mma.cuh src/weights.hpp src/json.hpp ../common/json.hpp ../common/causal_conv.cuh ../common/test_causal_conv.cuh | $(BUILD_DIR)
 	$(NVCC) $(NVCCFLAGS) -Isrc $< $(BUILD_DIR)/kernels.o -o "$@" $(LDFLAGS)
 
 $(BUILD_DIR)/test_decode_reductions $(BUILD_DIR)/test_router $(BUILD_DIR)/test_moe_decode $(BUILD_DIR)/test_moe_prefill: $(BUILD_DIR)/%: tests/%.cu src/kernels.cu src/kernels.cuh src/config.hpp ../common/wht4.cuh | $(BUILD_DIR)

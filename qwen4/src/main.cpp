@@ -233,7 +233,7 @@ static void print_usage(const char* prog) {
            "  --mtp <0..7>                Number of MTP speculative draft steps (default: 1)\n"
            "  --dflash2 <dir>             Load DFlash 2 drafter dir (config.json + model.safetensors)\n"
            "  --dflash2-shortlist         Score only the first 98304 IDs for draft proposals\n"
-           "  --dflash2-drafts <1..7>     Number of DFlash 2 parallel draft tokens (default: 7)\n"
+           "  --dflash2-drafts <1..7>     Most drafts verified per step. The drafter's confidence picks how many (default: 5)\n"
            "  --max-tokens <N>            Max generated tokens (default: 512)\n"
            "  --ctx <N>                   Max context length (default: 32768)\n"
            "  --swift-dense-w8 <path>     Swift W8 projection overlay for the matching W4 pack\n"
@@ -274,7 +274,7 @@ int main(int argc, char** argv) {
     int ctx = 32768;
     int bench_steps = 0;
     int mtp_steps = ServerConfig{}.default_mtp_steps;
-    int dflash2_drafts = 7;
+    int dflash2_drafts = 5;
     bool dflash2_shortlist = false;
     int max_tokens = 512;
     int prefix_cache_slots = 16;
@@ -606,8 +606,8 @@ int main(int argc, char** argv) {
                     if (suffix_cooldown > 0) --suffix_cooldown;
                     if (int drafts = schedule.next(depth)) {
                         emitted = sample
-                            ? model.decode_step_dflash2_sampled(cur, drafts, sp, history, rng)
-                            : model.decode_step_dflash2_greedy(cur, drafts);
+                            ? model.decode_step_dflash2_sampled(cur, drafts, sp, history, rng, &schedule)
+                            : model.decode_step_dflash2_greedy(cur, drafts, &schedule);
                         schedule.observe(static_cast<int>(emitted.size()));
                     } else if (depth && !dflash2.loaded() && mtp_steps > 0 && w.mtp.loaded) {
                         emitted = model.decode_step_mtp_greedy(cur, std::min(depth, mtp_steps));
@@ -756,7 +756,8 @@ int main(int argc, char** argv) {
                                    exact ? "EXACT" : "MISMATCH!", cuda_engines::token_digest(seq));
                         }
                         if (dflash2.loaded()) {
-                            for (int df_d : {1, 2, 3, 4, 7}) {
+                            for (int df_d : {1, 2, 3, 4, 7, 0}) {  // 0 is the adaptive schedule
+                                DraftSchedule schedule(dflash2_drafts);
                                 model.reset_state();
                                 int32_t cur = model.forward_tokens(pids.data(), static_cast<int>(pids.size()));
                                 if (cur < 0) return inference_error("DFlash 2 benchmark prefill");
@@ -766,7 +767,16 @@ int main(int argc, char** argv) {
                                 while (static_cast<int>(seq.size()) < 128 && !tok.is_eos(cur)) {
                                     seq.push_back(cur);
                                     if (static_cast<int>(seq.size()) >= 128) break;
-                                    auto em = model.decode_step_dflash2_greedy(cur, std::min(df_d, draft_limit(128 - static_cast<int>(seq.size()))));
+                                    const int limit = draft_limit(128 - static_cast<int>(seq.size()));
+                                    std::vector<int32_t> em;
+                                    if (df_d) {
+                                        em = model.decode_step_dflash2_greedy(cur, std::min(df_d, limit));
+                                    } else if (const int drafts = schedule.next(limit)) {
+                                        em = model.decode_step_dflash2_greedy(cur, drafts, &schedule);
+                                        schedule.observe(static_cast<int>(em.size()));
+                                    } else {
+                                        em = {model.forward_tokens(&cur, 1)};
+                                    }
                                     if (!valid_step(em)) return inference_error("DFlash 2 benchmark verification");
                                     ++steps;
                                     cur = em.back();
@@ -779,8 +789,8 @@ int main(int argc, char** argv) {
                                 double gs = std::chrono::duration<double>(g1 - g0).count();
                                 bool exact = (seq == base_out);
                                 suite_ok = suite_ok && exact;
-                                printf("  DF2 %-4s draft=%d : %3zu tok in %5.2fs (%6.1f tok/s, %4.2f tok/step) parity=%s hash=%016llx\n",
-                                       names[pi], df_d, seq.size(), gs, seq.size() / std::max(gs, 1e-6),
+                                printf("  DF2 %-4s draft=%s : %3zu tok in %5.2fs (%6.1f tok/s, %4.2f tok/step) parity=%s hash=%016llx\n",
+                                       names[pi], df_d ? std::to_string(df_d).c_str() : "auto", seq.size(), gs, seq.size() / std::max(gs, 1e-6),
                                        steps > 0 ? static_cast<double>(seq.size()) / steps : 1.0,
                                        exact ? "EXACT" : "MISMATCH!", cuda_engines::token_digest(seq));
                             }
@@ -805,7 +815,7 @@ int main(int argc, char** argv) {
             auto t0 = std::chrono::steady_clock::now();
             for (int generated = 0; generated < bench_steps; ++steps) {
                 if (int drafts = schedule.next(draft_limit(bench_steps - generated))) {
-                    auto batch = model.decode_step_dflash2_greedy(tok, drafts);
+                    auto batch = model.decode_step_dflash2_greedy(tok, drafts, &schedule);
                     if (!valid_step(batch)) return inference_error("DFlash 2 benchmark verification");
                     generated += static_cast<int>(batch.size());
                     schedule.observe(static_cast<int>(batch.size()));

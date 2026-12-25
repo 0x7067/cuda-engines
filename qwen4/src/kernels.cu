@@ -1,4 +1,5 @@
 #include "kernels.cuh"
+#include "mma.cuh"
 #include "config.hpp"
 #include "../../common/wht4.cuh"
 
@@ -543,17 +544,6 @@ __device__ __forceinline__ uint32_t deq2_q4_to_bf162(uint32_t pw, int shift) {
     __nv_bfloat162 v = __hsub2(*reinterpret_cast<const __nv_bfloat162*>(&raw),
                                __float2bfloat162_rn(136.0f));
     return *reinterpret_cast<const uint32_t*>(&v);
-}
-
-__device__ __forceinline__ void mma_m16n8k16_bf16_f32(
-    float& d0, float& d1, float& d2, float& d3,
-    uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
-    uint32_t b0, uint32_t b1) {
-    asm volatile(
-        "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
-        "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};\n"
-        : "+f"(d0), "+f"(d1), "+f"(d2), "+f"(d3)
-        : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
 }
 
 __device__ __forceinline__ uint32_t deq2_q8_to_bf162(uint32_t pw, int byte_shift) {
