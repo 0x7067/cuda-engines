@@ -418,9 +418,9 @@ int main(int argc, char** argv) {
         fprintf(stderr, "--dflash2-shortlist requires --dflash2\n");
         return 1;
     }
-    if (!dense_path.empty() && (qbin_path.empty() || do_profile || mtp_steps != 0 ||
+    if (!dense_path.empty() && (qbin_path.empty() || mtp_steps != 0 ||
                                  (do_bench_suite && (serve || !prompt_text.empty())))) {
-        fprintf(stderr, "Swift W8 requires matching --qbin, --mtp 0 and no profile. Run --bench-suite separately.\n");
+        fprintf(stderr, "Swift W8 requires matching --qbin and --mtp 0. Run --bench-suite separately.\n");
         return 1;
     }
     if (parallel_workers < 1 || parallel_workers > Qwen4Model::MAX_BATCH_DECODE) {
@@ -458,7 +458,7 @@ int main(int argc, char** argv) {
         }
         ModelWeights w;
         // Both CLI generation and HTTP serving use the process-wide draft depth.
-        const bool load_mtp = do_profile || do_bench_suite || (mtp_steps > 0 && !sample && (serve || !prompt_text.empty()));
+        const bool load_mtp = ((do_profile || do_bench_suite) && dense_path.empty()) || (mtp_steps > 0 && !sample && (serve || !prompt_text.empty()));
         // The small files load next to the pack, which takes seconds.
         DFlash2Drafter dflash2;
         VisionEncoder vision;
@@ -653,10 +653,11 @@ int main(int argc, char** argv) {
         }
 
         if (do_profile) {
-            // The profiler uses fixed spans at position 64 and directly indexes physical KV rows.
-            const int pos = std::min(3000, ctx - 16);
-            const int rows = std::max({64 + 8, pos + 1, prefill_chunk >= 256 ? 256 : 64});
-            if (ctx < rows || model.state().kv_capacity < rows) {
+            // The profiler uses fixed spans and directly indexes physical KV rows.
+            const int sparse_target = (ctx >= 16384 + prefill_chunk + 16) ? 16384 : 3000;
+            const int pos = std::min(sparse_target, ctx - prefill_chunk - 16);
+            const int rows = std::max({64 + 8, pos + prefill_chunk, prefill_chunk});
+            if (pos < 0 || ctx < rows || model.state().kv_capacity < rows) {
                 fprintf(stderr, "--profile needs at least %d context and physical KV rows\n", rows);
                 return 1;
             }

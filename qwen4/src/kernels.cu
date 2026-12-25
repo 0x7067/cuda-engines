@@ -717,7 +717,7 @@ void launch_w4a16_linear(
     } else if (M <= 4) {
         dim3 grid((N + 3) / 4, 1);
         w4a16_linear_kernel<4><<<grid, 128, 0, s>>>(x, W_packed, scales_f16, out, M, N, K);
-    } else if (M < 16 || (K & 63) != 0) {
+    } else if (match_decode || M < 16 || (K & 63) != 0) {
         dim3 grid((N + 3) / 4, (M + 7) / 8);
         w4a16_linear_kernel<8><<<grid, 128, 0, s>>>(x, W_packed, scales_f16, out, M, N, K);
     } else if (M == 16) {
@@ -1414,7 +1414,7 @@ void launch_w8a16_linear(
         w8a16_linear_kernel<5, true><<<(N + 3) / 4, 128, 0, s>>>(x, W_packed, scales_f16, out, M, N, K);
     } else if (M == 8) {
         w8a16_linear_kernel<8, true><<<(N + 3) / 4, 128, 0, s>>>(x, W_packed, scales_f16, out, M, N, K);
-    } else if (M < 16 || (K & 63) != 0 || ((N + 63) / 64) * ((M + 31) / 32) < 16) {
+    } else if (match_decode || M < 16 || (K & 63) != 0 || ((N + 63) / 64) * ((M + 31) / 32) < 16) {
         // HC-down uses the warp reduction here (9..96 prompt rows).
         // Smaller tiles above use a block reduction, larger ones use MMA.
         static_assert(ModelConfig::HC_LOWRANK % 16 == 0 && ModelConfig::HC_HIDDEN_SIZE % 512 == 0);
@@ -2045,7 +2045,8 @@ void launch_hc_mix_and_inject_w8(
     __nv_bfloat16* d_up,
     __nv_bfloat16* mixed_out,
     float* inject_out,
-    int T, int hc_count, int hidden, int lowrank, cudaStream_t s) {
+    int T, int hc_count, int hidden, int lowrank, cudaStream_t s,
+    bool match_decode) {
     if (T <= 0) return;
     if (T >= 2 && T <= 8 && hc_count == ModelConfig::HC_COUNT &&
         hidden == ModelConfig::HIDDEN_SIZE && lowrank == ModelConfig::HC_LOWRANK &&
@@ -2068,7 +2069,7 @@ void launch_hc_mix_and_inject_w8(
         }
     }
     int hc_hidden = hc_count * hidden;
-    if (T < 16 && lowrank <= 512 && hc_hidden >= 4096 && (hc_hidden & 15) == 0 &&
+    if ((match_decode || T < 16) && lowrank <= 512 && hc_hidden >= 4096 && (hc_hidden & 15) == 0 &&
         lowrank <= 256 && (lowrank & 15) == 0) {
         int down_blocks = lowrank + ((W_inject_bf16 != nullptr && inject_out != nullptr) ? hc_count : 0);
         if (T == 1) {
@@ -2911,8 +2912,8 @@ void launch_gdn_in_proj_fused(
         return;
     }
     auto project = w8 ? launch_w8a16_linear : launch_w4a16_linear;
-    project(x, qkv_packed, qkv_scale, out_qkv, T, n_qkv, K, s, w8 && match_decode);
-    project(x, z_packed, z_scale, out_z, T, n_z, K, s, w8 && match_decode);
+    project(x, qkv_packed, qkv_scale, out_qkv, T, n_qkv, K, s, match_decode);
+    project(x, z_packed, z_scale, out_z, T, n_z, K, s, match_decode);
     launch_bf16_linear(x, a_bf16, out_a, T, n_a, K, s);
     launch_bf16_linear(x, b_bf16, out_b, T, n_b, K, s);
 }
@@ -3098,10 +3099,10 @@ void launch_qsa_qkv_idx_fused(
         return;
     }
     auto project = w8 ? launch_w8a16_linear : launch_w4a16_linear;
-    project(x, q_packed, q_scale, out_q, T, n_q, K, s, w8 && match_decode);
-    project(x, k_packed, k_scale, out_k, T, n_k, K, s, w8 && match_decode);
-    project(x, v_packed, v_scale, out_v, T, n_v, K, s, w8 && match_decode);
-    launch_w8a16_linear(x, idx_packed, idx_scale, out_idx, T, n_idx, K, s, w8 && match_decode);
+    project(x, q_packed, q_scale, out_q, T, n_q, K, s, match_decode);
+    project(x, k_packed, k_scale, out_k, T, n_k, K, s, match_decode);
+    project(x, v_packed, v_scale, out_v, T, n_v, K, s, match_decode);
+    launch_w8a16_linear(x, idx_packed, idx_scale, out_idx, T, n_idx, K, s, match_decode);
 }
 
 void launch_hc_inject_add(
@@ -5002,7 +5003,8 @@ __global__ void qsa_indexer_k_compress_kernel(
     __nv_bfloat16* __restrict__ tail_k_buf,
     int3* __restrict__ tail_pos_buf,
     float rope_theta, float eps, bool commit_tail,
-    const int3* __restrict__ positions, const int32_t* __restrict__ d_rope_delta) {
+    const int3* __restrict__ positions, const int32_t* __restrict__ d_rope_delta,
+    const int32_t* __restrict__ block_table = nullptr) {
     // One warp per compressed key. Only warp zero reads the old tail,
     // so it also owns committing the new tail after consuming the old one.
     int lane = threadIdx.x;
@@ -5074,7 +5076,9 @@ __global__ void qsa_indexer_k_compress_kernel(
                 m[i] = (lane < 8) ? (m[i] * cs - mp[i] * sn) : (m[i] * cs + mp[i] * sn);
             }
         }
-        __nv_bfloat16* dst = compressed_k_cache + static_cast<int64_t>(b) * 128;
+        static_assert(ModelConfig::KV_BLOCK_SIZE == 4 * ModelConfig::IDX_COMPRESS_RATIO);
+        int phys_b = block_table ? (block_table[b >> 2] * 4 + (b & 3)) : b;
+        __nv_bfloat16* dst = compressed_k_cache + static_cast<int64_t>(phys_b) * 128;
 #pragma unroll
         for (int i = 0; i < 4; ++i) dst[lane * 4 + i] = __float2bfloat16(m[i]);
     }
@@ -5104,7 +5108,7 @@ void launch_qsa_indexer_qk_and_compress(
     __nv_bfloat16* q_idx_out, __nv_bfloat16* compressed_k_cache,
     __nv_bfloat16* tail_k_buf, int3* tail_pos_buf,
     float rope_theta, float eps, bool commit_tail, cudaStream_t s,
-    const int3* positions, const int32_t* d_rope_delta) {
+    const int3* positions, const int32_t* d_rope_delta, const int32_t* block_table) {
     if (T <= 0) return;
     if (q_idx_out) {
         dim3 qgrid(ModelConfig::IDX_Q_HEADS, T);
@@ -5113,7 +5117,7 @@ void launch_qsa_indexer_qk_and_compress(
     }
     qsa_indexer_k_compress_kernel<<<(T + 3) / 4, 32, 0, s>>>(
         qk_in, k_ln_w, d_pos_arr, host_pos_start, T, compressed_k_cache, tail_k_buf, tail_pos_buf,
-        rope_theta, eps, commit_tail, positions, d_rope_delta);
+        rope_theta, eps, commit_tail, positions, d_rope_delta, block_table);
 }
 
 // One warp copies one new tail slot of one full-attention layer. The old
@@ -5159,7 +5163,8 @@ __global__ void qsa_indexer_score_kernel(
     const __nv_bfloat16* __restrict__ q_idx,
     const __nv_bfloat16* __restrict__ compressed_k_cache,
     const int32_t* __restrict__ d_pos_arr, int host_pos_start, int T,
-    float* __restrict__ score_scratch, int max_blocks_stride, int budget_blocks) {
+    float* __restrict__ score_scratch, int max_blocks_stride, int budget_blocks,
+    const int32_t* __restrict__ block_table = nullptr) {
     using C = ModelConfig;
     static_assert(C::IDX_HEAD_DIM == 128 && C::IDX_Q_HEADS == 4);
     const int t0 = blockIdx.y * Rows, lane = threadIdx.x & 31;
@@ -5175,7 +5180,8 @@ __global__ void qsa_indexer_score_kernel(
         for (int h = 0; h < 4; ++h) query[h] = indexer_load4(q_idx + (t0 * 4 + h) * 128, lane);
     }
     for (; b < limit; b += gridDim.x * (blockDim.x >> 5)) {
-        float4 key = indexer_load4(compressed_k_cache + b * 128, lane);
+        int phys_b = block_table ? (block_table[b >> 2] * 4 + (b & 3)) : b;
+        float4 key = indexer_load4(compressed_k_cache + static_cast<int64_t>(phys_b) * 128, lane);
         // During prefill, reuse the same key across adjacent queries. Test
         // each causal boundary, including the tail of a partial row tile.
 #pragma unroll
@@ -5207,7 +5213,8 @@ __global__ void qsa_indexer_score_batched_kernel(
     const __nv_bfloat16* __restrict__ q_idx,
     const __nv_bfloat16* __restrict__ compressed_k_cache,
     const int32_t* __restrict__ d_pos_arr, int T,
-    float* __restrict__ score_scratch, int max_blocks_stride, int budget_blocks) {
+    float* __restrict__ score_scratch, int max_blocks_stride, int budget_blocks,
+    const int32_t* __restrict__ block_table = nullptr) {
     using C = ModelConfig;
     static_assert(C::IDX_HEAD_DIM == 128 && C::IDX_Q_HEADS == 4);
     const int pos = d_pos_arr[0];
@@ -5230,7 +5237,8 @@ __global__ void qsa_indexer_score_batched_kernel(
 
     const int lane = threadIdx.x & 31;
     for (; b < limit; b += gridDim.x * (blockDim.x >> 5)) {
-        float4 key = indexer_load4(compressed_k_cache + static_cast<int64_t>(b) * 128, lane);
+        int phys_b = block_table ? (block_table[b >> 2] * 4 + (b & 3)) : b;
+        float4 key = indexer_load4(compressed_k_cache + static_cast<int64_t>(phys_b) * 128, lane);
 #pragma unroll
         for (int j = 0; j < Rows; ++j) {
             if (j < T) {
@@ -5261,7 +5269,8 @@ __global__ void qsa_indexer_score_mma_kernel(
     const __nv_bfloat16* __restrict__ q_idx,
     const __nv_bfloat16* __restrict__ compressed_k_cache,
     int host_pos_start, int T,
-    float* __restrict__ score_scratch, int max_blocks_stride, int budget_blocks) {
+    float* __restrict__ score_scratch, int max_blocks_stride, int budget_blocks,
+    const int32_t* __restrict__ block_table = nullptr) {
     using C = ModelConfig;
     static_assert(C::IDX_HEAD_DIM == 128 && C::IDX_Q_HEADS == 4);
     const int b0 = blockIdx.x * 64;
@@ -5287,9 +5296,11 @@ __global__ void qsa_indexer_score_mma_kernel(
         int nb = idx >> 4;
         int c8 = (idx & 15) * 8;
         int b = b0 + nb;
-        uint4 v = (b < limit)
-            ? *reinterpret_cast<const uint4*>(compressed_k_cache + static_cast<int64_t>(b) * 128 + c8)
-            : make_uint4(0u, 0u, 0u, 0u);
+        uint4 v = make_uint4(0u, 0u, 0u, 0u);
+        if (b < limit) {
+            int phys_b = block_table ? (block_table[b >> 2] * 4 + (b & 3)) : b;
+            v = *reinterpret_cast<const uint4*>(compressed_k_cache + static_cast<int64_t>(phys_b) * 128 + c8);
+        }
         *reinterpret_cast<uint4*>(&s_K[nb][c8]) = v;
     }
 
@@ -5557,7 +5568,8 @@ static void score_topk_rows(
     const int32_t* d_pos_arr, int host_pos_start, int T,
     int budget_blocks, float* score_scratch,
     int32_t* out_indices, int32_t* out_num_selected,
-    int max_blocks_stride, cudaStream_t s, bool radix_qsa) {
+    int max_blocks_stride, cudaStream_t s, bool radix_qsa,
+    const int32_t* block_table) {
     if (T <= 0) return;
     // Prefill positions are known on the host. For captured decode graphs
     // the position is dynamic, so use a bounded grid and stride over long KV.
@@ -5568,26 +5580,26 @@ static void score_topk_rows(
             dim3 grid((blocks + 63) / 64, (T + 31) / 32);
             qsa_indexer_score_mma_kernel<<<grid, 128, 0, s>>>(
                 q_idx, compressed_k_cache, host_pos_start, T, score_scratch,
-                max_blocks_stride, budget_blocks);
+                max_blocks_stride, budget_blocks, block_table);
         } else {
             int grid = (blocks + warps - 1) / warps;
             if (d_pos_arr && T >= 2 && T <= 8) {
                 if (grid > 1024) grid = 1024;
-                if (T == 2)      qsa_indexer_score_batched_kernel<2><<<grid, warps * 32, 0, s>>>(q_idx, compressed_k_cache, d_pos_arr, T, score_scratch, max_blocks_stride, budget_blocks);
-                else if (T == 3) qsa_indexer_score_batched_kernel<3><<<grid, warps * 32, 0, s>>>(q_idx, compressed_k_cache, d_pos_arr, T, score_scratch, max_blocks_stride, budget_blocks);
-                else if (T == 4) qsa_indexer_score_batched_kernel<4><<<grid, warps * 32, 0, s>>>(q_idx, compressed_k_cache, d_pos_arr, T, score_scratch, max_blocks_stride, budget_blocks);
-                else if (T == 5) qsa_indexer_score_batched_kernel<5><<<grid, warps * 32, 0, s>>>(q_idx, compressed_k_cache, d_pos_arr, T, score_scratch, max_blocks_stride, budget_blocks);
-                else             qsa_indexer_score_batched_kernel<8><<<grid, warps * 32, 0, s>>>(q_idx, compressed_k_cache, d_pos_arr, T, score_scratch, max_blocks_stride, budget_blocks);
+                if (T == 2)      qsa_indexer_score_batched_kernel<2><<<grid, warps * 32, 0, s>>>(q_idx, compressed_k_cache, d_pos_arr, T, score_scratch, max_blocks_stride, budget_blocks, block_table);
+                else if (T == 3) qsa_indexer_score_batched_kernel<3><<<grid, warps * 32, 0, s>>>(q_idx, compressed_k_cache, d_pos_arr, T, score_scratch, max_blocks_stride, budget_blocks, block_table);
+                else if (T == 4) qsa_indexer_score_batched_kernel<4><<<grid, warps * 32, 0, s>>>(q_idx, compressed_k_cache, d_pos_arr, T, score_scratch, max_blocks_stride, budget_blocks, block_table);
+                else if (T == 5) qsa_indexer_score_batched_kernel<5><<<grid, warps * 32, 0, s>>>(q_idx, compressed_k_cache, d_pos_arr, T, score_scratch, max_blocks_stride, budget_blocks, block_table);
+                else             qsa_indexer_score_batched_kernel<8><<<grid, warps * 32, 0, s>>>(q_idx, compressed_k_cache, d_pos_arr, T, score_scratch, max_blocks_stride, budget_blocks, block_table);
             } else if (d_pos_arr || T < 4) {
                 if (d_pos_arr && grid > 1024) grid = 1024;
                 qsa_indexer_score_kernel<1><<<dim3(grid, T), warps * 32, 0, s>>>(
                     q_idx, compressed_k_cache, d_pos_arr, host_pos_start, T, score_scratch,
-                    max_blocks_stride, budget_blocks);
+                    max_blocks_stride, budget_blocks, block_table);
             } else {
                 constexpr int rows = 4;
                 qsa_indexer_score_kernel<rows><<<dim3(grid, (T + rows - 1) / rows), warps * 32, 0, s>>>(
                     q_idx, compressed_k_cache, nullptr, host_pos_start, T, score_scratch,
-                    max_blocks_stride, budget_blocks);
+                    max_blocks_stride, budget_blocks, block_table);
             }
         }
     }
@@ -5605,7 +5617,7 @@ void launch_qsa_indexer_score_topk(
     const __nv_bfloat16* queries, const __nv_bfloat16* keys,
     const int32_t* device_pos, int pos, int rows, int budget, float* scores,
     int32_t* selected, int32_t* counts, int max_blocks, cudaStream_t stream,
-    bool radix, size_t workspace_floats) {
+    bool radix, size_t workspace_floats, const int32_t* block_table) {
     using M = ModelConfig;
     if (rows <= 0) return;
     // Graph replay reads the position on the GPU. Its entire verification
@@ -5614,7 +5626,7 @@ void launch_qsa_indexer_score_topk(
     if (!workspace_floats || device_pos) {
         assert(!workspace_floats || workspace_floats >= size_t(rows) * max_blocks);
         score_topk_rows(queries, keys, device_pos, pos, rows, budget, scores,
-                        selected, counts, max_blocks, stream, radix);
+                        selected, counts, max_blocks, stream, radix, block_table);
         return;
     }
     const int stride = std::max(1, (pos + rows) / M::IDX_COMPRESS_RATIO);
@@ -5623,7 +5635,7 @@ void launch_qsa_indexer_score_topk(
     for (int start = 0; start < rows; start += tile) {
         score_topk_rows(queries + start * M::IDX_Q_HEADS * M::IDX_HEAD_DIM, keys,
                         nullptr, pos + start, std::min(tile, rows - start), budget, scores,
-                        selected + start * M::IDX_MAX_SELECTED, counts + start, stride, stream, radix);
+                        selected + start * M::IDX_MAX_SELECTED, counts + start, stride, stream, radix, block_table);
     }
 }
 
@@ -6096,6 +6108,316 @@ __global__ void qsa_sparse_gqa_splitk_merge_kernel(
     }
 }
 
+// Separate K-only and V-only loaders so MMA attention overlays s_K and s_V in shared memory
+// (~23.3 KB total -> 4 CTAs/SM occupancy on SM86 instead of 2 CTAs/SM).
+template<int KV_MODE>
+__device__ __forceinline__ void load_qsa_k_only(
+    const void* k_cache_void, const uint16_t* k_scale,
+    int64_t head_slot, int lane, float lut_reg, float (&kv)[8]) {
+    if constexpr (KV_MODE == 0) {
+        const uint4* kc4 = reinterpret_cast<const uint4*>(reinterpret_cast<const __nv_bfloat16*>(k_cache_void) + head_slot * 256);
+        uint4 ku = __ldg(&kc4[lane]);
+        const __nv_bfloat162* k2 = reinterpret_cast<const __nv_bfloat162*>(&ku);
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            float2 kf = __bfloat1622float2(k2[i]);
+            kv[2 * i + 0] = kf.x; kv[2 * i + 1] = kf.y;
+        }
+    } else if constexpr (KV_MODE == 1 || KV_MODE >= 3) {
+        float ks = f16_to_f32(k_scale[head_slot]);
+        const uint2* kc2 = reinterpret_cast<const uint2*>(reinterpret_cast<const int8_t*>(k_cache_void) + head_slot * 256);
+        uint2 ku = __ldg(&kc2[lane]);
+        const int8_t* kb = reinterpret_cast<const int8_t*>(&ku);
+#pragma unroll
+        for (int i = 0; i < 8; ++i) kv[i] = static_cast<float>(kb[i]) * ks;
+    } else {
+        float ks = f16_to_f32(k_scale[head_slot]);
+        const uint32_t* kc = reinterpret_cast<const uint32_t*>(reinterpret_cast<const uint8_t*>(k_cache_void) + head_slot * 128);
+        uint32_t kp = __ldg(&kc[lane]);
+#pragma unroll
+        for (int i = 0; i < 8; ++i)
+            kv[i] = cuda_engines::wht4_dequant_nibble(lut_reg, (kp >> (i * 4)) & 0xFu) * ks;
+    }
+}
+
+template<int KV_MODE>
+__device__ __forceinline__ void load_qsa_v_only(
+    const void* v_cache_void, const uint16_t* v_scale,
+    int64_t head_slot, int lane, float lut_reg, float (&vv)[8]) {
+    if constexpr (KV_MODE == 0) {
+        const uint4* vc4 = reinterpret_cast<const uint4*>(reinterpret_cast<const __nv_bfloat16*>(v_cache_void) + head_slot * 256);
+        uint4 vu = __ldg(&vc4[lane]);
+        const __nv_bfloat162* v2 = reinterpret_cast<const __nv_bfloat162*>(&vu);
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            float2 vf = __bfloat1622float2(v2[i]);
+            vv[2 * i + 0] = vf.x; vv[2 * i + 1] = vf.y;
+        }
+    } else if constexpr (KV_MODE == 1) {
+        float vs = f16_to_f32(v_scale[head_slot]);
+        const uint2* vc2 = reinterpret_cast<const uint2*>(reinterpret_cast<const int8_t*>(v_cache_void) + head_slot * 256);
+        uint2 vu = __ldg(&vc2[lane]);
+        const int8_t* vb = reinterpret_cast<const int8_t*>(&vu);
+#pragma unroll
+        for (int i = 0; i < 8; ++i) vv[i] = static_cast<float>(vb[i]) * vs;
+    } else if constexpr (KV_MODE == 4) {
+        float vs = f16_to_f32(v_scale[head_slot]);
+        const uint8_t* vc = static_cast<const uint8_t*>(v_cache_void) + head_slot * 160;
+        unsigned lo = __ldg(&reinterpret_cast<const uint32_t*>(vc)[lane]);
+        unsigned hi = __ldg(&vc[128 + lane]);
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            unsigned code = (lo >> (4 * i)) & 15u;
+            vv[i] = (int(code | (((hi >> i) & 1u) << 4)) - 16) * vs;
+        }
+    } else {
+        float vs = f16_to_f32(v_scale[head_slot]);
+        const uint32_t* vc = reinterpret_cast<const uint32_t*>(reinterpret_cast<const uint8_t*>(v_cache_void) + head_slot * 128);
+        uint32_t vp = __ldg(&vc[lane]);
+#pragma unroll
+        for (int i = 0; i < 8; ++i)
+            vv[i] = cuda_engines::wht4_dequant_nibble(lut_reg, (vp >> (i * 4)) & 0xFu) * vs;
+    }
+}
+
+// SM86 Tensor Core (mma.sync.m16n8k16) GQA-Grouped QSA Sparse/Dense Prefill Attention (T >= 32).
+// One CTA handles 1 KV head (all 8 Q heads in the GQA group) x 1 query token across tiles of 32
+// selected KV entries. Overlays s_K and s_V in shared memory (~23.3 KB total -> 4 CTAs/SM occupancy),
+// executes both QK^T and PV on Tensor Cores, and computes online softmax per 32-token tile.
+template <int KV_MODE>
+__global__ void qsa_sparse_gqa_mma_kernel(
+    const __nv_bfloat16* __restrict__ q,
+    const __nv_bfloat16* __restrict__ gate,
+    const void* __restrict__ k_cache_void,
+    const void* __restrict__ v_cache_void,
+    const uint16_t* __restrict__ k_scale,
+    const uint16_t* __restrict__ v_scale,
+    const int32_t* __restrict__ selected_indices,
+    const int32_t* __restrict__ num_selected,
+    int T, int max_sel_stride,
+    __nv_bfloat16* __restrict__ out,
+    const int32_t* __restrict__ block_table) {
+    using C = ModelConfig;
+    static_assert(C::ATTN_GQA_GROUP == 8 && C::ATTN_HEAD_DIM == 256);
+    constexpr int BKV = 32;
+    constexpr float inv_sqrt_d = 0.0625f;
+
+    const int hkv = blockIdx.x;
+    const int t = blockIdx.y;
+    if (t >= T || hkv >= C::ATTN_KV_HEADS) return;
+
+    const int tid = threadIdx.x;  // 0..127 (4 warps)
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int gid = lane >> 2;
+    const int tp = lane & 3;
+
+    const int n_sel = num_selected[t];
+    const int32_t* sel = selected_indices + static_cast<int64_t>(t) * max_sel_stride;
+    const int64_t q_base = (static_cast<int64_t>(t) * C::ATTN_Q_HEADS + hkv * 8) * 256;
+
+    alignas(16) __shared__ __nv_bfloat16 s_Q[8][264];   // 4,224 B
+    alignas(16) __shared__ union {
+        __nv_bfloat16 k[BKV][264];                      // 16,896 B
+        __nv_bfloat16 v[256][34];                       // 17,408 B (stride 68 B = 17 banks, bank-conflict-free)
+        float o[8][256];                                // 8,192 B
+    } s_kv;
+    alignas(16) __shared__ float s_S[8][32];            // 1,024 B
+    alignas(16) __shared__ union {
+        float s_hi[8][32];                              // 1,024 B
+        __nv_bfloat16 p[8][34];                         // 544 B
+    } s_sp;
+    __shared__ int32_t s_slot[BKV];                     // 128 B
+    __shared__ float s_rescale[8];                      // 32 B
+    __shared__ float s_inv_l[8];                        // 32 B
+
+    // Load Q [8, 256] once (256 uint4s = 2 per thread).
+#pragma unroll
+    for (int i = 0; i < 2; ++i) {
+        int idx = tid + i * 128;
+        int h = idx >> 5;
+        int c8 = (idx & 31) * 8;
+        *reinterpret_cast<uint4*>(&s_Q[h][c8]) =
+            *reinterpret_cast<const uint4*>(q + q_base + static_cast<int64_t>(h) * 256 + c8);
+    }
+
+    float lut_reg = 0.0f;
+    if constexpr (KV_MODE == 2 || KV_MODE == 3) {
+        lut_reg = cuda_engines::wht4_load_lut_reg(lane);
+    }
+
+    float m_run[2] = {-FLT_MAX, -FLT_MAX};
+    float l_run[2] = {0.0f, 0.0f};
+    float acc[4][4] = {};
+
+    const int qk_m_tile = (warp >> 1) * 16;  // 0 or 16
+    const int qk_half = warp & 1;            // 0 (k=0..127) or 1 (k=128..255)
+    const int pv_d0 = warp * 64;             // 0, 64, 128, 192
+    const int h0 = tp * 2;
+    const int h1 = h0 + 1;
+
+    for (int tile_base = 0; tile_base < n_sel; tile_base += BKV) {
+        // 1. Cooperatively resolve slots and load/unpack 32 K vectors (8 per warp).
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            int i_loc = warp * 8 + j;
+            int idx = tile_base + i_loc;
+            int logical = (idx < n_sel) ? sel[idx] : -1;
+            int slot = (logical >= 0) ? resolve_kv_slot(logical, block_table) : -1;
+            if (!lane) s_slot[i_loc] = slot;
+            if (slot >= 0) {
+                int64_t head_slot = static_cast<int64_t>(slot) * C::ATTN_KV_HEADS + hkv;
+                float kv[8];
+                load_qsa_k_only<KV_MODE>(k_cache_void, k_scale, head_slot, lane, lut_reg, kv);
+                __nv_bfloat162 k01 = __floats2bfloat162_rn(kv[0], kv[1]);
+                __nv_bfloat162 k23 = __floats2bfloat162_rn(kv[2], kv[3]);
+                __nv_bfloat162 k45 = __floats2bfloat162_rn(kv[4], kv[5]);
+                __nv_bfloat162 k67 = __floats2bfloat162_rn(kv[6], kv[7]);
+                *reinterpret_cast<uint4*>(&s_kv.k[i_loc][lane * 8]) = make_uint4(
+                    *reinterpret_cast<const uint32_t*>(&k01),
+                    *reinterpret_cast<const uint32_t*>(&k23),
+                    *reinterpret_cast<const uint32_t*>(&k45),
+                    *reinterpret_cast<const uint32_t*>(&k67));
+            } else {
+                *reinterpret_cast<uint4*>(&s_kv.k[i_loc][lane * 8]) = make_uint4(0u, 0u, 0u, 0u);
+            }
+        }
+        __syncthreads();
+
+        // 2. QK^T on Tensor Cores: S[32_kv, 8_Qhead] = K[32, 256] @ Q[8, 256]^T.
+        float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
+        const int k_begin = qk_half * 128;
+#pragma unroll
+        for (int kt = 0; kt < 8; ++kt) {
+            int k0 = k_begin + kt * 16;
+            uint32_t ka[4];
+            ka[0] = *reinterpret_cast<const uint32_t*>(&s_kv.k[qk_m_tile + gid][k0 + tp * 2]);
+            ka[1] = *reinterpret_cast<const uint32_t*>(&s_kv.k[qk_m_tile + gid + 8][k0 + tp * 2]);
+            ka[2] = *reinterpret_cast<const uint32_t*>(&s_kv.k[qk_m_tile + gid][k0 + 8 + tp * 2]);
+            ka[3] = *reinterpret_cast<const uint32_t*>(&s_kv.k[qk_m_tile + gid + 8][k0 + 8 + tp * 2]);
+            uint32_t qb[2];
+            qb[0] = *reinterpret_cast<const uint32_t*>(&s_Q[gid][k0 + tp * 2]);
+            qb[1] = *reinterpret_cast<const uint32_t*>(&s_Q[gid][k0 + 8 + tp * 2]);
+            mma_m16n8k16_bf16_f32(s0, s1, s2, s3, ka[0], ka[1], ka[2], ka[3], qb[0], qb[1]);
+        }
+        const int kv0 = qk_m_tile + gid;
+        const int kv1 = kv0 + 8;
+        if (qk_half == 1) {
+            s_sp.s_hi[h0][kv0] = s0;
+            s_sp.s_hi[h1][kv0] = s1;
+            s_sp.s_hi[h0][kv1] = s2;
+            s_sp.s_hi[h1][kv1] = s3;
+        }
+        __syncthreads();
+        if (qk_half == 0) {
+            s_S[h0][kv0] = (s0 + s_sp.s_hi[h0][kv0]) * inv_sqrt_d;
+            s_S[h1][kv0] = (s1 + s_sp.s_hi[h1][kv0]) * inv_sqrt_d;
+            s_S[h0][kv1] = (s2 + s_sp.s_hi[h0][kv1]) * inv_sqrt_d;
+            s_S[h1][kv1] = (s3 + s_sp.s_hi[h1][kv1]) * inv_sqrt_d;
+        }
+        __syncthreads();
+
+        // 3. Online softmax (writes s_sp.p) + cooperatively load/unpack 32 V vectors into s_kv.v.
+#pragma unroll
+        for (int u = 0; u < 2; ++u) {
+            int h = warp * 2 + u;
+            bool valid = s_slot[lane] >= 0;
+            float sc = valid ? s_S[h][lane] : -FLT_MAX;
+            float m_tile = warp_reduce_max(sc);
+            float m_new = fmaxf(m_run[u], m_tile);
+            float alpha = (m_run[u] == -FLT_MAX) ? 0.0f : (m_new == m_run[u] ? 1.0f : expf(m_run[u] - m_new));
+            float p = (valid && m_new > -FLT_MAX) ? expf(sc - m_new) : 0.0f;
+            float l_tile = warp_reduce_sum(p);
+            l_run[u] = l_run[u] * alpha + l_tile;
+            m_run[u] = m_new;
+            s_sp.p[h][lane] = __float2bfloat16(p);
+            if (!lane) s_rescale[h] = alpha;
+        }
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            int i_loc = warp * 8 + j;
+            int slot = s_slot[i_loc];
+            if (slot >= 0) {
+                int64_t head_slot = static_cast<int64_t>(slot) * C::ATTN_KV_HEADS + hkv;
+                float vv[8];
+                load_qsa_v_only<KV_MODE>(v_cache_void, v_scale, head_slot, lane, lut_reg, vv);
+#pragma unroll
+                for (int c = 0; c < 8; ++c) {
+                    s_kv.v[lane * 8 + c][i_loc] = __float2bfloat16(vv[c]);
+                }
+            } else {
+#pragma unroll
+                for (int c = 0; c < 8; ++c) {
+                    s_kv.v[lane * 8 + c][i_loc] = __float2bfloat16(0.0f);
+                }
+            }
+        }
+        __syncthreads();
+
+        // 4. Rescale running O and accumulate PV on Tensor Cores: O[256, 8] += V^T[256, 32] @ P^T[32, 8].
+        float r0 = s_rescale[h0];
+        float r1 = s_rescale[h1];
+#pragma unroll
+        for (int mt = 0; mt < 4; ++mt) {
+            acc[mt][0] *= r0;
+            acc[mt][2] *= r0;
+            acc[mt][1] *= r1;
+            acc[mt][3] *= r1;
+        }
+#pragma unroll
+        for (int kt = 0; kt < 2; ++kt) {
+            int k0 = kt * 16;
+            uint32_t pb0 = *reinterpret_cast<const uint32_t*>(&s_sp.p[gid][k0 + tp * 2]);
+            uint32_t pb1 = *reinterpret_cast<const uint32_t*>(&s_sp.p[gid][k0 + 8 + tp * 2]);
+#pragma unroll
+            for (int mt = 0; mt < 4; ++mt) {
+                int dm = pv_d0 + mt * 16;
+                uint32_t va0 = *reinterpret_cast<const uint32_t*>(&s_kv.v[dm + gid][k0 + tp * 2]);
+                uint32_t va1 = *reinterpret_cast<const uint32_t*>(&s_kv.v[dm + gid + 8][k0 + tp * 2]);
+                uint32_t va2 = *reinterpret_cast<const uint32_t*>(&s_kv.v[dm + gid][k0 + 8 + tp * 2]);
+                uint32_t va3 = *reinterpret_cast<const uint32_t*>(&s_kv.v[dm + gid + 8][k0 + 8 + tp * 2]);
+                mma_m16n8k16_bf16_f32(acc[mt][0], acc[mt][1], acc[mt][2], acc[mt][3],
+                                      va0, va1, va2, va3, pb0, pb1);
+            }
+        }
+        __syncthreads();
+    }
+
+    // 5. Epilogue: reuse s_kv.o as float [8][256], normalize, inverse WHT-256, apply sigmoid gate.
+#pragma unroll
+    for (int mt = 0; mt < 4; ++mt) {
+        int dm = pv_d0 + mt * 16;
+        s_kv.o[h0][dm + gid]     = acc[mt][0];
+        s_kv.o[h1][dm + gid]     = acc[mt][1];
+        s_kv.o[h0][dm + gid + 8] = acc[mt][2];
+        s_kv.o[h1][dm + gid + 8] = acc[mt][3];
+    }
+    if (!lane) {
+        s_inv_l[warp * 2 + 0] = (l_run[0] > 0.0f) ? (1.0f / l_run[0]) : 0.0f;
+        s_inv_l[warp * 2 + 1] = (l_run[1] > 0.0f) ? (1.0f / l_run[1]) : 0.0f;
+    }
+    __syncthreads();
+
+#pragma unroll
+    for (int u = 0; u < 2; ++u) {
+        int h = warp * 2 + u;
+        float inv_l = s_inv_l[h];
+        float o[8];
+#pragma unroll
+        for (int i = 0; i < 8; ++i) o[i] = s_kv.o[h][lane * 8 + i] * inv_l;
+        if constexpr (KV_MODE >= 2) {
+            cuda_engines::wht256_rademacher_warp(o, lane);
+        }
+        const __nv_bfloat16* gr = gate + q_base + static_cast<int64_t>(h) * 256;
+        __nv_bfloat16* yr = out + q_base + static_cast<int64_t>(h) * 256;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            float g = sigmoidf_fast(__bfloat162float(gr[lane * 8 + i]));
+            yr[lane * 8 + i] = __float2bfloat16(o[i] * g);
+        }
+    }
+}
+
 void launch_qsa_sparse_gqa_bf16(
     const __nv_bfloat16* q, const __nv_bfloat16* gate,
     const __nv_bfloat16* k_cache, const __nv_bfloat16* v_cache,
@@ -6110,6 +6432,12 @@ void launch_qsa_sparse_gqa_bf16(
             T, max_sel_stride, split_scratch, block_table);
         qsa_sparse_gqa_splitk_merge_kernel<0, NS, true><<<dim3(ModelConfig::ATTN_Q_HEADS, T), 256, 0, s>>>(
             split_scratch, gate, T, out);
+        return;
+    }
+    if (T >= 32) {
+        qsa_sparse_gqa_mma_kernel<0><<<dim3(ModelConfig::ATTN_KV_HEADS, T), 128, 0, s>>>(
+            q, gate, k_cache, v_cache, nullptr, nullptr, selected_indices, num_selected,
+            T, max_sel_stride, out, block_table);
         return;
     }
     constexpr int heads = 4;
@@ -6136,6 +6464,12 @@ void launch_qsa_sparse_gqa_kv8(
             split_scratch, gate, T, out);
         return;
     }
+    if (T >= 32) {
+        qsa_sparse_gqa_mma_kernel<1><<<dim3(ModelConfig::ATTN_KV_HEADS, T), 128, 0, s>>>(
+            q, gate, k_cache_i8, v_cache_i8, k_scale, v_scale, selected_indices, num_selected,
+            T, max_sel_stride, out, block_table);
+        return;
+    }
     constexpr int heads = 4;
     dim3 grid(ModelConfig::ATTN_Q_HEADS / heads, T);
     qsa_sparse_gqa_kernel<1, 8, heads><<<grid, 256, 0, s>>>(
@@ -6159,6 +6493,12 @@ void launch_qsa_sparse_gqa_wht4(
                 T, max_sel_stride, split_scratch, block_table);
             qsa_sparse_gqa_splitk_merge_kernel<M, NS, true><<<dim3(ModelConfig::ATTN_Q_HEADS, T), 256, 0, s>>>(
                 split_scratch, gate, T, out);
+            return;
+        }
+        if (T >= 32) {
+            qsa_sparse_gqa_mma_kernel<M><<<dim3(ModelConfig::ATTN_KV_HEADS, T), 128, 0, s>>>(
+                q, gate, k_cache, v_cache, k_scale, v_scale, selected_indices, num_selected,
+                T, max_sel_stride, out, block_table);
             return;
         }
         constexpr int heads = 4;

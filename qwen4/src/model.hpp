@@ -48,6 +48,7 @@ int32_t sample_logits_cpu(std::vector<float>& logits, const SamplingParams& p,
 struct PagedKvPool {
     int total_tokens = 0;
     int total_blocks = 0;
+    int total_idx_blocks = 0;
     int total_full = 0;
     KvCacheMode kv_mode = KvCacheMode::INT8;
 
@@ -55,6 +56,7 @@ struct PagedKvPool {
     void* v_cache = nullptr;
     uint16_t* k_scale = nullptr;
     uint16_t* v_scale = nullptr;
+    __nv_bfloat16* idx_compressed_k = nullptr;  // [total_full, total_idx_blocks, 128]
     size_t kv_layer_bytes_k = 0;
     size_t kv_layer_bytes_v = 0;
     size_t kv_layer_scale_elems = 0;
@@ -73,6 +75,7 @@ struct Qwen4State {
     int max_seq = 0;
     int kv_capacity = 0;  // Physical token slots per KV layer, shared or private.
     int max_blocks = 0;  // ceil(max_seq / 4) for QSA compressed keys
+    int idx_capacity_blocks = 0;  // Physical compressed indexer blocks per layer, shared or private.
     int cur_pos = 0;
     int num_linear = 0;
     int num_full = 0;
@@ -213,6 +216,23 @@ public:
         const SamplingParams* const* sp = nullptr,
         const std::vector<int32_t>* const* gen_history = nullptr,
         uint64_t* const* rng_states = nullptr);
+
+    struct BatchVerifyRequest {
+        Qwen4Model* model = nullptr;
+        int32_t cur_token = 0;
+        int num_draft = 0;
+        const SamplingParams* sp = nullptr;
+        const std::vector<int32_t>* gen_history = nullptr;
+        uint64_t* rng = nullptr;
+        DraftSchedule* schedule = nullptr;
+        std::vector<int32_t> emitted;
+        bool ok = false;
+    };
+
+    // Lockstep batched multi-request DFlash-2 verification (1 <= B <= MAX_BATCH_DECODE).
+    // Overlaps per-slot drafting, packs all B*(1+K_b) target rows into one batched
+    // target pass (sharing weight reads across all workers), and commits accepted prefixes.
+    static bool forward_batch_verify(BatchVerifyRequest* reqs, int B);
 
     // Multimodal prefill: encodes `images` with `vision`, splices image embeddings at TOK_IMAGE_PAD
     // positions, and uses 3D M-RoPE coordinates `pos_3d` (if non-null) for QSA + Indexer.
@@ -395,6 +415,23 @@ private:
         }
     };
     std::vector<BatchGraphEntry> batch_graphs_;
+    struct BatchVerifyGraphEntry {
+        int B = 0;
+        uint8_t dense_mask = 0;
+        uint32_t seen = 0;
+        uint64_t ids[MAX_BATCH_DECODE] = {};
+        uint8_t rows[MAX_BATCH_DECODE] = {};
+        cudaGraph_t graph = nullptr;
+        cudaGraphExec_t exec = nullptr;
+        bool matches(const BatchVerifyRequest* reqs, const int* T_arr, int width, uint8_t dmask) const {
+            if (width != B || dmask != dense_mask) return false;
+            for (int i = 0; i < B; ++i)
+                if (ids[i] != reqs[i].model->capture_id_ || rows[i] != static_cast<uint8_t>(T_arr[i]))
+                    return false;
+            return true;
+        }
+    };
+    std::vector<BatchVerifyGraphEntry> batch_verify_graphs_;
     int32_t* d_argmax_batch_ = nullptr;
     int32_t* d_argmax_ = nullptr;
     __nv_bfloat16* d_embed_ = nullptr;         // [max_chunk, 2048]
