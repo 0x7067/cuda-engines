@@ -35,8 +35,8 @@ if [[ ! -d $src/.git ]]; then
 fi
 [[ $(git -C "$src" rev-parse HEAD) == "$rev" ]] || exit 1
 if [[ $suffix == -turbo ]]; then
-    patches=(../../turbo/glimmer-{turbo,w8-attn,mask-free-attn,turbo-plus,q4-attn,u4-prefill}.patch ../../prefix.patch ../../writer.patch)
-    serving=../../turbo/glimmer-serving.patch
+    patches=(../../turbo/glimmer-{turbo,w8-attn,mask-free-attn,turbo-plus,q4-attn,u4-prefill}.patch ../../prefix.patch ../../writer.patch ../../turbo/glimmer-serving.patch)
+    lora=../../turbo/glimmer-lora.patch
     # Later patches overlap earlier hunks. Compose the series in a private
     # index, then check or apply its net diff atomically.
     (
@@ -48,12 +48,12 @@ if [[ $suffix == -turbo ]]; then
             git -C "$src" apply --cached "$patch"
         done
         git -C "$src" diff --cached --binary --no-renames HEAD > "$temp/base.patch"
-        git -C "$src" apply --cached "$serving"
+        git -C "$src" apply --cached "$lora"
         git -C "$src" diff --cached --binary --no-renames HEAD > "$temp/series.patch"
         if ! git -C "$src" apply --reverse --check "$temp/series.patch" 2>/dev/null; then
             # A cached tree may already have the preceding turbo series.
             if git -C "$src" apply --reverse --check "$temp/base.patch" 2>/dev/null; then
-                git -C "$src" apply "$serving"
+                git -C "$src" apply "$lora"
             else
                 git -C "$src" apply "$temp/series.patch"
             fi

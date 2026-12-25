@@ -1,0 +1,845 @@
+diff --git i/ggml/include/ggml.h w/ggml/include/ggml.h
+index fe37da6..b641495 100644
+--- i/ggml/include/ggml.h
++++ w/ggml/include/ggml.h
+@@ -1359,6 +1359,13 @@ extern "C" {
+             struct ggml_tensor  * scale_a,
+             struct ggml_tensor  * scale_b);
+ 
++    // a is a GGML_TYPE_Q4_U matmul: a += scale*b*(a_lora*x) in the same kernels, F16 matrices with an even rank up to 32
++    GGML_API void ggml_mul_mat_set_lora(
++            struct ggml_tensor  * a,
++            struct ggml_tensor  * lora_a,
++            struct ggml_tensor  * lora_b,
++            float                 scale);
++
+     // change the hint of a matrix multiplication
+     GGML_API void ggml_mul_mat_set_hint(
+             struct ggml_tensor * a,
+diff --git i/ggml/src/ggml-cuda/dflash2-attn.cu w/ggml/src/ggml-cuda/dflash2-attn.cu
+index 6d3c04a..176465d 100644
+--- i/ggml/src/ggml-cuda/dflash2-attn.cu
++++ w/ggml/src/ggml-cuda/dflash2-attn.cu
+@@ -282,7 +282,7 @@ static __global__ void __launch_bounds__(256) dflash2_attn_combine_quantize(
+         *(float4 *) dst        = ((const float4 *) v)[0];
+         *(float4 *) (dst + 32) = ((const float4 *) v)[1];
+     }
+-    u4_store(v, nullptr, act, u, token, nu, ncg);
++    u4_store(v, act, u, token, nu, ncg);
+ }
+ 
+ bool ggml_cuda_dflash2_attn_supported(const ggml_tensor * dst) {
+diff --git i/ggml/src/ggml-cuda/dflash2-fuse.cu w/ggml/src/ggml-cuda/dflash2-fuse.cu
+index 4acd765..722fe54 100644
+--- i/ggml/src/ggml-cuda/dflash2-fuse.cu
++++ w/ggml/src/ggml-cuda/dflash2-fuse.cu
+@@ -121,7 +121,7 @@ static __global__ void __launch_bounds__(256) d2_conv_quantize(const d2_conv a,
+         *(float4 *) dst        = v[0] = d2_conv_eval(in[0], a, c, is_res);
+         *(float4 *) (dst + 32) = v[1] = d2_conv_eval(in[1], a, c, is_res);
+     }
+-    u4_store(*(const float (*)[8]) v, nullptr, act, u, c, nu, ncg);
++    u4_store(*(const float (*)[8]) v, act, u, c, nu, ncg);
+ }
+ 
+ static constexpr int D2_LAYERS = 8;
+diff --git i/ggml/src/ggml-cuda/smallops-kernels.cuh w/ggml/src/ggml-cuda/smallops-kernels.cuh
+index e64d6a6..535d70b 100644
+--- i/ggml/src/ggml-cuda/smallops-kernels.cuh
++++ w/ggml/src/ggml-cuda/smallops-kernels.cuh
+@@ -229,14 +229,14 @@ static __global__ void __launch_bounds__(1024) smallops_norm_add_norm_u4(
+     for (int i = 0; i < 8; ++i) {
+         a[i] *= f2[i];
+     }
+-    u4_quant(a, s2, nullptr, act[u*ncg + row/8], row%8);
++    u4_quant(a, s2, act[u*ncg + row/8], row%8);
+ }
+ 
+ // smallops_attn_combine for a matmul with Q4_U weights that reads the result: one warp per head, then one per unit of 256 values = 2 heads
+ template <int P>
+ __launch_bounds__(256, 1)
+ static __global__ void smallops_attn_combine_u4(
+-        const float4 * parts, const float2 * meta, const float4 * gate, const float * lora_a, u4_act<P> * act,
++        const float4 * parts, const float2 * meta, const float4 * gate, u4_act<P> * act,
+         const int n_rows, const int n_chunks, const int ncg) {
+     ggml_cuda_pdl_sync();
+     const int lane = threadIdx.x, warp = threadIdx.y, head0 = blockIdx.x*8;
+@@ -253,6 +253,6 @@ static __global__ void smallops_attn_combine_u4(
+         float v[8];
+         ((float4 *) v)[0] = y[0];
+         ((float4 *) v)[1] = y[8];
+-        u4_quant(v, 1.0f, lora_a ? lora_a + u*256 : nullptr, act[u*ncg + row/8], row%8);
++        u4_quant(v, 1.0f, act[u*ncg + row/8], row%8);
+     }
+ }
+diff --git i/ggml/src/ggml-cuda/smallops.cu w/ggml/src/ggml-cuda/smallops.cu
+index 808accb..c5f7490 100644
+--- i/ggml/src/ggml-cuda/smallops.cu
++++ w/ggml/src/ggml-cuda/smallops.cu
+@@ -397,7 +397,7 @@ static int so_fuse_attn(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgr
+             const ggml_cuda_kernel_launch_params params_c(dim3((n_heads + 7)/8, 1, 1), dim3(32, 8, 1), 0, stream);
+             ggml_cuda_u4_dispatch(act.ptr, [&](auto * a, auto planes) {
+                 ggml_cuda_kernel_launch(smallops_attn_combine_u4<planes()>, params_c,
+-                    (const float4 *) parts.ptr, meta.ptr, (const float4 *) m.gate->data, plan.lora_a, a, n_rows, n_chunks, plan.ncg);
++                    (const float4 *) parts.ptr, meta.ptr, (const float4 *) m.gate->data, a, n_rows, n_chunks, plan.ncg);
+             });
+             ggml_cuda_u4_launch(ctx, plan, act.ptr);
+             return plan.last;
+@@ -433,7 +433,7 @@ static int so_fuse_attn(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgr
+         const ggml_cuda_kernel_launch_params params_c(dim3((n_heads + 7)/8, 1, 1), dim3(32, 8, 1), 0, stream);
+         ggml_cuda_u4_dispatch(act.ptr, [&](auto * a, auto planes) {
+             ggml_cuda_kernel_launch(smallops_attn_combine_u4<planes()>, params_c,
+-                (const float4 *) parts.ptr, meta.ptr, (const float4 *) m.gate->data, plan.lora_a, a, n_rows, n_chunks, plan.ncg);
++                (const float4 *) parts.ptr, meta.ptr, (const float4 *) m.gate->data, a, n_rows, n_chunks, plan.ncg);
+         });
+         ggml_cuda_u4_launch(ctx, plan, act.ptr);
+         return plan.last;
+@@ -453,7 +453,7 @@ static int so_fuse_norms(ggml_backend_cuda_context & ctx, const ggml_cgraph * cg
+         return 0;
+     }
+     ggml_cuda_u4_plan plan;
+-    if (so_plan_weights(cgraph, m.last, m.out, plan) && !plan.lora_a) {
++    if (so_plan_weights(cgraph, m.last, m.out, plan)) {
+         ggml_cuda_pool_alloc<char> act(ctx.pool(), ggml_cuda_u4_act_size(plan));
+         int lines;
+         const u4_first first = ggml_cuda_u4_first(plan, lines);
+diff --git i/ggml/src/ggml-cuda/u4-kernels.cuh w/ggml/src/ggml-cuda/u4-kernels.cuh
+index 5042548..6777b0d 100644
+--- i/ggml/src/ggml-cuda/u4-kernels.cuh
++++ w/ggml/src/ggml-cuda/u4-kernels.cuh
+@@ -17,7 +17,22 @@ template <int P>
+ struct u4_act {
+     int4   q[P][2][32]; // B fragments: plane, values 0-127 or 128-255, lane
+     float4 s[4];        // lane % 4, for the columns 2t and 2t + 1: both scales, both sums of the values
+-    float2 la[4];       // and the dot products with the LoRA A vector
++};
++
++static constexpr int U4_LORA_RANK  = 32;
++static constexpr int U4_LORA_UNITS = 8; // units per block of u4_lora_project
++
++// Low-rank deltas of the matrices of a plan: dst += scale*b*(a*x). u4_lora_project multiplies a with the quantized activations,
++// u4_lora_expand multiplies b with that and u4_mul_mat adds the result to the rows it writes, before the activation function.
++struct u4_lora {
++    const half * a[U4_MAX_MATS];     // [rank][256*nu], nullptr: no delta for this matrix
++    const half * b[U4_MAX_MATS];     // [rows][rank]
++    half       * delta[U4_MAX_MATS]; // [ncol][rows]
++    float      * part;               // [ncol][n][rank][parts], a*x of U4_LORA_UNITS units
++    float        scale[U4_MAX_MATS];
++    int          rank;               // 0: no deltas
++    int          n;                  // matrices
++    int          parts;
+ };
+ 
+ // matrices with the same activations: the rows of all of them are one index space
+@@ -26,6 +41,7 @@ struct u4_mats {
+     float      * dst[U4_MAX_MATS];
+     int          tiles[U4_MAX_MATS]; // rows/16
+     int          n;
++    u4_lora      lora;
+ 
+     // part: the product of some units plus an estimate of the others, and the largest result of each block (64 rows) for each column
+     struct u4_max       * maxima; // [blocks, ncol]
+@@ -77,9 +93,9 @@ static __device__ __forceinline__ int u4_offset(const int lane) {
+ }
+ 
+ template <int P>
+-static __device__ __forceinline__ void u4_quant(const float (&v)[8], const float scale, const float * lora_a, u4_act<P> & y, const int n) {
++static __device__ __forceinline__ void u4_quant(const float (&v)[8], const float scale, u4_act<P> & y, const int n) {
+     const int lane = threadIdx.x, j = lane/8, word = (lane/4)%2, t = lane%4;
+-    float amax = 0.0f, la = 0.0f;
++    float amax = 0.0f;
+ #pragma unroll
+     for (int i = 0; i < 8; i++) {
+         amax = fmaxf(amax, fabsf(v[i]));
+@@ -96,14 +112,9 @@ static __device__ __forceinline__ void u4_quant(const float (&v)[8], const float
+         q[i] = (int) rintf(v[i]*is);
+         sum += q[i];
+     }
+-    if (lora_a) {
+-        const float4 a = *(const float4 *) (lora_a + u4_offset(lane)), b = *(const float4 *) (lora_a + u4_offset(lane) + 32);
+-        la = v[0]*a.x + v[1]*a.y + v[2]*a.z + v[3]*a.w + v[4]*b.x + v[5]*b.y + v[6]*b.z + v[7]*b.w;
+-    }
+ #pragma unroll
+     for (int o = 16; o > 0; o >>= 1) {
+         sum += __shfl_xor_sync(0xFFFFFFFF, sum, o);
+-        la  += __shfl_xor_sync(0xFFFFFFFF, la,  o);
+     }
+     // byte i of word p: plane p of q[i] (low) and q[i + 4] (high)
+     uint32_t even[4], odd[4];
+@@ -123,20 +134,19 @@ static __device__ __forceinline__ void u4_quant(const float (&v)[8], const float
+         float * s01 = (float *) &y.s[n/2] + n%2;
+         s01[0] = scale*s;
+         s01[2] = scale*s*(float) sum;
+-        ((float *) y.la)[n] = scale*la;
+     }
+ }
+ 
+ // act: [set of ncg column groups][unit][column group], a set is what one block of the mul_mat kernel reads.
+ template <int P>
+-static __device__ __forceinline__ void u4_store(const float (&v)[8], const float * lora_a, u4_act<P> * act, const int u, const int c, const int nu, const int ncg) {
++static __device__ __forceinline__ void u4_store(const float (&v)[8], u4_act<P> * act, const int u, const int c, const int nu, const int ncg) {
+     const int cg = c/8;
+-    u4_quant(v, 1.0f, lora_a ? lora_a + u*256 : nullptr, act[((int64_t) (cg/ncg)*nu + u)*ncg + cg%ncg], c%8);
++    u4_quant(v, 1.0f, act[((int64_t) (cg/ncg)*nu + u)*ncg + cg%ncg], c%8);
+ }
+ 
+ template <int P>
+ static __global__ void __launch_bounds__(256) u4_quantize(
+-        const float * x, const int64_t stride, const float * lora_a, u4_act<P> * act, const int nu, const int ncg, const int ncol) {
++        const float * x, const int64_t stride, u4_act<P> * act, const int nu, const int ncg, const int ncol) {
+     const int u = blockIdx.x, c = blockIdx.y*8 + threadIdx.y;
+     float v[8] = {};
+     if (c < ncol) {
+@@ -144,7 +154,194 @@ static __global__ void __launch_bounds__(256) u4_quantize(
+         ((float4 *) v)[0] = *(const float4 *) x;
+         ((float4 *) v)[1] = *(const float4 *) (x + 32);
+     }
+-    u4_store(v, lora_a, act, u, c, nu, ncg);
++    u4_store(v, act, u, c, nu, ncg);
++}
++
++static __device__ __forceinline__ void u4_mma_f16(float (&c)[4], const uint2 a0, const uint2 a1, const half2 b0, const half2 b1) {
++    asm("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%0,%1,%2,%3};"
++        : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
++        : "r"(a0.x), "r"(a1.x), "r"(a0.y), "r"(a1.y), "r"(*(const uint32_t *) &b0), "r"(*(const uint32_t *) &b1));
++}
++
++// 4 values of a lane. The compiler keeps the order of these loads, so all of a batch wait for memory together. With plain loads
++// it puts each one in front of its use, which costs a miss per step.
++static __device__ __forceinline__ uint32_t u4_load_half2(const half * p) {
++    uint32_t v;
++    asm volatile("ld.global.b32 %0, [%1];" : "=r"(v) : "l"(p));
++    return v;
++}
++
++static __device__ __forceinline__ uint2 u4_load_half4(const half * p) {
++    uint2 v;
++    asm volatile("ld.global.v2.b32 {%0,%1}, [%2];" : "=r"(v.x), "=r"(v.y) : "l"(p));
++    return v;
++}
++
++// a*x of one matrix for 8 columns and U4_LORA_UNITS units. The activations come from the B fragments of the INT4 MMA. A lane has 4 successive
++// ones of each 16. The FP16 MMA expects 2 pairs that are 8 apart, but any order gives the same sum if both operands use it.
++template <int P>
++static __global__ void __launch_bounds__(256) u4_lora_project(
++        const __grid_constant__ u4_lora lora, const u4_act<P> * act, const int nu, const int ncg, const int ncol) {
++    const int lane = threadIdx.x, g = lane/4, t = lane%4, iw = threadIdx.y, cg = blockIdx.x, m = blockIdx.y, part = blockIdx.z;
++    if (!lora.a[m]) {
++        return;
++    }
++    __shared__ float sh[8][8][32];
++    float sum[2][4] = {};
++    if (const int u = part*U4_LORA_UNITS + iw; u < nu) {
++        const u4_act<P> & y = act[((int64_t) (cg/ncg)*nu + u)*ncg + cg%ncg];
++        uint2 w[2][2][16] = {};
++#pragma unroll
++        for (int h = 0; h < 4; h++) {
++            const int r = h*8 + g;
++            if (r < lora.rank) {
++                const half * a = lora.a[m] + ((int64_t) r*nu + u)*256 + t*4;
++#pragma unroll
++                for (int k = 0; k < 16; k++) {
++                    w[h/2][h%2][k] = u4_load_half4(a + k*16);
++                }
++            }
++        }
++        half2 x[16][2];
++#pragma unroll
++        for (int i = 0; i < 8; i++) { // 64 values, word
++            const int j = i/2;
++            uint32_t q[P];
++#pragma unroll
++            for (int p = 0; p < P; p++) {
++                q[p] = ((const uint32_t *) &y.q[p][j/2][lane])[2*(j%2) + i%2];
++            }
++#pragma unroll
++            for (int hi = 0; hi < 2; hi++) {
++                constexpr uint32_t mask = 0x0F0F0F0F;
++                const auto bytes = [&](const uint32_t l, const uint32_t h) {
++                    return hi ? ((l >> 4) & mask) | (h & ~mask) : (l & mask) | ((h & mask) << 4);
++                };
++                const uint32_t low = bytes(q[0], q[1]), high = bytes(q[2], P == 4 ? q[P - 1] : 0);
++#pragma unroll
++                for (int k = 0; k < 2; k++) {
++                    constexpr int shift = 32 - 4*P;
++                    const uint32_t v = __byte_perm(low, high, k ? 0x7362 : 0x5140);
++                    x[j*4 + hi*2 + i%2][k] = __floats2half2_rn((float) ((int) (v << shift) >> shift), (float) ((int) ((v >> 16) << shift) >> shift));
++                }
++            }
++        }
++        const float4 s = y.s[t];
++#pragma unroll
++        for (int r0 = 0; r0 < 2; r0++) {
++            if (r0*16 >= lora.rank) {
++                break;
++            }
++            float c[4] = {};
++#pragma unroll
++            for (int k = 0; k < 16; k++) {
++                u4_mma_f16(c, w[r0][0][k], w[r0][1][k], x[k][0], x[k][1]);
++            }
++#pragma unroll
++            for (int i = 0; i < 4; i++) {
++                sum[r0][i] += c[i]*(i%2 ? s.y : s.x);
++            }
++        }
++    }
++#pragma unroll
++    for (int i = 0; i < 8; i++) {
++        sh[iw][i][lane] = sum[i/4][i%4];
++    }
++    __syncthreads();
++    // one warp per 4 values
++    if (iw < 2 && iw*16 < lora.rank) {
++#pragma unroll
++        for (int i = 0; i < 4; i++) {
++            float f = 0.0f;
++#pragma unroll
++            for (int w = 0; w < 8; w++) {
++                f += sh[w][iw*4 + i][lane];
++            }
++            const int r = iw*16 + i/2*8 + g, col = cg*8 + 2*t + i%2;
++            if (r < lora.rank && col < ncol) {
++                lora.part[((int64_t) (col*lora.n + m)*lora.rank + r)*lora.parts + part] = f;
++            }
++        }
++    }
++}
++
++// b*(a*x) for 16*U4_LORA_TILES rows of one matrix and 16 columns, one warp per 16 rows
++static constexpr int U4_LORA_TILES = 8;
++
++static __global__ void __launch_bounds__(32*U4_LORA_TILES) u4_lora_expand(const __grid_constant__ u4_mats mats, const int ncol) {
++    const u4_lora & lora = mats.lora;
++    const int lane = threadIdx.x%32, g = lane/4, t = lane%4, col0 = blockIdx.x*16;
++    int m = 0, tile = blockIdx.y;
++    while (tile >= (mats.tiles[m] + U4_LORA_TILES - 1)/U4_LORA_TILES) {
++        tile -= (mats.tiles[m++] + U4_LORA_TILES - 1)/U4_LORA_TILES;
++    }
++    tile = tile*U4_LORA_TILES + threadIdx.x/32;
++    if (!lora.a[m]) {
++        return;
++    }
++    uint2 w[2][2] = {};
++#pragma unroll
++    for (int h = 0; h < 2; h++) {
++        const half * b = lora.b[m] + ((int64_t) min(tile, mats.tiles[m] - 1)*16 + h*8 + g)*lora.rank + t*4;
++#pragma unroll
++        for (int k = 0; k < 2; k++) {
++            w[h][k].x = k*16 + t*4     < lora.rank ? u4_load_half2(b + k*16)     : 0; // rows are aligned to 4 bytes
++            w[h][k].y = k*16 + t*4 + 2 < lora.rank ? u4_load_half2(b + k*16 + 2) : 0;
++        }
++    }
++
++    // a*x in units of a power of two per column, or it could leave the range of FP16
++    __shared__ half ax[16][U4_LORA_RANK];
++    __shared__ float unit[16];
++    if (threadIdx.x < 16*8) {
++        const int c = threadIdx.x/8, col = col0 + c;
++        float f[U4_LORA_RANK/8] = {}, top = 0.0f;
++#pragma unroll
++        for (int k = 0; k < U4_LORA_RANK/8; k++) {
++            const int r = k*8 + threadIdx.x%8;
++            if (r < lora.rank && col < ncol) {
++                for (int p = 0; p < lora.parts; p++) {
++                    f[k] += lora.part[((int64_t) (col*lora.n + m)*lora.rank + r)*lora.parts + p];
++                }
++            }
++            top = fmaxf(top, fabsf(f[k]));
++        }
++#pragma unroll
++        for (int o = 1; o < 8; o *= 2) {
++            top = fmaxf(top, __shfl_xor_sync(0xFFFFFFFF, top, o));
++        }
++        const uint32_t e = __float_as_uint(top) & 0x7F800000; // 2^floor(log2(top))
++        const float    s = top > 1e-30f ? __uint_as_float(e) : 1.0f;
++#pragma unroll
++        for (int k = 0; k < U4_LORA_RANK/8; k++) {
++            ax[c][k*8 + threadIdx.x%8] = __float2half(f[k]/s);
++        }
++        if (threadIdx.x%8 == 0) {
++            unit[c] = s;
++        }
++    }
++    __syncthreads();
++    if (tile >= mats.tiles[m]) {
++        return;
++    }
++#pragma unroll
++    for (int cg = 0; cg < 2; cg++) {
++        float c[4] = {};
++#pragma unroll
++        for (int k = 0; k < 2; k++) {
++            if (k*16 < lora.rank) {
++                const half2 * x = (const half2 *) &ax[cg*8 + g][k*16 + t*4];
++                u4_mma_f16(c, w[0][k], w[1][k], x[0], x[1]);
++            }
++        }
++#pragma unroll
++        for (int i = 0; i < 4; i++) {
++            const int o = cg*8 + 2*t + i%2;
++            if (col0 + o < ncol) {
++                lora.delta[m][((int64_t) (col0 + o)*mats.tiles[m] + tile)*16 + g + i/2*8] = __float2half(lora.scale[m]*unit[o]*c[i]);
++            }
++        }
++    }
+ }
+ 
+ // The first weights a matmul loads: units 0 .. units - 1 of the first tiles. The kernel in front of it brings them into L2,
+@@ -196,11 +393,11 @@ static __device__ __forceinline__ void u4_mma(int (&c)[4], const int4 & a, const
+ 
+ // Block: ncg column groups and nv*nt tiles of 16 rows, nt tiles per warp share the activation loads. The nw warps of a tile group split the units.
+ // swiglu: dst = silu(mat 0)*(mat 1), half of the nt tiles belong to each matrix.
+-// lora:   dst += lora_b*(lora_a*x), only with one matrix.
++// lora:   dst += scale*b*(a*x) for each matrix, before the activation function
+ // clamp:  no effect on the result. It stops the compiler from keeping a pointer per load, which decides how many blocks fit into an SM.
+ template <int P, int ncg, int nt, int nw, int nv, bool clamp, bool swiglu, bool lora, bool part = false>
+ static __global__ void __launch_bounds__(nw*nv*32) u4_mul_mat(
+-        const __grid_constant__ u4_mats mats, const u4_act<P> * act, const float * lora_b, const float lora_scale, const int nu, const int ncol) {
++        const __grid_constant__ u4_mats mats, const u4_act<P> * act, const int nu, const int ncol) {
+     extern __shared__ float shmem[];
+     constexpr int nr = swiglu ? nt/2 : nt;
+     constexpr int ns = nt*ncg*4;
+@@ -219,7 +416,6 @@ static __global__ void __launch_bounds__(nw*nv*32) u4_mul_mat(
+     const int4     * xq[nt];
+     const uint32_t * xd[nt];
+     const uint8_t  * xm[nt];
+-    float lb[nt][2];
+ #pragma unroll
+     for (int k = 0; k < nt; k++) {
+         const int     tile = min(tile0 + k%nr, tiles - 1);
+@@ -229,10 +425,6 @@ static __global__ void __launch_bounds__(nw*nv*32) u4_mul_mat(
+         xq[k] = (const int4     *) w + (int64_t) tile*nu*128 + lane;
+         xd[k] = (const uint32_t *) (w + size*128) + i;
+         xm[k] = (const uint8_t  *) (w + size*132) + i;
+-        if constexpr (lora) {
+-            lb[k][0] = lora_scale*lora_b[tile*16 + g];
+-            lb[k][1] = lora_scale*lora_b[tile*16 + g + 8];
+-        }
+     }
+ 
+     float sum[nt][ncg][4];
+@@ -275,10 +467,6 @@ static __global__ void __launch_bounds__(nw*nv*32) u4_mul_mat(
+                 b[p][1] = y.q[p][1][lane];
+             }
+             const float4 s = y.s[t];
+-            float2 la;
+-            if constexpr (lora) {
+-                la = y.la[t];
+-            }
+ #pragma unroll
+             for (int k = 0; k < nt; k++) {
+                 int q[4] = {0, 0, 0, 0};
+@@ -302,9 +490,6 @@ static __global__ void __launch_bounds__(nw*nv*32) u4_mul_mat(
+                 for (int i = 0; i < 4; i++) {
+                     float & f = sum[k][c][i];
+                     f += d[k][i/2]*((i%2 ? s.y : s.x)*(float) q[i]) + m[k][i/2]*(i%2 ? s.w : s.z);
+-                    if constexpr (lora) {
+-                        f += lb[k][i/2]*(i%2 ? la.y : la.x);
+-                    }
+                 }
+             }
+         }
+@@ -341,6 +526,20 @@ static __global__ void __launch_bounds__(nw*nv*32) u4_mul_mat(
+         }
+     }
+ 
++    if constexpr (lora) {
++#pragma unroll
++        for (int k = 0; k < nt; k++) {
++            const half * delta = mats.lora.delta[swiglu ? k/nr : im];
++            if (delta) {
++#pragma unroll
++                for (int i = 0; i < 4*ncg; i++) {
++                    const int col = min(8*(blockIdx.x*ncg + i/4) + 2*t + i%2, ncol - 1);
++                    sum[k][i/4][i%4] += __half2float(delta[((int64_t) col*tiles + min(tile0 + k%nr, tiles - 1))*16 + g + i%4/2*8]);
++                }
++            }
++        }
++    }
++
+     float * dst = mats.dst[im];
+ #pragma unroll
+     for (int k = 0; k < nr; k++) {
+diff --git i/ggml/src/ggml-cuda/u4.cu w/ggml/src/ggml-cuda/u4.cu
+index 1d5a44d..53ab45f 100644
+--- i/ggml/src/ggml-cuda/u4.cu
++++ w/ggml/src/ggml-cuda/u4.cu
+@@ -49,7 +49,7 @@ int ggml_cuda_u4_planes() {
+ 
+ template <int P>
+ struct u4_kernel {
+-    void (*fn)(u4_mats, const u4_act<P> *, const float *, float, int, int);
++    void (*fn)(u4_mats, const u4_act<P> *, int, int);
+     int ncg;
+     int tiles;
+     int warps;
+@@ -72,41 +72,28 @@ static int u4_ncg(const int ncol, const bool swiglu) {
+ }
+ 
+ // fastest configurations on an RTX 3090
+-template <int P>
+-static u4_kernel<P> u4_select(const int ncol, const bool swiglu, const bool lora) {
++template <int P, bool lora>
++static u4_kernel<P> u4_select(const int ncol, const bool swiglu) {
+     constexpr bool p3 = P == 3;
+     if (swiglu) {
+         switch (u4_ncg(ncol, swiglu)) {
+-            case 1:  return u4_get_kernel<P, 1, 2, p3 ? 2 : 4, 1, false, true, false>();
+-            case 2:  return u4_get_kernel<P, 2, 4, 2, 1, true,  true, false>();
+-            case 3:  return u4_get_kernel<P, 3, 4, 2, 1, true,  true, false>();
+-            default: return ncol > 32 ? u4_get_kernel<P, 4, 4, 1, 4, false, true, false>() :
+-                                        u4_get_kernel<P, 4, p3 ? 4 : 2, p3 ? 2 : 3, 1, p3, true, false>();
+-        }
+-    }
+-    if (lora) {
+-        switch (u4_ncg(ncol, swiglu)) {
+-            case 1:  return u4_get_kernel<P, 1, p3 ? 1 : 2, p3 ? 2 : 4, 1, false, false, true>();
+-            case 2:  return u4_get_kernel<P, 2, 2, p3 ? 3 : 4, 1, !p3,   false, true>();
+-            case 3:  return u4_get_kernel<P, 3, 2, 4, 1, true,  false, true>();
+-            case 4:
+-                if (ncol <= 32) {
+-                    return u4_get_kernel<P, 4, p3 ? 3 : 2, 4, 1, true, false, true>();
+-                }
+-                [[fallthrough]];
+-            default: return u4_get_kernel<P, p3 ? 4 : 8, p3 ? 3 : 2, p3 ? 1 : 2, p3 ? 4 : 2, p3, false, true>();
++            case 1:  return u4_get_kernel<P, 1, 2, p3 ? 2 : 4, 1, false, true, lora>();
++            case 2:  return u4_get_kernel<P, 2, 4, 2, 1, true,  true, lora>();
++            case 3:  return u4_get_kernel<P, 3, 4, 2, 1, true,  true, lora>();
++            default: return ncol > 32 ? u4_get_kernel<P, 4, 4, 1, 4, false, true, lora>() :
++                                        u4_get_kernel<P, 4, p3 ? 4 : 2, p3 ? 2 : 3, 1, p3, true, lora>();
+         }
+     }
+     switch (u4_ncg(ncol, swiglu)) {
+-        case 1:  return u4_get_kernel<P, 1, 1, 2, 1, false, false, false>();
+-        case 2:  return u4_get_kernel<P, 2, p3 ? 2 : 4, p3 ? 3 : 4, 1, !p3, false, false>();
+-        case 3:  return u4_get_kernel<P, 3, 4, 4, 1, true,  false, false>();
++        case 1:  return u4_get_kernel<P, 1, 1, 2, 1, false, false, lora>();
++        case 2:  return u4_get_kernel<P, 2, p3 ? 2 : 4, p3 ? 3 : 4, 1, !p3, false, lora>();
++        case 3:  return u4_get_kernel<P, 3, 4, 4, 1, true,  false, lora>();
+         case 4:
+             if (ncol <= 32) {
+-                return u4_get_kernel<P, 4, p3 ? 2 : 4, p3 ? 3 : 4, 1, p3, false, false>();
++                return u4_get_kernel<P, 4, p3 ? 2 : 4, p3 ? 3 : 4, 1, p3, false, lora>();
+             }
+             [[fallthrough]];
+-        default: return u4_get_kernel<P, p3 ? 4 : 8, p3 ? 3 : 2, p3 ? 1 : 2, p3 ? 4 : 2, p3, false, false>();
++        default: return u4_get_kernel<P, p3 ? 4 : 8, p3 ? 3 : 2, p3 ? 1 : 2, p3 ? 4 : 2, p3, false, lora>();
+     }
+ }
+ 
+@@ -117,11 +104,20 @@ static u4_kernel<P> u4_select(const ggml_cuda_u4_plan & plan) {
+     if constexpr (P == 3) {
+         if (plan.ncol == 512 && (plan.nu == 78 || plan.nu == 16) &&
+                 plan.mats.n == 1 && plan.mats.tiles[0] == 6656/16 &&
+-                !plan.mats.n_units && !plan.swiglu && !plan.lora_a) {
+-            return u4_get_kernel<P, 4, 3, 1, 7, true, false, false>();
++                !plan.mats.n_units && !plan.swiglu) {
++            return plan.mats.lora.rank ? u4_get_kernel<P, 4, 3, 1, 7, true, false, true>() : u4_get_kernel<P, 4, 3, 1, 7, true, false, false>();
+         }
+     }
+-    return plan.mats.n_units ? u4_get_kernel<P, 2, 4, 4, 1, true, false, false, true>() : u4_select<P>(plan.ncol, plan.swiglu, plan.lora_a != nullptr);
++    if (plan.mats.n_units) {
++        return u4_get_kernel<P, 2, 4, 4, 1, true, false, false, true>();
++    }
++    return plan.mats.lora.rank ? u4_select<P, true>(plan.ncol, plan.swiglu) : u4_select<P, false>(plan.ncol, plan.swiglu);
++}
++
++static bool u4_lora_supported(const ggml_tensor * op) {
++    const ggml_tensor * a = op->src[4], * b = op->src[5];
++    return (!a && !b) || (a && b && a->type == GGML_TYPE_F16 && b->type == GGML_TYPE_F16 && ggml_is_contiguous(a) && ggml_is_contiguous(b) &&
++        a->ne[1] <= U4_LORA_RANK && a->ne[1] % 2 == 0);
+ }
+ 
+ bool ggml_cuda_u4_supported(const ggml_tensor * op) {
+@@ -130,21 +126,7 @@ bool ggml_cuda_u4_supported(const ggml_tensor * op) {
+     return op->op == GGML_OP_MUL_MAT && w->type == GGML_TYPE_Q4_U && w->view_src == nullptr && w->ne[1] % 16 == 0 && w->ne[2]*w->ne[3] == 1 &&
+         op->src[2] == nullptr && op->src[3] == nullptr &&
+         x->type == GGML_TYPE_F32 && x->nb[0] == sizeof(float) && x->nb[1] % 16 == 0 && (x->ne[2]*x->ne[3] == 1 || ggml_is_contiguous(x)) &&
+-        op->type == GGML_TYPE_F32 && ggml_is_contiguous(op);
+-}
+-
+-void ggml_cuda_u4_launch(ggml_backend_cuda_context & ctx, const ggml_cuda_u4_plan & plan, const void * act) {
+-    ggml_cuda_u4_dispatch(act, [&](auto * a, auto planes) {
+-        const auto k = u4_select<planes()>(plan);
+-        const int nsets = (plan.ncol + 8*k.ncg - 1)/(8*k.ncg);
+-        int blocks = 0;
+-        for (int i = 0; i < (plan.swiglu ? 1 : plan.mats.n); ++i) {
+-            blocks += (plan.mats.tiles[i] + k.tiles - 1)/k.tiles;
+-        }
+-        k.fn<<<dim3(nsets, blocks), dim3(32, k.warps), k.nbytes_shared, ctx.stream()>>>(
+-            plan.mats, a, plan.lora_b, plan.lora_scale, plan.nu, plan.ncol);
+-        CUDA_CHECK(cudaGetLastError());
+-    });
++        op->type == GGML_TYPE_F32 && ggml_is_contiguous(op) && u4_lora_supported(op);
+ }
+ 
+ u4_first ggml_cuda_u4_first(const ggml_cuda_u4_plan & plan, int & lines) {
+@@ -166,25 +148,82 @@ static void u4_set_x(ggml_cuda_u4_plan & plan, const ggml_tensor * x) {
+     plan.nu   = x->ne[0]/256;
+     plan.ncol = ggml_nrows(x);
+     plan.ncg  = plan.mats.n_units ? 2 : u4_ncg(plan.ncol, plan.swiglu);
++    plan.mats.lora.n     = plan.mats.n;
++    plan.mats.lora.parts = (plan.nu + U4_LORA_UNITS - 1)/U4_LORA_UNITS;
+ }
+ 
+ static int u4_groups(const ggml_cuda_u4_plan & plan) { // groups of 8 columns in all sets
+     return (plan.ncol + 8*plan.ncg - 1)/(8*plan.ncg)*plan.ncg;
+ }
+ 
+-size_t ggml_cuda_u4_act_size(const ggml_cuda_u4_plan & plan) {
++static size_t u4_act_bytes(const ggml_cuda_u4_plan & plan) {
+     return (size_t) plan.nu*u4_groups(plan)*(ggml_cuda_u4_planes() == 3 ? sizeof(u4_act<3>) : sizeof(u4_act<4>));
+ }
+ 
++static size_t u4_part_bytes(const ggml_cuda_u4_plan & plan) {
++    const u4_lora & lora = plan.mats.lora;
++    return (size_t) plan.ncol*lora.n*lora.rank*lora.parts*sizeof(float);
++}
++
++static size_t u4_delta_bytes(const ggml_cuda_u4_plan & plan, const int i) {
++    return plan.mats.lora.a[i] ? (size_t) plan.ncol*plan.mats.tiles[i]*16*sizeof(half) : 0;
++}
++
++size_t ggml_cuda_u4_act_size(const ggml_cuda_u4_plan & plan) {
++    size_t size = u4_act_bytes(plan) + u4_part_bytes(plan);
++    for (int i = 0; i < plan.mats.n; ++i) {
++        size += u4_delta_bytes(plan, i);
++    }
++    return size;
++}
++
++static void u4_bind(ggml_cuda_u4_plan & plan, void * act) {
++    char * p = (char *) act + u4_act_bytes(plan);
++    plan.mats.lora.part = (float *) p;
++    p += u4_part_bytes(plan);
++    for (int i = 0; i < plan.mats.n; ++i) {
++        const size_t size = u4_delta_bytes(plan, i);
++        plan.mats.lora.delta[i] = size ? (half *) p : nullptr;
++        p += size;
++    }
++}
++
++void ggml_cuda_u4_launch(ggml_backend_cuda_context & ctx, ggml_cuda_u4_plan plan, void * act) {
++    u4_bind(plan, act);
++    if (const u4_lora & lora = plan.mats.lora; lora.rank) {
++        ggml_cuda_u4_dispatch(act, [&](auto * a, auto planes) {
++            u4_lora_project<planes()><<<dim3((plan.ncol + 7)/8, lora.n, lora.parts), dim3(32, 8), 0, ctx.stream()>>>(lora, a, plan.nu, plan.ncg, plan.ncol);
++        });
++        CUDA_CHECK(cudaGetLastError());
++        int blocks = 0;
++        for (int i = 0; i < lora.n; ++i) {
++            blocks += (plan.mats.tiles[i] + U4_LORA_TILES - 1)/U4_LORA_TILES;
++        }
++        u4_lora_expand<<<dim3((plan.ncol + 15)/16, blocks), 32*U4_LORA_TILES, 0, ctx.stream()>>>(plan.mats, plan.ncol);
++        CUDA_CHECK(cudaGetLastError());
++    }
++    ggml_cuda_u4_dispatch(act, [&](auto * a, auto planes) {
++        const auto k = u4_select<planes()>(plan);
++        const int nsets = (plan.ncol + 8*k.ncg - 1)/(8*k.ncg);
++        int blocks = 0;
++        for (int i = 0; i < (plan.swiglu ? 1 : plan.mats.n); ++i) {
++            blocks += (plan.mats.tiles[i] + k.tiles - 1)/k.tiles;
++        }
++        k.fn<<<dim3(nsets, blocks), dim3(32, k.warps), k.nbytes_shared, ctx.stream()>>>(
++            plan.mats, a, plan.nu, plan.ncol);
++        CUDA_CHECK(cudaGetLastError());
++    });
++}
++
+ // The activations are quantized before dst is written, so dst can overlap src1.
+-static void u4_run(ggml_backend_cuda_context & ctx, const ggml_cuda_u4_plan & plan, const ggml_cuda_u4_source * source = nullptr) {
++static void u4_run(ggml_backend_cuda_context & ctx, ggml_cuda_u4_plan & plan, const ggml_cuda_u4_source * source = nullptr) {
+     ggml_cuda_pool_alloc<char> act(ctx.pool(), ggml_cuda_u4_act_size(plan));
+     if (source) {
+         (*source)(act.get(), plan.nu, plan.ncg, u4_groups(plan));
+     } else {
+         ggml_cuda_u4_dispatch(act.get(), [&](auto * a, auto planes) {
+             u4_quantize<planes()><<<dim3(plan.nu, u4_groups(plan)), dim3(32, 8), 0, ctx.stream()>>>(
+-                (const float *) plan.x->data, plan.x->nb[1]/sizeof(float), plan.lora_a, a, plan.nu, plan.ncg, plan.ncol);
++                (const float *) plan.x->data, plan.x->nb[1]/sizeof(float), a, plan.nu, plan.ncg, plan.ncol);
+         });
+     }
+     ggml_cuda_u4_launch(ctx, plan, act.get());
+@@ -194,6 +233,12 @@ static void u4_add(u4_mats & mats, const ggml_tensor * mm, const ggml_tensor * d
+     mats.w    [mats.n] = (const char *) mm->src[0]->data;
+     mats.dst  [mats.n] = (float *) dst->data;
+     mats.tiles[mats.n] = mm->src[0]->ne[1]/16;
++    if (const ggml_tensor * a = mm->src[4]) {
++        mats.lora.a    [mats.n] = (const half *) a->data;
++        mats.lora.b    [mats.n] = (const half *) mm->src[5]->data;
++        mats.lora.scale[mats.n] = ggml_get_op_params_f32(mm, 3);
++        mats.lora.rank          = a->ne[1];
++    }
+     mats.n++;
+ }
+ 
+@@ -228,16 +273,16 @@ void ggml_cuda_u4_mul_vec(cudaStream_t stream, const ggml_tensor * w, const floa
+     char * act;
+     CUDA_CHECK(cudaMalloc(&act, nu*sizeof(u4_act<4>)));
+     ggml_cuda_u4_dispatch(act, [&](auto * a, auto planes) {
+-        const auto k = u4_select<planes()>(1, false, false);
+-        u4_quantize<planes()><<<dim3(nu, 1), dim3(32, 8), 0, stream>>>(x, w->ne[0], nullptr, a, nu, 1, 1);
+-        k.fn<<<dim3(1, (tiles + k.tiles - 1)/k.tiles), dim3(32, k.warps), k.nbytes_shared, stream>>>(mats, a, nullptr, 0.0f, nu, 1);
++        const auto k = u4_select<planes(), false>(1, false);
++        u4_quantize<planes()><<<dim3(nu, 1), dim3(32, 8), 0, stream>>>(x, w->ne[0], a, nu, 1, 1);
++        k.fn<<<dim3(1, (tiles + k.tiles - 1)/k.tiles), dim3(32, k.warps), k.nbytes_shared, stream>>>(mats, a, nu, 1);
+     });
+     CUDA_CHECK(cudaStreamSynchronize(stream));
+     CUDA_CHECK(cudaFree(act));
+ }
+ 
+ void ggml_cuda_u4_mul_mat_part(ggml_backend_cuda_context & ctx, ggml_tensor * dst, const uint32_t units, const u4_row * rows, const float * coef, u4_max * maxima) {
+-    GGML_ASSERT(ggml_nrows(dst) <= 16);
++    GGML_ASSERT(ggml_nrows(dst) <= 16 && !dst->src[4]); // no low-rank delta
+     ggml_cuda_u4_plan plan;
+     u4_add(plan.mats, dst, dst);
+     plan.mats.maxima = maxima;
+@@ -268,6 +313,10 @@ static bool u4_overlap(const ggml_tensor * a, const ggml_tensor * b) {
+     return (char *) a->data < (char *) b->data + ggml_nbytes(b) && (char *) b->data < (char *) a->data + ggml_nbytes(a);
+ }
+ 
++static bool u4_same_rank(const ggml_tensor * a, const ggml_tensor * b) {
++    return !a->src[4] == !b->src[4] && (!a->src[4] || a->src[4]->ne[1] == b->src[4]->ne[1]);
++}
++
+ bool ggml_cuda_u4_make_plan(const ggml_cgraph * cgraph, const int i, ggml_cuda_u4_plan & plan) {
+     const ggml_tensor * mm = cgraph->nodes[i];
+     if (!ggml_cuda_u4_is_mm(mm) || !u4_fusion_enabled()) {
+@@ -281,7 +330,7 @@ bool ggml_cuda_u4_make_plan(const ggml_cgraph * cgraph, const int i, ggml_cuda_u
+         const ggml_tensor * glu  = cgraph->nodes[i + 2];
+         const ggml_tensor * gate = glu->src[0];
+         const ggml_tensor * up   = glu->src[1];
+-        if (up != nullptr && ggml_cuda_u4_is_mm(gate) && ggml_cuda_u4_is_mm(up) && gate != up && gate->src[1] == up->src[1] && ggml_are_same_shape(gate, up) &&
++        if (up != nullptr && ggml_cuda_u4_is_mm(gate) && ggml_cuda_u4_is_mm(up) && gate != up && u4_same_rank(gate, up) && gate->src[1] == up->src[1] && ggml_are_same_shape(gate, up) &&
+                 ggml_get_glu_op(glu) == GGML_GLU_OP_SWIGLU && glu->type == GGML_TYPE_F32 && ggml_is_contiguous(glu)) {
+             u4_add(mats, gate, glu);
+             u4_add(mats, up,   glu);
+@@ -293,30 +342,6 @@ bool ggml_cuda_u4_make_plan(const ggml_cgraph * cgraph, const int i, ggml_cuda_u
+         }
+     }
+ 
+-    // build_lora_mm: ADD(w*x, SCALE(b*(a*x)))
+-    const ggml_op ops_lora[] = { GGML_OP_MUL_MAT, GGML_OP_MUL_MAT, GGML_OP_MUL_MAT, GGML_OP_SCALE, GGML_OP_ADD };
+-    const int out_lora = i + 4;
+-    if (ggml_can_fuse_subgraph(cgraph, i, 5, ops_lora, &out_lora, 1)) {
+-        const ggml_tensor * ax    = cgraph->nodes[i + 1];
+-        const ggml_tensor * bax   = cgraph->nodes[i + 2];
+-        const ggml_tensor * scale = cgraph->nodes[i + 3];
+-        const ggml_tensor * add   = cgraph->nodes[i + 4];
+-        const ggml_tensor * a = ax->src[0];
+-        const ggml_tensor * b = bax->src[0];
+-        if (add->src[0] == mm && add->src[1] == scale && scale->src[0] == bax && bax->src[1] == ax && ax->src[1] == mm->src[1] &&
+-                ggml_get_op_params_f32(scale, 1) == 0.0f && ggml_are_same_shape(add, mm) && ggml_is_contiguous(add) && add->type == GGML_TYPE_F32 &&
+-                a->type == GGML_TYPE_F32 && a->ne[1] == 1 && ggml_is_contiguous(a) && b->type == GGML_TYPE_F32 && b->ne[0] == 1 && ggml_is_contiguous(b)) {
+-            plan.lora_a     = (const float *) a->data;
+-            plan.lora_b     = (const float *) b->data;
+-            plan.lora_scale = ggml_get_op_params_f32(scale, 0);
+-            plan.n_reads    = 2;
+-            plan.last       = out_lora;
+-            u4_add(mats, mm, add);
+-            u4_set_x(plan, mm->src[1]);
+-            return true;
+-        }
+-    }
+-
+     int last = i;
+     const ggml_tensor * group[U4_MAX_MATS];
+     for (int j = i; j < cgraph->n_nodes && mats.n < U4_MAX_MATS; ++j) {
+@@ -324,7 +349,7 @@ bool ggml_cuda_u4_make_plan(const ggml_cgraph * cgraph, const int i, ggml_cuda_u
+         if (ggml_cuda_is_view_or_noop(node)) {
+             continue;
+         }
+-        if (!ggml_cuda_u4_is_mm(node) || node->src[1] != mm->src[1] ||
++        if (!ggml_cuda_u4_is_mm(node) || node->src[1] != mm->src[1] || !u4_same_rank(mm, node) ||
+                 std::any_of(group, group + mats.n, [&](const ggml_tensor * t) { return u4_overlap(t, node); })) {
+             break;
+         }
+@@ -340,7 +365,7 @@ bool ggml_cuda_u4_make_plan(const ggml_cgraph * cgraph, const int i, ggml_cuda_u
+ 
+ int ggml_cuda_u4_try_fuse(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, const int i, const ggml_cuda_u4_source * source) {
+     ggml_cuda_u4_plan plan;
+-    if (!ggml_cuda_u4_make_plan(cgraph, i, plan) || plan.last == i || (source && plan.lora_a)) {
++    if (!ggml_cuda_u4_make_plan(cgraph, i, plan) || plan.last == i) {
+         return 0;
+     }
+     u4_run(ctx, plan, source);
+diff --git i/ggml/src/ggml-cuda/u4.cuh w/ggml/src/ggml-cuda/u4.cuh
+index ecd2813..a6f96a0 100644
+--- i/ggml/src/ggml-cuda/u4.cuh
++++ w/ggml/src/ggml-cuda/u4.cuh
+@@ -24,7 +24,7 @@ void ggml_cuda_u4_mul_vec(cudaStream_t stream, const ggml_tensor * w, const floa
+ // maxima: the largest result of every 64 rows
+ void ggml_cuda_u4_mul_mat_part(ggml_backend_cuda_context & ctx, ggml_tensor * dst, uint32_t units, const u4_row * rows, const float * coef, u4_max * maxima);
+ 
+-// Fusions: up + gate + SwiGLU, matrix + rank-1 LoRA, and neighboring matrices with the same activations.
++// Fusions: up + gate + SwiGLU and neighboring matrices with the same activations. Low-rank deltas (ggml_mul_mat_set_lora) work with all of them.
+ // Returns the number of nodes to skip. Off with GGML_CUDA_U4_FUSION=0.
+ int ggml_cuda_u4_try_fuse(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, int i, const ggml_cuda_u4_source * source = nullptr);
+ 
+@@ -35,9 +35,6 @@ void ggml_cuda_u4_gather(ggml_cgraph * cgraph);
+ struct ggml_cuda_u4_plan {
+     const ggml_tensor * x = nullptr; // activations
+     u4_mats       mats   = {};
+-    const float * lora_a = nullptr;
+-    const float * lora_b = nullptr;
+-    float lora_scale     = 0.0f;
+     bool  swiglu         = false;
+     int   n_reads        = 0; // reads of x by the planned nodes
+     int   last           = 0; // last node
+@@ -47,9 +44,9 @@ struct ggml_cuda_u4_plan {
+ };
+ 
+ int      ggml_cuda_u4_planes   ();
+-size_t   ggml_cuda_u4_act_size (const ggml_cuda_u4_plan & plan); // bytes of the quantized activations
++size_t   ggml_cuda_u4_act_size (const ggml_cuda_u4_plan & plan); // bytes of the quantized activations and the low-rank deltas
+ bool     ggml_cuda_u4_make_plan(const ggml_cgraph * cgraph, int i, ggml_cuda_u4_plan & plan);
+-void     ggml_cuda_u4_launch   (ggml_backend_cuda_context & ctx, const ggml_cuda_u4_plan & plan, const void * act);
++void     ggml_cuda_u4_launch   (ggml_backend_cuda_context & ctx, ggml_cuda_u4_plan plan, void * act);
+ u4_first ggml_cuda_u4_first    (const ggml_cuda_u4_plan & plan, int & lines); // GGML_CUDA_U4_PREFETCH: KiB, default 2048, 0 turns it off
+ 
+ // calls fn(act, P) with the type of the activations in use
+diff --git i/ggml/src/ggml.c w/ggml/src/ggml.c
+index 02cf7f6..6c2b958 100644
+--- i/ggml/src/ggml.c
++++ w/ggml/src/ggml.c
+@@ -3495,6 +3495,19 @@ struct ggml_tensor * ggml_mul_mat_ext(
+     return result;
+ }
+ 
++void ggml_mul_mat_set_lora(
++        struct ggml_tensor * a,
++        struct ggml_tensor * lora_a,
++        struct ggml_tensor * lora_b,
++        float                scale) {
++    GGML_ASSERT(a->op == GGML_OP_MUL_MAT && a->src[0]->type == GGML_TYPE_Q4_U);
++    GGML_ASSERT(lora_a->ne[0] == a->src[0]->ne[0] && lora_b->ne[1] == a->src[0]->ne[1] && lora_a->ne[1] == lora_b->ne[0]);
++
++    a->src[4] = lora_a;
++    a->src[5] = lora_b;
++    ggml_set_op_params_f32(a, 3, scale);
++}
++
+ void ggml_mul_mat_set_hint(
+         struct ggml_tensor * a,
+         enum ggml_op_hint    hint) {
+diff --git i/src/llama-graph.cpp w/src/llama-graph.cpp
+index 4f29f06..fa491bc 100644
+--- i/src/llama-graph.cpp
++++ w/src/llama-graph.cpp
+@@ -2006,6 +2006,16 @@ ggml_tensor * llm_graph_context::build_lora_mm(
+ 
+     prec_policy.apply(res, w);
+ 
++    // The Q4_U kernels add one low-rank delta themselves. Extra nodes would stop them from fusing with their neighbors.
++    if (w->type == GGML_TYPE_Q4_U && loras->size() == 1 && cur_mm == cur) {
++        const auto & [adapter, adapter_scale] = *loras->begin();
++        const llama_adapter_lora_weight * lw = adapter->get_weight(w);
++        if (lw && lw->a->type == GGML_TYPE_F16 && lw->b->type == GGML_TYPE_F16 && lw->a->ne[1] <= 32 && lw->a->ne[1] % 2 == 0) {
++            ggml_mul_mat_set_lora(res, lw->a, lw->b, lw->get_scale(adapter->alpha, adapter_scale));
++            return res;
++        }
++    }
++
+     for (const auto & lora : *loras) {
+         llama_adapter_lora_weight * lw = lora.first->get_weight(w);
+         if (lw == nullptr) {

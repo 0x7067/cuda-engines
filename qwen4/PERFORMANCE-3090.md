@@ -268,13 +268,60 @@ budget when a full checkpoint would be too large.
 ### Swift DFlash 2
 
 This profile uses [RadixArk DFlash 2](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2/tree/cb9d9b21871526620506c9a6fb4d3f5ffff1bdc7)
-with `--dflash2-drafts 2 --dflash2-shortlist --mtp 0`. The loader quantizes the
+with `--dflash2-drafts 5 --dflash2-shortlist --mtp 0`. The loader quantizes the
 five-layer drafter's linear projections to W4A16 in groups of 128. The
 proposal head scores the first 98,304 IDs. Every anchor can still use the
 full predecessor table and the target verifies against all 248,320 IDs.
-Text outside the shortlist can reduce acceptance. Each request starts
-with one credit, adds emitted tokens minus two per verification, caps at
-four and pauses for 24 ordinary target steps at −2 before retrying.
+Text outside the shortlist can reduce acceptance.
+
+The drafter always proposes five tokens, since its cost barely depends on
+depth. `DraftSchedule` then verifies only the first k. Each proposal comes
+with its softmax over the 16 candidate path scores, which tracks real
+acceptance closely (0.5 accepted 47% of the time, 0.7 64%, 0.9 or more 97%).
+The schedule picks the k that maximizes expected tokens minus 0.36 tokens
+per extra millisecond of verification. k = 0 runs a plain step. Drafting
+that keeps losing to plain decoding pauses for 8 to 64 steps. In a
+simulation where every draft is rejected this costs about 2%. The choice
+cannot change the output, only how many rows are verified.
+
+Measured on 2026-12-25 on the RTX 3090 with K8V5, radix QSA and dense W8
+over HTTP, against the previous release with two fixed proposals. Text was
+identical for every request. The first two rows use `--ctx 32768`, six
+prompts of 512 tokens, one greedy and two sampled runs each (temperature
+0.7, top-p 0.9, top-k 40). The last row uses the serving configuration
+(`--ctx 262144`, two workers, vision, prefix reuse) with 36 to 30,351
+prompt tokens, alone and two at a time.
+
+| Workload | Previous tok/s | Current tok/s | Change |
+|---|---:|---:|---:|
+| Greedy, 6 requests | 267.1 | 301.1 | +13% (9 to 20% per request) |
+| Sampled, 12 requests | 259.3 | 293.5 | +13% (7 to 18% per request) |
+| Serving configuration, 12 requests | | | +9 to 29% per request |
+
+GPU memory after the serving run was 23,884 MiB, 108 MiB more than before.
+`--bench-suite` (`--ctx 4608`, 128 greedy tokens) reported `parity=EXACT` on
+every row. Medians of three runs:
+
+| Tokens/s | Two proposals | Adaptive, up to five |
+|---|---:|---:|
+| Chat | 277.8 | 282.4 |
+| Code | 319.0 | 371.6 |
+| Math | 345.2 | 390.7 |
+
+The drafter's W4 projections are stored as tensor core fragments
+(`qwen4/src/dflash2_linear.cuh`). Q, K and V share one launch, as do gate, up
+and SiLU, and the output projections include the convolution and residual
+that follow. A drafter layer went from 18 launches and about 140 µs to 12
+launches and 82 µs at six rows. Committing accepted tokens takes four launches
+instead of 17.
+
+Tried and dropped: drafting with the target's own random draws accepted fewer
+tokens on all four sampled prompts. Reading only the high nibbles of the output
+head and recomputing the survivors is not worthwhile, because with a bound that
+guarantees the result nearly every row survives for the top 20. Copying the
+codebook rows in one batch and using 16 attention warps made no difference.
+
+The measurements below are from earlier builds with fixed proposals.
 
 On 2026-12-12 at `66dde35` the RTX 3090 at 300 W, CUDA 13.2, radix QSA, W4 routed
 experts, W8 projections and PLE, K8V5, `--ctx 8192`, `xhigh` produced
@@ -302,7 +349,7 @@ counting with reasoning off. Each generated 192 tokens, timing the last
 and no penalties. Each rate is total timed tokens divided by total
 decode time across the indicated prompts, rounded from per-run rates.
 
-| Tokens/s | Plain | Suffix only | Adaptive DFlash, two proposals |
+| Tokens/s | Plain | Suffix only | DFlash with pauses, two proposals |
 |---|---:|---:|---:|
 | Greedy | 180.7 | 179.8 | 223.2 |
 | Sampled | 178.1 | 179.2 | 207.8 |
@@ -320,9 +367,9 @@ copies and consumes draws only through the accepted prefix and correction.
 The 2,048-token sliding-window attention uses 32 warps per head and
 vectorized KV loads. The compiler reported 63 registers per thread
 for this draft kernel and at most 52 for the short projection kernels,
-all with zero spills. Only draft proposals use this new attention reduction.
+all with zero spills. Only draft proposals use this attention reduction.
 
-Both workers share 132.7 MiB of GPU weights and 169.2 MiB of mapped BF16
+Both workers share 135.3 MiB of GPU weights and 169.2 MiB of mapped BF16
 selector rows. Each has its own scratch and 10.3 MiB KV ring. With a
 2,591-token prompt, both 256K allocations, both resident checkpoints
 and greedy and sampled graphs, 356 MiB remained free. Exact, aligned

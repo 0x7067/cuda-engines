@@ -9,7 +9,8 @@ if [[ ${GLIMMER_TURBO:-0} == 1 ]]; then
 fi
 test -x "$runner"
 test -r "$base/edit-3dad515a57dd.f32"
-test -r "$base/target-ded20b3bb3e9.gguf"
+test -r "$base/muse-base-ded20b3bb3e9.gguf"
+test -r "$base/fable-lora-88e595b7f7a0.gguf"
 test -r "$base/dflash-f60ab6dee108.gguf"
 grep -aq GLIMMER_EDIT "$runner"
 if grep -aq GLIMMER_TRACE "$runner"; then

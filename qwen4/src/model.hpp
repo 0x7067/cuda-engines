@@ -2,6 +2,7 @@
 
 #include "config.hpp"
 #include "dflash2.hpp"
+#include "generation.hpp"
 #include "vision.hpp"
 #include "weights.hpp"
 
@@ -240,12 +241,15 @@ public:
     DFlash2Drafter* dflash2() const { return dflash2_; }
 
     // Run 1 speculative greedy decode step using DFlash 2 (num_draft in 1..7).
+    // With a schedule, draft its full depth and let it pick how many of the
+    // first num_draft proposals to verify. Without one, verify all num_draft.
     // Use default verification for serial decode parity.
-    std::vector<int32_t> decode_step_dflash2_greedy(int32_t cur_token, int num_draft = 4);
+    std::vector<int32_t> decode_step_dflash2_greedy(int32_t cur_token, int num_draft = 4,
+                                                    DraftSchedule* schedule = nullptr);
     std::vector<int32_t> decode_step_dflash2_sampled(int32_t cur_token, int num_draft,
                                                       const SamplingParams& sp,
                                                       const std::vector<int32_t>& gen_history,
-                                                      uint64_t& rng);
+                                                      uint64_t& rng, DraftSchedule* schedule = nullptr);
 
     // Verify an external draft sequence (e.g. lossless suffix/n-gram speculation, 1..7 drafts).
     // Use default verification for sequential greedy and sampled parity.
@@ -499,7 +503,8 @@ private:
     std::vector<int32_t> verify_draft_tokens_impl(int32_t cur_token, const std::vector<int32_t>& drafts,
                                                   const SamplingParams* sp,
                                                   const std::vector<int32_t>* gen_history,
-                                                  uint64_t& rng, int dflash_depth = 0);
+                                                  uint64_t& rng, int dflash_depth = 0,
+                                                  DraftSchedule* schedule = nullptr);
 
     void decode_experts(const LayerWeights& lw, int rows);
     void run_layer(const LayerWeights& lw, int layer_idx, int lin_idx, int full_idx,

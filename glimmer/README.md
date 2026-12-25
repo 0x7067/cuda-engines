@@ -61,8 +61,9 @@ the exact limit as truncated. Neither retrieval response was truncated.
 
 Build and fetch as below. Run `python3 glimmer/edit.py` for the edited
 profile. The read-only serving mount contains the verified target
-`target-ded20b3bb3e9.gguf`, draft `dflash-f60ab6dee108.gguf` and
-`edit-3dad515a57dd.f32`. Keep linked cache files immutable.
+`muse-base-ded20b3bb3e9.gguf`, adapter `fable-lora-88e595b7f7a0.gguf`,
+draft `dflash-f60ab6dee108.gguf` and `edit-3dad515a57dd.f32`. The older
+`target-ded20b3bb3e9.gguf` is a Fable merge and does not match its name. Keep linked cache files immutable.
 `bash glimmer/stage.sh` prints the content-addressed container path.
 Check `ldd -r` and `--version` inside the serving image before loading
 one profile at a time with the GitOps command. Verify the alias and

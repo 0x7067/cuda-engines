@@ -4,6 +4,7 @@
 #include "../src/tokenizer.hpp"
 
 #include <cassert>
+#include <cmath>
 #include <cstdio>
 #include <string>
 #include <vector>
@@ -181,18 +182,31 @@ static void test_generation_limits() {
     assert(completion_limit(32, SIZE_MAX, 5) == 0);
     assert(completion_limit(32, 31, 8) == 1);
     assert(completion_limit(32, 10, 8) == 8);
-    DraftSchedule swift(2);
-    assert(swift.next(1) == 0 && swift.next(7) == 2);
-    for (int i = 0; i < 3; ++i) {
-        assert(swift.next(2) == 2);
-        swift.observe(1);
-    }
-    for (int i = 0; i < 24; ++i) assert(swift.next(7) == 0);
-    for (int i = 0; i < 64; ++i) {
-        assert(swift.next(7) == 2);
-        swift.observe(3);
-    }
     assert(DraftSchedule(0).next(7) == 0);
+    DraftSchedule schedule(5);
+    assert(schedule.next(0) == 0 && schedule.next(2) == 2 && schedule.next(7) == 5);
+    const float sure[7] = {1, 1, 1, 1, 1, 1, 1}, unsure[7] = {}, bad[7] = {NAN, NAN, NAN, NAN, NAN, NAN, NAN};
+    const float mixed[7] = {.95f, .9f, .1f, .99f, .99f, .99f, .99f};
+    assert(schedule.choose(sure, 5) == 5 && schedule.choose(sure, 2) == 2);
+    assert(schedule.choose(unsure, 5) == 0 && schedule.choose(bad, 5) == 0);
+    assert(schedule.choose(mixed, 5) == 2);
+    // Confident drafts that keep failing are tried less and less often.
+    int drafted = 0;
+    for (int i = 0; i < 1000; ++i) {
+        if (int limit = schedule.next(7)) {
+            schedule.choose(sure, limit);
+            schedule.observe(1);
+            ++drafted;
+        }
+    }
+    assert(drafted < 40);
+    // Drafts that pay off are never paused.
+    for (int i = 0; i < 64; ++i) schedule.next(7);
+    for (int i = 0; i < 64; ++i) {
+        const int limit = schedule.next(7);
+        assert(limit == 5);
+        schedule.observe(1 + schedule.choose(sure, limit));
+    }
     for (int left = 1; left <= 32; ++left) {
         assert(draft_limit(left) == std::min(7, left - 1));
         assert(draft_limit(left, true, 12, 11) == 0);

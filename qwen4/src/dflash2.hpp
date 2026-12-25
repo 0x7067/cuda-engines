@@ -4,6 +4,7 @@
 #include "weights.hpp"
 
 #include <cuda_bf16.h>
+#include <cuda_fp16.h>
 #include <cuda_runtime.h>
 #include <algorithm>
 #include <cstdint>
@@ -14,6 +15,7 @@
 namespace qwen4 {
 
 struct DFlash2Config {
+    static constexpr int MAX_LAYERS = 8;
     int num_layers = 5;
     int hidden_size = 2048;
     int intermediate_size = 6144;
@@ -34,22 +36,36 @@ struct DFlash2Config {
     std::vector<int> target_layer_ids = {19, 23, 27, 31, 35};
 };
 
+// W4 weights as tensor core fragments, see dflash2_linear.cuh.
+// Sixteen output rows form a tile and 128 inputs a unit.
+struct DraftLinear {
+    const uint4* w = nullptr;   // [tiles][units][2][32 lanes], four K16 steps each
+    const half2* s = nullptr;   // [tiles][units][8], scales of rows g and g + 8
+    int tiles = 0;
+    int units = 0;
+};
+
+struct DraftProposal {
+    static constexpr int MAX = 7;
+    int32_t ids[MAX];
+    // Softmax of the chosen ID over its 16 path scores, given earlier drafts.
+    float confidence[MAX];
+};
+
 struct DFlash2LayerWeights {
     const __nv_bfloat16* input_layernorm = nullptr;          // [2048]
     const __nv_bfloat16* post_attention_layernorm = nullptr; // [2048]
-    QuantLinear q_proj;                                      // W4 [2048, 2048]
-    QuantLinear k_proj;                                      // W4 [256, 2048]
-    QuantLinear v_proj;                                      // W4 [256, 2048]
-    QuantLinear o_proj;                                      // W4 [2048, 2048]
+    DraftLinear qkv_proj;                                    // W4 [2048 + 256 + 256, 2048]
+    DraftLinear o_proj;                                      // W4 [2048, 2048]
     const __nv_bfloat16* q_norm = nullptr;                   // [128]
     const __nv_bfloat16* k_norm = nullptr;                   // [128]
-    QuantLinear gate_proj;                                   // W4 [6144, 2048]
-    QuantLinear up_proj;                                     // W4 [6144, 2048]
-    QuantLinear down_proj;                                   // W4 [2048, 6144]
+    DraftLinear gate_proj;                                   // W4 [6144, 2048]
+    DraftLinear up_proj;                                     // W4 [6144, 2048]
+    DraftLinear down_proj;                                   // W4 [2048, 6144]
     const __nv_bfloat16* attn_conv_base = nullptr;           // [4, 2048] (stored as [2, 2, 2048])
-    QuantLinear attn_conv_proj;                              // W4 [512, 2048]
+    DraftLinear attn_conv_proj;                              // W4 [512, 2048]
     const __nv_bfloat16* mlp_conv_base = nullptr;            // [4, 2048] (stored as [2, 2, 2048])
-    QuantLinear mlp_conv_proj;                               // W4 [512, 2048]
+    DraftLinear mlp_conv_proj;                               // W4 [512, 2048]
 };
 
 class DFlash2Drafter {
@@ -86,8 +102,8 @@ public:
 
     // Draft num_draft (1..block_size-1) tokens starting after anchor_tok at position pos.
     // Returns nullptr on failure. The caller must drain stream s even on
-    // failure, and read the pinned IDs only after successful synchronization.
-    [[nodiscard]] const int32_t* enqueue_draft(
+    // failure, and read the pinned result only after successful synchronization.
+    [[nodiscard]] const DraftProposal* enqueue_draft(
         int32_t anchor_tok, int pos, const ModelWeights& target_w,
         __nv_bfloat16* d_shared_logits, int num_draft, cudaStream_t s, int32_t* d_verify_ids);
 
@@ -106,6 +122,7 @@ private:
 
     bool init_state();
     void clear_draft_graph(int depth);
+    void clear_commit_graph(int n);
     int proposal_vocab() const { return shortlist_ ? std::min(98304, cfg_.vocab_size) : cfg_.vocab_size; }
 
     // Device projections are W4. Norms and selector codebooks are BF16.
@@ -114,7 +131,8 @@ private:
     std::shared_ptr<void> selector_host_;
 
     // Device pointers into the two shared allocations
-    QuantLinear fc_weight_;                               // W4 [2048, 10240]
+    DraftLinear fc_;                                      // W4 [2048, 10240]
+    DraftLinear commit_kv_;                               // W4 [layers * 512, 2048], K and V of every layer
     const __nv_bfloat16* hidden_norm_ = nullptr;          // [2048]
     const __nv_bfloat16* norm_ = nullptr;                 // [2048]
     const __nv_bfloat16* sel_hidden_proj_ = nullptr;      // [256, 2048]
@@ -129,31 +147,32 @@ private:
     void* d_scratch_ = nullptr;
     __nv_bfloat16* d_ctx_ = nullptr;        // [max_commit_chunk, 2048]
     __nv_bfloat16* d_ctx_norm_ = nullptr;   // [max_commit_chunk, 2048]
-    __nv_bfloat16* d_k_buf_ = nullptr;      // [max_commit_chunk, 256]
-    __nv_bfloat16* d_v_buf_ = nullptr;      // [max_commit_chunk, 256]
+    __nv_bfloat16* d_commit_kv_ = nullptr;  // [max_commit_chunk, layers * 512]
 
     __nv_bfloat16* d_x_ = nullptr;          // [8, 2048]
     __nv_bfloat16* d_xn_ = nullptr;         // [8, 2048]
     __nv_bfloat16* d_dyn_ = nullptr;        // [8, 512]
     __nv_bfloat16* d_bh_ = nullptr;         // [8, 2048]
-    __nv_bfloat16* d_q_ = nullptr;          // [8, 2048]
+    __nv_bfloat16* d_qkv_ = nullptr;        // [8, 2560]
     __nv_bfloat16* d_ao_ = nullptr;         // [8, 2048]
-    __nv_bfloat16* d_tmp_ = nullptr;        // [8, 2048]
-    __nv_bfloat16* d_gate_ = nullptr;       // [8, 6144]
-    __nv_bfloat16* d_up_ = nullptr;         // [8, 6144]
+    __nv_bfloat16* d_ff_ = nullptr;         // [8, 6144]
     __nv_bfloat16* d_selh_ = nullptr;       // [7, 256]
 
     int32_t* d_tok_ = nullptr;              // [8]
     unsigned* d_topk_scratch_ = nullptr;   // [7, 64, 16] packed score and offset
     int32_t* d_topk_ids_ = nullptr;         // [7, 16]
     float* d_topk_vals_ = nullptr;          // [7, 16]
-    int32_t* d_out_ids_ = nullptr;          // [7]
+    DraftProposal* d_proposal_ = nullptr;
 
     int32_t* d_pos_ = nullptr;              // [1] device pos for CUDA Graph
-    int32_t* h_draft_ids_ = nullptr;        // pinned [7]
+    int32_t* d_commit_pos_ = nullptr;       // [1] device pos for commit_taps CUDA Graph
+    DraftProposal* h_proposal_ = nullptr;   // pinned
     cudaGraph_t draft_graph_[8] = {};
     cudaGraphExec_t draft_graph_exec_[8] = {};
     const __nv_bfloat16* graph_logits_ptr_[8] = {};
+    cudaGraph_t commit_graph_[9] = {};
+    cudaGraphExec_t commit_graph_exec_[9] = {};
+    const __nv_bfloat16* commit_taps_ptr_[9] = {};
 };
 
 }  // namespace qwen4

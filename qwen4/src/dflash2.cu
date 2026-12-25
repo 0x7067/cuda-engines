@@ -1,4 +1,5 @@
 #include "dflash2.hpp"
+#include "dflash2_linear.cuh"
 #include "json.hpp"
 #include "kernels.cuh"
 
@@ -47,6 +48,8 @@ __device__ __forceinline__ float warp_sum(float v) {
 // ============================================================================
 // 1. Standard RMSNorm (use_gemma_norm = false: out = x * rsqrt(mean(x^2)+eps) * w)
 // ============================================================================
+// Fragments writes the activation layout of draft_linear_kernel.
+template <bool Fragments>
 __global__ void rmsnorm_std_bf16_kernel(
     const __nv_bfloat16* __restrict__ x,
     const __nv_bfloat16* __restrict__ w,
@@ -97,8 +100,10 @@ __global__ void rmsnorm_std_bf16_kernel(
             float2 fx = __bfloat1622float2(bx[j]);
             float2 fw = __bfloat1622float2(bw[j]);
             bo[j] = __floats2bfloat162_rn(fx.x * inv_rms * fw.x, fx.y * inv_rms * fw.y);
+            if constexpr (Fragments)
+                *reinterpret_cast<__nv_bfloat162*>(out + draft_x_index(t, i * 8 + j * 2, D)) = bo[j];
         }
-        o8[i] = vo;
+        if constexpr (!Fragments) o8[i] = vo;
     }
 }
 
@@ -230,49 +235,51 @@ void launch_bf16_linear(
 }
 
 // ============================================================================
-// 3. 2-tap Grouped Dynamic Convolution (exact match to basalt dyn_conv2)
+// 3. 2-tap Grouped Dynamic Convolution, fragments in and out. The one after a
+//    sublayer is part of its output projection, see draft_linear_kernel.
 // ============================================================================
 __global__ void dyn_conv2_bf16_kernel(
-    const __nv_bfloat16* __restrict__ x,      // [T, H]
-    const __nv_bfloat16* __restrict__ dyn,    // [T, ld_dyn] (512)
-    int ld_dyn,
-    int dyn_off,                               // 0 for pre-sublayer, 2*groups for post-sublayer
-    const __nv_bfloat16* __restrict__ base,   // [4, H]
-    int base_off,                              // 0 for pre-sublayer, 2*H for post-sublayer
-    __nv_bfloat16* __restrict__ out,          // [T, H]
-    int T, int H, int group) {
-    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    const __nv_bfloat16* __restrict__ x,
+    const DraftConv conv,
+    __nv_bfloat16* __restrict__ out,
+    int T, int H) {
+    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
     if (idx >= T * H) return;
-    int t = idx / H;
-    int c = idx % H;
-    int groups = H / group;
-    int g = c / group;
-    const __nv_bfloat16* dr = dyn + t * ld_dyn + dyn_off;
-    float w0 = __bfloat162float(base[base_off + c]) + __bfloat162float(dr[g]);
-    float acc = w0 * __bfloat162float(x[idx]);
-    if (t > 0) {
-        float w1 = __bfloat162float(base[base_off + H + c]) + __bfloat162float(dr[groups + g]);
-        acc += w1 * __bfloat162float(x[idx - H]);
-    }
-    out[idx] = __float2bfloat16(acc);
+    const int t = idx / H, c = idx % H;
+    const __nv_bfloat16* dyn = conv.dyn + t * conv.ld + c / conv.group;
+    float acc = (__bfloat162float(conv.base[c]) + __bfloat162float(dyn[0])) *
+                __bfloat162float(x[draft_x_index(t, c, H)]);
+    if (t > 0)
+        acc += (__bfloat162float(conv.base[H + c]) + __bfloat162float(dyn[conv.groups])) *
+               __bfloat162float(x[draft_x_index(t - 1, c, H)]);
+    out[draft_x_index(t, c, H)] = __float2bfloat16(acc);
 }
 
 // ============================================================================
 // 4. Per-head Q/K RMSNorm + NeoX RoPE + Ring KV Write
 // ============================================================================
+struct DraftKeyNorms {
+    const __nv_bfloat16* layer[DFlash2Config::MAX_LAYERS];
+};
+
+// Row t of the projections is [Q for the draft only][K, V per layer]. The grid
+// is heads, tokens and layers. Commits write the K and V of all layers at once.
 __global__ void dflash2_qk_rope_ring_kernel(
-    __nv_bfloat16* __restrict__ q,             // [T, n_head * 128] or nullptr (commit_taps)
-    const __nv_bfloat16* __restrict__ k_in,    // [T, n_kv * 128]
-    const __nv_bfloat16* __restrict__ v_in,    // [T, n_kv * 128]
+    __nv_bfloat16* __restrict__ q,             // [T, ld], or nullptr (commit_taps)
+    const __nv_bfloat16* __restrict__ kv,      // [T, ld]
+    int ld,
     const __nv_bfloat16* __restrict__ q_norm,  // [128] or nullptr
-    const __nv_bfloat16* __restrict__ k_norm,  // [128]
-    __nv_bfloat16* __restrict__ k_ring,        // [ring_cap, n_kv * 128]
-    __nv_bfloat16* __restrict__ v_ring,        // [ring_cap, n_kv * 128]
-    int T, int pos_start, const int32_t* __restrict__ d_pos_start, int n_head, int n_kv, int ring_cap,
+    const DraftKeyNorms k_norms,
+    __nv_bfloat16* __restrict__ rings,         // [layers, 2 (K/V), ring_cap, n_kv * 128]
+    int pos_start, const int32_t* __restrict__ d_pos_start, int n_head, int n_kv, int ring_cap,
     float rope_theta, float eps) {
     int h = blockIdx.x;
     int t = blockIdx.y;
+    const int layer = blockIdx.z;
     int tid = threadIdx.x;
+    const __nv_bfloat16* k_in = kv + static_cast<size_t>(t) * ld + layer * 2 * n_kv * 128;
+    __nv_bfloat16* k_ring = rings + static_cast<size_t>(layer) * 2 * ring_cap * n_kv * 128;
+    __nv_bfloat16* v_ring = k_ring + static_cast<size_t>(ring_cap) * n_kv * 128;
     int base_pos = d_pos_start ? *d_pos_start : pos_start;
     int pos = base_pos + t;
     float inv_freq = powf(rope_theta, -2.0f * static_cast<float>(tid) / 128.0f);
@@ -284,9 +291,9 @@ __global__ void dflash2_qk_rope_ring_kernel(
     int kvh = is_q ? 0 : (q != nullptr ? (h - n_head) : h);
 
     const __nv_bfloat16* src = is_q
-        ? (q + (static_cast<size_t>(t) * n_head + h) * 128)
-        : (k_in + (static_cast<size_t>(t) * n_kv + kvh) * 128);
-    const __nv_bfloat16* nw = is_q ? q_norm : k_norm;
+        ? (q + static_cast<size_t>(t) * ld + h * 128)
+        : (k_in + kvh * 128);
+    const __nv_bfloat16* nw = is_q ? q_norm : k_norms.layer[layer];
 
     float v0 = __bfloat162float(src[tid]);
     float v1 = __bfloat162float(src[tid + 64]);
@@ -305,7 +312,7 @@ __global__ void dflash2_qk_rope_ring_kernel(
     float r1 = n1 * cs + n0 * sn;
 
     if (is_q) {
-        __nv_bfloat16* dst = q + (static_cast<size_t>(t) * n_head + h) * 128;
+        __nv_bfloat16* dst = q + static_cast<size_t>(t) * ld + h * 128;
         dst[tid] = __float2bfloat16(r0);
         dst[tid + 64] = __float2bfloat16(r1);
     } else {
@@ -313,7 +320,7 @@ __global__ void dflash2_qk_rope_ring_kernel(
         size_t off = (static_cast<size_t>(slot) * n_kv + kvh) * 128;
         k_ring[off + tid] = __float2bfloat16(r0);
         k_ring[off + tid + 64] = __float2bfloat16(r1);
-        const __nv_bfloat16* vs = v_in + (static_cast<size_t>(t) * n_kv + kvh) * 128;
+        const __nv_bfloat16* vs = k_in + (n_kv + kvh) * 128;
         v_ring[off + tid] = vs[tid];
         v_ring[off + tid + 64] = vs[tid + 64];
     }
@@ -322,15 +329,16 @@ __global__ void dflash2_qk_rope_ring_kernel(
 // ============================================================================
 // 5. Sliding-Window Causal GQA Attention (16 Q heads, 2 KV heads, head_dim=128)
 // ============================================================================
-// Three rows by sixteen heads give only 48 blocks. Use all 32 warps per
-// block to keep the sliding-window reduction off the serial critical path.
-// This reduction is only used for draft proposals.
+// Use all 32 warps per block to keep the sliding-window reduction off the
+// serial critical path. 16 warps, so that the 96 blocks of six rows fit on the
+// GPU at once, were no faster. This reduction is only used for draft proposals.
 constexpr int DRAFT_WARPS = 32;
 __global__ void __launch_bounds__(32 * DRAFT_WARPS) dflash2_gqa_window_attn_kernel(
-    const __nv_bfloat16* __restrict__ q,       // [B, n_head, 128]
+    const __nv_bfloat16* __restrict__ q,       // [B, ld_q]
+    int ld_q,
     const __nv_bfloat16* __restrict__ k_ring,  // [ring_cap, n_kv, 128]
     const __nv_bfloat16* __restrict__ v_ring,  // [ring_cap, n_kv, 128]
-    __nv_bfloat16* __restrict__ out,           // [B, n_head, 128]
+    __nv_bfloat16* __restrict__ out,           // fragments of [B, n_head * 128]
     int B, int pos0, const int32_t* __restrict__ d_pos0, int window, int ring_cap, int n_head, int n_kv, bool causal) {
     int qh = blockIdx.x;
     int t = blockIdx.y;
@@ -345,7 +353,7 @@ __global__ void __launch_bounds__(32 * DRAFT_WARPS) dflash2_gqa_window_attn_kern
     int warp = tid >> 5;
     int lane = tid & 31;
 
-    const __nv_bfloat16* q_ptr = q + (static_cast<size_t>(t) * n_head + qh) * 128;
+    const __nv_bfloat16* q_ptr = q + static_cast<size_t>(t) * ld_q + qh * 128;
     float q_reg[4];
 #pragma unroll
     for (int i = 0; i < 4; ++i) {
@@ -417,38 +425,11 @@ __global__ void __launch_bounds__(32 * DRAFT_WARPS) dflash2_gqa_window_attn_kern
         num += s_o[w * 128 + tid] * scale;
         den += __shfl_sync(0xffffffffu, total, w) * scale;
     }
-    __nv_bfloat16* o_ptr = out + (static_cast<size_t>(t) * n_head + qh) * 128;
-    o_ptr[tid] = __float2bfloat16(den > 0.0f ? (num / den) : 0.0f);
+    out[draft_x_index(t, qh * 128 + tid, n_head * 128)] = __float2bfloat16(den > 0.0f ? (num / den) : 0.0f);
 }
 
 // ============================================================================
-// 6. Elementwise SwiGLU & Residual Add
-// ============================================================================
-__global__ void dflash2_swiglu_bf16_kernel(
-    __nv_bfloat16* __restrict__ gate,
-    const __nv_bfloat16* __restrict__ up,
-    int n) {
-    int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i < n) {
-        float g = __bfloat162float(gate[i]);
-        float u = __bfloat162float(up[i]);
-        float sg = g / (1.0f + expf(-g));
-        gate[i] = __float2bfloat16(sg * u);
-    }
-}
-
-__global__ void dflash2_add_bf16_kernel(
-    __nv_bfloat16* __restrict__ x,
-    const __nv_bfloat16* __restrict__ addend,
-    int n) {
-    int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i < n) {
-        x[i] = __float2bfloat16(__bfloat162float(x[i]) + __bfloat162float(addend[i]));
-    }
-}
-
-// ============================================================================
-// 7. Exact Top-16 over [D1, vocab_size] BF16 logits (2-stage reduction)
+// 6. Exact Top-16 over [D1, vocab_size] BF16 logits (2-stage reduction)
 // ============================================================================
 static constexpr int TOPK_BLOCKS = 64;
 static constexpr int TOPK_K = 16;
@@ -544,7 +525,7 @@ void draft_top16(const __nv_bfloat16* logits, unsigned* scratch, int32_t* ids, f
 }
 
 // ============================================================================
-// 8. Bilinear Candidate Path Selector (exact match to basalt candidate_path)
+// 7. Bilinear Candidate Path Selector (exact match to basalt candidate_path)
 // ============================================================================
 __global__ void dflash2_candidate_path_kernel(
     const int32_t* __restrict__ topk_ids,       // [D1, 16]
@@ -554,7 +535,7 @@ __global__ void dflash2_candidate_path_kernel(
     const __nv_bfloat16* __restrict__ succ_cb,  // [V, 256]
     const int32_t* __restrict__ anchor_tok,     // [1]
     int num_draft, int top_k, int rank,
-    int32_t* __restrict__ out_ids) {            // [num_draft]
+    DraftProposal* __restrict__ out) {
     __shared__ float ph[256];
     __shared__ float scores[32];
     __shared__ int32_t prev_s;
@@ -599,8 +580,11 @@ __global__ void dflash2_candidate_path_kernel(
             for (int k = 1; k < top_k; ++k) {
                 if (scores[k] > best_s) { best_s = scores[k]; best_k = k; }
             }
+            float mass = 0.0f;
+            for (int k = 0; k < top_k; ++k) mass += expf(scores[k] - best_s);
             int32_t chosen = row_ids[best_k];
-            out_ids[p] = chosen;
+            out->ids[p] = chosen;
+            out->confidence[p] = 1.0f / mass;
             prev_s = chosen;
         }
         __syncthreads();
@@ -621,11 +605,20 @@ void DFlash2Drafter::clear_draft_graph(int depth) {
     graph_logits_ptr_[depth] = nullptr;
 }
 
+void DFlash2Drafter::clear_commit_graph(int n) {
+    if (commit_graph_exec_[n]) cudaGraphExecDestroy(commit_graph_exec_[n]);
+    if (commit_graph_[n]) cudaGraphDestroy(commit_graph_[n]);
+    commit_graph_exec_[n] = nullptr;
+    commit_graph_[n] = nullptr;
+    commit_taps_ptr_[n] = nullptr;
+}
+
 DFlash2Drafter::~DFlash2Drafter() {
     for (int i = 0; i < 8; ++i) clear_draft_graph(i);
+    for (int i = 0; i < 9; ++i) clear_commit_graph(i);
     if (d_kv_rings_) cudaFree(d_kv_rings_);
     if (d_scratch_) cudaFree(d_scratch_);
-    if (h_draft_ids_) cudaFreeHost(h_draft_ids_);
+    if (h_proposal_) cudaFreeHost(h_proposal_);
 }
 
 bool DFlash2Drafter::load(const std::string& dir, int max_commit_chunk, bool shortlist) {
@@ -675,6 +668,7 @@ bool DFlash2Drafter::load(const std::string& dir, int max_commit_chunk, bool sho
     cfg_.ring_cap = cfg_.sliding_window + 64;
 
     if (cfg_.hidden_size != 2048 || cfg_.head_dim != 128 || cfg_.block_size != 8 ||
+        cfg_.intermediate_size % 128 || cfg_.num_layers < 1 || cfg_.num_layers > DFlash2Config::MAX_LAYERS ||
         cfg_.selector_rank != 256 || cfg_.selector_top_k != 16 ||
         cfg_.vocab_size != ModelConfig::VOCAB_SIZE || cfg_.target_layer_ids.size() != 5) {
         std::fprintf(stderr, "DFlash2: unsupported config geometry (H=%d hd=%d B=%d rank=%d topk=%d)\n",
@@ -747,47 +741,57 @@ bool DFlash2Drafter::load(const std::string& dir, int max_commit_chunk, bool sho
         return f;
     };
 
-    struct W4Off { size_t p_off; size_t s_off; int N; int K; };
-    auto stage_w4 = [&](const std::string& name, int N, int K) -> W4Off {
-        Span sp = get_span(name);
-        const uint16_t* src = reinterpret_cast<const uint16_t*>(host_buf.data() + sp.off);
-        std::vector<uint32_t> packed(static_cast<size_t>(N) * (K / 8));
-        std::vector<uint16_t> scales(static_cast<size_t>(N) * (K / 128));
-        int nthreads = std::max(1, std::min(16, static_cast<int>(std::thread::hardware_concurrency())));
-        auto worker = [&](int tid) {
-            int r0 = (N * tid) / nthreads;
-            int r1 = (N * (tid + 1)) / nthreads;
-            for (int n = r0; n < r1; ++n) {
-                const uint16_t* row = src + static_cast<size_t>(n) * K;
-                uint32_t* dst_p = packed.data() + static_cast<size_t>(n) * (K / 8);
-                uint16_t* dst_s = scales.data() + static_cast<size_t>(n) * (K / 128);
-                for (int g = 0; g < K / 128; ++g) {
-                    float amax = 0.0f;
-                    for (int i = 0; i < 128; ++i) {
-                        amax = std::max(amax, std::fabs(bf16_to_f32_cpu(row[g * 128 + i])));
-                    }
-                    float sc = std::max(amax / 7.0f, 1e-6f);
-                    uint16_t sc_h = __half_as_ushort(__float2half(sc));
-                    dst_s[g] = sc_h;
-                    float inv_sc = 1.0f / __half2float(__ushort_as_half(sc_h));
-                    for (int w = 0; w < 16; ++w) {
-                        uint32_t pw = 0;
-                        for (int b = 0; b < 8; ++b) {
-                            float v = bf16_to_f32_cpu(row[g * 128 + w * 8 + b]);
-                            int q = std::max(-8, std::min(7, static_cast<int>(std::lround(v * inv_sc))));
-                            pw |= static_cast<uint32_t>(q + 8) << (b * 4);
+    // Quantize the matrices of one input and store them as a single one.
+    struct W4Off { size_t w_off, s_off; int N, K; };
+    auto stage_w4 = [&](std::initializer_list<std::pair<std::string, int>> parts, int K) -> W4Off {
+        std::vector<uint32_t> tiles;
+        std::vector<uint16_t> tile_scales;
+        int rows = 0;
+        for (const auto& [name, N] : parts) {
+            Span sp = get_span(name);
+            if (N % 16 || K % 128 || sp.bytes != static_cast<size_t>(N) * K * 2)
+                throw std::runtime_error("DFlash2: unexpected shape of " + name);
+            const uint16_t* src = reinterpret_cast<const uint16_t*>(host_buf.data() + sp.off);
+            std::vector<uint32_t> packed(static_cast<size_t>(N) * (K / 8));
+            std::vector<uint16_t> scales(static_cast<size_t>(N) * (K / 128));
+            int nthreads = std::max(1, std::min(16, static_cast<int>(std::thread::hardware_concurrency())));
+            auto worker = [&](int tid) {
+                int r0 = (N * tid) / nthreads;
+                int r1 = (N * (tid + 1)) / nthreads;
+                for (int n = r0; n < r1; ++n) {
+                    const uint16_t* row = src + static_cast<size_t>(n) * K;
+                    uint32_t* dst_p = packed.data() + static_cast<size_t>(n) * (K / 8);
+                    uint16_t* dst_s = scales.data() + static_cast<size_t>(n) * (K / 128);
+                    for (int g = 0; g < K / 128; ++g) {
+                        float amax = 0.0f;
+                        for (int i = 0; i < 128; ++i) {
+                            amax = std::max(amax, std::fabs(bf16_to_f32_cpu(row[g * 128 + i])));
                         }
-                        dst_p[g * 16 + w] = pw;
+                        float sc = std::max(amax / 7.0f, 1e-6f);
+                        uint16_t sc_h = __half_as_ushort(__float2half(sc));
+                        dst_s[g] = sc_h;
+                        float inv_sc = 1.0f / __half2float(__ushort_as_half(sc_h));
+                        for (int w = 0; w < 16; ++w) {
+                            uint32_t pw = 0;
+                            for (int b = 0; b < 8; ++b) {
+                                float v = bf16_to_f32_cpu(row[g * 128 + w * 8 + b]);
+                                int q = std::max(-8, std::min(7, static_cast<int>(std::lround(v * inv_sc))));
+                                pw |= static_cast<uint32_t>(q + 8) << (b * 4);
+                            }
+                            dst_p[g * 16 + w] = pw;
+                        }
                     }
                 }
-            }
-        };
-        std::vector<std::thread> ths;
-        for (int t = 0; t < nthreads; ++t) ths.emplace_back(worker, t);
-        for (auto& th : ths) th.join();
-        size_t po = append_raw(packed.data(), packed.size() * sizeof(uint32_t));
-        size_t so = append_raw(scales.data(), scales.size() * sizeof(uint16_t));
-        return {po, so, N, K};
+            };
+            std::vector<std::thread> ths;
+            for (int t = 0; t < nthreads; ++t) ths.emplace_back(worker, t);
+            for (auto& th : ths) th.join();
+            pack_draft_w4(packed.data(), scales.data(), N, K, tiles, tile_scales);
+            rows += N;
+        }
+        size_t wo = append_raw(tiles.data(), tiles.size() * sizeof(uint32_t));
+        size_t so = append_raw(tile_scales.data(), tile_scales.size() * sizeof(uint16_t));
+        return {wo, so, rows, K};
     };
 
     const int H = cfg_.hidden_size;
@@ -796,7 +800,7 @@ bool DFlash2Drafter::load(const std::string& dir, int max_commit_chunk, bool sho
     const int ld_dyn = 4 * (H / cfg_.conv_group_size);
     const int K_taps = num_taps() * H;
 
-    W4Off o_fc = stage_w4("fc.weight", H, K_taps);
+    W4Off o_fc = stage_w4({{"fc.weight", H}}, K_taps);
     size_t o_hnorm = stage_bf16("hidden_norm.weight");
     size_t o_norm = stage_bf16("norm.weight");
     size_t o_selhp = stage_bf16("candidate_selector.hidden_projection.weight");
@@ -822,7 +826,7 @@ bool DFlash2Drafter::load(const std::string& dir, int max_commit_chunk, bool sho
 
     struct LayerOffs {
         size_t in_ln, post_ln, qn, kn, ac_base, mc_base;
-        W4Off q, k, v, o, gate, up, down, ac_proj, mc_proj;
+        W4Off qkv, o, gate, up, down, ac_proj, mc_proj;
     };
     std::vector<LayerOffs> loffs(cfg_.num_layers);
     for (int l = 0; l < cfg_.num_layers; ++l) {
@@ -830,20 +834,32 @@ bool DFlash2Drafter::load(const std::string& dir, int max_commit_chunk, bool sho
         auto& lo = loffs[l];
         lo.in_ln   = stage_bf16(p + "input_layernorm.weight");
         lo.post_ln = stage_bf16(p + "post_attention_layernorm.weight");
-        lo.q       = stage_w4(p + "self_attn.q_proj.weight", H, H);
-        lo.k       = stage_w4(p + "self_attn.k_proj.weight", KV, H);
-        lo.v       = stage_w4(p + "self_attn.v_proj.weight", KV, H);
-        lo.o       = stage_w4(p + "self_attn.o_proj.weight", H, H);
+        lo.qkv     = stage_w4({{p + "self_attn.q_proj.weight", H}, {p + "self_attn.k_proj.weight", KV},
+                               {p + "self_attn.v_proj.weight", KV}}, H);
+        lo.o       = stage_w4({{p + "self_attn.o_proj.weight", H}}, H);
         lo.qn      = stage_bf16(p + "self_attn.q_norm.weight");
         lo.kn      = stage_bf16(p + "self_attn.k_norm.weight");
-        lo.gate    = stage_w4(p + "mlp.gate_proj.weight", FF, H);
-        lo.up      = stage_w4(p + "mlp.up_proj.weight", FF, H);
-        lo.down    = stage_w4(p + "mlp.down_proj.weight", H, FF);
+        lo.gate    = stage_w4({{p + "mlp.gate_proj.weight", FF}}, H);
+        lo.up      = stage_w4({{p + "mlp.up_proj.weight", FF}}, H);
+        lo.down    = stage_w4({{p + "mlp.down_proj.weight", H}}, FF);
         lo.ac_base = stage_bf16(p + "attention_conv.base_kernel");
-        lo.ac_proj = stage_w4(p + "attention_conv.kernel_projection.weight", ld_dyn, H);
+        lo.ac_proj = stage_w4({{p + "attention_conv.kernel_projection.weight", ld_dyn}}, H);
         lo.mc_base = stage_bf16(p + "mlp_conv.base_kernel");
-        lo.mc_proj = stage_w4(p + "mlp_conv.kernel_projection.weight", ld_dyn, H);
+        lo.mc_proj = stage_w4({{p + "mlp_conv.kernel_projection.weight", ld_dyn}}, H);
     }
+
+    // Commits project one input to the K and V of every layer.
+    std::vector<uint32_t> kv_tiles;
+    std::vector<uint16_t> kv_scales;
+    for (const auto& lo : loffs) {
+        const size_t words = static_cast<size_t>(H) * H / 8, scales = static_cast<size_t>(H) * H / 128;
+        const auto* w = reinterpret_cast<const uint32_t*>(arena_host.data() + lo.qkv.w_off);
+        const auto* sc = reinterpret_cast<const uint16_t*>(arena_host.data() + lo.qkv.s_off);
+        kv_tiles.insert(kv_tiles.end(), w + words, w + words + 2 * KV * H / 8);
+        kv_scales.insert(kv_scales.end(), sc + scales, sc + scales + 2 * KV * H / 128);
+    }
+    W4Off o_kv{append_raw(kv_tiles.data(), kv_tiles.size() * sizeof(uint32_t)), 0, cfg_.num_layers * 2 * KV, H};
+    o_kv.s_off = append_raw(kv_scales.data(), kv_scales.size() * sizeof(uint16_t));
 
     const size_t weight_bytes = arena_host.size();
     void* arena = nullptr;
@@ -860,16 +876,13 @@ bool DFlash2Drafter::load(const std::string& dir, int max_commit_chunk, bool sho
     auto mk_bf16 = [&](size_t o) -> const __nv_bfloat16* {
         return reinterpret_cast<const __nv_bfloat16*>(wbase + o);
     };
-    auto mk_w4 = [&](const W4Off& wo) -> QuantLinear {
-        QuantLinear ql;
-        ql.packed = reinterpret_cast<const uint32_t*>(wbase + wo.p_off);
-        ql.scale  = reinterpret_cast<const uint16_t*>(wbase + wo.s_off);
-        ql.N = wo.N;
-        ql.K = wo.K;
-        return ql;
+    auto mk_w4 = [&](const W4Off& wo) {
+        return DraftLinear{reinterpret_cast<const uint4*>(wbase + wo.w_off),
+                           reinterpret_cast<const half2*>(wbase + wo.s_off), wo.N / 16, wo.K / 128};
     };
 
-    fc_weight_ = mk_w4(o_fc);
+    fc_ = mk_w4(o_fc);
+    commit_kv_ = mk_w4(o_kv);
     hidden_norm_ = mk_bf16(o_hnorm);
     norm_ = mk_bf16(o_norm);
     sel_hidden_proj_ = mk_bf16(o_selhp);
@@ -880,9 +893,7 @@ bool DFlash2Drafter::load(const std::string& dir, int max_commit_chunk, bool sho
         const auto& lo = loffs[l];
         L.input_layernorm = mk_bf16(lo.in_ln);
         L.post_attention_layernorm = mk_bf16(lo.post_ln);
-        L.q_proj = mk_w4(lo.q);
-        L.k_proj = mk_w4(lo.k);
-        L.v_proj = mk_w4(lo.v);
+        L.qkv_proj = mk_w4(lo.qkv);
         L.o_proj = mk_w4(lo.o);
         L.q_norm = mk_bf16(lo.qn);
         L.k_norm = mk_bf16(lo.kn);
@@ -910,7 +921,8 @@ bool DFlash2Drafter::init_worker(const DFlash2Drafter& source) {
     max_commit_chunk_ = source.max_commit_chunk_;
     d_weight_arena_ = source.d_weight_arena_;
     selector_host_ = source.selector_host_;
-    fc_weight_ = source.fc_weight_;
+    fc_ = source.fc_;
+    commit_kv_ = source.commit_kv_;
     hidden_norm_ = source.hidden_norm_;
     norm_ = source.norm_;
     sel_hidden_proj_ = source.sel_hidden_proj_;
@@ -941,52 +953,48 @@ bool DFlash2Drafter::init_state() {
 
     size_t o_ctx = reg(static_cast<size_t>(C) * H * 2);
     size_t o_ctxn = reg(static_cast<size_t>(C) * H * 2);
-    size_t o_kb = reg(static_cast<size_t>(C) * KV * 2);
-    size_t o_vb = reg(static_cast<size_t>(C) * KV * 2);
+    size_t o_kv = reg(static_cast<size_t>(C) * cfg_.num_layers * 2 * KV * 2);
     size_t o_x = reg(static_cast<size_t>(B) * H * 2);
     size_t o_xn = reg(static_cast<size_t>(B) * H * 2);
     size_t o_dyn = reg(static_cast<size_t>(B) * 4 * groups * 2);
     size_t o_bh = reg(static_cast<size_t>(B) * H * 2);
-    size_t o_q = reg(static_cast<size_t>(B) * H * 2);
+    size_t o_qkv = reg(static_cast<size_t>(B) * (H + 2 * KV) * 2);
     size_t o_ao = reg(static_cast<size_t>(B) * H * 2);
-    size_t o_tmp = reg(static_cast<size_t>(B) * H * 2);
     size_t o_gate = reg(static_cast<size_t>(B) * FF * 2);
-    size_t o_up = reg(static_cast<size_t>(B) * FF * 2);
     size_t o_selh = reg(static_cast<size_t>(D1) * cfg_.selector_rank * 2);
     size_t o_tok = reg(static_cast<size_t>(B) * sizeof(int32_t));
     size_t o_topk = reg(static_cast<size_t>(D1) * TOPK_BLOCKS * TOPK_K * sizeof(unsigned));
     size_t o_tk_i = reg(static_cast<size_t>(D1) * TOPK_K * sizeof(int32_t));
     size_t o_tk_v = reg(static_cast<size_t>(D1) * TOPK_K * sizeof(float));
-    size_t o_out = reg(static_cast<size_t>(D1) * sizeof(int32_t));
+    size_t o_out = reg(sizeof(DraftProposal));
     size_t o_pos = reg(sizeof(int32_t));
+    size_t o_cpos = reg(sizeof(int32_t));
 
     if (cudaMalloc(&d_scratch_, off) != cudaSuccess) return false;
     uint8_t* base = static_cast<uint8_t*>(d_scratch_);
     d_ctx_ = reinterpret_cast<__nv_bfloat16*>(base + o_ctx);
     d_ctx_norm_ = reinterpret_cast<__nv_bfloat16*>(base + o_ctxn);
-    d_k_buf_ = reinterpret_cast<__nv_bfloat16*>(base + o_kb);
-    d_v_buf_ = reinterpret_cast<__nv_bfloat16*>(base + o_vb);
+    d_commit_kv_ = reinterpret_cast<__nv_bfloat16*>(base + o_kv);
     d_x_ = reinterpret_cast<__nv_bfloat16*>(base + o_x);
     d_xn_ = reinterpret_cast<__nv_bfloat16*>(base + o_xn);
     d_dyn_ = reinterpret_cast<__nv_bfloat16*>(base + o_dyn);
     d_bh_ = reinterpret_cast<__nv_bfloat16*>(base + o_bh);
-    d_q_ = reinterpret_cast<__nv_bfloat16*>(base + o_q);
+    d_qkv_ = reinterpret_cast<__nv_bfloat16*>(base + o_qkv);
     d_ao_ = reinterpret_cast<__nv_bfloat16*>(base + o_ao);
-    d_tmp_ = reinterpret_cast<__nv_bfloat16*>(base + o_tmp);
-    d_gate_ = reinterpret_cast<__nv_bfloat16*>(base + o_gate);
-    d_up_ = reinterpret_cast<__nv_bfloat16*>(base + o_up);
+    d_ff_ = reinterpret_cast<__nv_bfloat16*>(base + o_gate);
     d_selh_ = reinterpret_cast<__nv_bfloat16*>(base + o_selh);
     d_tok_ = reinterpret_cast<int32_t*>(base + o_tok);
     d_topk_scratch_ = reinterpret_cast<unsigned*>(base + o_topk);
     d_topk_ids_ = reinterpret_cast<int32_t*>(base + o_tk_i);
     d_topk_vals_ = reinterpret_cast<float*>(base + o_tk_v);
-    d_out_ids_ = reinterpret_cast<int32_t*>(base + o_out);
+    d_proposal_ = reinterpret_cast<DraftProposal*>(base + o_out);
     d_pos_ = reinterpret_cast<int32_t*>(base + o_pos);
+    d_commit_pos_ = reinterpret_cast<int32_t*>(base + o_cpos);
 
     // Pre-fill d_tok_[0..7] with MASK_TOKEN_ID (index 0 overwritten per draft with anchor)
     std::vector<int32_t> init_toks(B, cfg_.mask_token_id);
     if (cudaMemcpy(d_tok_, init_toks.data(), B * sizeof(int32_t), cudaMemcpyHostToDevice) != cudaSuccess ||
-        cudaHostAlloc(&h_draft_ids_, D1 * sizeof(int32_t), cudaHostAllocDefault) != cudaSuccess)
+        cudaHostAlloc(&h_proposal_, sizeof(DraftProposal), cudaHostAllocDefault) != cudaSuccess)
         return false;
     loaded_ = true;
     return true;
@@ -1010,32 +1018,55 @@ void DFlash2Drafter::commit_taps(const __nv_bfloat16* d_taps, int n, int pos_sta
     const int H = cfg_.hidden_size;
     const int KV = cfg_.num_kv_heads * cfg_.head_dim;
     const int K_taps = num_taps() * H;
-    const size_t layer_ring_elems = static_cast<size_t>(2) * cfg_.ring_cap * KV;
-    const size_t kv_ring_elems = static_cast<size_t>(cfg_.ring_cap) * KV;
+    const int ld_kv = cfg_.num_layers * 2 * KV;
+    DraftKeyNorms k_norms{};
+    for (int l = 0; l < cfg_.num_layers; ++l) k_norms.layer[l] = layers_[l].k_norm;
+
+    auto emit_chunk = [&](const __nv_bfloat16* src, int chunk, int pos_host, const int32_t* d_pos_ptr) {
+        launch_draft_linear<8, 4, false>(src, fc_, d_ctx_, chunk, s);
+        rmsnorm_std_bf16_kernel<true><<<chunk, 256, 0, s>>>(d_ctx_, hidden_norm_, d_ctx_norm_, chunk, H, cfg_.rms_eps);
+        launch_draft_linear<4, 4, true>(d_ctx_norm_, commit_kv_, d_commit_kv_, chunk, s);
+        dflash2_qk_rope_ring_kernel<<<dim3(cfg_.num_kv_heads, chunk, cfg_.num_layers), 64, 0, s>>>(
+            nullptr, d_commit_kv_, ld_kv, nullptr, k_norms, d_kv_rings_, pos_host, d_pos_ptr,
+            cfg_.num_heads, cfg_.num_kv_heads, cfg_.ring_cap, cfg_.rope_theta, cfg_.rms_eps);
+    };
+
+    // Fast CUDA-graphed path for decode & speculative verify commits (n = 1..8)
+    if (n <= 8) {
+        int32_t p = pos_start;
+        if (cudaMemcpyAsync(d_commit_pos_, &p, sizeof(int32_t), cudaMemcpyHostToDevice, s) == cudaSuccess) {
+            if (!commit_graph_exec_[n] || commit_taps_ptr_[n] != d_taps) {
+                clear_commit_graph(n);
+                if (cudaStreamBeginCapture(s, cudaStreamCaptureModeRelaxed) == cudaSuccess) {
+                    emit_chunk(d_taps, n, 0, d_commit_pos_);
+                    const auto launches = cudaGetLastError();
+                    if (cudaStreamEndCapture(s, &commit_graph_[n]) == cudaSuccess &&
+                        launches == cudaSuccess &&
+                        cudaGraphInstantiate(&commit_graph_exec_[n], commit_graph_[n],
+                                             nullptr, nullptr, 0) == cudaSuccess) {
+                        commit_taps_ptr_[n] = d_taps;
+                    } else {
+                        clear_commit_graph(n);
+                    }
+                }
+            }
+            if (commit_graph_exec_[n] && cudaGraphLaunch(commit_graph_exec_[n], s) == cudaSuccess) {
+                return;
+            }
+            clear_commit_graph(n);
+        }
+    }
 
     int done = 0;
     while (done < n) {
         int chunk = std::min(n - done, max_commit_chunk_);
         const __nv_bfloat16* src = d_taps + static_cast<size_t>(done) * K_taps;
-        launch_w4a16_linear(src, fc_weight_.packed, fc_weight_.scale, d_ctx_, chunk, H, K_taps, s);
-        rmsnorm_std_bf16_kernel<<<chunk, 256, 0, s>>>(d_ctx_, hidden_norm_, d_ctx_norm_, chunk, H, cfg_.rms_eps);
-        for (int l = 0; l < cfg_.num_layers; ++l) {
-            const auto& L = layers_[l];
-            launch_w4a16_linear(d_ctx_norm_, L.k_proj.packed, L.k_proj.scale, d_k_buf_, chunk, KV, H, s);
-            launch_w4a16_linear(d_ctx_norm_, L.v_proj.packed, L.v_proj.scale, d_v_buf_, chunk, KV, H, s);
-            __nv_bfloat16* kr = d_kv_rings_ + static_cast<size_t>(l) * layer_ring_elems;
-            __nv_bfloat16* vr = kr + kv_ring_elems;
-            dim3 grid(cfg_.num_kv_heads, chunk);
-            dflash2_qk_rope_ring_kernel<<<grid, 64, 0, s>>>(
-                nullptr, d_k_buf_, d_v_buf_, nullptr, L.k_norm, kr, vr,
-                chunk, pos_start + done, nullptr, cfg_.num_heads, cfg_.num_kv_heads, cfg_.ring_cap,
-                cfg_.rope_theta, cfg_.rms_eps);
-        }
+        emit_chunk(src, chunk, pos_start + done, nullptr);
         done += chunk;
     }
 }
 
-const int32_t* DFlash2Drafter::enqueue_draft(
+const DraftProposal* DFlash2Drafter::enqueue_draft(
     int32_t anchor_tok, int pos, const ModelWeights& target_w, __nv_bfloat16* d_shared_logits,
     int num_draft, cudaStream_t s, int32_t* d_verify_ids) {
     const int B = cfg_.block_size;
@@ -1047,6 +1078,7 @@ const int32_t* DFlash2Drafter::enqueue_draft(
     const int FF = cfg_.intermediate_size;
     const int groups = H / cfg_.conv_group_size;
     const int ld_dyn = 4 * groups;  // 512
+    const int ld_qkv = H + 2 * KV;
     const size_t layer_ring_elems = static_cast<size_t>(2) * cfg_.ring_cap * KV;
     const size_t kv_ring_elems = static_cast<size_t>(cfg_.ring_cap) * KV;
 
@@ -1065,48 +1097,39 @@ const int32_t* DFlash2Drafter::enqueue_draft(
             const auto& L = layers_[l];
             __nv_bfloat16* kr = d_kv_rings_ + static_cast<size_t>(l) * layer_ring_elems;
             __nv_bfloat16* vr = kr + kv_ring_elems;
+            const int conv_blocks = (B_eff * H + 255) / 256;
+            // Each convolution kernel has one half for the input of a
+            // sublayer and one for its output.
+            auto conv_half = [&](const __nv_bfloat16* base, int half) {
+                return DraftConv{d_dyn_ + half * 2 * groups, base + half * 2 * H, ld_dyn, groups, cfg_.conv_group_size};
+            };
 
-            rmsnorm_std_bf16_kernel<<<B_eff, 256, 0, s>>>(d_x_, L.input_layernorm, d_xn_, B_eff, H, cfg_.rms_eps);
-            launch_w4a16_linear(d_xn_, L.attn_conv_proj.packed, L.attn_conv_proj.scale, d_dyn_, B_eff, ld_dyn, H, s);
-            dyn_conv2_bf16_kernel<<<(B_eff * H + 255) / 256, 256, 0, s>>>(
-                d_xn_, d_dyn_, ld_dyn, 0, L.attn_conv_base, 0, d_bh_, B_eff, H, cfg_.conv_group_size);
+            rmsnorm_std_bf16_kernel<true><<<B_eff, 256, 0, s>>>(d_x_, L.input_layernorm, d_xn_, B_eff, H, cfg_.rms_eps);
+            launch_draft_linear<4, 4, true>(d_xn_, L.attn_conv_proj, d_dyn_, B_eff, s);
+            dyn_conv2_bf16_kernel<<<conv_blocks, 256, 0, s>>>(d_xn_, conv_half(L.attn_conv_base, 0), d_bh_, B_eff, H);
+            launch_draft_linear<4, 4, true>(d_bh_, L.qkv_proj, d_qkv_, B_eff, s);
 
-            launch_w4a16_linear(d_bh_, L.q_proj.packed, L.q_proj.scale, d_q_, B_eff, H, H, s);
-            launch_w4a16_linear(d_bh_, L.k_proj.packed, L.k_proj.scale, d_k_buf_, B_eff, KV, H, s);
-            launch_w4a16_linear(d_bh_, L.v_proj.packed, L.v_proj.scale, d_v_buf_, B_eff, KV, H, s);
-
-            dim3 qk_grid(cfg_.num_heads + cfg_.num_kv_heads, B_eff);
-            dflash2_qk_rope_ring_kernel<<<qk_grid, 64, 0, s>>>(
-                d_q_, d_k_buf_, d_v_buf_, L.q_norm, L.k_norm, kr, vr,
-                B_eff, 0, d_pos_, cfg_.num_heads, cfg_.num_kv_heads, cfg_.ring_cap,
-                cfg_.rope_theta, cfg_.rms_eps);
+            dflash2_qk_rope_ring_kernel<<<dim3(cfg_.num_heads + cfg_.num_kv_heads, B_eff), 64, 0, s>>>(
+                d_qkv_, d_qkv_ + H, ld_qkv, L.q_norm, DraftKeyNorms{{L.k_norm}}, kr, 0, d_pos_,
+                cfg_.num_heads, cfg_.num_kv_heads, cfg_.ring_cap, cfg_.rope_theta, cfg_.rms_eps);
 
             dim3 attn_grid(cfg_.num_heads, B_eff);
             dflash2_gqa_window_attn_kernel<<<attn_grid, 32 * DRAFT_WARPS, 0, s>>>(
-                d_q_, kr, vr, d_ao_, B_eff, 0, d_pos_, cfg_.sliding_window, cfg_.ring_cap,
+                d_qkv_, ld_qkv, kr, vr, d_ao_, B_eff, 0, d_pos_, cfg_.sliding_window, cfg_.ring_cap,
                 cfg_.num_heads, cfg_.num_kv_heads, cfg_.is_causal);
+            draft_linear_kernel<4, 4, DraftOut::Conv><<<dim3(1, L.o_proj.tiles), 128, 0, s>>>(
+                d_ao_, L.o_proj, nullptr, nullptr, d_x_, conv_half(L.attn_conv_base, 1), B_eff);
 
-            launch_w4a16_linear(d_ao_, L.o_proj.packed, L.o_proj.scale, d_tmp_, B_eff, H, H, s);
-            dyn_conv2_bf16_kernel<<<(B_eff * H + 255) / 256, 256, 0, s>>>(
-                d_tmp_, d_dyn_, ld_dyn, 2 * groups, L.attn_conv_base, 2 * H, d_bh_, B_eff, H, cfg_.conv_group_size);
-            dflash2_add_bf16_kernel<<<(B_eff * H + 255) / 256, 256, 0, s>>>(d_x_, d_bh_, B_eff * H);
-
-            rmsnorm_std_bf16_kernel<<<B_eff, 256, 0, s>>>(d_x_, L.post_attention_layernorm, d_xn_, B_eff, H, cfg_.rms_eps);
-            launch_w4a16_linear(d_xn_, L.mlp_conv_proj.packed, L.mlp_conv_proj.scale, d_dyn_, B_eff, ld_dyn, H, s);
-            dyn_conv2_bf16_kernel<<<(B_eff * H + 255) / 256, 256, 0, s>>>(
-                d_xn_, d_dyn_, ld_dyn, 0, L.mlp_conv_base, 0, d_bh_, B_eff, H, cfg_.conv_group_size);
-
-            launch_w4a16_linear(d_bh_, L.gate_proj.packed, L.gate_proj.scale, d_gate_, B_eff, FF, H, s);
-            launch_w4a16_linear(d_bh_, L.up_proj.packed, L.up_proj.scale, d_up_, B_eff, FF, H, s);
-            dflash2_swiglu_bf16_kernel<<<(B_eff * FF + 255) / 256, 256, 0, s>>>(d_gate_, d_up_, B_eff * FF);
-            launch_w4a16_linear(d_gate_, L.down_proj.packed, L.down_proj.scale, d_tmp_, B_eff, H, FF, s);
-
-            dyn_conv2_bf16_kernel<<<(B_eff * H + 255) / 256, 256, 0, s>>>(
-                d_tmp_, d_dyn_, ld_dyn, 2 * groups, L.mlp_conv_base, 2 * H, d_bh_, B_eff, H, cfg_.conv_group_size);
-            dflash2_add_bf16_kernel<<<(B_eff * H + 255) / 256, 256, 0, s>>>(d_x_, d_bh_, B_eff * H);
+            rmsnorm_std_bf16_kernel<true><<<B_eff, 256, 0, s>>>(d_x_, L.post_attention_layernorm, d_xn_, B_eff, H, cfg_.rms_eps);
+            launch_draft_linear<4, 4, true>(d_xn_, L.mlp_conv_proj, d_dyn_, B_eff, s);
+            dyn_conv2_bf16_kernel<<<conv_blocks, 256, 0, s>>>(d_xn_, conv_half(L.mlp_conv_base, 0), d_bh_, B_eff, H);
+            draft_linear_kernel<4, 2, DraftOut::Swiglu><<<dim3(1, L.gate_proj.tiles), 128, 0, s>>>(
+                d_bh_, L.gate_proj, L.up_proj.w, L.up_proj.s, d_ff_, DraftConv{}, B_eff);
+            draft_linear_kernel<8, 4, DraftOut::Conv><<<dim3(1, L.down_proj.tiles), 256, 0, s>>>(
+                d_ff_, L.down_proj, nullptr, nullptr, d_x_, conv_half(L.mlp_conv_base, 1), B_eff);
         }
 
-        rmsnorm_std_bf16_kernel<<<num_draft, 256, 0, s>>>(d_x_ + H, norm_, d_xn_, num_draft, H, cfg_.rms_eps);
+        rmsnorm_std_bf16_kernel<false><<<num_draft, 256, 0, s>>>(d_x_ + H, norm_, d_xn_, num_draft, H, cfg_.rms_eps);
         // Only proposals use the prefix. The target still verifies every ID.
         // Both kernels must use the same packed row stride during capture.
         const int draft_vocab = std::min(proposal_vocab(), target_w.vocab_size);
@@ -1119,7 +1142,7 @@ const int32_t* DFlash2Drafter::enqueue_draft(
         launch_bf16_linear(d_xn_, sel_hidden_proj_, d_selh_, num_draft, cfg_.selector_rank, H, s);
         dflash2_candidate_path_kernel<<<1, 256, 0, s>>>(
             d_topk_ids_, d_topk_vals_, d_selh_, sel_pred_cb_, sel_succ_cb_,
-            d_tok_, num_draft, cfg_.selector_top_k, cfg_.selector_rank, d_out_ids_);
+            d_tok_, num_draft, cfg_.selector_top_k, cfg_.selector_rank, d_proposal_);
 
         // Always leave capture, including when a kernel submission failed.
         const auto launches = cudaGetLastError();
@@ -1137,11 +1160,12 @@ const int32_t* DFlash2Drafter::enqueue_draft(
         clear_draft_graph(num_draft);
         return nullptr;
     }
-    const size_t bytes = num_draft * sizeof(int32_t);
-    if (cudaMemcpyAsync(d_verify_ids, d_out_ids_, bytes, cudaMemcpyDeviceToDevice, s) != cudaSuccess ||
-        cudaMemcpyAsync(h_draft_ids_, d_out_ids_, bytes, cudaMemcpyDeviceToHost, s) != cudaSuccess)
+    if (cudaMemcpyAsync(d_verify_ids, d_proposal_->ids, num_draft * sizeof(int32_t),
+                        cudaMemcpyDeviceToDevice, s) != cudaSuccess ||
+        cudaMemcpyAsync(h_proposal_, d_proposal_, sizeof(DraftProposal),
+                        cudaMemcpyDeviceToHost, s) != cudaSuccess)
         return nullptr;
-    return h_draft_ids_;
+    return h_proposal_;
 }
 
 }  // namespace qwen4
