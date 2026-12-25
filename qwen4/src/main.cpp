@@ -418,9 +418,9 @@ int main(int argc, char** argv) {
         fprintf(stderr, "--dflash2-shortlist requires --dflash2\n");
         return 1;
     }
-    if (!dense_path.empty() && (qbin_path.empty() || do_profile || spec_suffix || mtp_steps != 0 ||
+    if (!dense_path.empty() && (qbin_path.empty() || do_profile || mtp_steps != 0 ||
                                  (do_bench_suite && (serve || !prompt_text.empty())))) {
-        fprintf(stderr, "Swift W8 requires matching --qbin, --mtp 0 and no profile or suffix. Run --bench-suite separately.\n");
+        fprintf(stderr, "Swift W8 requires matching --qbin, --mtp 0 and no profile. Run --bench-suite separately.\n");
         return 1;
     }
     if (parallel_workers < 1 || parallel_workers > Qwen4Model::MAX_BATCH_DECODE) {

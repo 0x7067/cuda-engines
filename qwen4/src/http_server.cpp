@@ -843,6 +843,7 @@ void handle_chat_completions(int fd, Workers& pool, const std::string& body) {
     Qwen4Model::SuffixMatcher suffix_matcher;
     std::vector<int32_t> suffix_drafts;
     int suffix_cooldown = 0;
+    static const int suffix_min = getenv("Q4_SUFFIX_MIN") ? atoi(getenv("Q4_SUFFIX_MIN")) : 4;
     if (use_suffix) suffix_matcher.reset(prompt_ids);
 
     auto emit_token = [&](int32_t token) {
@@ -896,7 +897,7 @@ void handle_chat_completions(int fd, Workers& pool, const std::string& body) {
             reasoning_budget, think_tokens);
         std::vector<int32_t> emitted;
         if (use_suffix && suffix_cooldown == 0 &&
-            suffix_matcher.propose(cur_tok, depth, depth, suffix_drafts)) {
+            suffix_matcher.propose(cur_tok, depth, depth, suffix_drafts, suffix_min)) {
             emitted = needs_sampling
                 ? st.model.verify_draft_tokens_sampled(cur_tok, suffix_drafts, sp, gen_history, rng)
                 : st.model.verify_draft_tokens_greedy(cur_tok, suffix_drafts);

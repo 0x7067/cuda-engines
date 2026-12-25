@@ -297,7 +297,7 @@ public:
                 ++indexed;
             }
         }
-        bool propose(int32_t /*cur_tok*/, int max_drafts, int max_avail_ctx, std::vector<int32_t>& out) {
+        bool propose(int32_t /*cur_tok*/, int max_drafts, int max_avail_ctx, std::vector<int32_t>& out, int min_match = 4) {
             out.clear();
             const int len = static_cast<int>(tokens.size());
             if (len < 12 || max_drafts < 4 || max_avail_ctx < 4) return false;
@@ -307,7 +307,7 @@ public:
             const int32_t c0 = t[last], c1 = t[last - 1], c2 = t[last - 2], c3 = t[last - 3];
             const uint32_t b = hash4(c3, c2, c1, c0);
             int best_p = -1;
-            int best_mlen = 3;
+            int best_mlen = min_match - 1;
             int hops = 0;
             for (int p = ht[b]; p >= 3 && hops < 16; p = prev[p], ++hops) {
                 if (p > last - 4) continue;
