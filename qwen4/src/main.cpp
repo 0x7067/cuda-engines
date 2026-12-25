@@ -11,6 +11,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <future>
 #include <cstdlib>
 #include <cstring>
 #include <string>
@@ -237,6 +238,7 @@ static void print_usage(const char* prog) {
            "  --max-tokens <N>            Max generated tokens (default: 512)\n"
            "  --ctx <N>                   Max context length (default: 32768)\n"
            "  --swift-dense-w8 <path>     Swift W8 projection overlay for the matching W4 pack\n"
+           "  --host-table <path>         Keep the PLE table in this /dev/shm file for the next start\n"
            "  --kv-cache <bf16|int8|wht4|k8v4|k8v5> KV cache format (default: int8)\n"
            "  --bench <N>                 Run N decode steps benchmark on loaded model\n"
            "  --profile                   Run CUDA-event per-component profiling breakdown\n"
@@ -266,7 +268,7 @@ int main(int argc, char** argv) {
     bool radix_qsa = false, tensor_prefill = false;
     bool do_bench_suite = false;
     bool vision_host = false;
-    std::string dense_path, model_dir, pack_out, pack_vision_out, qbin_path, vision_path, tokenizer_path, prompt_text, dflash2_dir;
+    std::string dense_path, table_path, model_dir, pack_out, pack_vision_out, qbin_path, vision_path, tokenizer_path, prompt_text, dflash2_dir;
     std::string effort = "high", served_name;
     std::string host = "0.0.0.0";
     int port = 8080;
@@ -290,6 +292,8 @@ int main(int argc, char** argv) {
             serve = true;
         } else if (arg == "--swift-dense-w8" && i + 1 < argc) {
             dense_path = argv[++i];
+        } else if (arg == "--host-table" && i + 1 < argc) {
+            table_path = argv[++i];
         } else if (arg == "--parallel-text") {
             parallel_workers = std::max(parallel_workers, 2);
         } else if (arg == "--parallel-workers" && i + 1 < argc) {
@@ -455,7 +459,20 @@ int main(int argc, char** argv) {
         ModelWeights w;
         // Both CLI generation and HTTP serving use the process-wide draft depth.
         const bool load_mtp = do_profile || do_bench_suite || (mtp_steps > 0 && !sample && (serve || !prompt_text.empty()));
-        if (!w.load_from_qbin(qbin_path, load_mtp, dense_path)) return 1;
+        // The small files load next to the pack, which takes seconds.
+        DFlash2Drafter dflash2;
+        VisionEncoder vision;
+        Tokenizer tok;
+        std::future<bool> dflash2_ready, vision_ready, tok_ready;
+        if (!dflash2_dir.empty())
+            dflash2_ready = std::async(std::launch::async, [&] {
+                return dflash2.load(dflash2_dir, /*max_commit_chunk=*/prefill_chunk, dflash2_shortlist);
+            });
+        if (!vision_path.empty())
+            vision_ready = std::async(std::launch::async, [&] { return vision.load_vbin(vision_path, vision_host); });
+        if (serve && !tokenizer_path.empty())
+            tok_ready = std::async(std::launch::async, [&] { return tok.load_from_json_file(tokenizer_path); });
+        if (!w.load_from_qbin(qbin_path, load_mtp, dense_path, table_path)) return 1;
         PagedKvPool kv_pool;
         PagedKvPool* kv_pool_ptr = nullptr;
         if (paged_kv_tokens > 0) {
@@ -467,12 +484,11 @@ int main(int argc, char** argv) {
             }
             kv_pool_ptr = &kv_pool;
         }
-        DFlash2Drafter dflash2;
         Qwen4Model model;
         if (!model.init(w, ctx, prefill_chunk, kv_mode, radix_qsa, tensor_prefill, kv_pool_ptr, fast_verify)) return 1;
 
         if (!dflash2_dir.empty()) {
-            if (!dflash2.load(dflash2_dir, /*max_commit_chunk=*/prefill_chunk, dflash2_shortlist)) {
+            if (!dflash2_ready.get()) {
                 fprintf(stderr, "Failed to load DFlash 2 drafter from %s\n", dflash2_dir.c_str());
                 return 1;
             }
@@ -482,10 +498,9 @@ int main(int argc, char** argv) {
             }
         }
 
-        VisionEncoder vision;
         const VisionEncoder* vision_ptr = nullptr;
         if (!vision_path.empty()) {
-            if (!vision.load_vbin(vision_path, vision_host)) {
+            if (!vision_ready.get()) {
                 fprintf(stderr, "Failed to load vision weights from %s\n", vision_path.c_str());
                 return 1;
             }
@@ -497,8 +512,7 @@ int main(int argc, char** argv) {
                 fprintf(stderr, "--serve requires --tokenizer <path/to/tokenizer.json>\n");
                 return 1;
             }
-            Tokenizer tok;
-            if (!tok.load_from_json_file(tokenizer_path)) {
+            if (!tok_ready.get()) {
                 fprintf(stderr, "Failed to load tokenizer from %s\n", tokenizer_path.c_str());
                 return 1;
             }

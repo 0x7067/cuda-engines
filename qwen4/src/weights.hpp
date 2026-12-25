@@ -106,6 +106,8 @@ struct MtpWeights {
     HyperConnWeights hc_mixer;                  // Final 4->1 stream mixer
 };
 
+struct HostTable;
+
 class ModelWeights {
 public:
     ~ModelWeights();
@@ -117,8 +119,9 @@ public:
         bool ple_w4 = true);
 
     // Load .qbin v1 into GPU VRAM + host-pinned UVA (embed_tokens + PLE table)
+    // table_path: memory-backed file that keeps the host-resident table for the next process.
     bool load_from_qbin(const std::string& qbin_path, bool load_mtp = true,
-                        const std::string& swift_dense_path = {});
+                        const std::string& swift_dense_path = {}, const std::string& table_path = {});
 
     // Initialize deterministic synthetic weights for end-to-end --self-test (< 256 MiB VRAM)
     bool init_synthetic(
@@ -148,7 +151,10 @@ private:
     std::vector<void*> device_allocs_;
     std::vector<void*> host_pinned_allocs_;
     std::vector<std::pair<void*, size_t>> host_mmap_allocs_;
+    std::vector<void*> host_registered_;  // segments of host_mmap_allocs_
 
+    bool load_qbin(const std::string& qbin_path, bool load_mtp, const std::string& swift_dense_path,
+                   HostTable* table);
     void* alloc_device(size_t bytes);
     void* alloc_uva_pinned(size_t bytes, void** out_dev_ptr);
     void* upload_device(const void* src, size_t bytes);

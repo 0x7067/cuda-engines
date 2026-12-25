@@ -47,7 +47,7 @@ import json, os, sys
 state = json.load(open(os.environ["FAKE_STATE"]))
 if state["broken"] == "gpu":
     sys.exit("driver mismatch")
-print("4242" if state["replicas"] or state["stuck"] else "")
+print(state["pid"] if state["replicas"] or state["stuck"] else "")
 """
 
 
@@ -81,7 +81,7 @@ class WithGpu(unittest.TestCase):
 
     def set_state(self, **changes):
         state = {"suspend": False, "replicas": 1, "stuck": False, "broken": "",
-                 "applying_until": 0, "failed_resumes": 0, **changes}
+                 "applying_until": 0, "failed_resumes": 0, "pid": 2**31 - 1, **changes}
         (self.dir / "state").write_text(json.dumps(state))
 
     def state(self):
@@ -149,6 +149,15 @@ class WithGpu(unittest.TestCase):
         code, _, err = self.finish("touch", str(ran))
         self.assertNotEqual(code, 0)
         self.assertIn("GPU", err)
+        self.assertFalse(ran.exists())
+        self.assert_serving()
+
+    def test_llama_keeps_running_when_another_process_holds_the_gpu(self):
+        self.set_state(pid=os.getpid())
+        ran = self.dir / "ran"
+        code, _, err = self.finish("touch", str(ran))
+        self.assertNotEqual(code, 0)
+        self.assertIn(f"process {os.getpid()}", err)
         self.assertFalse(ran.exists())
         self.assert_serving()
 

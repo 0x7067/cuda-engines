@@ -54,6 +54,15 @@ flock -n 9 || die 'another with-gpu command is running'
 suspended=$(bounded kubectl -n flux-system get kustomization llama -o jsonpath='{.spec.suspend}')
 [[ $suspended != true ]] || die 'llama is already suspended in Flux; its owner must resume it first'
 
+# A process outside the pods would outlast llama and hold the GPU until the wait
+# below times out. Find it before taking llama down.
+gpu_pids=$(bounded nvidia-smi --query-compute-apps=pid --format=csv,noheader) || die 'could not check the GPU'
+for pid in $gpu_pids; do
+  if [[ -r /proc/$pid/cgroup ]] && ! grep -q kubepods "/proc/$pid/cgroup"; then
+    die "GPU is in use by process $pid ($(tr '\0' ' ' <"/proc/$pid/cmdline" | cut -c1-80)); llama was left running"
+  fi
+done
+
 child=
 restore() {
   local status=$?
