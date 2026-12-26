@@ -12,7 +12,8 @@ Run `make glimmer-turbo` from the repository root. The build applies
 `glimmer-turbo.patch`, `glimmer-w8-attn.patch`, `glimmer-mask-free-attn.patch`,
 then the local `glimmer-turbo-plus.patch`, `glimmer-q4-attn.patch`,
 `glimmer-u4-prefill.patch`, `../prefix.patch`, `../writer.patch`,
-`glimmer-serving.patch` and `glimmer-lora.patch`.
+`glimmer-serving.patch`, `glimmer-lora.patch`, `glimmer-load.patch`,
+`glimmer-conc.patch`, `glimmer-muse-parser.patch`, and `glimmer-prefill-fast.patch`.
 It publishes `glimmer/build/llama-server-turbo` separately from the default build.
 Diagnostic kernels are incompatible with turbo. Use
 `GLIMMER_TURBO=1 bash glimmer/stage.sh` to stage the verified binary.
@@ -107,3 +108,31 @@ different sampled output. Increasing just the batch to 4096 yielded
 1,707 tok/s and used 21,940 MiB. Both alternatives matched the baseline
 greedy and seed-42 digests for all four short prompts. These are single
 runs. Keep `-b 1536 -ub 512` for the shared service.
+
+### Long-context prefill and disk prompt cache (RTX 3090, 2026-12-26)
+
+`glimmer-prefill-fast.patch` enables mask-free `smallops` attention under
+`--kv-unified` for single-sequence batches, adds native `Q4_0` Tensor Core
+attention (`smallops_qkv<true>` + `smallops_attn_maskfree<W, true, true>`)
+with block-level `kv_pos` skipping, fuses `lora.b` into the `u4_mul_mat`
+epilogue (with cuBLAS FP16 `lora.a * x` on prefill), enables `P=2` 8-bit
+`ncg=8` prefill activations (`GLIMMER_U4_PREFILL_P2`, default on; decode stays
+`P=3`), and hashes `GLIMMER_EDIT` into the `--cache-disk` compatibility key.
+
+RTX 3090 (300 W), Muse 30B + `fable5-clean-lora` + DFlash-2 (15 drafts,
+32-node trees), 1M unified hybrid KV (`GLIMMER_HYBRID_KV=1`,
+`GLIMMER_MASK_FREE=1`), `-np 6 -b 1536 -ub 512`:
+
+| Workload | Baseline (`22f92cc932f2`) | `glimmer-prefill-fast` | Change |
+|---|---:|---:|---:|
+| 12,829-token cold prefill | 8.26 s (1,554 tok/s) | 6.37 s (2,014 tok/s) | +29.6% |
+| 131,056-token cold prefill | 109.8 s (1,194 tok/s) | 84.5 s (1,552 tok/s) | +29.9% |
+| 215,512-token cold prefill | 212.7 s (1,013 tok/s) | 162.6 s (1,325 tok/s) | +30.8% |
+| 215,516-token resume (`--cache-disk`) | 213.9 s (cold) | 2.50 s (1.12 s flush) | 85× |
+| Greedy decode (`seed 0`, 4 tasks) | 53.0 tok/s | 55.7 tok/s | +5.1% |
+| Sampled decode (`seeds 42–46`, 4 tasks) | 141.9 tok/s (seed 42) | 141.8 tok/s (5-seed avg) | Flat |
+| 12.8K post-prefill decode | 198.0 tok/s | 201.9 tok/s | +2.0% |
+
+3 of 4 greedy `seed 0` digests (`code`, `edit`, `json`) matched baseline
+bit-for-bit, 131K needle retrieval was exact, parallel `tool_choice=auto`
+tool calls passed 2/2, and `--cache-disk` reload matched greedy output bit-for-bit.
