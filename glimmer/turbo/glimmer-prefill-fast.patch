@@ -11,7 +11,7 @@ index 064dbaf..498a5a2 100644
  #define SO_NB     64               // cache rows per softmax batch
  #define SO_STRIDE_K (SO_D + 16)      // values per K tile row, 16 bytes off a multiple of 128 so that the rows of one load hit different memory banks
  #define SO_STRIDE_V (SO_D + 8)     // values per V tile row
-@@ -140,6 +142,99 @@ static __device__ __forceinline__ void so_unpack_rows(const char * raw_K, const
+@@ -140,6 +142,98 @@ static __device__ __forceinline__ void so_unpack_rows(const char * raw_K, const
      }
  }
  
@@ -44,7 +44,7 @@ index 064dbaf..498a5a2 100644
 +            }
 +        }
 +    }
-+    const half2 neg_bias = __float2half2_rn(-1032.0f);
++    const half2 bias = __float2half2_rn(1032.0f);
 +#pragma unroll
 +    for (int kv = 0; kv < 2; ++kv) {
 +#pragma unroll
@@ -65,7 +65,6 @@ index 064dbaf..498a5a2 100644
 +            }
 +            const uint32_t dd = (uint32_t) d[kv][r]*0x10001u;
 +            const half2 hd = *(const half2 *) &dd;
-+            const half2 hbias = __hmul2(neg_bias, hd);
 +            uint32_t h_lo[8], h_hi[8];
 +#pragma unroll
 +            for (int k = 0; k < 4; ++k) {
@@ -75,10 +74,10 @@ index 064dbaf..498a5a2 100644
 +                const uint32_t xl1 = __byte_perm(l, 0x64646464u, 0x7372);
 +                const uint32_t xu0 = __byte_perm(u, 0x64646464u, 0x7170);
 +                const uint32_t xu1 = __byte_perm(u, 0x64646464u, 0x7372);
-+                const half2 yl0 = __hfma2(*(const half2 *) &xl0, hd, hbias);
-+                const half2 yl1 = __hfma2(*(const half2 *) &xl1, hd, hbias);
-+                const half2 yu0 = __hfma2(*(const half2 *) &xu0, hd, hbias);
-+                const half2 yu1 = __hfma2(*(const half2 *) &xu1, hd, hbias);
++                const half2 yl0 = __hmul2(__hsub2(*(const half2 *) &xl0, bias), hd);
++                const half2 yl1 = __hmul2(__hsub2(*(const half2 *) &xl1, bias), hd);
++                const half2 yu0 = __hmul2(__hsub2(*(const half2 *) &xu0, bias), hd);
++                const half2 yu1 = __hmul2(__hsub2(*(const half2 *) &xu1, bias), hd);
 +                h_lo[2*k + 0] = *(const uint32_t *) &yl0;
 +                h_lo[2*k + 1] = *(const uint32_t *) &yl1;
 +                h_hi[2*k + 0] = *(const uint32_t *) &yu0;

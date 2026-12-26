@@ -134,5 +134,19 @@ RTX 3090 (300 W), Muse 30B + `fable5-clean-lora` + DFlash-2 (15 drafts,
 | 12.8K post-prefill decode | 198.0 tok/s | 201.9 tok/s | +2.0% |
 
 3 of 4 greedy `seed 0` digests (`code`, `edit`, `json`) matched baseline
-bit-for-bit, 131K needle retrieval was exact, parallel `tool_choice=auto`
-tool calls passed 2/2, and `--cache-disk` reload matched greedy output bit-for-bit.
+bit-for-bit, 131K needle retrieval was exact, and `--cache-disk` reload matched
+greedy output bit-for-bit.
+
+Paired logit-distribution audit (RTX 3090, baseline `22f92cc932f2` vs fixed
+`glimmer-prefill-fast` after replacing `__hfma2(1024+q, d, -1032*d)` with exact
+`__hmul2(__hsub2(1024+q, 1032), d)` in `so_unpack_rows_q4` to eliminate FP16
+catastrophic cancellation):
+- 8 short chat prompts: `8/8` top-1 exact, `KL_mean = 0.00001` (`0.00000` with `P=3`).
+- 8 real code/prose prompts (`1K`–`76.6K` tokens): `8/8` top-1 exact, `100%` top-5
+  overlap, `KL_mean = 0.00425` (`1K`–`4K`) and `0.01972` (`8K`–`76.6K`); at `76.6K`,
+  default `P2+Q8` (`KL = 0.0666`) and `P3+Q16` (`KL = 0.0564`) sit at the baseline's
+  own 12-bit vs 16-bit activation noise floor (`BASE_U4_16BIT` `KL = 0.0469`).
+- `RAW_NEXT_TOKEN` NLL (`7` in-top-64 targets): `1.2869` (baseline) vs `1.2866` (`P3+Q16`),
+  `1.2722` (`P3+Q8`), `1.2518` (`P2+Q8`).
+- `tool_choice=auto` (`5` tasks including parallel calls and 16K context): `5/5` exact match.
+- `W=8` vs `W=4` and `GLIMMER_MASK_FREE=1` vs `0` are bit-identical (`ΔKL = 0.00000`).
