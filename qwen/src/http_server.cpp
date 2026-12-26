@@ -665,7 +665,13 @@ int run_http_server(QwenEngine& engine, const ServerConfig& cfg) {
             if (is_chat) {
                 std::vector<ChatMessage> msgs;
                 const JsonValue& jmsgs = body.at("messages");
+                if (!jmsgs.is_array()) {
+                    throw std::runtime_error("Expected 'messages' to be an array");
+                }
                 for (const auto& jm : jmsgs.arr_val) {
+                    if (!jm.is_object()) {
+                        throw std::runtime_error("Expected each entry in 'messages' to be an object");
+                    }
                     ChatMessage m;
                     m.role = jm.at("role").as_string();
                     m.content = extract_content_string(jm.get("content"),images,engine.has_vision(),

@@ -606,7 +606,8 @@ private:
                                const GenParams& params,
                                std::vector<int32_t>& out_tokens,
                                const std::function<bool(int32_t tok, const std::string& text_chunk)>& on_piece,
-                               SoloHandoff* handoff);
+                               SoloHandoff* handoff,
+                               const std::function<bool()>& on_admit = {});
 };
 
 }  // namespace qwen
