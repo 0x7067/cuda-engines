@@ -328,7 +328,7 @@ def run_model_campaign(base_url: str, token: str, model: str, caps: dict[str, An
             "messages": [{"role": "user", "content": txt}],
             "temperature": 0.0,
             "seed": 0,
-            "max_tokens": 128,
+            "max_tokens": 256,
             **no_think,
         })
         if st != 200 or not isinstance(d, dict):
@@ -347,7 +347,7 @@ def run_model_campaign(base_url: str, token: str, model: str, caps: dict[str, An
             "messages": [{"role": "user", "content": txt}],
             "temperature": 0.0,
             "seed": 0,
-            "max_tokens": 128,
+            "max_tokens": 256,
             **no_think,
         })
     with concurrent.futures.ThreadPoolExecutor(max_workers=max_conc) as ex:
@@ -573,7 +573,7 @@ def run_model_campaign(base_url: str, token: str, model: str, caps: dict[str, An
         st_e, d_e, _ = post_json(base_url, token, {
             "model": model,
             "messages": [
-                {"role": "user", "content": 'Update /tmp/a.py: replace `x = "a\\nb"` with `x = "<tag>c\\nd</tag>"`.'},
+                {"role": "user", "content": 'Use the edit tool on /tmp/a.py to replace `x = "a\\nb"` with `x = "<tag>c\\nd</tag>"`.'},
                 {"role": "assistant", "content": None, "tool_calls": [{"id": "r1", "type": "function", "function": {"name": "read", "arguments": '{"path": "/tmp/a.py"}'}}]},
                 {"role": "tool", "tool_call_id": "r1", "name": "read", "content": 'x = "a\\nb"\nprint(x)\n'},
             ],
