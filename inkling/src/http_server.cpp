@@ -2,6 +2,7 @@
 #include "json.hpp"
 #include "parsers.hpp"
 #include "../../common/http_clients.hpp"
+#include "../../common/qwen_parsers.hpp"
 #include "../../common/stream_writer.hpp"
 
 #include <arpa/inet.h>
@@ -222,6 +223,20 @@ void parse_common_params(const qwen::JsonValue& body, GenerateParams& gp, int de
     }
 }
 
+std::vector<std::string> parse_stop_sequences(const qwen::JsonValue& body) {
+    std::vector<std::string> stops;
+    if (const auto* sv = body.get("stop")) {
+        if (sv->is_string() && !sv->str_val.empty()) {
+            stops.push_back(sv->str_val);
+        } else if (sv->is_array()) {
+            for (const auto& s : sv->arr_val) {
+                if (s.is_string() && !s.str_val.empty()) stops.push_back(s.str_val);
+            }
+        }
+    }
+    return stops;
+}
+
 bool generate_for_client(int fd, InklingModel& model, const std::vector<int32_t>& prompt,
                          const GenerateParams& params, GenerateResult& result,
                          const std::vector<PreprocessedImage>* images = nullptr,
@@ -378,6 +393,7 @@ void handle_chat_completions(int fd, InklingModel& model, const ServerConfig& cf
 
     GenerateParams gp;
     parse_common_params(body, gp, cfg.default_reasoning_budget);
+    engines::StopSequenceFilter stop_filter(parse_stop_sequences(body));
 
     bool stream = false;
     if (const auto* sv = body.get("stream"); sv && sv->is_bool()) stream = sv->bool_val;
@@ -469,15 +485,45 @@ void handle_chat_completions(int fd, InklingModel& model, const ServerConfig& cf
 
         // The callback holds the model lock. Only wait for socket space after
         // generate returns, and never publish a trailer for a cancelled stream.
-        if (!generate_for_client(fd, model, prompt_ids, gp, res, image_input,
-                [&](int32_t tok) { return send_delta(parser.feed_token(tok)); })) return;
+        bool stopped_by_seq = false;
+        const bool gen_ok = generate_for_client(fd, model, prompt_ids, gp, res, image_input,
+                [&](int32_t tok) {
+                    StreamDelta d = parser.feed_token(tok);
+                    if (stop_filter.active() && !d.content.empty()) {
+                        std::string safe;
+                        const bool hit = stop_filter.push(d.content, safe);
+                        d.content = std::move(safe);
+                        if (hit) {
+                            stopped_by_seq = true;
+                            if (!d.content.empty() || !d.reasoning.empty() || !d.tool_calls.empty()) {
+                                if (!send_delta(d)) return false;
+                            }
+                            return false;
+                        }
+                    }
+                    return send_delta(d);
+                });
+        if (!gen_ok && !stopped_by_seq) return;
         writer.begin_finish();
         // Finalizing the parser can publish a pending tool call. A failed
         // generation must end with an error after any already queued deltas.
         if (res.finish_reason == "error") return send_inference_error(fd, &writer);
-        if (!send_delta(parser.finish())) return;
+        if (!stopped_by_seq) {
+            StreamDelta tail = parser.finish();
+            if (stop_filter.active()) {
+                std::string safe;
+                if (!tail.content.empty()) {
+                    if (stop_filter.push(tail.content, safe)) stopped_by_seq = true;
+                }
+                if (!stopped_by_seq) safe += stop_filter.flush();
+                tail.content = std::move(safe);
+            }
+            if (!send_delta(tail)) return;
+        }
 
-        std::string fin_reason = !parser.tool_calls().empty() ? "tool_calls" : res.finish_reason;
+        std::string fin_reason = (!stopped_by_seq && !parser.tool_calls().empty())
+            ? "tool_calls"
+            : (stopped_by_seq ? "stop" : res.finish_reason);
         {
             std::ostringstream oss;
             oss << "data: {\"id\":" << qwen::json_escape(chat_id)
@@ -498,26 +544,60 @@ void handle_chat_completions(int fd, InklingModel& model, const ServerConfig& cf
         return;
     }
 
-    if (!generate_for_client(fd, model, prompt_ids, gp, res, image_input)) return;
-    if (res.finish_reason == "error") return send_inference_error(fd);
-    for (int32_t tok : res.token_ids) parser.feed_token(tok);
-    parser.finish();
+    bool stopped_by_seq = false;
+    std::string filtered_content;
+    if (stop_filter.active()) {
+        unsigned tokens = 0;
+        const bool gen_ok = generate_for_client(fd, model, prompt_ids, gp, res, image_input,
+                [&](int32_t tok) {
+                    if ((++tokens & 15u) == 0 && cuda_engines::socket_client_closed(fd)) return false;
+                    StreamDelta d = parser.feed_token(tok);
+                    if (!d.content.empty()) {
+                        std::string safe;
+                        const bool hit = stop_filter.push(d.content, safe);
+                        filtered_content += safe;
+                        if (hit) {
+                            stopped_by_seq = true;
+                            return false;
+                        }
+                    }
+                    return true;
+                });
+        if (!gen_ok && !stopped_by_seq) return;
+        if (res.finish_reason == "error") return send_inference_error(fd);
+        if (!stopped_by_seq) {
+            StreamDelta tail = parser.finish();
+            if (!tail.content.empty()) {
+                std::string safe;
+                if (stop_filter.push(tail.content, safe)) stopped_by_seq = true;
+                filtered_content += safe;
+            }
+            if (!stopped_by_seq) filtered_content += stop_filter.flush();
+        }
+    } else {
+        if (!generate_for_client(fd, model, prompt_ids, gp, res, image_input)) return;
+        if (res.finish_reason == "error") return send_inference_error(fd);
+        for (int32_t tok : res.token_ids) parser.feed_token(tok);
+        parser.finish();
+    }
 
-    std::string fin_reason = !parser.tool_calls().empty() ? "tool_calls" : res.finish_reason;
+    const std::string& content_out = stop_filter.active() ? filtered_content : parser.content();
+    const bool has_tcs = !stopped_by_seq && !parser.tool_calls().empty();
+    std::string fin_reason = has_tcs ? "tool_calls" : (stopped_by_seq ? "stop" : res.finish_reason);
     std::ostringstream oss;
     oss << "{\"id\":" << qwen::json_escape(chat_id)
         << ",\"object\":\"chat.completion\",\"created\":" << created
         << ",\"model\":" << qwen::json_escape(cfg.model_name)
         << ",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":";
-    if (!parser.content().empty() || parser.tool_calls().empty()) {
-        oss << qwen::json_escape(parser.content());
+    if (!content_out.empty() || !has_tcs) {
+        oss << qwen::json_escape(content_out);
     } else {
         oss << "null";
     }
     if (!parser.reasoning().empty()) {
         oss << ",\"reasoning_content\":" << qwen::json_escape(parser.reasoning());
     }
-    if (!parser.tool_calls().empty()) {
+    if (has_tcs) {
         oss << ",\"tool_calls\":[";
         for (size_t i = 0; i < parser.tool_calls().size(); ++i) {
             if (i) oss << ",";
@@ -554,18 +634,44 @@ void handle_completions(int fd, InklingModel& model, const ServerConfig& cfg,
     auto prompt_ids = model.tokenizer().encode(pv->str_val, true);
     GenerateParams gp;
     parse_common_params(body, gp, cfg.default_reasoning_budget);
+    engines::StopSequenceFilter stop_filter(parse_stop_sequences(body));
 
     GenerateResult res;
-    if (!generate_for_client(fd, model, prompt_ids, gp, res)) return;
-    if (res.finish_reason == "error") return send_inference_error(fd);
-    std::string text = model.tokenizer().decode(res.token_ids, true);
+    bool stopped_by_seq = false;
+    std::string text;
+    if (stop_filter.active()) {
+        unsigned tokens = 0;
+        const bool gen_ok = generate_for_client(fd, model, prompt_ids, gp, res, nullptr,
+                [&](int32_t tok) {
+                    if ((++tokens & 15u) == 0 && cuda_engines::socket_client_closed(fd)) return false;
+                    std::string piece = model.tokenizer().decode_piece(tok);
+                    if (!piece.empty()) {
+                        std::string safe;
+                        const bool hit = stop_filter.push(piece, safe);
+                        text += safe;
+                        if (hit) {
+                            stopped_by_seq = true;
+                            return false;
+                        }
+                    }
+                    return true;
+                });
+        if (!gen_ok && !stopped_by_seq) return;
+        if (res.finish_reason == "error") return send_inference_error(fd);
+        if (!stopped_by_seq) text += stop_filter.flush();
+    } else {
+        if (!generate_for_client(fd, model, prompt_ids, gp, res)) return;
+        if (res.finish_reason == "error") return send_inference_error(fd);
+        text = model.tokenizer().decode(res.token_ids, true);
+    }
+    const std::string& fin_reason = stopped_by_seq ? std::string("stop") : res.finish_reason;
     uint64_t req_id = g_req_counter.fetch_add(1) + 1;
     std::ostringstream oss;
     oss << "{\"id\":\"cmpl-inkling-" << req_id << "\",\"object\":\"text_completion\",\"created\":"
         << static_cast<int64_t>(std::time(nullptr))
         << ",\"model\":" << qwen::json_escape(cfg.model_name)
         << ",\"choices\":[{\"text\":" << qwen::json_escape(text)
-        << ",\"index\":0,\"finish_reason\":" << qwen::json_escape(res.finish_reason) << "}],"
+        << ",\"index\":0,\"finish_reason\":" << qwen::json_escape(fin_reason) << "}],"
         << "\"usage\":{\"prompt_tokens\":" << res.prompt_tokens
         << ",\"completion_tokens\":" << res.completion_tokens
         << ",\"total_tokens\":" << (res.prompt_tokens + res.completion_tokens) << "}}";

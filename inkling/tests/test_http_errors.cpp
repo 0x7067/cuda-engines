@@ -13,12 +13,13 @@
 namespace inkling {
 static int disconnect_peer = -1;
 static bool stop_on_generate = false;
+static bool emit_stop_seq_tokens = false;
 
 InklingWeights::~InklingWeights() = default;
 VisionEncoder::~VisionEncoder() = default;
 InklingModel::~InklingModel() = default;
 InklingModel::InklingModel() {
-    assert(tokenizer_.load_from_json_bytes(R"({"model":{"vocab":{"x":1,"f":2,"{}":3},"merges":[]}})"));
+    assert(tokenizer_.load_from_json_bytes(R"({"model":{"vocab":{"x":1,"f":2,"{}":3,"STOP":4,"AFTER_STOP":5},"merges":[]}})"));
 }
 
 bool decode_and_preprocess_image_url(const std::string&, PreprocessedImage&, std::string&) {
@@ -43,6 +44,15 @@ GenerateResult InklingModel::generate(const std::vector<int32_t>&, const Generat
             if (!emit(i == 0 ? tokenizer_.message_model_id() : 2)) return result;
         }
         assert(false && "failed to cancel a disconnected request");
+    }
+    if (emit_stop_seq_tokens) {
+        result.token_ids = {tokenizer_.content_text_id(), 1, 4, 5};
+        if (emit) {
+            for (int32_t id : result.token_ids) {
+                if (!emit(id)) break;
+            }
+        }
+        return result;
     }
     // Visible text followed by a tool call whose name is still buffered.
     // On success parser.finish() recovers the name from the message header.
@@ -174,5 +184,34 @@ int main() {
             assert(stream ? stopped.find("[DONE]") == std::string::npos : stopped.empty());
         }
     }
-    std::puts("PASS [Inkling HTTP shutdown, short bodies, half-close, cancellation and inference errors]");
+    // Stop sequences must truncate output and halt generation in both streaming and non-streaming chat
+    emit_stop_seq_tokens = true;
+    for (bool stream : {false, true}) {
+        int fd[2];
+        assert(socketpair(AF_UNIX, SOCK_STREAM, 0, fd) == 0);
+        assert(shutdown(fd[1], SHUT_WR) == 0);
+        std::string body = R"({"messages":[{"role":"user","content":"x"}],"stop":["STOP"],"seed":7,"stream":)";
+        body += stream ? "true}" : "false}";
+        handle_chat_completions(fd[0], model, cfg, body);
+        close(fd[0]);
+        std::string resp;
+        char buf[1024];
+        while (true) {
+            ssize_t n = read(fd[1], buf, sizeof(buf));
+            if (n < 0 && errno == EINTR) continue;
+            assert(n >= 0);
+            if (!n) break;
+            resp.append(buf, n);
+        }
+        close(fd[1]);
+        assert(resp.starts_with("HTTP/1.1 200 OK\r\n"));
+        assert(resp.find(R"("content":"x")") != std::string::npos);
+        assert(resp.find("STOP") == std::string::npos);
+        assert(resp.find("AFTER_STOP") == std::string::npos);
+        assert(resp.find(R"("finish_reason":"stop")") != std::string::npos);
+        if (stream) assert(resp.ends_with("data: [DONE]\n\n"));
+    }
+    emit_stop_seq_tokens = false;
+
+    std::puts("PASS [Inkling HTTP shutdown, short bodies, half-close, cancellation, stop sequences and inference errors]");
 }

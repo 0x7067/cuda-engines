@@ -665,7 +665,13 @@ int run_http_server(QwenEngine& engine, const ServerConfig& cfg) {
             if (is_chat) {
                 std::vector<ChatMessage> msgs;
                 const JsonValue& jmsgs = body.at("messages");
+                if (!jmsgs.is_array()) {
+                    throw std::runtime_error("Expected 'messages' to be an array");
+                }
                 for (const auto& jm : jmsgs.arr_val) {
+                    if (!jm.is_object()) {
+                        throw std::runtime_error("Expected each entry in 'messages' to be an object");
+                    }
                     ChatMessage m;
                     m.role = jm.at("role").as_string();
                     m.content = extract_content_string(jm.get("content"),images,engine.has_vision(),
@@ -835,6 +841,17 @@ int run_http_server(QwenEngine& engine, const ServerConfig& cfg) {
                     }
                 };
 
+                auto on_admit_stream = [&]() {
+                    if (!on_admit()) return false;
+                    // Probe peer liveness during chunked prefill with a valid SSE comment
+                    // so graceful TCP FIN disconnects (e.g. reverse-proxy abort) cancel within 1 chunk.
+                    if (!writer.push(":\n\n")) {
+                        client_ok = false;
+                        return false;
+                    }
+                    return true;
+                };
+
                 std::vector<int32_t> out_toks;
                 // The scheduler owns the writer during generate_concurrent.
                 // The HTTP thread resumes after the final callback returns.
@@ -852,7 +869,7 @@ int run_http_server(QwenEngine& engine, const ServerConfig& cfg) {
                         }
                         return client_ok;
                     },
-                    on_admit);
+                    on_admit_stream);
 
                 if (client_ok && !g_stop_server.load()) {
                     writer.begin_finish();

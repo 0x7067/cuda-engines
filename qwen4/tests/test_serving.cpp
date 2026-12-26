@@ -77,8 +77,8 @@ static void check_paged_requests(const ModelWeights& weights, const Tokenizer& t
     ServerConfig cfg;
     cfg.default_mtp_steps = 0;
     cfg.reuse_prefix = false;
-    ServerState st{model, tokenizer, nullptr, cfg, {1}, {}};
-    Workers pool{st, nullptr, {}, {}, {}, 1, {}, {}, 0, {}, {}};
+    ServerState st{model, tokenizer, nullptr, cfg, {1}};
+    Workers pool{st, nullptr, {}, {}, {}, 1, {}, {}, 0, {}, {}, 0, {}, {}, 0, 0, {}};
     auto dispatch = [&](Workers& workers, int extra, int limit, int top_k, bool stream, char fill = 'q') {
         const auto body = R"({"messages":[{"role":"user","content":)" +
             engines::json_escape(std::string(text.size() + extra, fill)) +
@@ -141,10 +141,9 @@ static void check_paged_requests(const ModelWeights& weights, const Tokenizer& t
     // the secondary uses those pages, then retry from the primary's host copy.
     Qwen4Model other;
     assert(other.init(weights, capacity + 64, chunk, KvCacheMode::WHT4, false, false, &pages));
-    ServerState primary{model, tokenizer, nullptr, st.cfg, {1}, {}};
-    ServerState secondary{other, tokenizer, nullptr, st.cfg, {1}, {}};
-    secondary.cfg.prefix_cache_slots = 0;
-    Workers shared{primary, &secondary, {}, {}, {}, 1, {}, {}, 0, {}, {&secondary}};
+    ServerState primary{model, tokenizer, nullptr, st.cfg, {1}};
+    ServerState secondary{other, tokenizer, nullptr, st.cfg, {1}};
+    Workers shared{primary, &secondary, {}, {}, {}, 1, {}, {}, 0, {}, {&secondary}, 0, {}, {}, 0, 0, {}};
     auto success = [&](int cached, char fill = 'q') {
         auto reply = dispatch(shared, 0, 1, 0, false, fill);
         assert(reply.starts_with("HTTP/1.1 200 OK\r\n"));
@@ -156,23 +155,24 @@ static void check_paged_requests(const ModelWeights& weights, const Tokenizer& t
     };
     const auto cold = success(0);
     const int aligned = capacity - chunk;  // Keep the final chunk for logits.
-    auto* saved = best_host_prefix(primary, prompt, 0);
+    auto saved = best_host_prefix(shared, prompt, 0);
     assert(saved && saved->snap.cur_pos == aligned && int(saved->tokens.size()) == aligned);
     {
         RequestMetrics metrics;
         WorkerLease reserve(shared, metrics, true);
-        assert(success(0) == cold);
+        // Secondary worker now shares the host prefix pool even while primary is busy!
+        assert(success(aligned) == cold);
     }
     unavailable(dispatch(shared, 0, 2, 0, false));  // Failed append after restore also releases all pages.
     assert(success(aligned) == cold);
-    puts("PASS [oversubscribed paged workers, idle page release and aligned host prefix retry]");
+    puts("PASS [oversubscribed paged workers, shared host prefix on secondary, idle page release]");
 
     // Three equally sized keys. Touch q before adding s, so r must go first.
     const size_t bytes = model.snapshot_bytes(aligned);
     auto check_pool = [&](size_t count) {
-        assert(primary.prefix_pool.size() == count && primary.prefix_pool_bytes == count * bytes);
-        for (const auto& slot : primary.prefix_pool)
-            assert(slot.snap.total_bytes() == bytes && slot.snap.cur_pos == aligned);
+        assert(shared.prefix_pool.size() == count && shared.prefix_pool_bytes == count * bytes);
+        for (const auto& slot : shared.prefix_pool)
+            assert(slot->snap.total_bytes() == bytes && slot->snap.cur_pos == aligned);
     };
     primary.cfg.prefix_cache_slots = 2;
     check_pool(1);
@@ -181,8 +181,8 @@ static void check_paged_requests(const ModelWeights& weights, const Tokenizer& t
     assert(success(aligned) == cold);
     success(0, 's');
     check_pool(2);
-    assert(best_host_prefix(primary, prompt, 0));
-    assert(!best_host_prefix(primary, encode(std::string(text.size(), 'r')), 0));
+    assert(best_host_prefix(shared, prompt, 0));
+    assert(!best_host_prefix(shared, encode(std::string(text.size(), 'r')), 0));
 
     constexpr size_t mib = 1024 * 1024;
     primary.cfg.prefix_cache_max_mb = (bytes + mib - 1) / mib;
@@ -520,10 +520,9 @@ int main() {
     cfg.default_mtp_steps = 0;
     cfg.reuse_prefix = true;
     cfg.prefix_cache_slots = 2;
-    ServerState primary{a, tokenizer, nullptr, cfg, {1}, {}};
-    ServerState secondary{b, tokenizer, nullptr, cfg, {1}, {}};
-    secondary.cfg.prefix_cache_slots = 0;
-    Workers pool{primary, &secondary, {}, {}, {}, 1, {}, {}, 0, {}, {}};
+    ServerState primary{a, tokenizer, nullptr, cfg, {1}};
+    ServerState secondary{b, tokenizer, nullptr, cfg, {1}};
+    Workers pool{primary, &secondary, {}, {}, {}, 1, {}, {}, 0, {}, {}, 0, {}, {}, 0, 0, {}};
     check_metrics(pool);
     VerifierTest::check_failures(a);
     check_greedy_verification(a);
@@ -568,10 +567,10 @@ int main() {
     overflow.get();
     assert(!drain(four).ends_with("data: [DONE]\n\n"));
     assert(!pool.busy[0] && !pool.busy[1]);
-    assert(!primary.prefix_pool.empty());
-    for (const auto& slot : primary.prefix_pool) {
-        assert(slot.tokens.size() == static_cast<size_t>(slot.snap.cur_pos));
-        assert(slot.tokens.size() % a.prefill_chunk_size() == 0);
+    assert(!pool.prefix_pool.empty());
+    for (const auto& slot : pool.prefix_pool) {
+        assert(slot->tokens.size() == static_cast<size_t>(slot->snap.cur_pos));
+        assert(slot->tokens.size() % a.prefill_chunk_size() == 0);
     }
     puts("PASS [two stalled streams, independent short completion, overflow cancellation, cache length]");
     check_half_close(pool);

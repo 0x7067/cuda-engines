@@ -1,0 +1,53 @@
+--- a/common/speculative.cpp
++++ b/common/speculative.cpp
+@@ -1806,7 +1806,8 @@
+             std::vector<int32_t> sorted_idx;
+ 
+             int32_t predecessor = 0;
+-            for (int32_t i = 1; i < n_block_tokens; ++i) {
++            const int32_t n_walk = dp.n_max > 0 ? std::min(n_block_tokens - 1, dp.n_max) : (n_block_tokens - 1);
++            for (int32_t i = 1; i <= n_walk; ++i) {
+                 const float * row = lattice + (size_t) (beg + i) * n_embd_dec;
+                 const int32_t top_k = selector_top_k;
+                 const float * scores = row + top_k + (size_t) predecessor * top_k;
+--- a/tools/server/server-context.cpp
++++ b/tools/server/server-context.cpp
+@@ -4204,6 +4204,13 @@
+ 
+         const auto n_processing = std::count_if(slots.begin(), slots.end(),
+                 [](const server_slot & slot) { return slot.is_processing(); });
++        const auto n_spec_gen = std::count_if(slots.begin(), slots.end(),
++                [](const server_slot & slot) {
++                    return slot.state == SLOT_STATE_GENERATING && slot.task &&
++                           slot.task->type != SERVER_TASK_TYPE_TTS &&
++                           slot.task->type != SERVER_TASK_TYPE_REALTIME &&
++                           slot.get_n_draft_max() > 0;
++                });
+         bool tree_selected = false;
+ 
+         // determine which slots are generating and drafting
+@@ -4231,7 +4238,12 @@
+                 const bool use_ckpt_tgt = ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL;
+                 const bool use_ckpt_dft = ctx_dft_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL;
+ 
+-                const int n_draft_max = slot.get_n_draft_max();
++                int n_draft_max = slot.get_n_draft_max();
++                if (n_spec_gen >= 2 && n_draft_max > 0) {
++                    static const int env_cap = getenv("GLIMMER_CONC_DRAFT_CAP") ? atoi(getenv("GLIMMER_CONC_DRAFT_CAP")) : -1;
++                    const int conc_cap = env_cap >= 0 ? env_cap : (n_spec_gen == 2 ? 4 : (n_spec_gen <= 4 ? 3 : 2));
++                    n_draft_max = std::min(n_draft_max, conc_cap);
++                }
+ 
+                 if (n_draft_max > 0) {
+                     GGML_ASSERT(slot.can_speculate());
+@@ -4364,6 +4376,10 @@
+         // process in chunks of params.n_batch
+         int32_t n_batch  = llama_n_batch(ctx_tgt);
+         int32_t n_ubatch = llama_n_ubatch(ctx_tgt);
++        if (!generating.empty()) {
++            // Interleave at most one prefill ubatch per active decode step to bound ITL spikes.
++            n_batch = std::min<int32_t>(n_batch, std::max<int32_t>(n_ubatch, (int32_t) batch.size() + n_ubatch));
++        }
+ 
+         auto & alora_scale       = batch.alora_scale;
+         auto & alora_disabled_id = batch.alora_disabled_id;

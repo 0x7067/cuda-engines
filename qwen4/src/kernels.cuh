@@ -91,7 +91,8 @@ void launch_hc_mix_and_inject_w8(
     __nv_bfloat16* d_up,
     __nv_bfloat16* mixed_out,
     float* inject_out,                   // nullable
-    int T, int hc_count, int hidden, int lowrank, cudaStream_t s);
+    int T, int hc_count, int hidden, int lowrank, cudaStream_t s,
+    bool match_decode = false);
 
 // H[t, s, d] += inject_w[t, s] * block_out[t, d]
 void launch_hc_inject_add(
@@ -357,7 +358,8 @@ void launch_qsa_indexer_qk_and_compress(
     int3* tail_pos_buf,                  // [4] (M-RoPE positions of tail tokens)
     float rope_theta, float eps, bool commit_tail, cudaStream_t s,
     const int3* positions = nullptr,
-    const int32_t* d_rope_delta = nullptr);
+    const int32_t* d_rope_delta = nullptr,
+    const int32_t* block_table = nullptr);
 
 // After speculative compression with commit_tail=false, retain the accepted
 // prefix of qk [layers, row_stride, 640]. Complete blocks are already in KV.
@@ -384,7 +386,8 @@ void launch_qsa_indexer_score_topk(
     int32_t* out_num_selected,           // [T]
     int max_blocks_stride,
     cudaStream_t s, bool radix_qsa = false,
-    size_t workspace_floats = 0);        // 0 keeps the full stride for callers inspecting scores
+    size_t workspace_floats = 0,         // 0 keeps the full stride for callers inspecting scores
+    const int32_t* block_table = nullptr);
 
 // QSA Sparse GQA Attention (16 Q / 2 KV heads, head_dim=256) over `selected_indices`,
 // fused with `* sigmoid(gate)`.

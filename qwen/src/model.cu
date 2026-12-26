@@ -1954,7 +1954,8 @@ GenStats QwenEngine::generate_internal(
     const GenParams& params,
     std::vector<int32_t>& out_tokens,
     const std::function<bool(int32_t tok, const std::string& text_chunk)>& on_piece,
-    SoloHandoff* handoff) {
+    SoloHandoff* handoff,
+    const std::function<bool()>& on_admit) {
     GenStats stats;
     stats.prompt_tokens = static_cast<int>(prompt_tokens.size());
     out_tokens.clear();
@@ -2066,6 +2067,10 @@ GenStats QwenEngine::generate_internal(
 
     int offset = cached;
     while (offset < N) {
+        if (on_admit && !on_admit()) {
+            CUDA_CHECK(cudaStreamSynchronize(stream_));
+            return stats;
+        }
         int max_step = MAX_CHUNK;
         if (sys_boundary > offset && offset + max_step > sys_boundary) {
             max_step = sys_boundary - offset;
@@ -3946,6 +3951,12 @@ void QwenEngine::scheduler_loop() {
 
             int offset = cached;
             while (offset < N) {
+                if (req->on_admit && !req->on_admit()) {
+                    CUDA_CHECK(cudaStreamSynchronize(stream_));
+                    release_slot_blocks(as.blocks);
+                    finish_req(req, as.stats, nullptr);
+                    return false;
+                }
                 int c = std::min(N - offset, MAX_CHUNK);
                 // The first MTP pair updates the *preceding* position,
                 // which can still be a shared page at a prefix boundary.
@@ -4032,7 +4043,8 @@ void QwenEngine::scheduler_loop() {
                     if (!admit(req)) continue;
                     GenStats st = generate_internal(*req->prompt_tokens, req->params, *req->out_tokens,
                                                     req->on_piece,
-                                                    batchable ? &handoff : nullptr);
+                                                    batchable ? &handoff : nullptr,
+                                                    req->on_admit);
                     if (!handoff.active) {
                         finish_req(req, st, nullptr);
                         continue;

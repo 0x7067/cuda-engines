@@ -36,27 +36,35 @@ fi
 [[ $(git -C "$src" rev-parse HEAD) == "$rev" ]] || exit 1
 if [[ $suffix == -turbo ]]; then
     patches=(../../turbo/glimmer-{turbo,w8-attn,mask-free-attn,turbo-plus,q4-attn,u4-prefill}.patch ../../prefix.patch ../../writer.patch ../../turbo/glimmer-serving.patch)
-    lora=../../turbo/glimmer-lora.patch
+    # Patches added after the series was first built, oldest first.
+    later=(../../turbo/glimmer-{lora,load,conc,muse-parser,prefill-fast}.patch)
     # Later patches overlap earlier hunks. Compose the series in a private
     # index, then check or apply its net diff atomically.
     (
         temp=$(mktemp -d)
-        trap 'rm -f "$temp/index" "$temp/base.patch" "$temp/series.patch"; rmdir "$temp"' EXIT
+        trap 'rm -f "$temp"/index "$temp"/*.patch; rmdir "$temp"' EXIT
         export GIT_INDEX_FILE="$temp/index"
         git -C "$src" read-tree HEAD
         for patch in "${patches[@]}"; do
             git -C "$src" apply --cached "$patch"
         done
-        git -C "$src" diff --cached --binary --no-renames HEAD > "$temp/base.patch"
-        git -C "$src" apply --cached "$lora"
-        git -C "$src" diff --cached --binary --no-renames HEAD > "$temp/series.patch"
-        if ! git -C "$src" apply --reverse --check "$temp/series.patch" 2>/dev/null; then
-            # A cached tree may already have the preceding turbo series.
-            if git -C "$src" apply --reverse --check "$temp/base.patch" 2>/dev/null; then
-                git -C "$src" apply "$lora"
-            else
-                git -C "$src" apply "$temp/series.patch"
-            fi
+        net() { git -C "$src" diff --cached --binary --no-renames HEAD > "$temp/$1.patch"; }
+        net 0
+        for i in "${!later[@]}"; do
+            git -C "$src" apply --cached "${later[i]}"
+            net $((i + 1))
+        done
+        # A cached tree may already have the series up to some later patch.
+        have=${#later[@]}
+        while ((have >= 0)) && ! git -C "$src" apply --reverse --check "$temp/$have.patch" 2>/dev/null; do
+            have=$((have - 1))
+        done
+        if ((have < 0)); then
+            git -C "$src" apply "$temp/${#later[@]}.patch"
+        else
+            for patch in "${later[@]:have}"; do
+                git -C "$src" apply "$patch"
+            done
         fi
     )
 else

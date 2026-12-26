@@ -153,9 +153,6 @@ struct ServerState {
     const VisionEncoder* vision;
     ServerConfig cfg;
     std::atomic<uint64_t> req_counter{1};
-    std::vector<PrefixCacheSlot> prefix_pool;  // under worker lease; LRU host-RAM snapshots
-    size_t prefix_pool_bytes = 0;
-    uint64_t prefix_lru_clock = 0;
     int32_t im_end_id = -1;
     int32_t think_close_id = -1;
 };
@@ -186,6 +183,70 @@ struct Workers {
     std::vector<ServerState*> extra;  // optional workers 1..N-1 (when >1 extra worker)
 
     int waiting = 0;  // protected by mutex
+
+    // Shared host-RAM LRU prefix pool accessible by all workers 0..N-1.
+    std::mutex prefix_mu;
+    std::vector<std::shared_ptr<PrefixCacheSlot>> prefix_pool;
+    size_t prefix_pool_bytes = 0;
+    uint64_t prefix_lru_clock = 0;
+
+    std::shared_ptr<const PrefixCacheSlot> find_host_prefix(const std::vector<int32_t>& ids, size_t min_len,
+                                                            bool touch = true) {
+        std::lock_guard<std::mutex> lk(prefix_mu);
+        std::shared_ptr<PrefixCacheSlot> best;
+        size_t best_len = min_len;
+        for (auto& slot : prefix_pool) {
+            if (slot->tokens.size() > best_len && slot->tokens.size() < ids.size() &&
+                std::equal(slot->tokens.begin(), slot->tokens.end(), ids.begin())) {
+                best = slot;
+                best_len = slot->tokens.size();
+            }
+        }
+        if (best && touch) best->lru_tick = ++prefix_lru_clock;
+        return best;
+    }
+
+    bool touch_host_prefix(const std::vector<int32_t>& ids, size_t end) {
+        std::lock_guard<std::mutex> lk(prefix_mu);
+        for (auto& slot : prefix_pool) {
+            if (slot->tokens.size() == end &&
+                std::equal(slot->tokens.begin(), slot->tokens.end(), ids.begin())) {
+                slot->lru_tick = ++prefix_lru_clock;
+                return true;
+            }
+        }
+        return false;
+    }
+
+    void insert_host_prefix(std::shared_ptr<PrefixCacheSlot> next, int max_slots, size_t max_pool_bytes) {
+        if (!next || max_slots <= 0) return;
+        const size_t bytes = next->snap.total_bytes();
+        if (bytes > max_pool_bytes) return;
+        std::lock_guard<std::mutex> lk(prefix_mu);
+        for (auto& slot : prefix_pool) {
+            if (slot->tokens == next->tokens) {
+                slot->lru_tick = ++prefix_lru_clock;
+                return;
+            }
+        }
+        next->lru_tick = ++prefix_lru_clock;
+        try {
+            prefix_pool.push_back(std::move(next));
+        } catch (const std::bad_alloc&) {
+            return;
+        }
+        while (static_cast<int>(prefix_pool.size()) > max_slots ||
+               prefix_pool_bytes > max_pool_bytes - bytes) {
+            auto victim = std::min_element(
+                prefix_pool.begin(), prefix_pool.end() - 1,
+                [](const std::shared_ptr<PrefixCacheSlot>& a, const std::shared_ptr<PrefixCacheSlot>& b) {
+                    return a->lru_tick < b->lru_tick;
+                });
+            prefix_pool_bytes -= (*victim)->snap.total_bytes();
+            prefix_pool.erase(victim);
+        }
+        prefix_pool_bytes += bytes;
+    }
 
     int num_workers() const {
         if (!extra.empty()) return std::min(1 + static_cast<int>(extra.size()), Qwen4Model::MAX_BATCH_DECODE);
@@ -277,6 +338,94 @@ struct Workers {
             return my_slot.result;
         }
     }
+    // Lockstep DFlash-2 batched verification across concurrent workers.
+    struct VerifySlot {
+        Qwen4Model::BatchVerifyRequest req;
+        bool done = false;
+    };
+    struct VerifyBatcher {
+        std::mutex mu;
+        std::condition_variable cv;
+        int active = 0;
+        bool in_flight = false;
+        std::vector<VerifySlot*> pending;
+    } verify;
+
+    std::vector<int32_t> dflash_verify_step(
+        Qwen4Model& model, int32_t cur_tok, int num_draft,
+        const SamplingParams* sp, const std::vector<int32_t>* gen_history,
+        uint64_t* rng, DraftSchedule* schedule) {
+        if (num_workers() <= 1) {
+            return (sp && gen_history && rng)
+                ? model.decode_step_dflash2_sampled(cur_tok, num_draft, *sp, *gen_history, *rng, schedule)
+                : model.decode_step_dflash2_greedy(cur_tok, num_draft, schedule);
+        }
+        VerifySlot my_slot{{&model, cur_tok, num_draft, sp, gen_history, rng, schedule, {}, false}, false};
+        std::unique_lock<std::mutex> lk(verify.mu);
+        // Batching pays off once T_tot >= 16 (B >= 3) engages Tensor Core MMA and grouped MoE;
+        // at B <= 2, single-slot CUDA graphs are faster and stay bit-exact.
+        if (verify.active <= 2 && !verify.in_flight && verify.pending.empty()) {
+            lk.unlock();
+            return (sp && gen_history && rng)
+                ? model.decode_step_dflash2_sampled(cur_tok, num_draft, *sp, *gen_history, *rng, schedule)
+                : model.decode_step_dflash2_greedy(cur_tok, num_draft, schedule);
+        }
+        verify.pending.push_back(&my_slot);
+        verify.cv.notify_all();
+        // Serialize batches via in_flight so out-of-phase workers coalesce on the very next step
+        // instead of launching overlapping B=1 verification steps concurrently.
+        verify.cv.wait(lk, [&] { return my_slot.done || !verify.in_flight; });
+        if (my_slot.done) {
+            return std::move(my_slot.req.emitted);
+        }
+        verify.in_flight = true;
+        int target = std::min(verify.active, Qwen4Model::MAX_BATCH_DECODE);
+        if (static_cast<int>(verify.pending.size()) < target) {
+            verify.cv.wait_for(lk, std::chrono::microseconds(400), [&] {
+                return static_cast<int>(verify.pending.size()) >=
+                       std::min(verify.active, Qwen4Model::MAX_BATCH_DECODE);
+            });
+        }
+        std::vector<VerifySlot*> batch;
+        batch.swap(verify.pending);
+        lk.unlock();
+
+        std::sort(batch.begin(), batch.end(),
+                  [](const VerifySlot* a, const VerifySlot* b) { return a->req.model < b->req.model; });
+        int B = static_cast<int>(batch.size());
+        Qwen4Model::BatchVerifyRequest reqs[Qwen4Model::MAX_BATCH_DECODE];
+        for (int i = 0; i < B; ++i) reqs[i] = batch[i]->req;
+        const bool ok = Qwen4Model::forward_batch_verify(reqs, B);
+
+        lk.lock();
+        verify.in_flight = false;
+        for (int i = 0; i < B; ++i) {
+            batch[i]->req.emitted = ok ? std::move(reqs[i].emitted) : std::vector<int32_t>{};
+            batch[i]->req.ok = ok && reqs[i].ok;
+            batch[i]->done = true;
+        }
+        lk.unlock();
+        verify.cv.notify_all();
+        return std::move(my_slot.req.emitted);
+    }
+};
+
+struct VerifyParticipant {
+    Workers& pool;
+    bool active;
+    VerifyParticipant(Workers& p, bool enable) : pool(p), active(enable) {
+        if (active) {
+            std::lock_guard<std::mutex> lk(pool.verify.mu);
+            ++pool.verify.active;
+        }
+    }
+    ~VerifyParticipant() {
+        if (active) {
+            std::lock_guard<std::mutex> lk(pool.verify.mu);
+            --pool.verify.active;
+            pool.verify.cv.notify_all();
+        }
+    }
 };
 
 struct DecodeParticipant {
@@ -297,17 +446,9 @@ struct DecodeParticipant {
     }
 };
 
-// Called only while idle under the pool lock, or by the worker's lease holder.
-PrefixCacheSlot* best_host_prefix(ServerState& st, const std::vector<int32_t>& ids, size_t length) {
-    PrefixCacheSlot* best = nullptr;
-    for (auto& slot : st.prefix_pool) {
-        if (slot.tokens.size() > length && slot.tokens.size() < ids.size() &&
-            std::equal(slot.tokens.begin(), slot.tokens.end(), ids.begin())) {
-            best = &slot;
-            length = slot.tokens.size();
-        }
-    }
-    return best;
+// Inspect the shared host prefix pool without mutating LRU state.
+std::shared_ptr<const PrefixCacheSlot> best_host_prefix(Workers& pool, const std::vector<int32_t>& ids, size_t length) {
+    return pool.find_host_prefix(ids, length, /*touch=*/false);
 }
 
 struct RequestMetrics {
@@ -380,12 +521,9 @@ public:
                     if (m > best_match) { best_match = m; best_idx = i; }
                 }
                 if (best_match > 0) {
-                    if (best_idx != 0 && !pool_.busy[0] && best_host_prefix(pool_.primary, *ids, best_match))
-                        index_ = 0;
-                    else
-                        index_ = best_idx;
+                    index_ = best_idx;
                 } else if (!pool_.busy[0] && pool_.primary.model.has_chunk() &&
-                           !best_host_prefix(pool_.primary, *ids, 0)) {
+                           !best_host_prefix(pool_, *ids, 0)) {
                     for (int i = 1; i < nw; ++i) {
                         if (!pool_.busy[i] && !pool_.worker_at(i).model.has_chunk()) {
                             index_ = i;
@@ -623,9 +761,11 @@ void handle_chat_completions(int fd, Workers& pool, const std::string& body) {
     // Defer the 200 on paged requests until prefill has secured its pages.
     if (stream && !paged && images.empty() && !start_stream()) return;
     std::optional<DecodeParticipant> decode_guard;
+    std::optional<VerifyParticipant> verify_guard;
     auto model_failed = [&](const char* reason = nullptr) {
         // A failed append can invalidate both resident checkpoints.
         lease->discard_on_release();
+        verify_guard.reset();
         decode_guard.reset();
         lease.reset();
         if (!reason) reason = paged ? "Inference failed. The shared KV cache may be full." : "Inference failed.";
@@ -638,44 +778,26 @@ void handle_chat_completions(int fd, Workers& pool, const std::string& body) {
         }
     };
 
-    const bool cacheable = st.cfg.reuse_prefix && images.empty();
-    const size_t max_pool_bytes = st.cfg.prefix_cache_max_mb * 1024ULL * 1024ULL;
+    const bool cacheable = pool.primary.cfg.reuse_prefix && images.empty();
+    const int max_pool_slots = pool.primary.cfg.prefix_cache_slots;
+    const size_t max_pool_bytes = pool.primary.cfg.prefix_cache_max_mb * 1024ULL * 1024ULL;
 
     auto save_current_to_pool = [&](size_t end) {
         if (end < 64 || st.model.state().cur_pos != static_cast<int>(end)) return;
-        for (auto& slot : st.prefix_pool) {
-            if (slot.tokens.size() == end && std::equal(slot.tokens.begin(), slot.tokens.end(), prompt_ids.begin())) {
-                slot.lru_tick = ++st.prefix_lru_clock;
-                return;
-            }
-        }
-        PrefixCacheSlot next;
-        if (!st.model.capture_state_snapshot(next.snap)) return;
-        const size_t bytes = next.snap.total_bytes();
-        if (bytes > max_pool_bytes) return;
-        // Allocate the key and slot before evicting any existing session.
+        if (pool.touch_host_prefix(prompt_ids, end)) return;
+        std::shared_ptr<PrefixCacheSlot> next;
         try {
-            next.tokens.assign(prompt_ids.begin(), prompt_ids.begin() + end);
-            st.prefix_pool.push_back(std::move(next));
+            next = std::make_shared<PrefixCacheSlot>();
+            next->tokens.assign(prompt_ids.begin(), prompt_ids.begin() + end);
         } catch (const std::bad_alloc&) {
             return;
         }
-        st.prefix_pool.back().lru_tick = ++st.prefix_lru_clock;
-        while (static_cast<int>(st.prefix_pool.size()) > st.cfg.prefix_cache_slots ||
-               st.prefix_pool_bytes > max_pool_bytes - bytes) {
-            auto victim = std::min_element(
-                st.prefix_pool.begin(), st.prefix_pool.end() - 1,
-                [](const PrefixCacheSlot& a, const PrefixCacheSlot& b) {
-                    return a.lru_tick < b.lru_tick;
-                });
-            st.prefix_pool_bytes -= victim->snap.total_bytes();
-            st.prefix_pool.erase(victim);
-        }
-        st.prefix_pool_bytes += bytes;
+        if (!st.model.capture_state_snapshot(next->snap)) return;
+        pool.insert_host_prefix(std::move(next), max_pool_slots, max_pool_bytes);
     };
 
     // An oversubscribed pool still reuses aligned host snapshots.
-    const bool resident = cacheable && pool.primary.cfg.prefix_cache_slots > 0 && max_pool_bytes &&
+    const bool resident = cacheable && max_pool_slots > 0 && max_pool_bytes &&
                           st.cfg.default_mtp_steps == 0 && pool.can_keep_pages(st.model);
     if (paged && !resident) lease->discard_on_release();
     int32_t cur_tok = 0;
@@ -683,12 +805,11 @@ void handle_chat_completions(int fd, Workers& pool, const std::string& body) {
     size_t cached = 0;
     bool restored_chunk = false;
     const size_t local = resident && !replay ? st.model.matching_chunk(prompt_ids) : 0;
-    auto* best_slot = cacheable && !replay ? best_host_prefix(st, prompt_ids, local) : nullptr;
+    auto best_slot = cacheable && !replay ? pool.find_host_prefix(prompt_ids, local, /*touch=*/true) : nullptr;
     if (replay) {
         if (cur_tok < 0) return model_failed();
         cached = prompt_ids.size();
     } else if (best_slot && st.model.restore_state_snapshot(best_slot->snap)) {
-        best_slot->lru_tick = ++st.prefix_lru_clock;
         cached = best_slot->tokens.size();
     } else if (local && st.model.replay_chunk(prompt_ids)) {
         cached = local;
@@ -719,7 +840,7 @@ void handle_chat_completions(int fd, Workers& pool, const std::string& body) {
         const size_t aligned = (prompt_ids.size() - 1) / chunk * chunk;
         size_t boundary = aligned;
         size_t offset = cached;
-        const bool save_prefix = cacheable && st.cfg.prefix_cache_slots > 0 && max_pool_bytes;
+        const bool save_prefix = cacheable && max_pool_slots > 0 && max_pool_bytes;
         // A long prompt can exceed the entire host pool. Save the largest
         // aligned prefix that fits instead of copying gigabytes and dropping it.
         while (save_prefix && boundary > cached && st.model.snapshot_bytes(boundary) > max_pool_bytes)
@@ -745,7 +866,7 @@ void handle_chat_completions(int fd, Workers& pool, const std::string& body) {
                     if (system > offset && system < boundary) {
                         // Keep the DFlash tap boundaries even when a system
                         // snapshot would be evicted by the next checkpoint.
-                        const bool keep = st.cfg.prefix_cache_slots > 1 &&
+                        const bool keep = max_pool_slots > 1 &&
                             st.model.snapshot_bytes(system) <= max_pool_bytes - st.model.snapshot_bytes(boundary);
                         if (!checkpoint(system, keep)) return model_failed();
                     }
@@ -843,6 +964,7 @@ void handle_chat_completions(int fd, Workers& pool, const std::string& body) {
     Qwen4Model::SuffixMatcher suffix_matcher;
     std::vector<int32_t> suffix_drafts;
     int suffix_cooldown = 0;
+    static const int suffix_min = getenv("Q4_SUFFIX_MIN") ? atoi(getenv("Q4_SUFFIX_MIN")) : 4;
     if (use_suffix) suffix_matcher.reset(prompt_ids);
 
     auto emit_token = [&](int32_t token) {
@@ -871,6 +993,7 @@ void handle_chat_completions(int fd, Workers& pool, const std::string& body) {
     };
 
     decode_guard.emplace(pool, !use_dflash2 && !use_mtp);
+    verify_guard.emplace(pool, use_dflash2);
     while (completion_tokens < max_tokens && !stopped) {
         emit_token(cur_tok);
         if (stopped || completion_tokens >= max_tokens) break;
@@ -896,7 +1019,7 @@ void handle_chat_completions(int fd, Workers& pool, const std::string& body) {
             reasoning_budget, think_tokens);
         std::vector<int32_t> emitted;
         if (use_suffix && suffix_cooldown == 0 &&
-            suffix_matcher.propose(cur_tok, depth, depth, suffix_drafts)) {
+            suffix_matcher.propose(cur_tok, depth, depth, suffix_drafts, suffix_min)) {
             emitted = needs_sampling
                 ? st.model.verify_draft_tokens_sampled(cur_tok, suffix_drafts, sp, gen_history, rng)
                 : st.model.verify_draft_tokens_greedy(cur_tok, suffix_drafts);
@@ -904,9 +1027,12 @@ void handle_chat_completions(int fd, Workers& pool, const std::string& body) {
         } else {
             if (suffix_cooldown > 0) --suffix_cooldown;
             if (int drafts = schedule.next(depth)) {
-                emitted = needs_sampling
-                    ? st.model.decode_step_dflash2_sampled(cur_tok, drafts, sp, gen_history, rng, &schedule)
-                    : st.model.decode_step_dflash2_greedy(cur_tok, drafts, &schedule);
+                emitted = pool.dflash_verify_step(
+                    st.model, cur_tok, drafts,
+                    needs_sampling ? &sp : nullptr,
+                    needs_sampling ? &gen_history : nullptr,
+                    needs_sampling ? &rng : nullptr,
+                    &schedule);
                 schedule.observe(static_cast<int>(emitted.size()));
             } else if (depth && use_mtp) {
                 emitted = st.model.decode_step_mtp_greedy(cur_tok, std::min(depth, st.cfg.default_mtp_steps));
@@ -927,6 +1053,7 @@ void handle_chat_completions(int fd, Workers& pool, const std::string& body) {
     }
 
     // No generated state is published. Only immutable config is used below.
+    verify_guard.reset();
     decode_guard.reset();
     lease.reset();
     if (client_disconnected) {
@@ -1106,19 +1233,17 @@ bool run_http_server(Qwen4Model& model, const Tokenizer& tokenizer,
         auto tids = tokenizer.encode("</think>", /*parse_special=*/true);
         if (tids.size() == 1) think_close_id = tids[0];
     }
-    ServerState st{model, tokenizer, vision, cfg, {1}, {}, 0, 0, im_end_id, think_close_id};
+    ServerState st{model, tokenizer, vision, cfg, {1}, im_end_id, think_close_id};
     std::vector<std::unique_ptr<ServerState>> extra_states;
     std::vector<ServerState*> extra_ptrs;
     for (Qwen4Model* wptr : extra_workers) {
         if (!wptr) continue;
-        std::unique_ptr<ServerState> sptr(new ServerState{*wptr, tokenizer, nullptr, cfg, {1}, {}, 0, 0, im_end_id, think_close_id});
-        // Keep the configured host snapshot budget on the primary worker.
-        sptr->cfg.prefix_cache_slots = 0;
+        std::unique_ptr<ServerState> sptr(new ServerState{*wptr, tokenizer, nullptr, cfg, {1}, im_end_id, think_close_id});
         extra_ptrs.push_back(sptr.get());
         extra_states.push_back(std::move(sptr));
     }
     ServerState* sec = extra_ptrs.empty() ? nullptr : extra_ptrs[0];
-    Workers pool{st, sec, {}, {}, {}, 1, {}, {}, 0, {}, extra_ptrs};
+    Workers pool{st, sec, {}, {}, {}, 1, {}, {}, 0, {}, extra_ptrs, 0, {}, {}, 0, 0, {}};
     AdmissionGate gate(cfg.max_inflight);
     while (true) {
         int cli = ::accept(srv, nullptr, nullptr);

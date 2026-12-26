@@ -8,11 +8,17 @@
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstdio>
 #include <cstring>
 #include <fcntl.h>
+#include <sys/file.h>
+#include <sys/stat.h>
+#include <sys/statvfs.h>
+#include <sys/uio.h>
 #include <random>
 #include <memory>
+#include <mutex>
 #include <unordered_map>
 #include <sys/mman.h>
 #include <thread>
@@ -173,17 +179,94 @@ bool pread_all(int fd, void* buf, size_t n, uint64_t off) {
     return true;
 }
 
+constexpr size_t PAGE = 4096;
+
+// Reads what the page cache holds from there and the rest around it, so that loading a pack
+// neither wastes cached pages nor evicts those of other models. This is a plain read without a
+// direct descriptor or if dst and off have different offsets within a page.
+bool read_span(int fd, int direct, uint8_t* dst, size_t n, uint64_t off) {
+    if (direct < 0 || ((reinterpret_cast<uintptr_t>(dst) ^ off) & (PAGE - 1))) return pread_all(fd, dst, n, off);
+    while (n > 0) {
+        iovec v{dst, n};
+        const ssize_t got = preadv2(fd, &v, 1, static_cast<off_t>(off), RWF_NOWAIT);
+        if (got <= 0) break;
+        dst += got; off += size_t(got); n -= size_t(got);
+    }
+    const uint64_t end = off + n;
+    const uint64_t lo = std::min<uint64_t>(end, (off + PAGE - 1) & ~uint64_t(PAGE - 1));
+    const uint64_t hi = std::max<uint64_t>(lo, end & ~uint64_t(PAGE - 1));
+    if (!pread_all(direct, dst + (lo - off), hi - lo, lo)) return pread_all(fd, dst, n, off);
+    return pread_all(fd, dst, lo - off, off) && pread_all(fd, dst + (hi - off), end - hi, hi);
+}
+
 }  // namespace
+
+// The host-resident table of a pack in a memory-backed file that outlives the process. The first
+// page says which file it was read from. It is written last, so an interrupted load leaves none.
+struct HostTable {
+    struct Id {
+        char magic[8] = {'Q', '4', 'T', 'A', 'B', 'L', 'E', '1'};
+        uint64_t dev = 0, ino = 0, size = 0, mtime_s = 0, mtime_ns = 0, bytes = 0;
+    };
+    std::string path;
+    int fd = -1;
+    bool used = false;  // the current load maps it
+    bool ready = false; // and its contents are complete
+    Id id;
+
+    explicit HostTable(std::string p) : path(std::move(p)) {
+        fd = ::open(path.c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0600);
+        // The lock lasts as long as the mapping needs it: the descriptor stays open on success.
+        if (fd >= 0 && flock(fd, LOCK_EX | LOCK_NB) != 0) {
+            ::close(fd);
+            fd = -1;
+        }
+        if (fd < 0) fprintf(stderr, "Host table %s is not available\n", path.c_str());
+    }
+
+    void* map(int pack, size_t bytes) {
+        struct stat st {}, own {};
+        struct statvfs fs {};
+        if (fd < 0 || fstat(pack, &st) != 0 || fstat(fd, &own) != 0) return nullptr;
+        id.dev = st.st_dev; id.ino = st.st_ino; id.size = uint64_t(st.st_size);
+        id.mtime_s = uint64_t(st.st_mtim.tv_sec); id.mtime_ns = uint64_t(st.st_mtim.tv_nsec);
+        id.bytes = bytes;
+        Id have;
+        ready = size_t(own.st_size) == PAGE + bytes && pread_all(fd, &have, sizeof(have), 0) &&
+                memcmp(&have, &id, sizeof(id)) == 0;
+        if (!ready) {
+            // Give back the old table first. Too little space would only show as a SIGBUS later.
+            if (ftruncate(fd, 0) != 0 || fstatvfs(fd, &fs) != 0 || uint64_t(fs.f_bavail) * fs.f_frsize < PAGE + bytes ||
+                ftruncate(fd, off_t(PAGE + bytes)) != 0) {
+                fprintf(stderr, "Host table %s has no room for %zu bytes\n", path.c_str(), bytes);
+                discard();
+                return nullptr;
+            }
+        }
+        void* m = mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_SHARED, fd, PAGE);
+        used = m != MAP_FAILED;
+        return used ? m : nullptr;
+    }
+
+    bool commit() { return pwrite(fd, &id, sizeof(id), 0) == ssize_t(sizeof(id)); }
+
+    void discard() {
+        if (fd < 0) return;
+        ::unlink(path.c_str());
+        if (ftruncate(fd, 0) != 0) perror("ftruncate");
+        ::close(fd);
+        fd = -1;
+    }
+};
 
 ModelWeights::~ModelWeights() { free_all(); }
 
 void ModelWeights::free_all() {
     for (void* p : device_allocs_) cudaFree(p);
     for (void* p : host_pinned_allocs_) cudaFreeHost(p);
-    for (auto& m : host_mmap_allocs_) {
-        cudaHostUnregister(m.first);
-        munmap(m.first, m.second);
-    }
+    for (void* p : host_registered_) cudaHostUnregister(p);
+    for (auto& m : host_mmap_allocs_) munmap(m.first, m.second);
+    host_registered_.clear();
     device_allocs_.clear();
     host_pinned_allocs_.clear();
     host_mmap_allocs_.clear();
@@ -564,7 +647,18 @@ static bool plan_swift_dense(int fd, std::unordered_map<std::string, QbinEntry>&
 }
 
 bool ModelWeights::load_from_qbin(const std::string& qbin_path, bool load_mtp,
-                                  const std::string& swift_dense_path) {
+                                  const std::string& swift_dense_path, const std::string& table_path) {
+    if (table_path.empty()) return load_qbin(qbin_path, load_mtp, swift_dense_path, nullptr);
+    HostTable table(table_path);
+    if (load_qbin(qbin_path, load_mtp, swift_dense_path, &table)) return true;
+    if (!table.used) return false;
+    fprintf(stderr, "Retrying without the host table %s\n", table_path.c_str());
+    table.discard();
+    return load_qbin(qbin_path, load_mtp, swift_dense_path, nullptr);
+}
+
+bool ModelWeights::load_qbin(const std::string& qbin_path, bool load_mtp,
+                             const std::string& swift_dense_path, HostTable* table) {
     free_all();
     auto t_start = std::chrono::steady_clock::now();
     int fd = ::open(qbin_path.c_str(), O_RDONLY);
@@ -601,12 +695,16 @@ bool ModelWeights::load_from_qbin(const std::string& qbin_path, bool load_mtp,
         QbinEntry e;
         size_t pool_off = 0;
     };
+    // Entries keep the offset within a page that they have in the file, see read_span(). Kernels
+    // need 64-byte alignment, which the overlay does not have in the file.
+    auto place = [](size_t pos, uint64_t off) { return off % 64 ? pos : pos + ((off - pos) & (PAGE - 1)); };
     std::vector<PlannedEntry> gpu_plan, uva_plan;
     size_t gpu_total = 0, uva_total = 0;
     for (const auto& e : entries) {
         bool is_mtp_entry = (std::strncmp(e.name, "mtp.", 4) == 0);
         if (is_mtp_entry && !(load_mtp && hdr.has_mtp)) continue;
         if (e.is_uva) {
+            uva_total = place(uva_total, e.offset);
             uva_plan.push_back({fd, e, uva_total});
             uva_total = align64(uva_total + e.size);
         } else {
@@ -615,6 +713,7 @@ bool ModelWeights::load_from_qbin(const std::string& qbin_path, bool load_mtp,
                 if (it != replacements.end()) {
                     const auto& replacement = it->second;
                     if (replacement.size) {
+                        gpu_total = place(gpu_total, replacement.offset);
                         gpu_plan.push_back({fileno(dense.get()), replacement, gpu_total});
                         gpu_total = align64(gpu_total + replacement.size);
                     }
@@ -622,6 +721,7 @@ bool ModelWeights::load_from_qbin(const std::string& qbin_path, bool load_mtp,
                     continue;
                 }
             }
+            gpu_total = place(gpu_total, e.offset);
             gpu_plan.push_back({fd, e, gpu_total});
             gpu_total = align64(gpu_total + e.size);
         }
@@ -640,19 +740,20 @@ bool ModelWeights::load_from_qbin(const std::string& qbin_path, bool load_mtp,
         return false;
     }
 
-    // Allocate Host UVA backing via mmap + THP (populated in parallel BEFORE cudaHostRegister,
-    // avoiding multi-second single-threaded 4KB page-pinning inside cudaHostAlloc).
+    // Allocate Host UVA backing via mmap + THP. The readers populate it and each segment is
+    // registered once it is full, instead of pinning everything page by page in cudaHostAlloc.
     uint8_t* uva_host = nullptr;
     uint8_t* uva_dev = nullptr;
     size_t uva_mmap_len = 0;
     bool uva_is_mmap = false;
     if (uva_total > 0) {
         uva_mmap_len = (uva_total + 4095ULL) & ~4095ULL;
-        void* m = mmap(nullptr, uva_mmap_len, PROT_READ | PROT_WRITE,
-                       MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        void* m = table ? table->map(fd, uva_mmap_len) : nullptr;
+        if (!m) m = mmap(nullptr, uva_mmap_len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
         if (m != MAP_FAILED) {
             uva_host = reinterpret_cast<uint8_t*>(m);
             uva_is_mmap = true;
+            madvise(m, uva_mmap_len, MADV_HUGEPAGE);  // only a hint
         } else {
             void* dev_p = nullptr;
             uva_host = reinterpret_cast<uint8_t*>(alloc_uva_pinned(uva_total, &dev_p));
@@ -665,17 +766,22 @@ bool ModelWeights::load_from_qbin(const std::string& qbin_path, bool load_mtp,
         }
     }
 
-    posix_fadvise(fd, 0, 0, POSIX_FADV_SEQUENTIAL);
+    const bool table_ready = table && table->used && table->ready;
+    const bool table_filled = table && table->used && !table->ready;
+    const int direct = ::open(qbin_path.c_str(), O_RDONLY | O_DIRECT);
+    const int dense_direct = dense ? ::open(swift_dense_path.c_str(), O_RDONLY | O_DIRECT) : -1;
 
     std::atomic<bool> io_ok{true};
     struct UvaChunk { uint64_t file_off; uint8_t* dst; size_t len; };
     std::vector<UvaChunk> uva_chunks;
-    if (!uva_plan.empty()) {
+    if (!uva_plan.empty() && !table_ready) {
         constexpr size_t CHUNK = 16ULL * 1024 * 1024;
         for (const auto& p : uva_plan) {
-            for (size_t off = 0; off < p.e.size; off += CHUNK) {
-                uva_chunks.push_back({p.e.offset + off, uva_host + p.pool_off + off,
-                                      std::min(CHUNK, static_cast<size_t>(p.e.size - off))});
+            for (size_t off = 0; off < p.e.size;) {
+                // End on a page of the file, so that only the ends of an entry are partial pages.
+                const size_t end = std::min<size_t>(p.e.size, ((p.e.offset + off + CHUNK) & ~(PAGE - 1)) - p.e.offset);
+                uva_chunks.push_back({p.e.offset + off, uva_host + p.pool_off + off, end - off});
+                off = end;
             }
         }
     }
@@ -689,13 +795,14 @@ bool ModelWeights::load_from_qbin(const std::string& qbin_path, bool load_mtp,
         while (idx < gpu_plan.size()) {
             if (gpu_plan[idx].e.size > STAGE_BYTES) {
                 const auto& p = gpu_plan[idx];
-                for (size_t off = 0; off < p.e.size; off += STAGE_BYTES) {
-                    size_t len = std::min(STAGE_BYTES, static_cast<size_t>(p.e.size - off));
+                for (size_t off = 0; off < p.e.size;) {
+                    const size_t end = std::min<size_t>(p.e.size, ((p.e.offset + off + STAGE_BYTES) & ~(PAGE - 1)) - p.e.offset);
                     GpuBatch b;
                     b.pool_off = p.pool_off + off;
-                    b.total_len = len;
-                    b.pieces.push_back({p.source, p.e.offset + off, 0, len});
+                    b.total_len = end - off;
+                    b.pieces.push_back({p.source, p.e.offset + off, b.pool_off % PAGE, b.total_len});
                     gpu_batches.push_back(std::move(b));
+                    off = end;
                 }
                 ++idx;
                 continue;
@@ -715,7 +822,7 @@ bool ModelWeights::load_from_qbin(const std::string& qbin_path, bool load_mtp,
             b.pieces.reserve(idx - batch_start);
             for (size_t j = batch_start; j < idx; ++j) {
                 const auto& p = gpu_plan[j];
-                b.pieces.push_back({p.source, p.e.offset, p.pool_off - base_pool, static_cast<size_t>(p.e.size)});
+                b.pieces.push_back({p.source, p.e.offset, p.pool_off - base_pool + base_pool % PAGE, static_cast<size_t>(p.e.size)});
             }
             gpu_batches.push_back(std::move(b));
         }
@@ -732,8 +839,8 @@ bool ModelWeights::load_from_qbin(const std::string& qbin_path, bool load_mtp,
     };
     std::vector<GpuWorkerRes> gpu_res(n_gpu_workers);
     for (int w = 0; w < n_gpu_workers; ++w) {
-        if (cudaHostAlloc(&gpu_res[w].stg[0], STAGE_BYTES, cudaHostAllocDefault) != cudaSuccess ||
-            cudaHostAlloc(&gpu_res[w].stg[1], STAGE_BYTES, cudaHostAllocDefault) != cudaSuccess ||
+        if (cudaHostAlloc(&gpu_res[w].stg[0], STAGE_BYTES + PAGE, cudaHostAllocDefault) != cudaSuccess ||
+            cudaHostAlloc(&gpu_res[w].stg[1], STAGE_BYTES + PAGE, cudaHostAllocDefault) != cudaSuccess ||
             cudaStreamCreateWithFlags(&gpu_res[w].stream, cudaStreamNonBlocking) != cudaSuccess) {
             io_ok.store(false);
             break;
@@ -742,37 +849,56 @@ bool ModelWeights::load_from_qbin(const std::string& qbin_path, bool load_mtp,
 
     if (io_ok.load()) {
         std::vector<std::thread> threads;
-        // Phase 1: Sequential 4-thread Host-UVA read (keeps NVMe sequential without seeking)
-        if (n_uva_workers > 0) {
-            for (int t = 0; t < n_uva_workers; ++t) {
-                threads.emplace_back([&]() {
-                    while (io_ok.load()) {
-                        size_t i = next_uva.fetch_add(1);
-                        if (i >= uva_chunks.size()) break;
-                        if (!pread_all(fd, uva_chunks[i].dst, uva_chunks[i].len, uva_chunks[i].file_off)) {
-                            io_ok.store(false);
-                            break;
-                        }
-                        // UVA data now lives in uva_host; drop duplicate file page-cache pages so
-                        // the 17.5 GiB GPU weights stay cached across model swaps.
-                        posix_fadvise(fd, static_cast<off_t>(uva_chunks[i].file_off),
-                                      static_cast<off_t>(uva_chunks[i].len), POSIX_FADV_DONTNEED);
+        // A segment is registered when all chunks that touch it are in memory.
+        constexpr size_t SEGMENT = 1ULL << 30;
+        const size_t n_segments = uva_is_mmap ? (uva_mmap_len + SEGMENT - 1) / SEGMENT : 0;
+        std::vector<int> missing(n_segments, 0);
+        std::mutex mu;
+        std::condition_variable cv;
+        auto touch = [&](const UvaChunk& c, int delta) {
+            const size_t first = size_t(c.dst - uva_host) / SEGMENT, last = size_t(c.dst - uva_host + c.len - 1) / SEGMENT;
+            for (size_t i = first; i <= last && i < n_segments; ++i) missing[i] += delta;
+        };
+        for (const auto& c : uva_chunks) touch(c, 1);
+
+        for (int t = 0; t < n_uva_workers; ++t) {
+            threads.emplace_back([&]() {
+                while (io_ok.load()) {
+                    size_t i = next_uva.fetch_add(1);
+                    if (i >= uva_chunks.size()) break;
+                    const auto& c = uva_chunks[i];
+                    const bool ok = read_span(fd, direct, c.dst, c.len, c.file_off);
+                    {
+                        std::lock_guard<std::mutex> lock(mu);
+                        if (ok) touch(c, -1);
+                        else io_ok.store(false);
                     }
-                });
-            }
-            for (auto& th : threads) th.join();
-            threads.clear();
+                    cv.notify_all();
+                }
+            });
         }
 
-        // Overlap cudaHostRegister(uva_host) with Phase 2 GPU upload!
         std::thread reg_thread;
-        cudaError_t reg_err = cudaSuccess;
-        void* reg_dev_p = nullptr;
-        if (io_ok.load() && uva_is_mmap && uva_total > 0) {
+        bool reg_ok = true;
+        if (n_segments > 0) {
             reg_thread = std::thread([&]() {
-                reg_err = cudaHostRegister(uva_host, uva_mmap_len, cudaHostRegisterMapped);
-                if (reg_err == cudaSuccess) {
-                    reg_err = cudaHostGetDevicePointer(&reg_dev_p, uva_host, 0);
+                for (size_t i = 0; i < n_segments && reg_ok; ++i) {
+                    {
+                        std::unique_lock<std::mutex> lock(mu);
+                        cv.wait(lock, [&] { return missing[i] == 0 || !io_ok.load(); });
+                    }
+                    if (!io_ok.load()) return;
+                    uint8_t* p = uva_host + i * SEGMENT;
+                    void* dev = nullptr;
+                    if (cudaHostRegister(p, std::min(SEGMENT, uva_mmap_len - i * SEGMENT), cudaHostRegisterMapped) != cudaSuccess) {
+                        reg_ok = false;
+                        return;
+                    }
+                    host_registered_.push_back(p);
+                    // The table spans segments, so the device has to see them back to back.
+                    if (cudaHostGetDevicePointer(&dev, p, 0) != cudaSuccess) reg_ok = false;
+                    else if (i == 0) uva_dev = static_cast<uint8_t*>(dev);
+                    else if (dev != uva_dev + i * SEGMENT) reg_ok = false;
                 }
             });
         }
@@ -788,17 +914,20 @@ bool ModelWeights::load_from_qbin(const std::string& qbin_path, bool load_mtp,
                     const auto& b = gpu_batches[bi];
                     uint8_t* buf = res.stg[iter & 1];
                     for (const auto& pc : b.pieces) {
-                        if (!pread_all(pc.source, buf + pc.stg_off, pc.len, pc.file_off)) {
+                        if (!read_span(pc.source, pc.source == fd ? direct : dense_direct, buf + pc.stg_off, pc.len, pc.file_off)) {
                             io_ok.store(false);
                             break;
                         }
                     }
-                    if (!io_ok.load()) break;
+                    if (!io_ok.load()) {
+                        cv.notify_all();
+                        break;
+                    }
                     if (iter > 0 && cudaStreamSynchronize(res.stream) != cudaSuccess) {
                         io_ok.store(false);
                         break;
                     }
-                    if (cudaMemcpyAsync(gpu_pool + b.pool_off, buf, b.total_len,
+                    if (cudaMemcpyAsync(gpu_pool + b.pool_off, buf + b.pool_off % PAGE, b.total_len,
                                         cudaMemcpyHostToDevice, res.stream) != cudaSuccess) {
                         io_ok.store(false);
                         break;
@@ -812,18 +941,24 @@ bool ModelWeights::load_from_qbin(const std::string& qbin_path, bool load_mtp,
         }
 
         for (auto& th : threads) th.join();
+        {
+            std::lock_guard<std::mutex> lock(mu);  // the registrar is either waiting or yet to look at io_ok
+        }
+        cv.notify_all();
         if (reg_thread.joinable()) reg_thread.join();
-        if (io_ok.load() && uva_is_mmap && uva_total > 0) {
-            if (reg_err == cudaSuccess && reg_dev_p != nullptr) {
-                uva_dev = reinterpret_cast<uint8_t*>(reg_dev_p);
+        if (io_ok.load() && uva_is_mmap) {
+            if (table && table->used && (!reg_ok || (table_filled && !table->commit()))) {
+                io_ok.store(false);  // the caller retries with private memory
+            } else if (reg_ok) {
                 host_mmap_allocs_.push_back({uva_host, uva_mmap_len});
                 host_uva_bytes += uva_total;
             } else {
-                cudaHostUnregister(uva_host);
+                for (void* p : host_registered_) cudaHostUnregister(p);
+                host_registered_.clear();
                 void* fb_dev = nullptr;
                 uint8_t* fb_host = reinterpret_cast<uint8_t*>(alloc_uva_pinned(uva_total, &fb_dev));
                 if (!fb_host || !fb_dev) {
-                    munmap(uva_host, uva_mmap_len);
+                    uva_dev = nullptr;
                     io_ok.store(false);
                 } else {
                     memcpy(fb_host, uva_host, uva_total);
@@ -835,13 +970,17 @@ bool ModelWeights::load_from_qbin(const std::string& qbin_path, bool load_mtp,
         }
     }
 
+    if (direct >= 0) ::close(direct);
+    if (dense_direct >= 0) ::close(dense_direct);
     for (auto& r : gpu_res) {
         if (r.stream) cudaStreamDestroy(r.stream);
         if (r.stg[0]) cudaFreeHost(r.stg[0]);
         if (r.stg[1]) cudaFreeHost(r.stg[1]);
     }
 
-    if (!io_ok.load() && uva_is_mmap && uva_host && uva_dev == nullptr) {
+    if (!io_ok.load() && uva_is_mmap) {
+        for (void* p : host_registered_) cudaHostUnregister(p);
+        host_registered_.clear();
         munmap(uva_host, uva_mmap_len);
     }
 
@@ -989,10 +1128,11 @@ bool ModelWeights::load_from_qbin(const std::string& qbin_path, bool load_mtp,
     ::close(fd);
     auto t_end = std::chrono::steady_clock::now();
     double load_s = std::chrono::duration<double>(t_end - t_start).count();
-    printf("Loaded Qwen4 qbin in %.2fs: VRAM=%.2f GiB, Host UVA=%.2f GiB\n",
+    printf("Loaded Qwen4 qbin in %.2fs: VRAM=%.2f GiB, Host UVA=%.2f GiB%s\n",
            load_s,
            static_cast<double>(vram_bytes) / (1024.0 * 1024.0 * 1024.0),
-           static_cast<double>(host_uva_bytes) / (1024.0 * 1024.0 * 1024.0));
+           static_cast<double>(host_uva_bytes) / (1024.0 * 1024.0 * 1024.0),
+           table_ready ? " (kept)" : "");
     return true;
 }
 
