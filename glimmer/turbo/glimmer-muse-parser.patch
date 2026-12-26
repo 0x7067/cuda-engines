@@ -1,0 +1,63 @@
+diff --git a/common/parsers/muse.cpp b/common/parsers/muse.cpp
+index 0d5f6d1..7c31c71 100644
+--- a/common/parsers/muse.cpp
++++ b/common/parsers/muse.cpp
+@@ -60,19 +60,23 @@ common_chat_params common_chat_params_init_muse(const common_chat_template &
+             return start + p.content(p.rest());
+         }
+ 
++        auto end_or_start = eom | start_token;
++
+         if (extract_reasoning) {
+-            p.rule("analysis", p.literal(" to=self") + message + p.reasoning(p.until(eom)) + eom);
++            p.rule("analysis", p.literal(" to=self") + message + p.reasoning(p.until(end_or_start)) + eom);
+         } else {
+-            p.rule("analysis", p.literal(" to=self") + message + p.content(p.until(eom)) + eom);
++            p.rule("analysis", p.literal(" to=self") + message + p.content(p.until(end_or_start)) + eom);
+         }
+         auto analysis = p.ref("analysis");
+ 
+-        auto preamble = p.rule("preamble", p.literal(" to=commentary") + message + p.content(p.until(eom)) + eom);
++        auto preamble = p.rule("preamble", p.literal(" to=commentary") + message + p.content(p.until(end_or_start)) + eom);
+ 
+         auto aside = p.rule("aside", analysis | preamble);
+ 
+         auto recipient  = p.optional(p.literal(" to=user"));
+-        auto final_msg  = p.rule("final", recipient + message + p.content(p.until(eom)));
++        auto final_msg  = p.rule("final", recipient + message + p.content(p.until(end_or_start)));
++        auto extra_final = p.zero_or_more(
++            p.optional(eom) + start + p.literal(" to=user") + message + p.content(p.until(end_or_start)));
+ 
+         if (has_response_format) {
+             auto response_json   = p.content(p.schema(p.json(), "response-format-schema", inputs.json_schema));
+@@ -134,7 +138,7 @@ common_chat_params common_chat_params_init_muse(const common_chat_template &
+             return p.zero_or_more(start + aside) + (tool_calls | (start + final_msg + trailing_calls));
+         }
+ 
+-        return p.zero_or_more(start + aside) + start + final_msg;
++        return p.zero_or_more(start + aside) + start + final_msg + extra_final;
+     });
+ 
+     if (include_grammar) {
+diff --git a/tests/test-chat.cpp b/tests/test-chat.cpp
+index 7d9383a..ff6fdb0 100644
+--- a/tests/test-chat.cpp
++++ b/tests/test-chat.cpp
+@@ -8044,6 +8044,17 @@ static void test_template_output_peg_parsers(bool detailed_debug) {
+             .expect_reasoning("I need to output the invoice details in JSON")
+             .expect_content(R"({"amount": 123.45, "date": "2025-12-03"})")
+             .run();
++
++        // Consecutive to=user continuation (with or without <|eom|>) strips control headers cleanly
++        tst.test(" to=user<|message|>Part one.\n<|start|>assistant to=user<|message|>Part two.")
++            .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
++            .expect_content("Part one.\nPart two.")
++            .run();
++
++        tst.test(" to=user<|message|>Part one.\n<|eom|><|start|>assistant to=user<|message|>Part two.")
++            .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
++            .expect_content("Part one.\nPart two.")
++            .run();
+     }
+ 
+     // Olala format tests
