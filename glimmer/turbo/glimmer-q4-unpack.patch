@@ -1,0 +1,17 @@
+diff --git a/ggml/src/ggml-cuda/smallops-fattn.cuh b/ggml/src/ggml-cuda/smallops-fattn.cuh
+--- a/ggml/src/ggml-cuda/smallops-fattn.cuh
++++ b/ggml/src/ggml-cuda/smallops-fattn.cuh
+@@ -146,7 +146,12 @@
+ template <int W>
+ static __device__ __forceinline__ void so_unpack_rows_q4(const char * raw_K, const char * raw_V, const int off, so_tile & tile) {
+     constexpr int n = SO_NB/(8*W);
+-    const int b = threadIdx.x % 4, row0 = threadIdx.x/4;
++    // Eight lanes store a uint4 each to consecutive rows. K and V strides
++    // are both 4 words mod 32, so these stores use all 32 banks once.
++    // Keep block parity uniform across a warp for the aligned/shifted loads.
++    static_assert(W == 4 || W == 8);
++    const int b = (threadIdx.x/8 % 2)*2 + threadIdx.x/64 % 2;
++    const int row0 = threadIdx.x/128*32 + threadIdx.x/16%4*8 + threadIdx.x%8;
+     uint32_t w[2][n][4];
+     uint16_t d[2][n];
+ #pragma unroll

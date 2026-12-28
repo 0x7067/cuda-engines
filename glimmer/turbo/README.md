@@ -13,7 +13,8 @@ Run `make glimmer-turbo` from the repository root. The build applies
 then the local `glimmer-turbo-plus.patch`, `glimmer-q4-attn.patch`,
 `glimmer-u4-prefill.patch`, `../prefix.patch`, `../writer.patch`,
 `glimmer-serving.patch`, `glimmer-lora.patch`, `glimmer-load.patch`,
-`glimmer-conc.patch`, `glimmer-muse-parser.patch`, and `glimmer-prefill-fast.patch`.
+`glimmer-conc.patch`, `glimmer-muse-parser.patch`,
+`glimmer-prefill-fast.patch`, and `glimmer-q4-unpack.patch`.
 It publishes `glimmer/build/llama-server-turbo` separately from the default build.
 Diagnostic kernels are incompatible with turbo. Use
 `GLIMMER_TURBO=1 bash glimmer/stage.sh` to stage the verified binary.
@@ -150,3 +151,70 @@ catastrophic cancellation):
   `1.2722` (`P3+Q8`), `1.2518` (`P2+Q8`).
 - `tool_choice=auto` (`5` tasks including parallel calls and 16K context): `5/5` exact match.
 - `W=8` vs `W=4` and `GLIMMER_MASK_FREE=1` vs `0` are bit-identical (`ΔKL = 0.00000`).
+
+### Q4_0 tile unpack
+
+Each group of eight lanes now writes a fixed 32-value block across eight
+adjacent rows. The K and V strides advance four 32-bit words modulo 32,
+so the eight 16-byte stores cover each shared-memory bank once. Every
+warp handles blocks of the same parity and takes the same alignment
+branch. Both query precisions retain the same unpack arithmetic.
+
+After building turbo, set `CUDA_ROOT` to the CUDA 13.2 toolkit and run
+`bash glimmer/turbo/test_q4_unpack.sh` from the repository root. The
+script accepts the path of a prepared `ggml/src/ggml-cuda` header directory
+as its first argument. It applies or reverses only the unpack patch in a
+temporary directory. The test compares the partial outputs and softmax
+metadata byte for byte on synthetic causal attention before and after
+timing. It alternates the two variants for two warm-up pairs and 11
+measured pairs of eight launches each.
+
+AX RTX 3080, SM86, mask-free Q4_0 KV. Median microseconds per attention
+launch, baseline → grouped. All ten cases matched exactly. The compiler
+used 248–255 registers per thread with zero spills.
+
+| Query rows | KV cells | Rows per block | 8-bit Q | 16-bit Q |
+|---:|---:|---:|---:|---:|
+| 1 | 2048 | 4 | 6.272 → 6.144 | 6.272 → 6.128 |
+| 16 | 2048 | 4 | 19.568 → 18.656 | 20.052 → 19.444 |
+| 16 | 16384 | 8 | 112.000 → 106.516 | 116.560 → 113.612 |
+| 32 | 131072 | 8 | 1508.992 → 1429.248 | 1713.280 → 1663.872 |
+| 512 | 16384 | 8 | 1805.412 → 1697.660 | 2160.096 → 2094.760 |
+
+Sample ranges overlapped at one row and at 32 rows with 8-bit Q. The
+other seven cases improved even comparing the slowest grouped sample
+to the fastest baseline. The timings exclude projections, the final
+combine step and the rest of the model.
+
+On the [300 W RTX 3090](../../proofs/baselines/sm86/unpack.txt) with
+CUDA 13.2, 512 rows at 16,384 cells took 1631.616 → 1538.560 µs
+with 8-bit queries and 1938.928 → 1870.848 µs with 16-bit queries.
+All ten cases matched byte for byte.
+
+The [resident server tests](../../proofs/baselines/sm86/glimmer.csv)
+used Muse 30B with the Fable 5 clean LoRA, six slots, 1,048,576 tokens
+of unified KV (global Q4_0, sliding Q8_0), mask-free attention,
+batch 1536 and microbatch 512. Variant 0 is the baseline. The server
+used separate graph caches and alternated the order within each pair.
+At 17,309 uncached tokens, prefill lost four of four pairs (median
+throughput −0.157%). The 48 greedy output IDs matched. On the short
+code prompt, sampled DFlash 2 decode (15 drafts, 32 nodes, seed 42)
+won five of eight pairs (+0.167%). All 160 IDs matched across runs.
+A clean candidate binary reproduced both sequences twice.
+
+The `extend` test appended 4,096 tokens at a time to two independent
+32,768-token prefixes, up to 65,536 tokens. Six of eight pairs improved
+(median +0.910%), but order mattered. The median was −0.298% with the
+baseline first and +1.669% with the candidate first.
+
+The `four` repeat used four independent slots starting at 17,408 tokens.
+At each length the server processed the same 4,096 fresh tokens four
+times, alternating ABBA and BAAB between rounds. Pair zero warmed the
+slots and is excluded from both extension tests. The new mapping won
+seven of eight rounds through 50,176 tokens. Median paired throughput
+rose **1.208%** (+1.307% with baseline on the outside and +1.208%
+with candidate on the outside). Pooled throughput also rose 1.208%.
+Each slot processed exactly 4,096 new tokens per measured request.
+The single greedy next token matched at every length in both tests.
+Turbo builds use this mapping for Q4_0 attention. The measured benefit
+is clearest when extending a long cached prompt.

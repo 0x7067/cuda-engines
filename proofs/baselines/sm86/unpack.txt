@@ -1,0 +1,10 @@
+EXACT W=4 Q=8 rows=1 ctx=2048 us=5.888 -> 5.760 ratio=1.022 min_ratio=0.979
+EXACT W=4 Q=8 rows=16 ctx=2048 us=15.616 -> 15.104 ratio=1.034 min_ratio=1.017
+EXACT W=8 Q=8 rows=16 ctx=16384 us=59.392 -> 56.804 ratio=1.046 min_ratio=1.013
+EXACT W=8 Q=8 rows=32 ctx=131072 us=840.832 -> 796.532 ratio=1.056 min_ratio=1.010
+EXACT W=8 Q=8 rows=512 ctx=16384 us=1631.616 -> 1538.560 ratio=1.060 min_ratio=1.048
+EXACT W=4 Q=16 rows=1 ctx=2048 us=6.516 -> 6.396 ratio=1.019 min_ratio=0.940
+EXACT W=4 Q=16 rows=16 ctx=2048 us=16.512 -> 15.872 ratio=1.040 min_ratio=1.035
+EXACT W=8 Q=16 rows=16 ctx=16384 us=63.616 -> 62.336 ratio=1.021 min_ratio=1.008
+EXACT W=8 Q=16 rows=32 ctx=131072 us=1010.560 -> 986.728 ratio=1.024 min_ratio=0.985
+EXACT W=8 Q=16 rows=512 ctx=16384 us=1938.928 -> 1870.848 ratio=1.036 min_ratio=1.021

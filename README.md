@@ -20,6 +20,14 @@ decode improved 1.15–1.56%. In 32 paired rounds on one resident model, grouped
 improved greedy DSpark throughput by a median 0.41%. Inkling now uses it
 for all two- through five-source projections at the model’s hidden width.
 
+On the same 300 W RTX 3090, paired greedy decode improved by a median
+**0.277%** for [Qwen4 Swift with DFlash 2](qwen4/PERFORMANCE-3090.md#small-batch-hyper-connection-normalization)
+and **0.092%** for [Qwen3.8 Pi with MTP-5](qwen/README.md#gdn-preparation-during-verification).
+Both comparisons kept the model resident and reproduced serial token
+IDs. In [Glimmer turbo](glimmer/turbo/README.md#q4_0-tile-unpack),
+prefill throughput rose **1.208%** for 4,096-token extensions of long
+cached prompts and fell **0.157%** on a 17,309-token uncached prompt.
+
 ## Which speedups preserve the result?
 
 The [optimization inventory](proofs/HISTORY.md) links the changes to
