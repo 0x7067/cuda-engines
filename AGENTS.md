@@ -75,6 +75,12 @@ Live serving runs via Kubernetes (`apps/llama` / `llama-swap`) managed in the se
 
 ## Documentation & Benchmark Hygiene
 
+For small kernel gains, start the full-model comparison with balanced
+rounds on one resident model. Alternate ABBA and BAAB (A = baseline,
+B = candidate) on matched inputs and cache lengths. This checks both
+run orders in one GPU reservation. See the [Pi repeat](qwen/README.md#gdn-preparation-during-verification)
+and [four-slot Glimmer test](glimmer/turbo/README.md#q4_0-tile-unpack).
+
 When landing performance changes:
 1. Run `make all && make check` and verify all unit/self-tests pass.
 2. Record exact hardware/config (`RTX 3090`, KV cache mode, `--ctx`, greedy vs sampled, parity status) when reporting numbers.
