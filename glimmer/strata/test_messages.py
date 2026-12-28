@@ -1,8 +1,7 @@
 import json
-from datetime import datetime, timezone
 from types import SimpleNamespace
 import unittest
-from unittest.mock import Mock, patch
+from unittest.mock import Mock
 
 from messages import Codec, StopDecoder, ToolDecoder, Unsupported
 
@@ -78,16 +77,13 @@ class MessageTests(unittest.TestCase):
             dict(role="assistant", content=[dict(type="output_text", text="answer")],
                  reasoning_content="earlier"),
         ]
-        with patch("messages.datetime") as clock:
-            clock.now.return_value = datetime(2026, 12, 19, tzinfo=timezone.utc)
-            self.assertEqual(self.codec.prepare({"messages": history}, True), list(b"rendered"))
-            clock.now.assert_called_once_with(timezone.utc)
+        self.assertEqual(self.codec.prepare({"messages": history}, True), list(b"rendered"))
         self.codec.template.render.assert_called_once_with(
             messages=[history[0], dict(role="developer", content="dev"),
                       dict(role="user", content="a<|eot|>"),
                       dict(role="assistant", content="answer", reasoning_content="earlier")],
             reasoning_effort="low", add_generation_prompt=True,
-            bos_token=self.codec.bos, current_date="2026-12-19")
+            bos_token=self.codec.bos, current_date="")
         for effort in ("low", "medium", "high", "xhigh"):
             self.codec.prepare(dict(messages=history, reasoning_effort=effort), True)
             self.assertEqual(self.codec.template.render.call_args.kwargs["reasoning_effort"], effort)

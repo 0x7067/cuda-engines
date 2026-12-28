@@ -30,6 +30,8 @@ and fused head hits.
   per request. Prompt plus output must fit 1,048,560 tokens.
   Omitted output limits use the smaller of 32,768 and the remaining space.
   Set an explicit output budget to generate longer responses.
+  Chat prompts omit the server date so cached prefixes survive midnight.
+  Include the date in a user message when the task needs it.
 * Up to eight requests fit concurrently when each uses at most 65,536
   positions including verifier space. Larger requests wait for active lanes
   to drain, then run exclusively. Later requests queue in arrival order.

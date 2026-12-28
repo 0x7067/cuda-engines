@@ -2,7 +2,6 @@
 
 import codecs
 from functools import cache, cached_property
-from datetime import datetime, timezone
 import json
 from pathlib import Path
 import re
@@ -259,7 +258,7 @@ class Codec:
         prompt = self.template.render(
             messages=history, reasoning_effort=effort, **({"tools": tools} if tools else {}),
             add_generation_prompt=True, bos_token=self.bos,
-            current_date=datetime.now(timezone.utc).date().isoformat())
+            current_date="")  # Keep the cached prefix stable across midnight.
         return self._encode(prompt, False)
 
     @cached_property
