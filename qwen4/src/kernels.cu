@@ -2149,6 +2149,7 @@ __global__ void hc_inject_add_kernel(
 // Fused HC inject_add + grouped Gemma RMSNorm:
 // Updates H[t,s,d] += inject_w[t,s] * block_out[t,d] and immediately computes
 // H_norm_out[t,s,d] = rmsnorm(H[t,s,:]) * (1 + hc_norm[s,d]) in a single pass!
+template<bool Fixed>
 __global__ void hc_inject_and_gemma_rmsnorm_kernel(
     __nv_bfloat16* __restrict__ H,
     const __nv_bfloat16* __restrict__ block_out,
@@ -2156,6 +2157,10 @@ __global__ void hc_inject_and_gemma_rmsnorm_kernel(
     const uint16_t* __restrict__ hc_norm_bf16,
     __nv_bfloat16* __restrict__ H_norm_out,
     int T, int hc_count, int hidden, float eps) {
+    if constexpr (Fixed) {
+        hidden = 2048;
+        hc_count = 4;
+    }
     int s = blockIdx.x % hc_count;
     int t = blockIdx.x / hc_count;
     if (t >= T) return;
@@ -2168,10 +2173,17 @@ __global__ void hc_inject_and_gemma_rmsnorm_kernel(
     float iw = inject_w[t * hc_count + s];
     int n_u4 = hidden >> 3;
 
+    const int stride = Fixed ? 256 : blockDim.x;
+    const bool cache = n_u4 <= stride;
+    // One 256-thread block covers the entire fixed-width row. Load
+    // the norm weights before reducing so the second pass can stay in registers.
+    uint4 norm;
+    if constexpr (Fixed) norm = w4[threadIdx.x];
+
     // Pass 1: update H in-place and accumulate sum_sq
     float sum_sq = 0.0f;
     uint4 hv_cached = make_uint4(0, 0, 0, 0);
-    for (int i = threadIdx.x; i < n_u4; i += blockDim.x) {
+    for (int i = threadIdx.x; i < n_u4; i += stride) {
         uint4 hv = h4[i];
         uint4 yv = y4[i];
         __nv_bfloat162* hp = reinterpret_cast<__nv_bfloat162*>(&hv);
@@ -2189,7 +2201,7 @@ __global__ void hc_inject_and_gemma_rmsnorm_kernel(
             sum_sq = fmaf(bf.y, bf.y, sum_sq);
         }
         h4[i] = hv;
-        if (n_u4 <= static_cast<int>(blockDim.x)) hv_cached = hv;
+        if (cache) hv_cached = hv;
     }
 
     __shared__ float smem[32];
@@ -2207,9 +2219,9 @@ __global__ void hc_inject_and_gemma_rmsnorm_kernel(
     float inv_rms = smem[0];
 
     // Pass 2: normalize H (register-cached when n_u4 <= blockDim.x) -> H_norm_out
-    for (int i = threadIdx.x; i < n_u4; i += blockDim.x) {
-        uint4 hv = (n_u4 <= static_cast<int>(blockDim.x)) ? hv_cached : h4[i];
-        uint4 wv = w4[i];
+    for (int i = threadIdx.x; i < n_u4; i += stride) {
+        uint4 hv = cache ? hv_cached : h4[i];
+        uint4 wv = Fixed ? norm : w4[i];
         const __nv_bfloat162* hp = reinterpret_cast<const __nv_bfloat162*>(&hv);
         const __nv_bfloat162* wp = reinterpret_cast<const __nv_bfloat162*>(&wv);
         uint4 out4;
@@ -2230,8 +2242,11 @@ void launch_hc_inject_and_gemma_rmsnorm(
     const uint16_t* hc_norm_bf16, __nv_bfloat16* H_norm_out,
     int T, int hc_count, int hidden, float eps, cudaStream_t s) {
     if (T <= 0 || hc_count <= 0) return;
-    if ((hidden & 7) == 0) {
-        hc_inject_and_gemma_rmsnorm_kernel<<<T * hc_count, 256, 0, s>>>(
+    if (T <= 8 && hidden == 2048 && hc_count == 4) {
+        hc_inject_and_gemma_rmsnorm_kernel<true><<<T * hc_count, 256, 0, s>>>(
+            H, block_out, inject_w, hc_norm_bf16, H_norm_out, T, hc_count, hidden, eps);
+    } else if ((hidden & 7) == 0) {
+        hc_inject_and_gemma_rmsnorm_kernel<false><<<T * hc_count, 256, 0, s>>>(
             H, block_out, inject_w, hc_norm_bf16, H_norm_out, T, hc_count, hidden, eps);
     } else {
         launch_hc_inject_add(H, block_out, inject_w, T, hc_count, hidden, s);

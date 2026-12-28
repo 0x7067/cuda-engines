@@ -67,7 +67,7 @@ __global__ void center_pairs(float2* out) {
 
 // In --bench both graphs batch the same number of rows. tuned=0 is the
 // generic control. Compare tuned=1 across builds for production timings.
-static void time_graphs(cudaStream_t stream, cudaGraphExec_t* exec, int rows, int bits, int frames) {
+static void time_graphs(cudaStream_t stream, cudaGraphExec_t* exec, int rows, const char* label, int frames) {
     cudaEvent_t start, end;
     CHECK(cudaEventCreate(&start));
     CHECK(cudaEventCreate(&end));
@@ -81,12 +81,59 @@ static void time_graphs(cudaStream_t stream, cudaGraphExec_t* exec, int rows, in
             float ms;
             CHECK(cudaEventElapsedTime(&ms, start, end));
             if (pair >= 0)
-                printf("moe shared=%d rows=%d pair=%d order=%d tuned=%d calls=%d us=%.6f\n",
-                       bits, rows, pair, order, tuned, frames, ms * 1000. / frames);
+                printf("%s rows=%d pair=%d order=%d tuned=%d calls=%d us=%.6f\n",
+                       label, rows, pair, order, tuned, frames, ms * 1000. / frames);
         }
     }
     CHECK(cudaEventDestroy(start));
     CHECK(cudaEventDestroy(end));
+}
+
+// Compare the fused residual update and norm fed by the MoE down projection.
+void check_hc(int rows, bool bench) {
+    const int streams = 4, n = rows * streams * H, calls = bench ? 78 : 1;
+    Buffer<BF> h(n), blk(rows*H), ref(n), got(n), old_norm(n,64), new_norm(n,64);
+    Buffer<float> gate(rows*streams);
+    Buffer<uint16_t> norm(streams*H*calls);
+    std::mt19937 gen(11);
+    auto next = [&](size_t) { return (int(gen()%20001)-10000)*.0001f; };
+    h.fill(next); blk.fill(next); gate.fill(next);
+    norm.fill([&](size_t i) { return __bfloat16_as_ushort(__float2bfloat16(next(i))); });
+    cudaStream_t stream;
+    CHECK(cudaStreamCreate(&stream));
+    cudaGraphExec_t exec[2];
+    old_norm.poison(0xa5, stream);
+    new_norm.poison(0x3c, stream);
+    for (int tuned : {0,1}) {
+        BF* residual = tuned ? got.p : ref.p;
+        CHECK(cudaMemcpyAsync(residual, h.p, n*sizeof(BF), cudaMemcpyDeviceToDevice, stream));
+        CHECK(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal));
+        for (int j=0; j<calls; ++j) {
+            auto* w = norm.p + j*streams*H;
+            if (tuned)
+                launch_hc_inject_and_gemma_rmsnorm(residual, blk.p, gate.p, w, new_norm.p,
+                    rows, streams, H, ModelConfig::RMS_EPS, stream);
+            else
+                hc_inject_and_gemma_rmsnorm_kernel<false><<<rows*streams,256,0,stream>>>(
+                    residual, blk.p, gate.p, w, old_norm.p, rows, streams, H, ModelConfig::RMS_EPS);
+        }
+        cudaGraph_t graph;
+        CHECK(cudaStreamEndCapture(stream, &graph));
+        CHECK(cudaGraphInstantiate(&exec[tuned], graph, nullptr, nullptr, 0));
+        CHECK(cudaGraphDestroy(graph));
+        CHECK(cudaGraphLaunch(exec[tuned], stream));
+    }
+    CHECK(cudaStreamSynchronize(stream));
+    ref.compare("HC inject", got);
+    old_norm.compare("HC norm", new_norm);
+    printf("HC rows=%d residual and norm EXACT\n",rows);
+    if (bench) {
+        time_graphs(stream, exec, rows, "hc", calls);
+        ref.compare("HC inject after timing", got);
+        old_norm.compare("HC norm after timing", new_norm);
+    }
+    for (auto g : exec) CHECK(cudaGraphExecDestroy(g));
+    CHECK(cudaStreamDestroy(stream));
 }
 
 template<bool W8>
@@ -185,20 +232,25 @@ void check(int rows, bool bench, bool racecheck = false) {
         ref.out.compare("out", got.out);
     }
     printf("MoE shared W%d rows=%d frames=%d activation, gate and output bits EXACT\n", W8 ? 8 : 4, rows, frames);
-    if (bench) time_graphs(stream, exec, rows, W8 ? 8 : 4, frames);
+    if (bench) time_graphs(stream, exec, rows, W8 ? "moe shared=8" : "moe shared=4", frames);
     for (auto g : exec) CHECK(cudaGraphExecDestroy(g));
     CHECK(cudaStreamDestroy(stream));
 }
 } // namespace
 
 int main(int argc, char** argv) {
+    const bool bench_hc = argc == 2 && !std::strcmp(argv[1], "--bench-hc");
+    if (argc == 1 || bench_hc) {
+        for (int n = 1; n <= 8; ++n) check_hc(n, bench_hc);
+        if (bench_hc) return 0;
+    }
     const bool bench = argc == 2 && !std::strcmp(argv[1], "--bench");
     if (argc == 2 && !std::strcmp(argv[1], "--racecheck")) {
         check<true>(2, false, true);
         return 0;
     }
     if (argc != 1 && !bench) {
-        fprintf(stderr, "Usage: %s [--bench|--racecheck]\n", argv[0]);
+        fprintf(stderr, "Usage: %s [--bench|--bench-hc|--racecheck]\n", argv[0]);
         return 2;
     }
     Buffer<float2> ref(256), got(256);

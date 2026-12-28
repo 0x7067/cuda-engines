@@ -2,6 +2,38 @@
 
 [December 2026 RTX 3090 measurements, parity checks and reproduction commands](../PERFORMANCE-3090.md)
 
+## Small-batch Hyper-Connection normalization
+
+When the fused residual update and Gemma RMSNorm see four streams of
+width 2048 and one to eight rows, each thread loads eight norm weights
+before the reduction. The fixed stride removes a loop and keeps the
+weights in registers. Larger batches retain the generic kernel. The
+single-token cooperative kernel is unchanged.
+
+Run `make -C qwen4 build/test_moe_decode` and
+`qwen4/build/test_moe_decode --bench-hc`. The two CUDA graphs rotate
+through 78 weight sets per replay and check both BF16 outputs exactly.
+The specialized kernel used 40 registers with no spills. It won all
+128 pairs on the AX RTX 3080 and [127 of 128](../proofs/baselines/sm86/hc.txt)
+on a 300 W RTX 3090 with CUDA 13.2. At six rows the 3090 kernel
+medians fell from 2.137 to 1.838 µs.
+
+The [resident Swift comparison](../proofs/baselines/sm86/swift.csv)
+used the W4 pack with W8 PLE and Fable 5 W8 dense overlay, K8V5, context
+8192, chunk 512, radix QSA and greedy DFlash 2 with a shortlist and up to
+five proposals. Each round used the chat, code and math prompts from
+[the continuation panel](../proofs/baselines/continuations.tokens).
+Both paths matched 64 freshly generated serial IDs per prompt and each
+other's full BF16 score rows. All rounds took 60 steps for 189 timed
+tokens, excluding prefill.
+
+The specialized verifier won 14 of 16 pairs. Median paired throughput
+improved **0.277%** (0.306% baseline first, 0.261% candidate first).
+Eight subsequent pairs of independent baseline graphs differed by a
+median −0.021%. In the CSV, `order=0` runs first, `ns` measures decode,
+and `fast=1` selects the second graph, which also runs the baseline
+when `control=1`. The optional Tensor Core verifier stayed off.
+
 ## Checking optimization claims
 
 On Unbound v1.4 W4 with W8 PLE and K8V5, serial greedy decode reached
