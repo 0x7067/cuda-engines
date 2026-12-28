@@ -1,6 +1,7 @@
 // Compare the production M=1 recurrence with the four-CTA implementation
 // frozen at e6c575f. Include its device helpers so both sides cannot drift
-// together. --bench times alternating CUDA graphs after the equality checks.
+// together. Also compare compact verification against the general recurrence.
+// --bench and --bench-verify time alternating CUDA graphs after equality checks.
 #include "kernels.cuh"
 
 #include <algorithm>
@@ -10,6 +11,13 @@
 #include <cstring>
 #include <random>
 #include <vector>
+
+// Directly launch the general recurrence for an independent compact reference.
+namespace qwen4 {
+__global__ void gated_deltanet_recurrent_kernel(
+    const __nv_bfloat16*, const __nv_bfloat16*, const __nv_bfloat16*, const float*,
+    const float*, float*, __nv_bfloat16*, int, int, int, int, float*, float*, float*, int);
+}
 
 namespace {
 
@@ -309,10 +317,40 @@ void racecheck(cudaStream_t stream) {
     CHECK(cudaStreamSynchronize(stream));
 }
 
+template<class Verify>
+void time_graphs(cudaStream_t stream, cudaGraphExec_t (&graph)[2], const char* name,
+                 const char* mode, Verify verify) {
+    constexpr int repeats = 40, pairs = 10;
+    for (int i = 0; i < 32; ++i)
+        for (auto g : graph) CHECK(cudaGraphLaunch(g, stream));
+    CHECK(cudaStreamSynchronize(stream));
+    verify();
+
+    cudaEvent_t start, stop;
+    CHECK(cudaEventCreate(&start));
+    CHECK(cudaEventCreate(&stop));
+    for (int pair = 0; pair < pairs; ++pair) {
+        for (int order = 0; order < 2; ++order) {
+            int i = (pair + order) % 2;
+            CHECK(cudaEventRecord(start, stream));
+            for (int j = 0; j < repeats; ++j) CHECK(cudaGraphLaunch(graph[i], stream));
+            CHECK(cudaEventRecord(stop, stream));
+            CHECK(cudaEventSynchronize(stop));
+            float ms;
+            CHECK(cudaEventElapsedTime(&ms, start, stop));
+            std::printf("%s mode=%s pair=%d order=%d tuned=%d calls=%d us=%.6f\n",
+                        name, mode, pair, order, i, repeats * layers, double(ms) * 1000 / (repeats * layers));
+        }
+    }
+    verify();
+    CHECK(cudaEventDestroy(start));
+    CHECK(cudaEventDestroy(stop));
+    for (auto g : graph) CHECK(cudaGraphExecDestroy(g));
+}
+
 // Each graph applies 30 different inputs. Sweep visits all 60 MiB of
 // recurrent state once, reuse revisits one 2 MiB state. Save every output.
 void benchmark(cudaStream_t stream, bool sweep) {
-    constexpr int repeats = 40, pairs = 10;
     const int states = sweep ? layers : 1;
     const char* mode = sweep ? "sweep" : "reuse";
     std::mt19937 rng(5731);
@@ -330,48 +368,136 @@ void benchmark(cudaStream_t stream, bool sweep) {
                        C::LIN_K_HEADS, heads, sweep ? l : 0, l);
         });
     }
-    for (int i = 0; i < 32; ++i)
-        for (auto g : graph) CHECK(cudaGraphLaunch(g, stream));
-    CHECK(cudaStreamSynchronize(stream));
-    exact(original, tuned, states, layers);
+    time_graphs(stream, graph, "gdn_m1", mode, [&] { exact(original, tuned, states, layers); });
+    std::printf("GDN M1 %s graph warm-up and final state and outputs EXACT\n", mode);
+}
 
-    cudaEvent_t start, stop;
-    CHECK(cudaEventCreate(&start));
-    CHECK(cudaEventCreate(&stop));
-    for (int pair = 0; pair < pairs; ++pair) {
-        for (int order = 0; order < 2; ++order) {
-            int i = (pair + order) % 2;
-            CHECK(cudaEventRecord(start, stream));
-            for (int j = 0; j < repeats; ++j) CHECK(cudaGraphLaunch(graph[i], stream));
-            CHECK(cudaEventRecord(stop, stream));
-            CHECK(cudaEventSynchronize(stop));
-            float ms;
-            CHECK(cudaEventElapsedTime(&ms, start, stop));
-            std::printf("gdn_m1 mode=%s pair=%d order=%d tuned=%d calls=%d us=%.6f\n",
-                        mode, pair, order, i, repeats * layers, double(ms) * 1000 / (repeats * layers));
+constexpr int capacity = 8;
+struct VerifyInput {
+    BF qkv[capacity * (C::LIN_QKV_DIM + 3)], a[capacity * heads], b[capacity * heads];
+    float log_A[heads], bias[heads];
+};
+
+struct Compact {
+    Buffer<float> decay, knorm, delta;
+    explicit Compact(size_t steps) : decay(steps * heads), knorm(steps * C::LIN_KEY_DIM), delta(steps * width) {
+        CHECK(cudaMemset(decay.p, 0xff, steps * heads * sizeof(float)));
+        CHECK(cudaMemset(knorm.p, 0xff, steps * C::LIN_KEY_DIM * sizeof(float)));
+        CHECK(cudaMemset(delta.p, 0xff, steps * width * sizeof(float)));
+    }
+};
+
+void verify_compact(cudaStream_t stream, int steps, bool bench) {
+    const int count = bench ? layers : 1;
+    const int rows = capacity * count;
+    const int stride = C::LIN_QKV_DIM + (!bench && steps % 2 ? 3 : 0);
+    std::mt19937 rng(5731 + steps);
+    std::vector<VerifyInput> h(count);
+    for (auto& input : h) {
+        for (int t = 0; t < steps; ++t) {
+            auto x = sample(rng);
+            std::copy_n(x.qkv, C::LIN_QKV_DIM, input.qkv + t * stride);
+            std::copy_n(x.a, heads, input.a + t * heads);
+            std::copy_n(x.b, heads, input.b + t * heads);
+            if (t == 0) {
+                std::copy_n(x.log_A, heads, input.log_A);
+                std::copy_n(x.bias, heads, input.bias);
+            }
         }
     }
-    exact(original, tuned, states, layers);
-    std::printf("GDN M1 %s graph warm-up and final state and outputs EXACT\n", mode);
-    CHECK(cudaEventDestroy(start));
-    CHECK(cudaEventDestroy(stop));
-    for (auto g : graph) CHECK(cudaGraphExecDestroy(g));
+    if (!bench) {
+        h[0].bias[0] = 0.f;
+        h[0].a[0] = __float2bfloat16(20.f);
+        h[0].a[heads] = __float2bfloat16(21.f);
+        std::fill_n(h[0].qkv + stride, dim, __float2bfloat16(-0.f));
+        std::fill_n(h[0].qkv + C::LIN_KEY_DIM, dim, __float2bfloat16(1e-6f));
+        h[0].qkv[2 * dim] = __float2bfloat16(INFINITY);
+        h[0].qkv[stride + C::LIN_KEY_DIM + 3 * dim] = __ushort_as_bfloat16(0x7fc3);
+    }
+    Buffer<VerifyInput> inputs(count);
+    CHECK(cudaMemcpy(inputs.p, h.data(), count * sizeof(VerifyInput), cudaMemcpyHostToDevice));
+    auto state = initial_state(rng, count);
+    Worker original(state, rows), tuned(state, rows);
+    Compact ref(rows), got(rows);
+    cudaGraphExec_t graph[2];
+    for (int i = 0; i < 2; ++i) {
+        graph[i] = capture(stream, [&] {
+            for (int l = 0; l < count; ++l) {
+                auto* x = inputs.p + l;
+                int r = l * capacity;
+                if (i == 0) {
+                    qwen4::gated_deltanet_recurrent_kernel<<<heads, dim, 0, stream>>>(
+                        x->qkv, x->a, x->b, x->log_A, x->bias, original.state.p + l*cells,
+                        original.output.p + r*width, steps, C::LIN_K_HEADS, heads, dim,
+                        ref.decay.p + r*heads, ref.knorm.p + r*C::LIN_KEY_DIM, ref.delta.p + r*width, stride);
+                } else {
+                    qwen4::launch_gated_deltanet_recurrent(
+                        x->qkv, x->a, x->b, x->log_A, x->bias, tuned.state.p + l*cells,
+                        tuned.output.p + r*width, steps, C::LIN_K_HEADS, heads, dim,
+                        got.decay.p + r*heads, got.knorm.p + r*C::LIN_KEY_DIM, got.delta.p + r*width, stream, stride);
+                }
+            }
+        });
+    }
+    auto verify = [&] {
+        exact(original, tuned, count, rows);
+        compare<uint32_t>("decay", ref.decay.p, got.decay.p, rows * heads);
+        compare<uint32_t>("knorm", ref.knorm.p, got.knorm.p, rows * C::LIN_KEY_DIM);
+        compare<uint32_t>("delta", ref.delta.p, got.delta.p, rows * width);
+    };
+    if (bench) {
+        char mode[16];
+        std::snprintf(mode, sizeof(mode), "T%d", steps);
+        time_graphs(stream, graph, "gdn_verify", mode, verify);
+    } else {
+        for (auto g : graph) CHECK(cudaGraphLaunch(g, stream));
+        CHECK(cudaStreamSynchronize(stream));
+        verify();
+        for (auto g : graph) CHECK(cudaGraphExecDestroy(g));
+
+        // A draft can stop at any row. Commit every possible prefix from
+        // the same snapshot and compare with sequential state updates.
+        Buffer<float> committed(cells);
+        const auto* x = inputs.p;
+        for (int t = 0; t < steps; ++t) {
+            qwen4::launch_gated_deltanet_recurrent(
+                x->qkv + t * stride, x->a + t * heads, x->b + t * heads, x->log_A, x->bias,
+                original.state.p, original.output.p + t * width, 1, C::LIN_K_HEADS, heads, dim,
+                nullptr, nullptr, nullptr, stream, stride);
+            qwen4::launch_commit_compact_gdn(
+                tuned.state.p, got.decay.p, got.knorm.p, got.delta.p, committed.p,
+                C::LIN_K_HEADS, heads, dim, t + 1, stream, 1, capacity);
+            CHECK(cudaStreamSynchronize(stream));
+            compare<uint32_t>("committed state", original.state.p, committed.p, cells);
+            compare<uint16_t>("step output", original.output.p + t * width, tuned.output.p + t * width, width);
+        }
+    }
+    std::printf("GDN T=%d compact FP32 decay, key, delta and BF16 output EXACT\n", steps);
 }
 
 }  // namespace
 
 int main(int argc, char** argv) {
     const bool check_races = argc == 2 && !std::strcmp(argv[1], "--racecheck");
-    if (argc > 2 || (argc == 2 && !check_races && std::strcmp(argv[1], "--bench"))) {
-        std::fprintf(stderr, "Usage: test_gdn_m1 [--bench|--racecheck]\n");
+    const bool verify_bench = argc == 2 && !std::strcmp(argv[1], "--bench-verify");
+    if (argc > 2 || (argc == 2 && !check_races && !verify_bench && std::strcmp(argv[1], "--bench"))) {
+        std::fprintf(stderr, "Usage: test_gdn_m1 [--bench|--bench-verify|--racecheck]\n");
         return 2;
     }
     cudaStream_t stream;
     CHECK(cudaStreamCreate(&stream));
     if (check_races) {
         racecheck(stream);
+        verify_compact(stream, 8, false);
         CHECK(cudaStreamDestroy(stream));
         return 0;
+    }
+    if (argc == 1 || verify_bench) {
+        for (int t = 2; t <= capacity; ++t) verify_compact(stream, t, verify_bench);
+        if (verify_bench) {
+            CHECK(cudaStreamDestroy(stream));
+            return 0;
+        }
     }
     validate(stream, C::LIN_K_HEADS, heads);
     validate(stream, 1, 1);

@@ -451,8 +451,8 @@ check-glimmer-turbo:
 	$(PYTHON) -B glimmer/turbo/test_bench_amuse.py
 	@set -eu; src=glimmer/build/llama-turbo; \
 		if ! git -C "$$src" apply --reverse --check --include=common/sampling.cpp \
-			--include=src/llama-kv-cells.h --include=src/llama-kv-state.h \
-			"$(CURDIR)/glimmer/turbo/glimmer-serving.patch"; then \
+			--include=src/llama-kv-state.h "$(CURDIR)/glimmer/turbo/glimmer-serving.patch" || \
+		   ! git -C "$$src" apply --reverse --check "$(CURDIR)/glimmer/turbo/glimmer-kv-skip.patch"; then \
 			echo "Missing or stale Glimmer Turbo sources. Run make glimmer-turbo first." >&2; exit 2; \
 		fi; \
 		testbin=$$(mktemp); trap 'rm -f "$$testbin"' EXIT; \

@@ -8,6 +8,20 @@ uses deterministic compaction and renormalization. Older builds could
 select a different token set across identical runs. This changes some
 sampled outputs. See [the tie controls](../proofs/COVERAGE.md#sampling).
 
+## W4 projection, WHT4 attention and MTP
+
+The [28 December comparison](../PERFORMANCE-2026-12-28.md) measured
+**1,494.8 → 1,546.5 input tokens/s** and **120.2 → 121.6 output tokens/s**
+on Pi with WHT4 and greedy MTP-5. Mean engine time fell by 31.8 ms
+for the four prompts with 64 output tokens each.
+
+Marlin unpacks both W4 nibbles together and unrolls split-K projections
+in groups of four. WHT4 attention shares each KV read among three
+query heads for two to eight rows with at least 16 splits. MTP fills
+the cache without computing unused hidden states.
+During a Marlin sync it finishes only the last hidden row, keeping the
+full projection's reduction order and all retained KV rows.
+
 ## GDN preparation during verification
 
 For two through eight rows, the prepared recurrent path now uses 17 thread

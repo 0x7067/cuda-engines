@@ -153,25 +153,39 @@ bool test_mrope(cudaStream_t stream, int format) {
     auto* dp = static_cast<int3*>(alloc(T * sizeof(int3)));
     CUDA_CHECK(cudaMemcpy(dq, qg.data(), qg.size() * 2, cudaMemcpyHostToDevice));
     CUDA_CHECK(cudaMemcpy(dk, kv.data(), kv.size() * 2, cudaMemcpyHostToDevice));
-    auto run = [&](int pos, const int3* xyz, const int32_t* delta = nullptr) {
+    auto run = [&](int pos, const int3* xyz, const int32_t* delta = nullptr, bool kv_only = false) {
+        auto* q_in = kv_only ? nullptr : dq;
+        if (kv_only) {
+            // A cache-only launch must recreate both caches, scales included.
+            CUDA_CHECK(cudaMemsetAsync(k, 0xa5, capacity * key_row, stream));
+            CUDA_CHECK(cudaMemsetAsync(v, 0xa5, capacity * key_row, stream));
+            if (format != 0) {
+                CUDA_CHECK(cudaMemsetAsync(ks, 0xa5, capacity * 8, stream));
+                CUDA_CHECK(cudaMemsetAsync(vs, 0xa5, capacity * 8, stream));
+            }
+        }
         if (format == 0)
-            qwen::launch_qk_norm_rope_split_gate(dq, dk, dk, norm, norm, nullptr, pos, T, q, gate, (BF*)k,
+            qwen::launch_qk_norm_rope_split_gate(q_in, dk, dk, norm, norm, nullptr, pos, T, q, gate, (BF*)k,
                                                  (BF*)v, 1e7f, 1e-6f, stream, 12288, 1024, nullptr, xyz, delta);
         if (format == 1)
-            qwen::launch_qk_norm_rope_split_gate_kv8(dq, dk, dk, norm, norm, nullptr, pos, T, q, gate,
+            qwen::launch_qk_norm_rope_split_gate_kv8(q_in, dk, dk, norm, norm, nullptr, pos, T, q, gate,
                                                      (int8_t*)k, (int8_t*)v, ks, vs, 1e7f, 1e-6f, stream, 12288,
                                                      1024, nullptr, xyz, delta);
         if (format == 2)
-            qwen::launch_qk_norm_rope_split_gate_wht4(dq, dk, dk, norm, norm, nullptr, pos, T, q, gate,
+            qwen::launch_qk_norm_rope_split_gate_wht4(q_in, dk, dk, norm, norm, nullptr, pos, T, q, gate,
                                                       (uint8_t*)k, (uint8_t*)v, ks, vs, 1e7f, 1e-6f, stream,
                                                       12288, 1024, nullptr, xyz, delta);
         CUDA_CHECK(cudaStreamSynchronize(stream));
-        std::vector<uint8_t> bytes(T * (12288 + key_row + 8));
+        std::vector<uint8_t> bytes(T * (12288 + 2 * (key_row + 8)));
         CUDA_CHECK(cudaMemcpy(bytes.data(), q, T * 12288, cudaMemcpyDeviceToHost));
         CUDA_CHECK(cudaMemcpy(bytes.data() + T * 12288, (uint8_t*)k + pos * key_row, T * key_row,
                               cudaMemcpyDeviceToHost));
         CUDA_CHECK(
             cudaMemcpy(bytes.data() + T * (12288 + key_row), ks + pos * 4, T * 8, cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaMemcpy(bytes.data() + T * (12288 + key_row + 8), (uint8_t*)v + pos * key_row,
+                              T * key_row, cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaMemcpy(bytes.data() + T * (12288 + 2 * key_row + 8), vs + pos * 4, T * 8,
+                              cudaMemcpyDeviceToHost));
         return bytes;
     };
     bool ok = true;
@@ -182,6 +196,7 @@ bool test_mrope(cudaStream_t stream, int format) {
             coords[t] = make_int3(offsets[0] + t, offsets[1] + t, offsets[2] + t);
         CUDA_CHECK(cudaMemcpy(dp, coords, sizeof(coords), cudaMemcpyHostToDevice));
         auto got = run(2, dp);
+        ok &= run(2, dp, nullptr, true) == got;
         for (int axis = 0; axis < 3; ++axis) {
             auto ref = run(offsets[axis], nullptr);
             for (int t = axis; t < T; t += 3) {
@@ -215,6 +230,7 @@ bool test_mrope(cudaStream_t stream, int format) {
     }
     CUDA_CHECK(cudaMemcpy(dp, equal_axes, sizeof(equal_axes), cudaMemcpyHostToDevice));
     auto reference = run(physical, dp);
+    ok &= run(physical, nullptr, device_delta, true) == reference;
     CUDA_CHECK(cudaMemset(k, 0, capacity * key_row));
     CUDA_CHECK(cudaMemset(v, 0, capacity * key_row));
     ok &= run(physical, nullptr, device_delta) == reference;
@@ -229,7 +245,7 @@ bool test_mrope(cudaStream_t stream, int format) {
     }
     for (void* p : allocations)
         cudaFree(p);
-    std::printf("  interleaved M-RoPE %s, scalar, distinct coordinates and decode delta: %s\n",
+    std::printf("  interleaved M-RoPE %s, scalar, distinct coordinates, decode delta and KV-only: %s\n",
                 format == 0   ? "BF16"
                 : format == 1 ? "INT8"
                               : "WHT4",

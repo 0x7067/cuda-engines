@@ -10,6 +10,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <mma.h>
 #include <random>
 #include <vector>
 
@@ -963,6 +964,61 @@ static void test_qsa_indexer_and_sparse_gqa() {
 // ============================================================================
 // 5. Test MoE Router + W4A16 Experts + Shared Expert Gate
 // ============================================================================
+// Independent 16x16 WMMA reference with padded rows. Load directly from
+// global memory so neither the staging nor the MMA fragment mapping is shared.
+static __global__ void router_prefill_reference(const __nv_bfloat16* x, const __nv_bfloat16* w,
+                                                float* logits, int hidden, int experts) {
+    using namespace nvcuda::wmma;
+    const int row = blockIdx.y * 16, col = blockIdx.x * 16;
+    fragment<accumulator, 16, 16, 16, float> acc;
+    fill_fragment(acc, 0.f);
+    for (int k = 0; k < hidden; k += 16) {
+        fragment<matrix_a, 16, 16, 16, __nv_bfloat16, row_major> a;
+        fragment<matrix_b, 16, 16, 16, __nv_bfloat16, col_major> b;
+        load_matrix_sync(a, x + row * hidden + k, hidden);
+        load_matrix_sync(b, w + col * hidden + k, hidden);
+        mma_sync(acc, a, b, acc);
+    }
+    store_matrix_sync(logits + row * experts + col, acc, experts, mem_row_major);
+}
+
+static void test_router_prefill() {
+    constexpr int T = 129, padded = 144, K = 8;
+    std::mt19937 rng(314);
+    for (int hidden : {64, 128, 2048}) {
+        const int experts = hidden == 128 ? 240 : 256;
+        std::vector<uint16_t> data((padded + experts) * hidden);
+        fill_rand_bf16(data, rng, 0.2f);
+        __nv_bfloat16* x;
+        float *logits, *weights;
+        int* ids;
+        CUDA_CHECK(cudaMalloc(&x, data.size() * sizeof(uint16_t)));
+        CUDA_CHECK(cudaMalloc(&logits, 2 * padded * experts * sizeof(float)));
+        CUDA_CHECK(cudaMalloc(&weights, T * K * sizeof(float)));
+        CUDA_CHECK(cudaMalloc(&ids, T * K * sizeof(int)));
+        CUDA_CHECK(cudaMemcpy(x, data.data(), data.size() * sizeof(uint16_t), cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemset(logits, 0xa5, padded * experts * sizeof(float)));
+        const auto* w = x + padded * hidden;
+        router_prefill_reference<<<dim3(experts / 16, padded / 16), 32>>>(
+            x, w, logits + padded * experts, hidden, experts);
+        launch_moe_router_topk8(x, reinterpret_cast<const uint16_t*>(w), ids, weights,
+                                T, hidden, experts, K, 0, logits);
+        std::vector<uint32_t> bits(2 * padded * experts);
+        CUDA_CHECK(cudaMemcpy(bits.data(), logits, bits.size() * sizeof(uint32_t), cudaMemcpyDeviceToHost));
+        for (int i = 0; i < padded * experts; ++i) {
+            const uint32_t expected = i < T * experts ? bits[padded * experts + i] : 0xa5a5a5a5u;
+            if (bits[i] != expected) {
+                fprintf(stderr, "Prefill router H=%d E=%d logit %d expected %08x got %08x\n",
+                        hidden, experts, i, expected, bits[i]);
+                exit(1);
+            }
+        }
+        CUDA_CHECK(cudaFree(x)); CUDA_CHECK(cudaFree(logits));
+        CUDA_CHECK(cudaFree(weights)); CUDA_CHECK(cudaFree(ids));
+    }
+    puts("Prefill router FP32 logits and row guards EXACT");
+}
+
 static void test_moe_router_and_experts() {
     printf("[5/6] Testing MoE Router (256->top8) + W4A16 Experts + Shared Gate... ");
     std::mt19937 rng(555);
@@ -1451,6 +1507,7 @@ static void test_swift_verify_inputs(bool bench) {
         for (int rows = 2; rows <= 8; ++rows) check(gdn, rows, true, true);
         check(gdn, 5, false, true); // fast verification
         check(gdn, 3, true, false); // ragged channel count
+        check(gdn, 7, true, false); // odd widths must skip the two-channel kernel
         check(gdn, 9, true, true);  // more than one eight-row tile
     }
     CUDA_CHECK(cudaStreamDestroy(stream));
@@ -1772,6 +1829,7 @@ int main(int argc, char** argv) {
     test_gdn_sigmoid_gate();
     test_qsa_verifier_tail();
     test_qsa_indexer_and_sparse_gqa();
+    test_router_prefill();
     test_moe_router_and_experts();
     test_mtp_hc_fuse();
     puts("ALL QWEN4 KERNEL TESTS PASSED!");

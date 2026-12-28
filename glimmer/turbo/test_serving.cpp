@@ -158,9 +158,20 @@ static void test_seq_pos() {
                 std::vector<llama_pos> out(n + 2, -2);
                 cells.get_seq_pos(s, out.data() + 1, n);
                 assert(out.front() == -2 && out.back() == -2);
+                std::vector<llama_pos> compact(n + 2, -2);
+                cells.get_seq_pos(s, compact.data() + 1, n, true);
+                assert(compact.front() == -2 && compact.back() == -2);
                 for (uint32_t i = 0; i < n; ++i) {
                     const bool visible = !cells.is_empty(i) && cells.seq_has(i, s);
                     assert(out[i + 1] == (visible ? cells.pos_get(i) : -1));
+                    const auto p = compact[i + 1];
+                    if (p >= -1) {
+                        assert(p == out[i + 1]);
+                    } else {
+                        const uint32_t next = uint32_t(~p) * 64;
+                        assert(i % 64 == 0 && next > i && next <= n);
+                        for (uint32_t k = i; k < next; ++k) assert(out[k + 1] == -1);
+                    }
                 }
             }
         }

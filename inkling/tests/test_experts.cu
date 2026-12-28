@@ -60,7 +60,7 @@ __global__ void fill(Storage* d, bool mx) {
     }
 }
 
-enum Pattern { mixed, shared, distinct, prefill };
+enum Pattern { mixed, shared, distinct, prefill, repeated };
 void route(Storage* d, int T, Pattern pattern) {
     int32_t ids[max_t * K];
     for (int t = 0; t < T; ++t) {
@@ -71,6 +71,7 @@ void route(Storage* d, int T, Pattern pattern) {
             // Two hot experts, two alternating pairs and four singletons per token.
             if (pattern == mixed && s >= 2) e = s < 4 ? s + 2 * (t % 2) : s + 2 + 4 * t;
             if (pattern == prefill) e = int(sample(t) % E) + 17 * s;
+            if (pattern == repeated) e = 0;
             ids[t * K + k] = (53 * e + E - 1) % E;
         }
     }
@@ -139,9 +140,12 @@ void exact_w2_order(bool mx) {
     c[0] = 256.f; c[1] = 1.f; c[I] = -256.f;
     auto* d = h->inter + 7 * K * I;  // K groups on the same original lane.
     d[0] = big; d[32 * G] = -big; d[(mx ? 16 : 64) * G] = 1.f;
-    Bits expected(T * H);
+    Bits expected(T * H), slots(T * K * H);
     constexpr float sums[T] = {2, 2, 2, 2, 1, 1, 0, 1};
     for (int i = 0; i < T * H; ++i) expected[i] = __bfloat16_as_ushort(B(sums[i / H]));
+    constexpr float partial[T][K] = {{2}, {2}, {2}, {2}, {1}, {big, -big, 1}, {256, -256}, {1}};
+    for (int i = 0; i < T * K * H; ++i)
+        slots[i] = __bfloat16_as_ushort(B(partial[i / (K * H)][i / H % K]));
 
     D* gpu;
     check(cudaMalloc(&gpu, sizeof(D)));
@@ -150,11 +154,13 @@ void exact_w2_order(bool mx) {
     // these activations at the interface between the two projections.
     launch(gpu, mx, T, false, true);
     check(cudaMemcpy(gpu->inter, h->inter, sizeof(h->inter), cudaMemcpyHostToDevice));
+    check(cudaMemset(gpu->slots, 0xff, sizeof(h->slots)));
     for (bool direct : {true, false}) {
         check(cudaMemset(gpu->out, 0xff, sizeof(h->out)));
         launch(gpu, mx, T, direct, false);
         check(cudaGetLastError());
         inspect("W2 order", gpu->out, T, H, expected, false);
+        if (!direct) inspect("W2 slots", gpu->slots, T * K, H, slots, false);
     }
     check(cudaFree(gpu));
 }
@@ -197,8 +203,9 @@ void exact_mma(bool mx) {
     }
     for (int ts = 0; ts < T * K; ++ts) {
         int t = ts / K, s = (ts + t) % K;
-        // Ten experts receive 37, 19 or 18 rows. The sanitizer case repeats
-        // two expert IDs within each token to reach 63 and 65 rows.
+        // Ten experts receive 37, 19 or 18 rows. With two experts, repeat
+        // IDs within each token to put 4*T-1 and 4*T+1 rows on either side
+        // of a tile or grid-stride boundary.
         h->ids[ts] = Experts == 2 ? (ts == 0 || ts % 2) : s + (s >= 6 ? 2 * (t % 2) : 0);
         h->gamma[ts] = sample(ts) & 1 ? 0.5f : 1.f;
     }
@@ -243,7 +250,7 @@ void exact_mma(bool mx) {
 
 void run(Storage* d, bool mx, int T, Pattern pattern, bool bench) {
     const char* fmt = mx ? "MXFP8" : "NVFP4";
-    const char* patterns[] = {"mixed", "shared", "distinct", "prefill"};
+    const char* patterns[] = {"mixed", "shared", "distinct", "prefill", "repeated"};
     const char* label = patterns[pattern];
     route(d, T, pattern);
     Bits ref13, ref2;
@@ -290,13 +297,21 @@ void run(Storage* d, bool mx, int T, Pattern pattern, bool bench) {
 }  // namespace
 
 int main(int argc, char** argv) {
+    if (argc == 2 && std::strcmp(argv[1], "--large") == 0) {
+        // Both the route count and the largest slot need more than 16 bits.
+        for (bool mx : {false, true}) exact_mma<2, 8193>(mx);
+        return 0;
+    }
     bool bench = argc == 2 && std::strcmp(argv[1], "--bench") == 0;
     bool tiny = argc == 2 && std::strcmp(argv[1], "--tiny") == 0;
     if (argc != 1 && !bench && !tiny) return 2;
     for (bool mx : {false, true}) {
         exact_w2_order(mx);
         if (tiny) exact_mma<2, 16>(mx);
-        else exact_mma<10, 37>(mx);
+        else {
+            exact_mma<10, 37>(mx);
+            exact_mma<2, 256>(mx);
+        }
     }
     if (tiny) return 0;
     Storage* d;
@@ -310,6 +325,9 @@ int main(int argc, char** argv) {
             if (T > 1 && T < 16) {
                 run(d, mx, T, shared, timed && T == 8);
                 run(d, mx, T, distinct, timed && T == 8);
+                // All 120 routes target one expert. Exercise the longest job list
+                // for a single expert, including repeated IDs within each token.
+                if (T == 15) run(d, mx, T, repeated, false);
             }
         }
     }

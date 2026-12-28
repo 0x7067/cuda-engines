@@ -301,6 +301,45 @@ struct VerifierTest {
         std::puts("MTP on/off/on retained only the valid prefix");
     }
 
+    // A greedy target can mask a bad draft. Compare the exact hidden row
+    // used by the draft head, including syncs crossing a 16-token KV page.
+    static void mtp_rows(QwenEngine& m, const Tokens& prompt) {
+        using Output = QwenEngine::MtpOutput;
+        constexpr int width = ModelConfig::HIDDEN_SIZE;
+        constexpr int prefix = 47;
+        constexpr int count = prefix + QwenEngine::MAX_T_VER + 1;
+        require(prompt.size() >= count && m.w_.mtp.loaded, "Need MTP and a 56-token prompt");
+        auto check = [](cudaError_t status) {
+            if (status != cudaSuccess) throw std::runtime_error(cudaGetErrorString(status));
+        };
+        m.clear_prefix_cache();
+        m.reset_state();
+        m.ensure_blocks_writable(0, count, true);
+        check(cudaMemcpyAsync(m.d_tok_ids_, prompt.data(), count * sizeof(int32_t),
+                              cudaMemcpyHostToDevice, m.stream_));
+        // Stand in for the target with distinct fixed hidden inputs.
+        const auto& emb = m.w_.embed_tokens;
+        launch_embed_lookup_w8(m.d_tok_ids_, count, emb.packed, emb.scale, m.d_last_hid_, m.stream_);
+        m.emit_mtp_forward_ops_slot(0, prefix, m.d_tok_ids_ + 1, m.d_last_hid_, 0);
+        for (int rows = 1; rows <= QwenEngine::MAX_T_VER; ++rows) {
+            auto run = [&](Output mode) {
+                auto* last = m.d_mtp_out_ + (rows - 1) * width;
+                std::vector<uint16_t> result(width);
+                check(cudaMemsetAsync(last, mode == Output::Hidden ? 0xa5 : 0x5a, width * 2, m.stream_));
+                check(cudaMemcpyAsync(m.d_mtp_pos_in_, &prefix, sizeof(int32_t), cudaMemcpyHostToDevice, m.stream_));
+                m.emit_mtp_forward_ops(rows, m.d_tok_ids_ + prefix + 1, m.d_last_hid_ + prefix * width,
+                                       mode, m.d_mtp_pos_in_, 0);
+                check(cudaMemcpyAsync(result.data(), last, width * 2, cudaMemcpyDeviceToHost, m.stream_));
+                check(cudaStreamSynchronize(m.stream_));
+                return result;
+            };
+            const auto full = run(Output::Hidden);
+            require(full == run(Output::LastHidden), "MTP sync changed the last hidden row");
+        }
+        m.reset_state();
+        std::puts("MTP sync final hidden row vs full forward T=1..8 EXACT");
+    }
+
     struct Snapshot {
         std::vector<uint16_t> conv, hidden;
         std::vector<float> ssm;
@@ -489,6 +528,7 @@ int main(int argc, char** argv) try {
     verifier_test::require(model.init_from_qbin(argv[1], 4096, true, true, kv, 8, 0.01),
                            "Model load failed");
     if (kv == qwen::KvCacheType::BF16) qwen::CacheLifetimeTest::run(model);
+    qwen::VerifierTest::mtp_rows(model, prompts[0]);
     qwen::VerifierTest::exercise(model, prompts);
     qwen::VerifierTest::widths(model, rows);
     qwen::VerifierTest::sampling(model, prompts);

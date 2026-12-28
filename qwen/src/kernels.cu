@@ -2352,6 +2352,7 @@ __device__ __forceinline__ int rope_position(const int3* positions, int row, int
     return pair % 3 == 1 ? p.y : pair % 3 == 2 ? p.z : p.x;
 }
 
+// Put the four KV heads first so cache-only launches can omit every query CTA.
 template<bool Multimodal>
 __global__ void qk_norm_rope_split_gate_kernel(
     const __nv_bfloat16* __restrict__ q_gate_in,
@@ -2368,13 +2369,13 @@ __global__ void qk_norm_rope_split_gate_kernel(
     __nv_bfloat16* __restrict__ k_cache,
     __nv_bfloat16* __restrict__ v_cache,
     float rope_theta, float eps, const int3* positions, const int32_t* d_rope_delta) {
-    int head_idx = blockIdx.x;
     int t = blockIdx.y;
     int pos = (d_pos_arr != nullptr ? d_pos_arr[0] : host_pos_start) + t;
     int phys_pos = (block_table != nullptr) ? (block_table[pos >> 4] * 16 + (pos & 15)) : pos;
     int tid = threadIdx.x;  // 0..127
 
-    if (head_idx < 24) {
+    if (blockIdx.x >= 4) {
+        int head_idx = blockIdx.x - 4;
         const __nv_bfloat16* q_src = q_gate_in + static_cast<int64_t>(t) * qg_stride + head_idx * 512;
         const __nv_bfloat16* g_src = q_src + 256;
         __nv_bfloat16* q_dst = q_out + (static_cast<int64_t>(t) * 24 + head_idx) * 256;
@@ -2413,7 +2414,7 @@ __global__ void qk_norm_rope_split_gate_kernel(
             q_dst[tid + 32] = __float2bfloat16(x1 * c + x0 * s);
         }
     } else {
-        int kv_h = head_idx - 24;
+        int kv_h = blockIdx.x;
         const __nv_bfloat16* k_src = k_in + static_cast<int64_t>(t) * kv_stride + kv_h * 256;
         const __nv_bfloat16* v_src = v_in + static_cast<int64_t>(t) * kv_stride + kv_h * 256;
         __nv_bfloat16* k_dst = k_cache + (static_cast<int64_t>(phys_pos) * 4 + kv_h) * 256;
@@ -2472,13 +2473,13 @@ __global__ void qk_norm_rope_split_gate_kv8_kernel(
     uint16_t* __restrict__ k_scale,
     uint16_t* __restrict__ v_scale,
     float rope_theta, float eps, const int3* positions, const int32_t* d_rope_delta) {
-    int head_idx = blockIdx.x;
     int t = blockIdx.y;
     int pos = (d_pos_arr != nullptr ? d_pos_arr[0] : host_pos_start) + t;
     int phys_pos = (block_table != nullptr) ? (block_table[pos >> 4] * 16 + (pos & 15)) : pos;
     int tid = threadIdx.x;
 
-    if (head_idx < 24) {
+    if (blockIdx.x >= 4) {
+        int head_idx = blockIdx.x - 4;
         const __nv_bfloat16* q_src = q_gate_in + static_cast<int64_t>(t) * qg_stride + head_idx * 512;
         const __nv_bfloat16* g_src = q_src + 256;
         __nv_bfloat16* q_dst = q_out + (static_cast<int64_t>(t) * 24 + head_idx) * 256;
@@ -2514,7 +2515,7 @@ __global__ void qk_norm_rope_split_gate_kv8_kernel(
             q_dst[tid + 32] = __float2bfloat16(x1 * c + x0 * s);
         }
     } else {
-        int kv_h = head_idx - 24;
+        int kv_h = blockIdx.x;
         const __nv_bfloat16* k_src = k_in + static_cast<int64_t>(t) * kv_stride + kv_h * 256;
         const __nv_bfloat16* v_src = v_in + static_cast<int64_t>(t) * kv_stride + kv_h * 256;
         int64_t kv_off = (static_cast<int64_t>(phys_pos) * 4 + kv_h) * 256;
@@ -2575,7 +2576,7 @@ void launch_qk_norm_rope_split_gate(
     __nv_bfloat16* k_cache, __nv_bfloat16* v_cache,
     float rope_theta, float eps, cudaStream_t s,
     int qg_stride, int kv_stride, const int32_t* block_table, const int3* positions, const int32_t* d_rope_delta) {
-    dim3 grid(28, T);
+    dim3 grid(q_gate_in ? 28 : 4, T);
     auto launch = [&]<bool Multimodal>() {
         qk_norm_rope_split_gate_kernel<Multimodal><<<grid, 128, 0, s>>>(
             q_gate_in, k_in, v_in, q_norm_w, k_norm_w, d_pos_arr, host_pos_start,
@@ -2609,14 +2610,14 @@ __global__ void qk_norm_rope_split_gate_wht4_kernel(
     uint16_t* __restrict__ k_scale,
     uint16_t* __restrict__ v_scale,
     float rope_theta, float eps, const int3* positions, const int32_t* d_rope_delta) {
-    int head_idx = blockIdx.x;
     int t = blockIdx.y;
     int pos = (d_pos_arr != nullptr ? d_pos_arr[0] : host_pos_start) + t;
     int phys_pos = (block_table != nullptr) ? (block_table[pos >> 4] * 16 + (pos & 15)) : pos;
     int tid = threadIdx.x;
     __shared__ float sm[256];
 
-    if (head_idx < 24) {
+    if (blockIdx.x >= 4) {
+        int head_idx = blockIdx.x - 4;
         const __nv_bfloat16* q_src = q_gate_in + static_cast<int64_t>(t) * qg_stride + head_idx * 512;
         const __nv_bfloat16* g_src = q_src + 256;
         __nv_bfloat16* q_dst = q_out + (static_cast<int64_t>(t) * 24 + head_idx) * 256;
@@ -2659,7 +2660,7 @@ __global__ void qk_norm_rope_split_gate_wht4_kernel(
             reinterpret_cast<uint4*>(q_dst)[tid] = *reinterpret_cast<const uint4*>(out_arr);
         }
     } else {
-        int kv_h = head_idx - 24;
+        int kv_h = blockIdx.x;
         const __nv_bfloat16* k_src = k_in + static_cast<int64_t>(t) * kv_stride + kv_h * 256;
         const __nv_bfloat16* v_src = v_in + static_cast<int64_t>(t) * kv_stride + kv_h * 256;
         int64_t vec_idx = static_cast<int64_t>(phys_pos) * 4 + kv_h;
@@ -2739,7 +2740,7 @@ void launch_qk_norm_rope_split_gate_kv8(
     uint16_t* k_scale, uint16_t* v_scale,
     float rope_theta, float eps, cudaStream_t s,
     int qg_stride, int kv_stride, const int32_t* block_table, const int3* positions, const int32_t* d_rope_delta) {
-    dim3 grid(28, T);
+    dim3 grid(q_gate_in ? 28 : 4, T);
     auto launch = [&]<bool Multimodal>() {
         qk_norm_rope_split_gate_kv8_kernel<Multimodal><<<grid, 128, 0, s>>>(
             q_gate_in, k_in, v_in, q_norm_w, k_norm_w, d_pos_arr, host_pos_start,
@@ -2759,7 +2760,7 @@ void launch_qk_norm_rope_split_gate_wht4(
     uint16_t* k_scale, uint16_t* v_scale,
     float rope_theta, float eps, cudaStream_t s,
     int qg_stride, int kv_stride, const int32_t* block_table, const int3* positions, const int32_t* d_rope_delta) {
-    dim3 grid(28, T);
+    dim3 grid(q_gate_in ? 28 : 4, T);
     auto launch = [&]<bool Multimodal>() {
         qk_norm_rope_split_gate_wht4_kernel<Multimodal><<<grid, 128, 0, s>>>(
             q_gate_in, k_in, v_in, q_norm_w, k_norm_w, d_pos_arr, host_pos_start,
@@ -3077,24 +3078,22 @@ __global__ void gqa_attention_reduce_gated_wht4_kernel(
     int lane = threadIdx.x;
 
     // Per head, [splits][max, sum] followed by [splits][8][32]. One
-    // lane reads each split's statistics. Visit active splits in the
-    // original ascending order for both the maximum and weighted sum.
+    // lane reads each split's statistics. Reduce the maximum in parallel,
+    // then accumulate active splits in the original ascending order.
     const float* head = split_scratch + (t * 24 + hq) * splits * 258;
     float local_l = lane < splits ? head[lane * 2 + 1] : 0.0f;
     float local_m = local_l > 0.0f ? head[lane * 2] : -1e30f;
     unsigned active = __ballot_sync(0xffffffffu, local_l > 0.0f);
-    float m_tot = -1e30f;
-    for (unsigned bits = active; bits; bits &= bits - 1) {
-        int sp = __ffs(bits) - 1;
-        m_tot = fmaxf(m_tot, __shfl_sync(0xffffffffu, local_m, sp));
-    }
+    const float m_tot = warp_reduce_max(local_m);
+    const int end = 32 - __clz(active);
 
     float l_tot = 0.0f;
     float o8[8] = {0, 0, 0, 0, 0, 0, 0, 0};
     if (m_tot > -1e29f) {
         float local_f = local_l > 0.0f ? expf(local_m - m_tot) : 0.0f;
-        for (unsigned bits = active; bits; bits &= bits - 1) {
-            int sp = __ffs(bits) - 1;
+#pragma unroll 8
+        for (int sp = 0; sp < end; ++sp) {
+            if (!(active & (1u << sp))) continue;
             float ls = __shfl_sync(0xffffffffu, local_l, sp);
             float f = __shfl_sync(0xffffffffu, local_f, sp);
             l_tot += ls * f;
@@ -3124,9 +3123,8 @@ __global__ void gqa_attention_reduce_gated_wht4_kernel(
     *reinterpret_cast<uint4*>(out + out_base) = *reinterpret_cast<const uint4*>(out_arr);
 }
 
-// With several verification rows, a warp can process two query heads
-// from the same KV group. Each K/V nibble is shuffled once while both
-// heads retain their own online softmax and FP32 accumulation order.
+// With several verification rows, a warp can share each K/V shuffle
+// across three query heads. Each head retains its own online softmax.
 template<int Heads>
 __global__ void gqa6_decode_split_wht4_kernel(
     const __nv_bfloat16* __restrict__ q,
@@ -3147,7 +3145,7 @@ __global__ void gqa6_decode_split_wht4_kernel(
     int tid = threadIdx.x;
     int warp = tid >> 5;
     int lane = tid & 31;
-    static_assert(Heads == 1 || Heads == 2);
+    static_assert(Heads == 1 || Heads == 3);
     constexpr int warps = 6 / Heads;
     int hq = hkv * 6 + warp;
 
@@ -3196,7 +3194,7 @@ __global__ void gqa6_decode_split_wht4_kernel(
     for (int b = b_start; b < b_end; ++b) {
         int phys_b = (block_table != nullptr) ? block_table[b] : b;
         int lim = min(16, kv_len - (b << 4));
-        // The first warp in a three-warp CTA also copies pieces 96..127.
+        // A two-warp CTA takes two passes to stage the entire page.
 #pragma unroll
         for (int i = tid; i < 128; i += 32 * warps) {
             int r = i >> 3;
@@ -3212,34 +3210,50 @@ __global__ void gqa6_decode_split_wht4_kernel(
         }
         __syncthreads();
 
-        for (int j = 0; j < lim; ++j) {
-            uint32_t kw = reinterpret_cast<const uint32_t*>(s_K[j])[lane];
-            uint32_t vw = reinterpret_cast<const uint32_t*>(s_V[j])[lane];
-            float dot[Heads] = {};
+        // Pipeline independent QK reductions four at a time. The entire
+        // 16-row page is staged, but only valid rows enter the softmax.
+        constexpr int Batch = 4;
+        for (int first = 0; first < lim; first += Batch) {
+            float dot[Batch][Heads] = {};
 #pragma unroll
-            for (int i = 0; i < 8; ++i) {
-                const float key = wht4_dequant_nibble(wht4_lut_reg, kw >> (i * 4));
+            for (int row = 0; row < Batch; ++row) {
+                const int j = first + row;
+                const uint32_t kw = reinterpret_cast<const uint32_t*>(s_K[j])[lane];
 #pragma unroll
-                for (int h = 0; h < Heads; ++h)
-                    dot[h] = fmaf(q8[h][i], key, dot[h]);
-            }
-            float alpha[Heads], beta_v[Heads];
+                for (int i = 0; i < 8; ++i) {
+                    const float key = wht4_dequant_nibble(wht4_lut_reg, kw >> (i * 4));
 #pragma unroll
-            for (int h = 0; h < Heads; ++h) {
-                dot[h] = warp_reduce_sum(dot[h]) * (s_ks[j] * scale);
-                const float m_new = fmaxf(m_w[h], dot[h]);
-                alpha[h] = l_w[h] > 0.0f ? expf(m_w[h] - m_new) : 0.0f;
-                const float beta = expf(dot[h] - m_new);
-                beta_v[h] = beta * s_vs[j];
-                l_w[h] = l_w[h] * alpha[h] + beta;
-                m_w[h] = m_new;
-            }
-#pragma unroll
-            for (int i = 0; i < 8; ++i) {
-                const float value = wht4_dequant_nibble(wht4_lut_reg, vw >> (i * 4));
+                    for (int h = 0; h < Heads; ++h)
+                        dot[row][h] = fmaf(q8[h][i], key, dot[row][h]);
+                }
 #pragma unroll
                 for (int h = 0; h < Heads; ++h)
-                    acc8[h][i] = acc8[h][i] * alpha[h] + beta_v[h] * value;
+                    dot[row][h] = warp_reduce_sum(dot[row][h]) * (s_ks[j] * scale);
+            }
+#pragma unroll
+            for (int row = 0; row < Batch; ++row) {
+                const int j = first + row;
+                if (j >= lim) break;
+                const uint32_t vw = reinterpret_cast<const uint32_t*>(s_V[j])[lane];
+                float alpha[Heads], beta_v[Heads];
+#pragma unroll
+                for (int h = 0; h < Heads; ++h) {
+                    const float score = dot[row][h];
+                    const float m_new = fmaxf(m_w[h], score);
+                    alpha[h] = l_w[h] > 0.0f ? expf(m_w[h] - m_new) : 0.0f;
+                    const float beta = expf(score - m_new);
+                    beta_v[h] = beta * s_vs[j];
+                    l_w[h] = l_w[h] * alpha[h] + beta;
+                    m_w[h] = m_new;
+                }
+#pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    const float value = wht4_dequant_nibble(wht4_lut_reg, vw >> (i * 4));
+                    // Preserve which product rounds before the fused add.
+#pragma unroll
+                    for (int h = 0; h < Heads; ++h)
+                        acc8[h][i] = fmaf(acc8[h][i], alpha[h], __fmul_rn(beta_v[h], value));
+                }
             }
         }
         __syncthreads();
@@ -3702,7 +3716,7 @@ void launch_gqa_attention_gated_wht4(
     dim3 grid(4, T, splits);
     // Keep all six warps for one-row graphs and small eager contexts.
     if (T > 1 && splits >= 16) {
-        gqa6_decode_split_wht4_kernel<2><<<grid, 96, 0, s>>>(
+        gqa6_decode_split_wht4_kernel<3><<<grid, 64, 0, s>>>(
             q, gate, k_cache_wht4, v_cache_wht4, k_scale, v_scale,
             d_pos_arr, host_pos_start, splits, block_table, split_scratch, out);
     } else {
@@ -4123,11 +4137,15 @@ __device__ __forceinline__ void ldmatrix_x4(uint32_t a[4], const void* smem_ptr)
         : "r"(addr));
 }
 
-__device__ __forceinline__ uint32_t unpack_w4_pair_f16(uint32_t w, int shift) {
-    uint32_t u = ((w >> shift) & 0x000F000Fu) | 0x64006400u;
-    uint32_t out;
-    asm("sub.f16x2 %0, %1, %2;\n" : "=r"(out) : "r"(u), "r"(0x64086408u));
-    return out;
+__device__ __forceinline__ void unpack_w4_f16(uint32_t w, int shift, uint32_t b[2]) {
+    // Decode both nibbles from the same shift. The half lanes hold 1024 + n
+    // and 1024 + 16*n. Both corrections produce exactly n - 8.
+    w >>= shift;
+    const uint32_t lo = (w & 0x000f000fu) | 0x64006400u;
+    const uint32_t hi = (w & 0x00f000f0u) | 0x64006400u;
+    asm("sub.f16x2 %0, %1, %2;\n" : "=r"(b[0]) : "r"(lo), "r"(0x64086408u));
+    asm("fma.rn.f16x2 %0, %1, %2, %3;\n" : "=r"(b[1])
+        : "r"(hi), "r"(0x2c002c00u), "r"(0xd480d480u));
 }
 
 __device__ __forceinline__ void unpack_w8_pair_f16(uint32_t w, uint32_t& b0, uint32_t& b1) {
@@ -4344,14 +4362,9 @@ __global__ void w4a16_marlin_prefill_kernel(
 #pragma unroll
                 for (int nt = 0; nt < 2; ++nt) {
                     if (Prepared || (n_tile_base + nt) * 16 < N) {
-                        uint32_t b0[2] = {
-                            unpack_w4_pair_f16(ws[nt][0][wi], shift),
-                            unpack_w4_pair_f16(ws[nt][0][wi], shift + 4),
-                        };
-                        uint32_t b1[2] = {
-                            unpack_w4_pair_f16(ws[nt][1][wi], shift),
-                            unpack_w4_pair_f16(ws[nt][1][wi], shift + 4),
-                        };
+                        uint32_t b0[2], b1[2];
+                        unpack_w4_f16(ws[nt][0][wi], shift, b0);
+                        unpack_w4_f16(ws[nt][1][wi], shift, b1);
 #pragma unroll
                         for (int mt = 0; mt < 2; ++mt) {
                             mma_m16n8k16_f16(ga[mt][nt][0], a[mt], b0);
@@ -4745,9 +4758,10 @@ __global__ void w4a16_marlin_decode_kernel(
     const uint4* w = weights + tile * (groups * 64) + lane;
     const __half2* s = scales + tile * (groups * 8);
     float acc[4] = {};
-    // Unroll one pair of groups for independent loads. This also handles
-    // the down projection's odd 17-group ranges without reading ahead.
-#pragma unroll 2
+    // Overlap four independent loads on split projections. Keep the
+    // unsplit gate/up at two groups to limit register pressure.
+    constexpr int groups_per_iteration = Split ? 4 : 2;
+#pragma unroll groups_per_iteration
     for (int g = start; g < end; ++g)
         accumulate_w4_group(acc, read_w4_group(input, w, s, g, lane));
     const int col = tile * 16 + column;
@@ -5104,7 +5118,7 @@ void launch_w4a16_marlin_prefill(
     const int m_tiles = (M + 63) / 64;
     prepare_w4_prefill<<<dim3(K / 128, m_tiles * 4), 256, 0, s>>>(
         x, static_cast<MarlinPrefillTile*>(scratch), M, K);
-    w4a16_marlin_prefill_kernel<true><<<m_tiles * ((N + 127) / 128), 256, 0, s>>>(
+    w4a16_marlin_prefill_kernel<true><<<m_tiles * (N / 128), 256, 0, s>>>(
         scratch, weights, scales, out, M, N, K);
 }
 
@@ -5186,10 +5200,10 @@ void launch_w4a16_marlin(
 
 void launch_w8a16_marlin(
     const __nv_bfloat16* x, const uint32_t* W_marlin, const uint16_t* scales_marlin,
-    __nv_bfloat16* out, int M, int N, int K, cudaStream_t s) {
+    __nv_bfloat16* out, int M, int N, int K, cudaStream_t s, int split_k_parent_n) {
     if (M <= 0) return;
     int n_blocks = (N + 63) / 64;
-    int split_k = compute_marlin_split_k(M, N, K);
+    int split_k = compute_marlin_split_k(M, split_k_parent_n > N ? split_k_parent_n : N, K);
     float* sb = (split_k > 1) ? get_marlin_split_buf() : nullptr;
     if (split_k > 1 && sb == nullptr) split_k = 1;
 

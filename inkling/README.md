@@ -4,7 +4,21 @@
 
 Zero-dependency native C++/CUDA inference engine for **Inkling-2-Mini-Unbound** (v3, `Inkling2LoopForConditionalGeneration`, 24 physical layers / 48 looped visits, 128-expert NVFP4/MXFP8 MoE, Block Attention Residuals, relative-bias FP8-KV GQA-3 attention with static/dynamic short convolutions, and DSpark 3-layer dense + folded Markov RNN speculative decoding) targeting **NVIDIA Ampere SM86 (RTX 3090)**.
 
-## Decode on the v3 pack
+## Attention and expert scheduling
+
+In the [28 December comparison](../PERFORMANCE-2026-12-28.md), v3 with
+greedy DSpark processed **3,125.9 → 3,490.4 input tokens/s** and
+**133.8 → 139.3 output tokens/s**. The 2,255-token prompt with 64
+output tokens took 1,119.6 ms, down from 1,228.9 ms. The 128-row
+full-vocabulary logit panel matched byte for byte.
+
+Prefill moves K/V tiles through shared memory with vectorized transfers
+and transposed matrix loads. Grouped NVFP4 and MXFP8 experts use 32-
+and 64-row jobs respectively. At 8,192 rows and above, route offsets
+use the full-width representation. Run `inkling/build/test_experts --large`
+to check the 8,193-row case against the CPU calculation.
+
+## Earlier decode measurements on the v3 pack
 
 Reusing each FP32 attention residual mixture and selecting eight experts
 in a warp raised serial greedy decode from **88.90 to 101.61 tokens/s**
@@ -166,7 +180,7 @@ inkling/build/test_greedy "$PACK" "$TOKENIZER" --boundaries
 - **Key kernels (`src/kernels.cu`)**:
   - SM86 Tensor Core `mma.sync.aligned.m16n8k16` BF16 GEMM (prefill) + vectorized 128-bit BF16 GEMV (decode)
   - Expert-grouped NVFP4 & MXFP8 MoE (`w13 + fused softcapped SiTU`, `w2 + top-8 combine`) sharing one weight load across up to 8 tokens per expert
-  - GQA-3-in-one-warp online FlashAttention with Rademacher-signed WHT-128 + 16-level Lloyd-Max WHT-KV4 global KV, exact BF16 local SWA-1024 KV, relative bias, split-K long-context decode, and fused `sigmoid(gate) * sigmoid(lse - sink)` epilogue
+  - GQA-3 online FlashAttention with Rademacher-signed WHT-128 + 16-level Lloyd-Max WHT-KV4 global KV, exact BF16 local SWA-1024 KV, relative bias, split-K long-context decode, and fused `sigmoid(gate) * sigmoid(lse - sink)` epilogue. Single-token local decode assigns one query head per warp. DSpark verification shares KV across three query heads and keeps the same 16 splits.
   - Convolution state rollback for DSpark verification with greedy decoding or probabilistic rejection sampling
   - Host-RAM LRU multi-session prefix cache (`--host-kv-mb 12288`) with 64 MiB pipelined pinned staging ring, active-window-only SWA saving, and prompt-end checkpointing
 

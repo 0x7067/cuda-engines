@@ -185,8 +185,9 @@ void launch_moe_route(const float* router_logits,  // [T, 128]
                       int T, float route_scale,
                       cudaStream_t stream);
 
-// W13 builds the grouping consumed by W2. Short batches use packed ranges,
-// and prefill (T >= 16) uses CSR. Scratch buffers needed:
+// W13 builds the grouping consumed by W2 of the same format. Short batches
+// use packed ranges. Prefill uses CSR, with format-specific tile jobs in
+// the upper 16 bits of sorted entries when T * 8 < 65536. Scratch buffers:
 //   exp_offsets[129], exp_sorted_ts[T * 8] (int32)
 //   w2_slots[T * 8, 2304] (BF16) for T > 1 grouped path
 void launch_moe_nvfp4_w13_situ(const __nv_bfloat16* X,

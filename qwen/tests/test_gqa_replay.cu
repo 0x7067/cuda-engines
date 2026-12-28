@@ -190,6 +190,13 @@ void run(const char* mode, bool bench) {
             }
             if (hint == capacity) prior.assign(got.begin() + guard, got.end() - guard);
         }
+        // The T=8 trace includes the one-row prefix and both partial and
+        // full pages. Comparing dispatches alone misses a shared FMA change.
+        if (wht && rows == 8 && hint == capacity && digest != 0x00ee8a56ae7278e0ull) {
+            std::fprintf(stderr, "WHT4 replay changed from aefb968: %016llx\n",
+                         static_cast<unsigned long long>(digest));
+            std::exit(1);
+        }
         std::printf("GQA %s T=%d hint=%d pos=%d,13,0 digest=%016llx EXACT\n",
                     mode, rows, hint, start, static_cast<unsigned long long>(digest));
         if (bench && hint == capacity && (rows == 1 || rows == 8 || rows == 32 || rows == 512))

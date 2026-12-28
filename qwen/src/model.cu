@@ -1586,8 +1586,13 @@ void QwenEngine::run_ver_reject_sample_graph(int T_ver, bool is_suffix) {
 
 void QwenEngine::emit_mtp_forward_ops(
     int T, const int32_t* d_toks, const __nv_bfloat16* d_prev_hids,
-    const int32_t* d_pos_arr, int host_pos_start, const ImagePrefill* vision_input) {
+    MtpOutput output, int32_t* d_pos_arr, int host_pos_start, const ImagePrefill* vision_input,
+    const int32_t* slot_table) {
     const auto& m = w_.mtp;
+    // MTP has one layer. Only drafting consumes its attention and FFN outputs.
+    const bool cache_only = output == MtpOutput::CacheOnly;
+    const auto* block_table = slot_table ? slot_table : d_block_table_;
+    const auto* rope_delta = slot_table ? nullptr : d_rope_delta_;
     int kv_hint = (d_pos_arr != nullptr) ? max_ctx_ : (host_pos_start + T);
 
     launch_embed_lookup_w8(d_toks, T, w_.embed_tokens.packed, w_.embed_tokens.scale,
@@ -1605,18 +1610,27 @@ void QwenEngine::emit_mtp_forward_ops(
     const __nv_bfloat16* v_ptr = nullptr;
     int qg_stride = 12288;
     int kv_stride = 1024;
-    if (m.has_fused) {
+    if (m.has_fused && cache_only && w_.is_marlin) {
+        // K and V are consecutive, tile-aligned views of QKV. Keep the parent
+        // width for Marlin split-K so their BF16 rounding stays identical.
+        kv_stride = m.k_proj.N + m.v_proj.N;
+        launch_w8a16_marlin(d_norm_, m.k_proj.packed, m.k_proj.scale, d_full_qkv_,
+                            T, kv_stride, m.qkv_proj.K, stream_, m.qkv_proj.N);
+        k_ptr = d_full_qkv_;
+        v_ptr = k_ptr + m.k_proj.N;
+    } else if (m.has_fused) {
         dispatch_w8a16(w_, m.qkv_proj, d_norm_, d_full_qkv_, T, stream_);
-        qg_ptr = d_full_qkv_;
-        k_ptr = d_full_qkv_ + 12288;
-        v_ptr = d_full_qkv_ + 13312;
-        qg_stride = 14336;
-        kv_stride = 14336;
+        if (!cache_only) qg_ptr = d_full_qkv_;
+        k_ptr = d_full_qkv_ + m.q_proj.N;
+        v_ptr = k_ptr + m.k_proj.N;
+        qg_stride = kv_stride = m.qkv_proj.N;
     } else {
-        dispatch_w8a16(w_, m.q_proj, d_norm_, d_q_gate_, T, stream_);
+        if (!cache_only) {
+            dispatch_w8a16(w_, m.q_proj, d_norm_, d_q_gate_, T, stream_);
+            qg_ptr = d_q_gate_;
+        }
         dispatch_w8a16(w_, m.k_proj, d_norm_, d_k_in_, T, stream_);
         dispatch_w8a16(w_, m.v_proj, d_norm_, d_v_in_, T, stream_);
-        qg_ptr = d_q_gate_;
         k_ptr = d_k_in_;
         v_ptr = d_v_in_;
     }
@@ -1628,35 +1642,51 @@ void QwenEngine::emit_mtp_forward_ops(
             reinterpret_cast<uint8_t*>(mtp_k_cache_i8_),
             reinterpret_cast<uint8_t*>(mtp_v_cache_i8_),
             mtp_k_scale_, mtp_v_scale_, ModelConfig::ROPE_THETA, ModelConfig::RMS_EPS, stream_,
-            qg_stride, kv_stride, d_block_table_, positions, d_rope_delta_);
-        launch_gqa_attention_gated_wht4(
-            d_q_rot_, d_gate_rot_,
-            reinterpret_cast<const uint8_t*>(mtp_k_cache_i8_),
-            reinterpret_cast<const uint8_t*>(mtp_v_cache_i8_),
-            mtp_k_scale_, mtp_v_scale_, d_pos_arr, host_pos_start, T, kv_hint,
-            d_gqa_split_, d_attn_out_, stream_, d_block_table_);
+            qg_stride, kv_stride, block_table, positions, rope_delta);
     } else if (kv_type_ == KvCacheType::INT8) {
         launch_qk_norm_rope_split_gate_kv8(
             qg_ptr, k_ptr, v_ptr, m.q_norm_w, m.k_norm_w, d_pos_arr, host_pos_start, T,
             d_q_rot_, d_gate_rot_, mtp_k_cache_i8_, mtp_v_cache_i8_,
             mtp_k_scale_, mtp_v_scale_, ModelConfig::ROPE_THETA, ModelConfig::RMS_EPS, stream_,
-            qg_stride, kv_stride, d_block_table_, positions, d_rope_delta_);
-        launch_gqa_attention_gated_kv8(
-            d_q_rot_, d_gate_rot_, mtp_k_cache_i8_, mtp_v_cache_i8_,
-            mtp_k_scale_, mtp_v_scale_, d_pos_arr, host_pos_start, T, kv_hint,
-            d_gqa_split_, d_attn_out_, stream_, d_block_table_);
+            qg_stride, kv_stride, block_table, positions, rope_delta);
     } else {
         launch_qk_norm_rope_split_gate(
             qg_ptr, k_ptr, v_ptr, m.q_norm_w, m.k_norm_w, d_pos_arr, host_pos_start, T,
             d_q_rot_, d_gate_rot_, mtp_k_cache_, mtp_v_cache_,
             ModelConfig::ROPE_THETA, ModelConfig::RMS_EPS, stream_,
-            qg_stride, kv_stride, d_block_table_, positions, d_rope_delta_);
+            qg_stride, kv_stride, block_table, positions, rope_delta);
+    }
+    if (cache_only) return;
+
+    // Only the last sync row feeds the draft head. Marlin uses the same
+    // MMA and split-K tree for 1..8 rows. Legacy GEMV can round differently.
+    const int first = output == MtpOutput::LastHidden && w_.is_marlin && T <= MAX_T_VER ? T - 1 : 0;
+    // The graph's position scalar is reset before every sync and draft.
+    if (first && d_pos_arr) launch_inc_int32(d_pos_arr, first, stream_);
+    host_pos_start += first;
+    T -= first;
+    const auto* q = d_q_rot_ + first * 6144;
+    const auto* gate = d_gate_rot_ + first * 6144;
+    auto* hidden = d_mtp_hid_ + first * 5120;
+    if (kv_type_ == KvCacheType::WHT4) {
+        launch_gqa_attention_gated_wht4(
+            q, gate,
+            reinterpret_cast<const uint8_t*>(mtp_k_cache_i8_),
+            reinterpret_cast<const uint8_t*>(mtp_v_cache_i8_),
+            mtp_k_scale_, mtp_v_scale_, d_pos_arr, host_pos_start, T, kv_hint,
+            d_gqa_split_, d_attn_out_, stream_, block_table);
+    } else if (kv_type_ == KvCacheType::INT8) {
+        launch_gqa_attention_gated_kv8(
+            q, gate, mtp_k_cache_i8_, mtp_v_cache_i8_,
+            mtp_k_scale_, mtp_v_scale_, d_pos_arr, host_pos_start, T, kv_hint,
+            d_gqa_split_, d_attn_out_, stream_, block_table);
+    } else {
         launch_gqa_attention_gated(
-            d_q_rot_, d_gate_rot_, mtp_k_cache_, mtp_v_cache_,
-            d_pos_arr, host_pos_start, T, kv_hint, d_gqa_split_, d_attn_out_, stream_, d_block_table_);
+            q, gate, mtp_k_cache_, mtp_v_cache_,
+            d_pos_arr, host_pos_start, T, kv_hint, d_gqa_split_, d_attn_out_, stream_, block_table);
     }
     dispatch_w8a16(w_, m.o_proj, d_attn_out_, d_proj_out_, T, stream_);
-    launch_fused_add_gemma_rmsnorm(d_proj_out_, d_mtp_hid_, m.post_norm, d_norm_,
+    launch_fused_add_gemma_rmsnorm(d_proj_out_, hidden, m.post_norm, d_norm_,
                                    T, 5120, ModelConfig::RMS_EPS, stream_);
 
     if (m.has_fused) {
@@ -1668,12 +1698,12 @@ void QwenEngine::emit_mtp_forward_ops(
         launch_swiglu(d_mlp_gate_, d_mlp_up_, d_mlp_act_, T * 17408, stream_);
     }
     dispatch_w8a16(w_, m.down_proj, d_mlp_act_, d_proj_out_, T, stream_);
-    launch_fused_add_gemma_rmsnorm(d_proj_out_, d_mtp_hid_, m.norm_w, d_mtp_out_,
+    launch_fused_add_gemma_rmsnorm(d_proj_out_, hidden, m.norm_w, d_mtp_out_ + first * 5120,
                                    T, 5120, ModelConfig::RMS_EPS, stream_);
 }
 
 void QwenEngine::emit_mtp_t1_ops() {
-    emit_mtp_forward_ops(1, d_mtp_tok_in_, d_mtp_hid_in_, d_mtp_pos_in_, 0);
+    emit_mtp_forward_ops(1, d_mtp_tok_in_, d_mtp_hid_in_, MtpOutput::Hidden, d_mtp_pos_in_, 0);
     dispatch_w8a16(w_, w_.mtp.draft_lm_head, d_mtp_out_, d_mtp_logits_, 1, stream_);
 }
 
@@ -1738,7 +1768,7 @@ void QwenEngine::run_mtp_sync_graph(int keep_steps, bool sampled) {
                                   : graph_mtp_sync_greedy_[keep_steps];
     if (!ge) {
         CUDA_CHECK(cudaStreamBeginCapture(stream_, cudaStreamCaptureModeGlobal));
-        emit_mtp_forward_ops(keep_steps, d_mtp_sync_toks_, d_last_hid_, d_mtp_pos_in_, 0);
+        emit_mtp_forward_ops(keep_steps, d_mtp_sync_toks_, d_last_hid_, MtpOutput::LastHidden, d_mtp_pos_in_, 0);
         const __nv_bfloat16* last_out = d_mtp_out_ + static_cast<int64_t>(keep_steps - 1) * 5120;
         CUDA_CHECK(cudaMemcpyAsync(d_mtp_hid_in_, last_out, 5120ULL * sizeof(__nv_bfloat16),
                                    cudaMemcpyDeviceToDevice, stream_));
@@ -1766,47 +1796,6 @@ void QwenEngine::run_mtp_sync_graph(int keep_steps, bool sampled) {
         cudaGraphDestroy(graph);
     }
     CUDA_CHECK(cudaGraphLaunch(ge, stream_));
-}
-
-void QwenEngine::run_mtp_forward_and_draft(
-    const int32_t* h_toks, const __nv_bfloat16* d_prev_hids,
-    int T, int pos_start, const GenParams* samp, uint64_t* rng_state,
-    int draft_slot, int32_t& out_draft_tok, float& out_draft_prob) {
-    CUDA_CHECK(cudaMemcpyAsync(d_tok_ids_, h_toks, T * sizeof(int32_t), cudaMemcpyHostToDevice, stream_));
-    emit_mtp_forward_ops(T, d_tok_ids_, d_prev_hids, nullptr, pos_start);
-
-    if (draft_slot < 0) {
-        out_draft_tok = 0;
-        out_draft_prob = 1.0f;
-        return;
-    }
-
-    const __nv_bfloat16* last_out = d_mtp_out_ + static_cast<int64_t>(T - 1) * 5120;
-    dispatch_w8a16(w_, w_.mtp.draft_lm_head, last_out, d_mtp_logits_, 1, stream_);
-
-    if (samp != nullptr && samp->temperature > 0.0f && rng_state != nullptr) {
-        float* q_row = d_mtp_probs_f32_ + static_cast<int64_t>(draft_slot) * ModelConfig::MTP_DRAFT_VOCAB;
-        launch_softmax_probs_bf16(d_mtp_logits_, q_row, 1, ModelConfig::MTP_DRAFT_VOCAB,
-                                  1.0f / samp->temperature, samp->min_p, d_sample_scratch_, stream_);
-        if (samp->top_p < 0.9999f || (samp->top_k > 0 && samp->top_k < ModelConfig::MTP_DRAFT_VOCAB)) {
-            launch_topk_topp_filter_probs(q_row, 1, ModelConfig::MTP_DRAFT_VOCAB,
-                                          samp->top_k, samp->top_p, d_sample_scratch_, stream_);
-        }
-        float u = rand_uniform01(*rng_state);
-        launch_sample_from_probs(q_row, nullptr, ModelConfig::MTP_DRAFT_VOCAB, u, nullptr,
-                                 d_sample_tok_, d_sample_prob_, d_sample_scratch_, stream_);
-        launch_map_draft_id(d_sample_tok_, w_.mtp.draft_vocab_ids, d_argmax_out_, stream_);
-        CUDA_CHECK(cudaMemcpyAsync(&out_draft_tok, d_argmax_out_, sizeof(int32_t), cudaMemcpyDeviceToHost, stream_));
-        CUDA_CHECK(cudaMemcpyAsync(&out_draft_prob, d_sample_prob_, sizeof(float), cudaMemcpyDeviceToHost, stream_));
-        CUDA_CHECK(cudaStreamSynchronize(stream_));
-    } else {
-        launch_argmax_bf16(d_mtp_logits_, 1, ModelConfig::MTP_DRAFT_VOCAB, d_argmax_out_,
-                           d_argmax_vals_, d_argmax_idxs_, stream_);
-        launch_map_draft_id(d_argmax_out_, w_.mtp.draft_vocab_ids, d_sample_tok_, stream_);
-        CUDA_CHECK(cudaMemcpyAsync(&out_draft_tok, d_sample_tok_, sizeof(int32_t), cudaMemcpyDeviceToHost, stream_));
-        CUDA_CHECK(cudaStreamSynchronize(stream_));
-        out_draft_prob = 1.0f;
-    }
 }
 
 std::vector<float> QwenEngine::read_logits_row(int row_idx) const {
@@ -2062,8 +2051,6 @@ GenStats QwenEngine::generate_internal(
     uint64_t rng = params.seed;
     int32_t next_tok = 0;
     int last_ckpt_pos = cached;
-    int32_t dummy_tok = 0;
-    float dummy_prob = 0.0f;
 
     int offset = cached;
     while (offset < N) {
@@ -2087,7 +2074,7 @@ GenStats QwenEngine::generate_internal(
             if (mtp_kv_valid_len_ < chunk_pos ||
                 (mtp_kv_valid_len_ == chunk_pos && mtp_last_synced_tok_ != prompt_tokens[chunk_pos])) {
                 int32_t bridge_tok = prompt_tokens[chunk_pos];
-                emit_mtp_forward_ops(1, d_tok_ids_, d_cur_last_hid_, nullptr, chunk_pos - 1,
+                emit_mtp_forward_ops(1, d_tok_ids_, d_cur_last_hid_, MtpOutput::CacheOnly, nullptr, chunk_pos - 1,
                                      images ? &vision_input : nullptr);
                 mtp_kv_valid_len_ = chunk_pos;
                 mtp_last_synced_tok_ = bridge_tok;
@@ -2108,12 +2095,11 @@ GenStats QwenEngine::generate_internal(
                                    d_last_hid_ + static_cast<int64_t>(c - 1) * 5120,
                                    5120ULL * sizeof(__nv_bfloat16), cudaMemcpyDeviceToDevice, stream_));
 
-        if (use_mtp > 0 && c > 1) {
-            emit_mtp_forward_ops(c - 1, d_tok_ids_ + 1, d_last_hid_, nullptr, chunk_pos,
-                                 images ? &vision_input : nullptr);
-            mtp_kv_valid_len_ = cur_pos_ - 1;
-            mtp_last_synced_tok_ = -1;
-        } else if (use_mtp > 0) {
+        if (use_mtp > 0) {
+            if (c > 1) {
+                emit_mtp_forward_ops(c - 1, d_tok_ids_ + 1, d_last_hid_, MtpOutput::CacheOnly,
+                                     nullptr, chunk_pos, images ? &vision_input : nullptr);
+            }
             mtp_kv_valid_len_ = cur_pos_ - 1;
             mtp_last_synced_tok_ = -1;
         }
@@ -2259,11 +2245,10 @@ GenStats QwenEngine::generate_internal(
                                    5120ULL * sizeof(__nv_bfloat16), cudaMemcpyDeviceToDevice, stream_));
 
         if (use_mtp > 0) {
-            run_mtp_forward_and_draft(&feed[0], d_mtp_hid_in_, 1, prev_pos - 1,
-                                      nullptr, nullptr, -1, dummy_tok, dummy_prob);
+            emit_mtp_forward_ops(1, d_tok_ids_, d_mtp_hid_in_, MtpOutput::CacheOnly, nullptr, prev_pos - 1);
             if (feed_len > 1) {
-                run_mtp_forward_and_draft(&feed[1], d_last_hid_, feed_len - 1, prev_pos,
-                                          nullptr, nullptr, -1, dummy_tok, dummy_prob);
+                emit_mtp_forward_ops(feed_len - 1, d_tok_ids_ + 1, d_last_hid_,
+                                     MtpOutput::CacheOnly, nullptr, prev_pos);
             }
             mtp_kv_valid_len_ = cur_pos_ - 1;
             mtp_last_synced_tok_ = -1;
@@ -2642,7 +2627,7 @@ GenStats QwenEngine::generate_internal(
 
             auto tp2_done = std::chrono::steady_clock::now();
             // Commit kept target steps to GDN & conv states bit-exact via compact kernels
-            int keep_steps = budget_on_draft ? (accepted + 1) : (accepted + 1);
+            int keep_steps = accepted + 1;
             int hist_slot = keep_steps - 1;
             active_tokens_.push_back(prev_next_tok);
             if (need_penalties) mark_seen_token(prev_next_tok);
@@ -2664,15 +2649,16 @@ GenStats QwenEngine::generate_internal(
             if (prof) CUDA_CHECK(cudaStreamSynchronize(stream_));
             auto tp3 = std::chrono::steady_clock::now();
 
-            if (stopped) {
-                if (use_mtp > 0) {
-                    if (accepted > 0) {
-                        run_mtp_forward_and_draft(drafts, d_last_hid_, accepted, pos_before,
-                                                  nullptr, nullptr, -1, dummy_tok, dummy_prob);
-                    }
-                    mtp_kv_valid_len_ = pos_before + accepted;
-                    mtp_last_synced_tok_ = -1;
+            if (use_mtp > 0 && (stopped || budget_on_draft || budget_on_next)) {
+                // The verifier inputs still hold the pending token followed by the drafts.
+                if (accepted > 0) {
+                    emit_mtp_forward_ops(accepted, d_tok_ids_ + 1, d_last_hid_,
+                                         MtpOutput::CacheOnly, nullptr, pos_before);
                 }
+                mtp_kv_valid_len_ = cur_pos_ - 1;
+                mtp_last_synced_tok_ = -1;
+            }
+            if (stopped) {
                 if (prof) {
                     prof_rb += std::chrono::duration<double, std::milli>(tp3 - tp2_done).count();
                     ++prof_steps;
@@ -2680,28 +2666,8 @@ GenStats QwenEngine::generate_internal(
                 break;
             }
 
-            if (budget_on_draft) {
-                if (use_mtp > 0) {
-                    // Commit MTP KV through pos_before + accepted - 1 (last pair = (d_last_hid_[accepted-1], drafts[accepted-1]))
-                    run_mtp_forward_and_draft(drafts, d_last_hid_, accepted, pos_before,
-                                              nullptr, nullptr, -1, dummy_tok, dummy_prob);
-                    mtp_kv_valid_len_ = cur_pos_ - 1;
-                    mtp_last_synced_tok_ = -1;
-                }
-                if (!force_close_thinking(-1)) break;
-                continue;
-            }
-
-            if (budget_on_next) {
-                if (use_mtp > 0) {
-                    if (accepted > 0) {
-                        run_mtp_forward_and_draft(drafts, d_last_hid_, accepted, pos_before,
-                                                  nullptr, nullptr, -1, dummy_tok, dummy_prob);
-                    }
-                    mtp_kv_valid_len_ = cur_pos_ - 1;
-                    mtp_last_synced_tok_ = -1;
-                }
-                if (!force_close_thinking(next_tok)) break;
+            if (budget_on_draft || budget_on_next) {
+                if (!force_close_thinking(budget_on_draft ? -1 : next_tok)) break;
                 continue;
             }
 
@@ -3468,86 +3434,8 @@ void QwenEngine::emit_mtp_forward_ops_slot(
     int slot, int T, const int32_t* d_toks, const __nv_bfloat16* d_prev_hids,
     int host_pos_start) {
     if (T <= 0 || !w_.mtp.loaded) return;
-    const auto& m = w_.mtp;
-    const auto& sa = batch_slots_[slot];
-    int kv_hint = host_pos_start + T;
-
-    launch_embed_lookup_w8(d_toks, T, w_.embed_tokens.packed, w_.embed_tokens.scale,
-                           d_mtp_emb_, stream_);
-    launch_concat_normed_mtp(d_mtp_emb_, m.pre_fc_norm_emb, d_prev_hids, m.pre_fc_norm_hid,
-                             d_mtp_cat_, T, 5120, ModelConfig::RMS_EPS, stream_);
-    dispatch_w8a16(w_, m.fc, d_mtp_cat_, d_mtp_hid_, T, stream_);
-
-    launch_gemma_rmsnorm(d_mtp_hid_, m.input_norm, d_norm_, T, 5120, ModelConfig::RMS_EPS, stream_);
-    const __nv_bfloat16* qg_ptr = nullptr;
-    const __nv_bfloat16* k_ptr = nullptr;
-    const __nv_bfloat16* v_ptr = nullptr;
-    int qg_stride = 12288;
-    int kv_stride = 1024;
-    if (m.has_fused) {
-        dispatch_w8a16(w_, m.qkv_proj, d_norm_, d_full_qkv_, T, stream_);
-        qg_ptr = d_full_qkv_;
-        k_ptr = d_full_qkv_ + 12288;
-        v_ptr = d_full_qkv_ + 13312;
-        qg_stride = 14336;
-        kv_stride = 14336;
-    } else {
-        dispatch_w8a16(w_, m.q_proj, d_norm_, d_q_gate_, T, stream_);
-        dispatch_w8a16(w_, m.k_proj, d_norm_, d_k_in_, T, stream_);
-        dispatch_w8a16(w_, m.v_proj, d_norm_, d_v_in_, T, stream_);
-        qg_ptr = d_q_gate_;
-        k_ptr = d_k_in_;
-        v_ptr = d_v_in_;
-    }
-
-    if (kv_type_ == KvCacheType::WHT4) {
-        launch_qk_norm_rope_split_gate_wht4(
-            qg_ptr, k_ptr, v_ptr, m.q_norm_w, m.k_norm_w, nullptr, host_pos_start, T,
-            d_q_rot_, d_gate_rot_,
-            reinterpret_cast<uint8_t*>(mtp_k_cache_i8_),
-            reinterpret_cast<uint8_t*>(mtp_v_cache_i8_),
-            mtp_k_scale_, mtp_v_scale_, ModelConfig::ROPE_THETA, ModelConfig::RMS_EPS, stream_,
-            qg_stride, kv_stride, sa.d_block_table);
-        launch_gqa_attention_gated_wht4(
-            d_q_rot_, d_gate_rot_,
-            reinterpret_cast<const uint8_t*>(mtp_k_cache_i8_),
-            reinterpret_cast<const uint8_t*>(mtp_v_cache_i8_),
-            mtp_k_scale_, mtp_v_scale_, nullptr, host_pos_start, T, kv_hint,
-            d_gqa_split_, d_attn_out_, stream_, sa.d_block_table);
-    } else if (kv_type_ == KvCacheType::INT8) {
-        launch_qk_norm_rope_split_gate_kv8(
-            qg_ptr, k_ptr, v_ptr, m.q_norm_w, m.k_norm_w, nullptr, host_pos_start, T,
-            d_q_rot_, d_gate_rot_, mtp_k_cache_i8_, mtp_v_cache_i8_,
-            mtp_k_scale_, mtp_v_scale_, ModelConfig::ROPE_THETA, ModelConfig::RMS_EPS, stream_,
-            qg_stride, kv_stride, sa.d_block_table);
-        launch_gqa_attention_gated_kv8(
-            d_q_rot_, d_gate_rot_, mtp_k_cache_i8_, mtp_v_cache_i8_,
-            mtp_k_scale_, mtp_v_scale_, nullptr, host_pos_start, T, kv_hint,
-            d_gqa_split_, d_attn_out_, stream_, sa.d_block_table);
-    } else {
-        launch_qk_norm_rope_split_gate(
-            qg_ptr, k_ptr, v_ptr, m.q_norm_w, m.k_norm_w, nullptr, host_pos_start, T,
-            d_q_rot_, d_gate_rot_, mtp_k_cache_, mtp_v_cache_,
-            ModelConfig::ROPE_THETA, ModelConfig::RMS_EPS, stream_,
-            qg_stride, kv_stride, sa.d_block_table);
-        launch_gqa_attention_gated(
-            d_q_rot_, d_gate_rot_, mtp_k_cache_, mtp_v_cache_,
-            nullptr, host_pos_start, T, kv_hint, d_gqa_split_, d_attn_out_, stream_, sa.d_block_table);
-    }
-    dispatch_w8a16(w_, m.o_proj, d_attn_out_, d_proj_out_, T, stream_);
-    launch_fused_add_gemma_rmsnorm(d_proj_out_, d_mtp_hid_, m.post_norm, d_norm_,
-                                   T, 5120, ModelConfig::RMS_EPS, stream_);
-    if (m.has_fused) {
-        dispatch_w8a16(w_, m.gate_up_proj, d_norm_, d_mlp_gate_up_, T, stream_);
-        launch_swiglu_split(d_mlp_gate_up_, d_mlp_act_, T, 17408, stream_);
-    } else {
-        dispatch_w8a16(w_, m.gate_proj, d_norm_, d_mlp_gate_, T, stream_);
-        dispatch_w8a16(w_, m.up_proj, d_norm_, d_mlp_up_, T, stream_);
-        launch_swiglu(d_mlp_gate_, d_mlp_up_, d_mlp_act_, T * 17408, stream_);
-    }
-    dispatch_w8a16(w_, m.down_proj, d_mlp_act_, d_proj_out_, T, stream_);
-    launch_fused_add_gemma_rmsnorm(d_proj_out_, d_mtp_hid_, m.norm_w, d_mtp_out_,
-                                   T, 5120, ModelConfig::RMS_EPS, stream_);
+    emit_mtp_forward_ops(T, d_toks, d_prev_hids, MtpOutput::CacheOnly, nullptr, host_pos_start,
+                         nullptr, batch_slots_[slot].d_block_table);
 }
 
 void QwenEngine::emit_mtp_batch_ops(const int* slot_ids, const int* positions, int B,

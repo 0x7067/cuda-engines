@@ -2,6 +2,27 @@
 
 [December 2026 RTX 3090 measurements, parity checks and reproduction commands](../PERFORMANCE-3090.md)
 
+## Swift prefill and verification on 28 December
+
+With the Swift W4/PLE-W8 pack, dense W8 override, K8V5, radix QSA
+and adaptive DFlash 2, the [four-prompt suite](../PERFORMANCE-2026-12-28.md)
+measured **4,805.0 → 5,108.0 input tokens/s** and **277.2 → 283.4
+output tokens/s**. Mean time for a prompt plus 64 greedy tokens fell
+from 464.7 to 445.7 ms. All 16 balanced rounds improved.
+
+For prefill, the expert router stages three tiles and computes 32×32
+output blocks. Hyper-Connections reuse the same normalized input for
+mixing and all four gates. W8 keeps wide tiles for full-length attention
+and expert projections and uses smaller ones for short tails. During
+verification, the GDN recurrence prepares multiple rows together and
+keeps the serial reduction order. Two-channel W8 projections and
+interleaved shared and routed experts reduce repeated reads.
+
+Run `qwen4/build/test_decode_reductions --bench-hc-prefill` to compare
+the fused Hyper-Connections path to the scalar implementation.
+`qwen4/build/test_gdn_m1` checks every retained prefix of two through
+eight verifier rows.
+
 ## Small-batch Hyper-Connection normalization
 
 When the fused residual update and Gemma RMSNorm see four streams of

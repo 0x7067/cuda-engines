@@ -65,6 +65,13 @@ __global__ void center_pairs(float2* out) {
     out[i] = moe_center_pair(0xfff0fff0u | (i & 15u) | ((i >> 4) << 16));
 }
 
+__global__ void unpack_swift(float* out) {
+    // Each of the four bytes covers all low/high nibble combinations.
+    unsigned i = threadIdx.x;
+    auto q = moe_unpack_swift_q4((i * 0x01010101u) ^ 0xA53C0FF0u);
+    for (int j = 0; j < 8; ++j) out[i * 8 + j] = q.w[j];
+}
+
 // In --bench both graphs batch the same number of rows. tuned=0 is the
 // generic control. Compare tuned=1 across builds for production timings.
 static void time_graphs(cudaStream_t stream, cudaGraphExec_t* exec, int rows, const char* label, int frames) {
@@ -247,6 +254,7 @@ int main(int argc, char** argv) {
     const bool bench = argc == 2 && !std::strcmp(argv[1], "--bench");
     if (argc == 2 && !std::strcmp(argv[1], "--racecheck")) {
         check<true>(2, false, true);
+        check<true>(3, false, true);
         return 0;
     }
     if (argc != 1 && !bench) {
@@ -258,6 +266,14 @@ int main(int argc, char** argv) {
     center_pairs<<<1, 256>>>(got.p);
     CHECK(cudaGetLastError());
     ref.compare("centered pair", got);
+    Buffer<float> qref(256 * 8), qgot(256 * 8);
+    qref.fill([](size_t i) {
+        uint32_t word = ((i / 8) * 0x01010101u) ^ 0xA53C0FF0u;
+        return float((word >> (4 * (i % 8))) & 15) - 8.f;
+    });
+    unpack_swift<<<1, 256>>>(qgot.p);
+    CHECK(cudaGetLastError());
+    qref.compare("Swift W4", qgot);
     for (int rows : {1, 2, 4, 8}) check<false>(rows, bench);
     for (int rows = 1; rows <= 8; ++rows) check<true>(rows, bench);
 }

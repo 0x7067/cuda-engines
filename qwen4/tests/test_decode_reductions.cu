@@ -727,6 +727,76 @@ static void test_hc_verify(bool bench) {
     puts("HC W8 verifier rows 2..8, BF16 SiLU and mix, optional FP32 injection EXACT");
 }
 
+// Compare against the original scalar mix and 256-thread gate reduction.
+// Offset the 129-row output by one BF16 to exercise the unaligned fallback.
+static void test_hc_prefill(bool bench, bool tiny = false) {
+    using namespace qwen4;
+    using B = __nv_bfloat16;
+    constexpr int C = 4, H = 2048, D = C*H, guard = 32;
+    const int calls = bench ? 8 : 1, capacity = (tiny ? 128 : 512) * calls;
+    Buffer<B> x(capacity*D), up(capacity*D), mix[2] = {
+        Buffer<B>(capacity*H + 2*guard+1), Buffer<B>(capacity*H + 2*guard+1)};
+    Buffer<float> gates[2] = {Buffer<float>(capacity*C + 2*guard), Buffer<float>(capacity*C + 2*guard)};
+    Buffer<uint16_t> weights(calls*C*D);
+    std::mt19937 rng(9435);
+    std::vector<B> input(capacity*D);
+    auto value = [&](float scale) { return __float2bfloat16((int(rng()%16385) - 8192) * scale); };
+    for (auto& v : input) v = value(1.f/4096);
+    for (size_t i = 0; i < input.size(); i += 129)
+        input[i] = __ushort_as_bfloat16(((i & 1) << 15) | ((i >> 1) & 1));
+    x.put(input);
+    for (auto& v : input) v = value(1.f/1024);
+    up.put(input);
+    std::vector<uint16_t> w(calls*C*D);
+    for (auto& v : w) v = __bfloat16_as_ushort(value(1.f/131072));
+    weights.put(w);
+
+    cudaStream_t stream;
+    CHECK(cudaStreamCreate(&stream));
+    for (int rows : {16, 32, 127, 128, 129, 257, 512}) for (bool add : {false, true}) {
+        if ((tiny && (rows != 128 || !add)) || (bench && rows == 129)) continue;
+        const int pad = guard + (rows == 129);
+        const int nm = rows*calls*H + pad + guard, ng = rows*calls*C + 2*guard;
+        cudaGraphExec_t exec[2];
+        for (int tuned : {0, 1}) {
+            CHECK(cudaMemsetAsync(mix[tuned].p, 0xff, nm*sizeof(B), stream));
+            CHECK(cudaMemsetAsync(gates[tuned].p, 0xff, ng*sizeof(float), stream));
+            CHECK(cudaStreamSynchronize(stream));
+            CHECK(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal));
+            for (int f = 0; f < calls; ++f) {
+                const int t = f*rows;
+                auto* in = x.p + t*D;
+                auto* u = up.p + t*D;
+                auto* iw = add ? weights.p + f*C*D : nullptr;
+                auto* out = mix[tuned].p + pad + t*H;
+                auto* gate = add ? gates[tuned].p + guard + t*C : nullptr;
+                if (tuned) {
+                    launch_hc_mix_and_gates(u, in, iw, out, gate, rows, C, H, stream);
+                } else {
+                    hc_sigmoid_mix_mean_kernel<false><<<rows*H/256, 256, 0, stream>>>(u, in, out, rows, C, H);
+                    if (add) hc_inject_weights_kernel<false><<<dim3(C, rows), 256, 0, stream>>>(
+                        in, iw, gate, rows, C, D);
+                }
+            }
+            cudaGraph_t graph;
+            CHECK(cudaStreamEndCapture(stream, &graph));
+            CHECK(cudaGraphInstantiate(&exec[tuned], graph, nullptr, nullptr, 0));
+            CHECK(cudaGraphDestroy(graph));
+            CHECK(cudaGraphLaunch(exec[tuned], stream));
+            CHECK(cudaStreamSynchronize(stream));
+        }
+        if (std::memcmp(mix[0].get(nm).data(), mix[1].get(nm).data(), nm*sizeof(B)) ||
+            std::memcmp(gates[0].get(ng).data(), gates[1].get(ng).data(), ng*sizeof(float))) {
+            std::fprintf(stderr, "HC prefill mismatch rows=%d inject=%d\n", rows, int(add));
+            std::exit(1);
+        }
+        if (bench) time_graph_pair(add ? "hc_mix_gates" : "hc_mix", stream, exec, rows, calls);
+        for (auto g : exec) CHECK(cudaGraphExecDestroy(g));
+    }
+    CHECK(cudaStreamDestroy(stream));
+    puts("HC prefill BF16 mix, optional FP32 gates and guards EXACT");
+}
+
 // Constant magnitudes make the normalized BF16 keys and queries exact.
 // Vary their signs to cover positive, negative and zero gate correlations.
 static void test_ple_gate() {
@@ -1412,7 +1482,12 @@ int main(int argc, char** argv) {
     if (argc == 2 && !std::strcmp(argv[1], "--racecheck-ple")) {
         test_ple_gate();
         test_w8_prefill(false, true);
+        test_hc_prefill(false, true);
         test_w8_hc_down(true);
+        return 0;
+    }
+    if (argc == 2 && !std::strcmp(argv[1], "--bench-hc-prefill")) {
+        test_hc_prefill(true);
         return 0;
     }
     if (argc == 2 && !std::strcmp(argv[1], "--bench-hc")) {
@@ -1442,12 +1517,13 @@ int main(int argc, char** argv) {
         return 0;
     }
     if (argc != 1) {
-        fprintf(stderr, "Usage: %s [--bench-hc|--bench-hc-single|--bench-qsa|--bench-commit|--bench-w8-output|--bench-w8-prompt|--racecheck-ple]\n", argv[0]);
+        fprintf(stderr, "Usage: %s [--bench-hc|--bench-hc-single|--bench-hc-prefill|--bench-qsa|--bench-commit|--bench-w8-output|--bench-w8-prompt|--racecheck-ple]\n", argv[0]);
         return 2;
     }
     std::mt19937 rng(721);
     test_mixed_layout(); test_argmax(); test_long_row(rng); test_router(rng); test_hyper_connections();
     test_hc_verify(false);
+    test_hc_prefill(false);
     test_ple_gate();
     test_router_order();
     test_attention<0>(rng); test_attention<1>(rng); test_attention<2>(rng);

@@ -871,20 +871,18 @@ __device__ __forceinline__ void w8_reduce_rows(
         out[row*N+n] = __float2bfloat16_rn(v[0]);
 }
 
-// All supported shapes have complete 512-column stripes, N divisible by
-// the CTA width, and a full T rows except the last HC-down tile.
+// Each warp projects C adjacent output channels. All supported shapes have
+// complete 512-column stripes and a full T rows except the last HC-down tile.
 template<int T, int C, bool HC = false>
-__global__ void w8a16_multi_kernel(
+__device__ __forceinline__ void w8a16_multi_channels(
     const __nv_bfloat16* __restrict__ input, const uint32_t* __restrict__ packed,
     const uint16_t* __restrict__ scales, __nv_bfloat16* __restrict__ out,
-    int M, int N, int K) {
+    int M, int N, int K, int n0) {
     static_assert(C == 2 || C == 4);
     static_assert(!HC || (T == 8 && C == 2));
-    constexpr int Warps = HC ? 8 : 4;
     const auto* x = reinterpret_cast<const uint4*>(input);
     const auto* w = reinterpret_cast<const uint4*>(packed);
     const int tid = threadIdx.x, lane = tid & 31;
-    const int n0 = (blockIdx.x * Warps + tid/32) * C;
     const int m0 = HC ? blockIdx.y * T : 0, rows = HC ? M - m0 : T;
     const int steps = K/512;
     // On HC-down, eight warps share one coalesced input read. The XOR
@@ -892,7 +890,7 @@ __global__ void w8a16_multi_kernel(
     __shared__ uint4 tile[2][HC ? T : 1][2][32];
     auto stage = [&](int g) {
 #pragma unroll
-        for (int i = tid; i < T*64; i += Warps*32) {
+        for (int i = tid; i < T*64; i += 8*32) {
             const int r = i/64, h = i&1, l = (i/2)&31;
             const auto* src = x + ((m0 + (r < rows ? r : 0))*steps + g)*64 + (i&63);
             const auto dst = static_cast<unsigned>(__cvta_generic_to_shared(
@@ -961,6 +959,16 @@ __global__ void w8a16_multi_kernel(
 #pragma unroll
     for (int c = 0; c < C; ++c)
         w8_reduce_rows<T>(sum[c], out + m0*N, n0+c, N, rows);
+}
+
+template<int T, int C, bool HC = false>
+__global__ void w8a16_multi_kernel(
+    const __nv_bfloat16* __restrict__ input, const uint32_t* __restrict__ packed,
+    const uint16_t* __restrict__ scales, __nv_bfloat16* __restrict__ out,
+    int M, int N, int K) {
+    constexpr int warps = HC ? 8 : 4;
+    const int n0 = (blockIdx.x * warps + threadIdx.x / 32) * C;
+    w8a16_multi_channels<T, C, HC>(input, packed, scales, out, M, N, K, n0);
 }
 
 // The HC down projection is only 256 rows wide but 8192 columns long.
@@ -1294,6 +1302,9 @@ __global__ void w8a16_striped_kernel(
     w8_commit();
     uint4 q = __ldg(w);
     float sc = __half2float(*s);
+    // The 32-row tile can unroll long projections (HC down) while
+    // staying at 64 registers on SM86. Keep the larger MMA bodies compact.
+#pragma unroll (BM == 32 ? 8 : 1)
     for (int k = 0; k < K; k += 64) {
         const int slot = (k / 64) & 1;
         const uint4 v = make_uint4(
@@ -1335,13 +1346,22 @@ static void launch_w8a16_prefill(const __nv_bfloat16* x, const uint32_t* W,
         w8a16_gemm_wmma_kernel<BM><<<grid, BM==64 ? 256 : 128, 0, s>>>(x, W, scales, out, M, N, K);
         return;
     }
-    // Reuse weights across twice as many rows unless this would leave
-    // too few independent tiles for the small-matrix case.
+    // Reuse each weight across twice as many rows when the last tile
+    // can use more than half its rows.
     const dim3 wide(N/64, (M+BM*2-1)/(BM*2));
     if constexpr (BM == 16) {
         if (wide.x * wide.y < 64) {
             const dim3 small(N/32, (M+15)/16);
             w8a16_striped_kernel<16, 32><<<small, 128, 0, s>>>(x, W, scales, out, M, N, K);
+            return;
+        }
+    } else {
+        // The short HC up projection also benefits from more resident
+        // CTAs. Keep full-length attention and expert tiles wide.
+        const bool short_tail = (M - 1) % (2 * BM) < BM;
+        if (short_tail || (BM == 64 && K == ModelConfig::HC_LOWRANK)) {
+            const dim3 split(N/64, (M+BM-1)/BM);
+            w8a16_striped_kernel<BM, 64><<<split, 256, 0, s>>>(x, W, scales, out, M, N, K);
             return;
         }
     }
@@ -1597,11 +1617,16 @@ __global__ void hc_silu_div_kernel(__nv_bfloat16* __restrict__ mid, int total, f
     mid[i] = __float2bfloat16(siluf_fast(v));
 }
 
+template<bool Native>
 __global__ void hc_sigmoid_mix_mean_kernel(
     const __nv_bfloat16* __restrict__ up,      // [T, hc_count, hidden]
     const __nv_bfloat16* __restrict__ H_norm,  // [T, hc_count, hidden]
     __nv_bfloat16* __restrict__ mixed_out,     // [T, hidden]
     int T, int hc_count, int hidden) {
+    if constexpr (Native) {
+        hc_count = ModelConfig::HC_COUNT;
+        hidden = ModelConfig::HIDDEN_SIZE;
+    }
     int idx = blockIdx.x * blockDim.x + threadIdx.x;
     int total = T * hidden;
     if (idx >= total) return;
@@ -1617,11 +1642,16 @@ __global__ void hc_sigmoid_mix_mean_kernel(
     mixed_out[idx] = __float2bfloat16(sum / static_cast<float>(hc_count));
 }
 
+template<bool Native>
 __global__ void hc_inject_weights_kernel(
     const __nv_bfloat16* __restrict__ H_norm,  // [T, hc_count * hidden]
     const uint16_t* __restrict__ W_inject,     // [hc_count, hc_count * hidden]
     float* __restrict__ inject_out,            // [T, hc_count]
     int T, int hc_count, int hc_hidden) {
+    if constexpr (Native) {
+        hc_count = ModelConfig::HC_COUNT;
+        hc_hidden = ModelConfig::HC_HIDDEN_SIZE;
+    }
     int t = blockIdx.y;
     int s = blockIdx.x;
     if (t >= T || s >= hc_count) return;
@@ -1630,7 +1660,8 @@ __global__ void hc_inject_weights_kernel(
     const uint16_t* ws = W_inject + static_cast<int64_t>(s) * hc_hidden;
 
     float acc = 0.0f;
-    for (int i = threadIdx.x; i < hc_hidden; i += blockDim.x) {
+#pragma unroll (Native ? 32 : 1)
+    for (int i = threadIdx.x; i < hc_hidden; i += Native ? 256 : blockDim.x) {
         acc += __bfloat162float(ht[i]) * bf16_to_f32(ws[i]);
     }
     __shared__ float smem[32];
@@ -1649,6 +1680,81 @@ __global__ void hc_inject_weights_kernel(
     }
 }
 
+// One CTA per token. Read each normalized pair once for the mixed
+// residual and all four injection projections.
+__global__ void __launch_bounds__(128, 8) hc_prefill_mix_gates_kernel(
+    const __nv_bfloat162* __restrict__ up,
+    const __nv_bfloat162* __restrict__ H_norm,
+    const __nv_bfloat162* __restrict__ W_inject,
+    __nv_bfloat162* __restrict__ mixed,
+    float* __restrict__ gates) {
+    constexpr int C = ModelConfig::HC_COUNT, H = ModelConfig::HIDDEN_SIZE / 2, D = C * H;
+    static_assert(C == 4 && H == 1024);
+    const int t = blockIdx.x, tid = threadIdx.x;
+    const int lane = tid & 31, warp = tid >> 5;
+    float2 mix[H/128] = {}, dot[C] = {};
+#pragma unroll
+    for (int s = 0; s < C; ++s) {
+#pragma unroll
+        for (int p = 0; p < H/128; ++p) {
+            const int i = s * H + p * 128 + tid;
+            const float2 h = __bfloat1622float2(H_norm[t*D + i]);
+            const float2 u = __bfloat1622float2(up[t*D + i]);
+            mix[p].x += sigmoidf_fast(u.x) * h.x;
+            mix[p].y += sigmoidf_fast(u.y) * h.y;
+#pragma unroll
+            for (int j = 0; j < C; ++j) {
+                const float2 w = __bfloat1622float2(W_inject[j*D + i]);
+                dot[j].x += h.x * w.x;
+                dot[j].y += h.y * w.y;
+            }
+        }
+    }
+#pragma unroll
+    for (int p = 0; p < H/128; ++p)
+        mixed[t*H + p*128 + tid] = __floats2bfloat162_rn(mix[p].x * 0.25f, mix[p].y * 0.25f);
+
+    // The original 256 threads accumulate at stride 256. Thread i now
+    // owns lanes 2i and 2i+1. Reduce each parity first, then combine them
+    // at the original XOR-1 step and finish with the same eight warp sums.
+    __shared__ float partial[C][8];
+#pragma unroll
+    for (int j = 0; j < C; ++j) {
+        const float x = half_warp_reduce_sum(dot[j].x);
+        const float y = half_warp_reduce_sum(dot[j].y);
+        if ((lane & 15) == 0) partial[j][tid/16] = x + y;
+    }
+    __syncthreads();
+    const float sum = warp_reduce_sum(lane < 8 ? partial[warp][lane] : 0.0f);
+    if (!lane) gates[t*C + warp] = 2.0f * sigmoidf_fast(sum * 0.25f);
+}
+
+static void launch_hc_mix_and_gates(
+    const __nv_bfloat16* up, const __nv_bfloat16* H_norm, const uint16_t* W_inject,
+    __nv_bfloat16* mixed, float* gates,
+    int T, int hc_count, int hidden, cudaStream_t s) {
+    const bool native = hc_count == ModelConfig::HC_COUNT && hidden == ModelConfig::HIDDEN_SIZE;
+    const bool inject = W_inject && gates;
+    // Keep independent blocks for short prompts and scalar loads for unaligned buffers.
+    if (native && inject && T >= 128 &&
+        !((reinterpret_cast<uintptr_t>(up) | reinterpret_cast<uintptr_t>(H_norm) |
+           reinterpret_cast<uintptr_t>(W_inject) | reinterpret_cast<uintptr_t>(mixed)) & 3)) {
+        hc_prefill_mix_gates_kernel<<<T, 128, 0, s>>>(
+            reinterpret_cast<const __nv_bfloat162*>(up), reinterpret_cast<const __nv_bfloat162*>(H_norm),
+            reinterpret_cast<const __nv_bfloat162*>(W_inject), reinterpret_cast<__nv_bfloat162*>(mixed), gates);
+        return;
+    }
+    auto separate = [&]<bool Native>() {
+        hc_sigmoid_mix_mean_kernel<Native><<<(T * hidden + 255) / 256, 256, 0, s>>>(
+            up, H_norm, mixed, T, hc_count, hidden);
+        if (inject)
+            hc_inject_weights_kernel<Native><<<dim3(hc_count, T), 256, 0, s>>>(
+                H_norm, W_inject, gates, T, hc_count, hc_count * hidden);
+    };
+    if (native) separate.template operator()<true>();
+    else separate.template operator()<false>();
+}
+
 void launch_hc_mix_and_inject_bf16(
     const __nv_bfloat16* H_norm,
     const uint16_t* W_down_bf16,
@@ -1665,12 +1771,7 @@ void launch_hc_mix_and_inject_bf16(
     int mid_n = T * lowrank;
     hc_silu_div_kernel<<<(mid_n + 255) / 256, 256, 0, s>>>(d_mid, mid_n, 1.0f / static_cast<float>(hc_count));
     launch_bf16_linear(d_mid, W_up_bf16, d_up, T, hc_hidden, lowrank, s);
-    int out_n = T * hidden;
-    hc_sigmoid_mix_mean_kernel<<<(out_n + 255) / 256, 256, 0, s>>>(d_up, H_norm, mixed_out, T, hc_count, hidden);
-    if (W_inject_bf16 != nullptr && inject_out != nullptr) {
-        dim3 grid(hc_count, T);
-        hc_inject_weights_kernel<<<grid, 256, 0, s>>>(H_norm, W_inject_bf16, inject_out, T, hc_count, hc_hidden);
-    }
+    launch_hc_mix_and_gates(d_up, H_norm, W_inject_bf16, mixed_out, inject_out, T, hc_count, hidden, s);
 }
 
 // Fused HC down_proj (W8 [lowrank, hc_hidden]) + silu(/hc_count) AND optional W_inject (BF16 [hc_count, hc_hidden])
@@ -2094,12 +2195,7 @@ void launch_hc_mix_and_inject_w8(
     int mid_n = T * lowrank;
     hc_silu_div_kernel<<<(mid_n + 255) / 256, 256, 0, s>>>(d_mid, mid_n, 1.0f / static_cast<float>(hc_count));
     launch_w8a16_linear(d_mid, W_up_packed, W_up_scale, d_up, T, hc_hidden, lowrank, s);
-    int out_n = T * hidden;
-    hc_sigmoid_mix_mean_kernel<<<(out_n + 255) / 256, 256, 0, s>>>(d_up, H_norm, mixed_out, T, hc_count, hidden);
-    if (W_inject_bf16 != nullptr && inject_out != nullptr) {
-        dim3 grid(hc_count, T);
-        hc_inject_weights_kernel<<<grid, 256, 0, s>>>(H_norm, W_inject_bf16, inject_out, T, hc_count, hc_hidden);
-    }
+    launch_hc_mix_and_gates(d_up, H_norm, W_inject_bf16, mixed_out, inject_out, T, hc_count, hidden, s);
 }
 
 __global__ void hc_inject_add_vec8_kernel(
@@ -2642,7 +2738,7 @@ __device__ __forceinline__ __nv_bfloat16 w8_decode_row(
 }
 
 // Exact verification and batched decode share the same input matrices.
-// Each warp reuses one W8 row across all tokens, keeping the four dot4s,
+// Each warp reuses its W8 rows across all tokens, keeping the four dot4s,
 // group scale and XOR reduction in the order of w8a16_linear_kernel.
 struct W8InputMatrix {
     const uint32_t* packed;
@@ -2651,10 +2747,16 @@ struct W8InputMatrix {
     int width;
 };
 
-template<int Rows>
+template<int Rows, int Channels>
 __device__ __forceinline__ void project_w8_input(
     const __nv_bfloat16* x, W8InputMatrix matrix, int row) {
     constexpr int K = ModelConfig::HIDDEN_SIZE;
+    static_assert(Channels == 1 || Channels == 2);
+    if constexpr (Channels == 2) {
+        w8a16_multi_channels<Rows, Channels>(
+            x, matrix.packed, matrix.scales, matrix.out, Rows, matrix.width, K, row);
+        return;
+    }
     const int lane = threadIdx.x & 31;
     const auto* w = reinterpret_cast<const uint4*>(matrix.packed) + row * (K / 16);
     const auto* scale = matrix.scales + row * (K / 128);
@@ -2684,7 +2786,7 @@ __device__ __forceinline__ void project_w8_input(
     }
 }
 
-template<int Rows>
+template<int Rows, int Channels>
 __global__ void gdn_verify_w8_kernel(
     const __nv_bfloat16* x, W8InputMatrix qkv, W8InputMatrix z,
     const uint16_t* a, const uint16_t* b, __nv_bfloat16* out_a, __nv_bfloat16* out_b) {
@@ -2714,15 +2816,15 @@ __global__ void gdn_verify_w8_kernel(
         if (!lane) (first ? out_a : out_b)[t * V + n] = __float2bfloat16(acc);
         return;
     }
-    row -= Rows * 2 * V;
+    row = (row - Rows * 2 * V) * Channels;
     const bool is_z = row >= qkv.width;
-    project_w8_input<Rows>(x, is_z ? z : qkv, is_z ? row - qkv.width : row);
+    project_w8_input<Rows, Channels>(x, is_z ? z : qkv, is_z ? row - qkv.width : row);
 }
 
-template<int Rows>
+template<int Rows, int Channels>
 __global__ void qsa_verify_w8_kernel(
     const __nv_bfloat16* x, W8InputMatrix q, W8InputMatrix k, W8InputMatrix v, W8InputMatrix idx) {
-    int row = blockIdx.x * 4 + (threadIdx.x >> 5);
+    int row = (blockIdx.x * 4 + (threadIdx.x >> 5)) * Channels;
     W8InputMatrix matrix = q;
     if (row >= q.width) {
         row -= q.width;
@@ -2736,7 +2838,7 @@ __global__ void qsa_verify_w8_kernel(
             }
         }
     }
-    project_w8_input<Rows>(x, matrix, row);
+    project_w8_input<Rows, Channels>(x, matrix, row);
 }
 
 template <int M_TILE, bool W8 = false>
@@ -2897,9 +2999,12 @@ void launch_gdn_in_proj_fused(
     if (w8 && match_decode && T >= 2 && T <= 8 && K == C::HIDDEN_SIZE &&
         n_qkv == C::LIN_QKV_DIM && n_z == C::LIN_VAL_DIM && n_a == C::LIN_V_HEADS && n_b == C::LIN_V_HEADS) {
         // Multi-row callers perform convolution separately and may keep raw QKV for rollback.
-        const int blocks = (n_qkv + n_z + T * (n_a + n_b)) / 4;
         return dispatch_verify_w8_rows(T, [&]<int Rows>() {
-            gdn_verify_w8_kernel<Rows><<<blocks, 128, 0, s>>>(x,
+            // Only QKV and Z are W8. Each BF16 gate still gets its own warp.
+            constexpr int channels = Rows >= 5 ? 2 : 1;
+            static_assert(C::LIN_QKV_DIM % 8 == 0 && C::LIN_VAL_DIM % 8 == 0 && C::LIN_V_HEADS % 4 == 0);
+            const int blocks = ((n_qkv + n_z) / channels + Rows * (n_a + n_b)) / 4;
+            gdn_verify_w8_kernel<Rows, channels><<<blocks, 128, 0, s>>>(x,
                 W8InputMatrix{qkv_packed, qkv_scale, out_qkv, n_qkv},
                 W8InputMatrix{z_packed, z_scale, out_z, n_z}, a_bf16, b_bf16, out_a, out_b);
         });
@@ -3084,9 +3189,11 @@ void launch_qsa_qkv_idx_fused(
     using C = ModelConfig;
     if (w8 && match_decode && T >= 2 && T <= 8 && K == C::HIDDEN_SIZE &&
         n_q == C::ATTN_Q_GATE_DIM && n_k == C::ATTN_KV_DIM && n_v == C::ATTN_KV_DIM && n_idx == C::IDX_QK_DIM) {
-        const int blocks = (n_q + n_k + n_v + n_idx) / 4;
         return dispatch_verify_w8_rows(T, [&]<int Rows>() {
-            qsa_verify_w8_kernel<Rows><<<blocks, 128, 0, s>>>(x,
+            constexpr int channels = Rows >= 6 ? 2 : 1;
+            static_assert(C::ATTN_Q_GATE_DIM % 8 == 0 && C::ATTN_KV_DIM % 8 == 0 && C::IDX_QK_DIM % 8 == 0);
+            const int blocks = (n_q + n_k + n_v + n_idx) / (4 * channels);
+            qsa_verify_w8_kernel<Rows, channels><<<blocks, 128, 0, s>>>(x,
                 W8InputMatrix{q_packed, q_scale, out_q, n_q}, W8InputMatrix{k_packed, k_scale, out_k, n_k},
                 W8InputMatrix{v_packed, v_scale, out_v, n_v}, W8InputMatrix{idx_packed, idx_scale, out_idx, n_idx});
         });
@@ -3640,6 +3747,95 @@ __global__ void gated_deltanet_recurrent_kernel(
     }
 }
 
+// Exact verification. One warp prepares a whole step, preserving the
+// four warp sums and the left-to-right fold used by single-token decode.
+__global__ void __launch_bounds__(128) gdn_verify_recurrent_kernel(
+    const __nv_bfloat16* __restrict__ qkv,
+    const __nv_bfloat16* __restrict__ a, const __nv_bfloat16* __restrict__ b,
+    const float* __restrict__ A_log, const float* __restrict__ dt_bias,
+    const float* __restrict__ state, __nv_bfloat16* __restrict__ core,
+    int steps, int stride, float* __restrict__ compact_decay,
+    float* __restrict__ compact_knorm, float* __restrict__ compact_delta) {
+    constexpr int D = ModelConfig::LIN_HEAD_DIM, H = ModelConfig::LIN_V_HEADS;
+    constexpr int KD = ModelConfig::LIN_KEY_DIM, VD = ModelConfig::LIN_VAL_DIM;
+    static_assert(D == 128 && H == 2 * ModelConfig::LIN_K_HEADS);
+    const int hv = blockIdx.x, hk = hv / 2, v = threadIdx.x;
+    const int lane = v % 32, warp = v / 32;
+    __shared__ float q[8][D], k[8][D], value[8][D], decay[8], beta[8];
+    const int offset = hv * D + v;
+    float column[D];
+#pragma unroll
+    for (int i = 0; i < D; ++i) column[i] = state[(hv * D + i) * D + v];
+#pragma unroll
+    for (int t = 0; t < 8; ++t)
+        if (t < steps) value[t][v] = __bfloat162float(qkv[int64_t(t) * stride + 2 * KD + offset]);
+
+    // Give the gates to the last warp, which has the fewest Q/K rows.
+    if (warp == 3 && lane < steps) {
+        const int index = lane * H + hv;
+        const float x = __bfloat162float(a[index]) + dt_bias[hv];
+        const float d = expf(-expf(A_log[hv]) * (x > 20.f ? x : log1pf(expf(x))));
+        decay[lane] = d;
+        compact_decay[index] = d;
+        beta[lane] = sigmoidf_fast(__bfloat162float(b[index]));
+    }
+    for (int t = warp; t < steps; t += 4) {
+        const auto* row = qkv + int64_t(t) * stride + hk * D + lane;
+        float qv[4], kv[4], qs[4], ks[4];
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            qv[j] = __bfloat162float(row[32 * j]);
+            kv[j] = __bfloat162float(row[KD + 32 * j]);
+            qs[j] = warp_reduce_sum(qv[j] * qv[j]);
+            ks[j] = warp_reduce_sum(kv[j] * kv[j]);
+        }
+        const float q_inv = rsqrtf(qs[0] + qs[1] + qs[2] + qs[3] + 1e-6f);
+        const float k_inv = rsqrtf(ks[0] + ks[1] + ks[2] + ks[3] + 1e-6f);
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const int i = 32 * j + lane;
+            // Keep decode's runtime rsqrt, which differs by one ULP from
+            // the constant-folded multiplier on SM86.
+            q[t][i] = qv[j] * q_inv * rsqrtf(float(blockDim.x));
+            const float kn = kv[j] * k_inv;
+            k[t][i] = kn;
+            if (hv % 2 == 0) compact_knorm[t * KD + hk * D + i] = kn;
+        }
+    }
+    __syncthreads();
+
+    float memory = 0.f;
+#pragma unroll
+    for (int i = 0; i < D; ++i) {
+        column[i] = __fmul_rn(column[i], decay[0]);
+        memory = fmaf(column[i], k[0][i], memory);
+        if (i % 32 == 31) __syncwarp();
+    }
+    auto step = [&]<bool Last>(int t) {
+        const float delta = (value[t][v] - memory) * beta[t];
+        compact_delta[t * VD + offset] = delta;
+        // The next memory dot depends on the update, not this output dot.
+        // Interleave the two serial FMA chains, retaining both K orders.
+        float out = 0.f;
+        memory = 0.f;
+        const float d = Last ? 0.f : decay[t + 1];
+#pragma unroll
+        for (int i = 0; i < D; ++i) {
+            const float updated = fmaf(k[t][i], delta, column[i]);
+            out = fmaf(updated, q[t][i], out);
+            if constexpr (!Last) {
+                column[i] = __fmul_rn(updated, d);
+                memory = fmaf(column[i], k[t + 1][i], memory);
+            }
+            // Limit shared-load hoisting to avoid SM86 register spills.
+            if (i % 32 == 31) __syncwarp();
+        }
+        core[t * VD + offset] = __float2bfloat16(out);
+    };
+    for (int t = 0; t < steps - 1; ++t) step.template operator()<false>(t);
+    step.template operator()<true>(steps - 1);
+}
+
 // 2-way K-split x 4-way V-split GDN recurrence:
 // 128 blocks (saturating all 82 SMs on RTX 3090), 64 threads/block (2 warps = 2 K-halves x 32 V-dims).
 // Each thread holds ONLY s_reg[64] -> ZERO local-memory spilling!
@@ -3763,6 +3959,13 @@ void launch_gated_deltanet_recurrent(
     float* compact_decay, float* compact_knorm, float* compact_delta,
     cudaStream_t s, int qkv_stride) {
     if (T <= 0) return;
+    if (compact_decay && T >= 2 && T <= 8 && head_dim == ModelConfig::LIN_HEAD_DIM &&
+        n_k_heads == ModelConfig::LIN_K_HEADS && n_v_heads == ModelConfig::LIN_V_HEADS) {
+        gdn_verify_recurrent_kernel<<<n_v_heads, head_dim, 0, s>>>(
+            qkv_conv, a, b, A_log, dt_bias, ssm_state, core_out, T, qkv_stride,
+            compact_decay, compact_knorm, compact_delta);
+        return;
+    }
     if (head_dim == 128 && T >= 16) {
         gated_deltanet_recurrent_k2_v4_kernel<<<dim3(n_v_heads, 4), 64, 0, s>>>(
             qkv_conv, a, b, A_log, dt_bias, ssm_state, core_out,
@@ -6702,69 +6905,57 @@ __global__ void moe_router_topk8_kernel(
     }
 }
 
-// SM86 BF16 WMMA router logits GEMM for prefill (T >= 16): logits[T, num_experts] = x[T, hidden] @ W[num_experts, hidden]^T
-__global__ void moe_router_logits_wmma_kernel(
+// Prefill router, logits[T, experts] = X @ W^T. Four warps cover 32 tokens
+// by 32 experts. Reuse the swizzled BF16 loads from the W8 input path.
+__global__ void moe_router_logits_mma_kernel(
     const __nv_bfloat16* __restrict__ x,
     const uint16_t* __restrict__ W,
     float* __restrict__ logits,
     int T, int hidden, int num_experts) {
-    using namespace nvcuda::wmma;
-    constexpr int BM = 16, BN = 64, BK = 64;
-    int m0 = blockIdx.y * BM;
-    int n0 = blockIdx.x * BN;
-    int tid = threadIdx.x;
-    int warp = tid >> 5;
+    const int m0 = blockIdx.y * 32, n0 = blockIdx.x * 32;
+    const int lane = threadIdx.x % 32, warp = threadIdx.x / 32;
+    const int wm = (warp / 2) * 16, wn = (warp % 2) * 16;
+    const auto* a = x + int64_t(m0) * hidden;
+    const auto* b = reinterpret_cast<const __nv_bfloat16*>(W) + int64_t(n0) * hidden;
+    __shared__ uint4 tiles[3][64][8];
+    auto preload = [&](int i) {
+        w8_x_preload<32, 128>(tiles[i % 3], a + i * 64, T - m0, hidden);
+        w8_x_preload<32, 128>(tiles[i % 3] + 32, b + i * 64, num_experts - n0, hidden);
+        w8_commit();
+    };
 
-    __shared__ __nv_bfloat16 s_A[BM * BK];
-    __shared__ __nv_bfloat16 s_B[BN * BK];
-    __shared__ float s_C[BM * BN];
-
-    fragment<accumulator, 16, 16, 16, float> acc[1];
-    fill_fragment(acc[0], 0.0f);
-
-    int n_warp = warp * 16;
-    for (int k0 = 0; k0 < hidden; k0 += BK) {
-        // Load s_A [16, 64] (128 uint4s -> 1 uint4 per thread!)
-        {
-            int r = tid >> 3;
-            int c8 = tid & 7;
-            uint4 v = make_uint4(0, 0, 0, 0);
-            if (m0 + r < T) {
-                v = reinterpret_cast<const uint4*>(x + static_cast<int64_t>(m0 + r) * hidden + k0)[c8];
-            }
-            reinterpret_cast<uint4*>(s_A + r * BK)[c8] = v;
-        }
-        // Load s_B [64, 64] (512 uint4s -> 4 uint4s per thread!)
-        for (int i = tid; i < (BN * BK) / 8; i += 128) {
-            int r = i >> 3;
-            int c8 = i & 7;
-            uint4 v = make_uint4(0, 0, 0, 0);
-            if (n0 + r < num_experts) {
-                v = reinterpret_cast<const uint4*>(W + static_cast<int64_t>(n0 + r) * hidden + k0)[c8];
-            }
-            reinterpret_cast<uint4*>(s_B + r * BK)[c8] = v;
-        }
+    float acc[2][4] = {};
+    const int steps = hidden / 64;
+    if (steps > 0) preload(0);
+    if (steps > 1) preload(1);
+#pragma unroll 1
+    for (int i = 0; i < steps; ++i) {
+        // Allow the next tile to stay in flight. The barrier also retires
+        // every warp's reads of i-1 before we reuse that slot for i+2.
+        if (i + 1 < steps) asm volatile("cp.async.wait_group 1;" ::: "memory");
+        else w8_wait();
         __syncthreads();
+        if (i + 2 < steps) preload(i + 2);
 
+        // Two adjacent 16x8 MMAs retain the previous WMMA's K order.
 #pragma unroll
-        for (int ks = 0; ks < BK; ks += 16) {
-            fragment<matrix_a, 16, 16, 16, __nv_bfloat16, row_major> fa;
-            fragment<matrix_b, 16, 16, 16, __nv_bfloat16, col_major> fb;
-            load_matrix_sync(fa, s_A + ks, BK);
-            load_matrix_sync(fb, s_B + n_warp * BK + ks, BK);
-            mma_sync(acc[0], fa, fb, acc[0]);
+        for (int k = 0; k < 4; ++k) {
+            uint4 av = w8_x_read(tiles[i % 3] + wm, k);
+            uint4 bv = w8_x_read(tiles[i % 3] + 32 + wn, k);
+            mma_m16n8k16_bf16_f32(acc[0][0], acc[0][1], acc[0][2], acc[0][3],
+                                  av.x, av.y, av.z, av.w, bv.x, bv.z);
+            mma_m16n8k16_bf16_f32(acc[1][0], acc[1][1], acc[1][2], acc[1][3],
+                                  av.x, av.y, av.z, av.w, bv.y, bv.w);
         }
-        __syncthreads();
     }
 
-    store_matrix_sync(s_C + n_warp, acc[0], BN, mem_row_major);
-    __syncthreads();
-
-    for (int i = tid; i < BM * BN; i += 128) {
-        int r = i / BN;
-        int c = i % BN;
-        if (m0 + r < T && n0 + c < num_experts) {
-            logits[(m0 + r) * num_experts + (n0 + c)] = s_C[i];
+#pragma unroll
+    for (int i = 0; i < 2; ++i) {
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const int r = m0 + wm + lane / 4 + (j / 2) * 8;
+            const int c = n0 + wn + i * 8 + lane % 4 * 2 + j % 2;
+            if (r < T && c < num_experts) logits[int64_t(r) * num_experts + c] = acc[i][j];
         }
     }
 }
@@ -6964,7 +7155,7 @@ void launch_moe_router_topk8(
         return;
     }
     if (logits_scratch && T >= 128 && (hidden & 63) == 0) {
-        moe_router_logits_wmma_kernel<<<dim3((num_experts + 63) / 64, (T + 15) / 16), 128, 0, s>>>(
+        moe_router_logits_mma_kernel<<<dim3((num_experts + 31) / 32, (T + 31) / 32), 128, 0, s>>>(
             x, W_gate_bf16, logits_scratch, T, hidden, num_experts);
         if (num_experts == 256) {
             moe_router_topk8_warp256_kernel<<<T, 32, 0, s>>>(logits_scratch, topk_ids, topk_weights, T, top_k);
@@ -7547,8 +7738,18 @@ __global__ void __launch_bounds__(128, 4) moe_grouped_gate_up_mma_kernel(
             }
             __syncthreads();
 
-            moe_group_mma(wg0, wg1, sg0, sg1, s_X, g, n_mt, acc_g);
-            moe_group_mma(wu0, wu1, su0, su1, s_X, g, n_mt, acc_u);
+            // Dispatch once per group so both projections have a fixed tile
+            // count throughout their eight unrolled K steps.
+            auto project = [&](int tiles) {
+                moe_group_mma(wg0, wg1, sg0, sg1, s_X, g, tiles, acc_g);
+                moe_group_mma(wu0, wu1, su0, su1, s_X, g, tiles, acc_u);
+            };
+            switch (n_mt) {
+                case 1: project(1); break;
+                case 2: project(2); break;
+                case 3: project(3); break;
+                default: project(4); break;
+            }
             if (g + 1 < groups_per_row) __syncthreads();
         }
 
@@ -7573,7 +7774,8 @@ __global__ void __launch_bounds__(128, 4) moe_grouped_gate_up_mma_kernel(
 
 // SM86 Register-Dequant Tensor Core (mma.sync.m16n8k16) Grouped MoE Stage 2 (prefill):
 // BM=32, BN=64 (4 warps x 16 N-rows), BK=128 (1 full Q4 group). Writes deterministic FP32 partials.
-__global__ void __launch_bounds__(128, 4) moe_grouped_down_mma_kernel(
+// Keep one shared tile and budget registers for at least five CTAs per SM.
+__global__ void __launch_bounds__(128, 5) moe_grouped_down_mma_kernel(
     const __nv_bfloat16* __restrict__ interm_buf,
     const int32_t* __restrict__ exp_offsets,
     const int32_t* __restrict__ sorted_tk,
@@ -7634,11 +7836,11 @@ __global__ void __launch_bounds__(128, 4) moe_grouped_down_mma_kernel(
                 int idx = tid + i * 128;
                 int r = idx >> 4;
                 int c8 = (idx & 15) * 8;
-                uint4 v = (r < cnt)
-                    ? *reinterpret_cast<const uint4*>(interm_buf + static_cast<int64_t>(s_tk[r]) * interm + k0 + c8)
-                    : make_uint4(0u, 0u, 0u, 0u);
-                *reinterpret_cast<uint4*>(&s_X[r][c8]) = v;
+                const auto* src = interm_buf + static_cast<int64_t>(s_tk[r]) * interm + k0 + c8;
+                w8_copy16(&s_X[r][c8], src, r < cnt ? 16 : 0);
             }
+            w8_commit();
+            w8_wait();
             __syncthreads();
 
             moe_group_mma(wd0, wd1, sd0, sd1, s_X, g, n_mt, acc);
@@ -8249,9 +8451,27 @@ __device__ __forceinline__ float2 moe_center_pair(uint32_t pw) {
                                      __float2bfloat162_rn(136.f)));
 }
 
-template<bool Packed>
+// At 1024 an FP16 ULP is one. Insert two low nibbles at once to get
+// 1024 + q, or leave high nibbles in place to get 1024 + 16*q.
+// Both paths produce exactly q - 8 before the original FP32 dot.
+__device__ __forceinline__ Deq8 moe_unpack_swift_q4(uint32_t pw) {
+    auto as_pair = [](uint32_t bits) { return *reinterpret_cast<const __half2*>(&bits); };
+    auto low = [&](uint32_t word) {
+        auto v = as_pair((word & 0x000F000Fu) | 0x64006400u);
+        return __half22float2(__hsub2(v, __float2half2_rn(1032.f)));
+    };
+    auto high = [&](uint32_t word) {
+        auto v = as_pair((word & 0x00F000F0u) | 0x64006400u);
+        return __half22float2(__hfma2(v, __float2half2_rn(1.f / 16), __float2half2_rn(-72.f)));
+    };
+    float2 a = low(pw), b = high(pw), c = low(pw >> 8), d = high(pw >> 8);
+    return {{a.x, b.x, c.x, d.x, a.y, b.y, c.y, d.y}};
+}
+
+template<bool Fixed, bool SharedW8>
 __device__ __forceinline__ float moe_dot8(uint4 xv, uint32_t pw) {
-    if constexpr (!Packed) return dot8_bf16_u4_q4(xv, pw);
+    if constexpr (!Fixed) return dot8_bf16_u4_q4(xv, pw);
+    if constexpr (SharedW8) return dot8_bf16_u4_pre(xv, moe_unpack_swift_q4(pw));
     float2 a = moe_center_pair(pw), b = moe_center_pair(pw >> 4);
     float2 c = moe_center_pair(pw >> 8), d = moe_center_pair(pw >> 12);
     return dot8_bf16_u4_pre(xv, Deq8{{a.x, b.x, c.x, d.x, a.y, b.y, c.y, d.y}});
@@ -8300,6 +8520,14 @@ moe_gate_up_routed_shared_w4a16_m1_kernel(
             return;
         }
         --bx;
+        if constexpr (swift) {
+            // From three tokens on, interleave each shared tile with its
+            // eight routed tiles to avoid a tail of shared-only blocks.
+            if (gridDim.x >= 3) {
+                const int tile = bx / (top_k + 1);
+                bx = bx % (top_k + 1) == 0 ? total_routed_blocks + tile : bx - tile - 1;
+            }
+        }
         if (bx >= total_routed_blocks) {
             int row = (bx - total_routed_blocks) * warps + warp;
             const uint4* wg = reinterpret_cast<const uint4*>(shared_gate_packed) + row * 128;
@@ -8410,10 +8638,10 @@ moe_gate_up_routed_shared_w4a16_m1_kernel(
         uint4 x1 = swift ? tile[1][idx] : __ldg(&x4[wbase + 1]);
         uint4 x2 = swift ? tile[2][idx] : __ldg(&x4[wbase + 2]);
         uint4 x3 = swift ? tile[3][idx] : __ldg(&x4[wbase + 3]);
-        acc_g += (moe_dot8<Fixed>(x0, pg.x) + moe_dot8<Fixed>(x1, pg.y)
-                + moe_dot8<Fixed>(x2, pg.z) + moe_dot8<Fixed>(x3, pg.w)) * sg;
-        acc_u += (moe_dot8<Fixed>(x0, pu.x) + moe_dot8<Fixed>(x1, pu.y)
-                + moe_dot8<Fixed>(x2, pu.z) + moe_dot8<Fixed>(x3, pu.w)) * su;
+        acc_g += (moe_dot8<Fixed, SharedW8>(x0, pg.x) + moe_dot8<Fixed, SharedW8>(x1, pg.y)
+                + moe_dot8<Fixed, SharedW8>(x2, pg.z) + moe_dot8<Fixed, SharedW8>(x3, pg.w)) * sg;
+        acc_u += (moe_dot8<Fixed, SharedW8>(x0, pu.x) + moe_dot8<Fixed, SharedW8>(x1, pu.y)
+                + moe_dot8<Fixed, SharedW8>(x2, pu.z) + moe_dot8<Fixed, SharedW8>(x3, pu.w)) * su;
     }
     acc_g = warp_reduce_sum(acc_g);
     acc_u = warp_reduce_sum(acc_u);
@@ -8449,7 +8677,6 @@ __global__ void __launch_bounds__(SharedW8 ? 320 : 288) moe_down_top8_kernel(
     // Swift reuses one activation slice for four pairs of output channels.
     // The half-warp dot and top-k accumulation order stay per channel.
     constexpr int rows = swift ? 8 : 2;
-    constexpr bool packed = Tuned && !SharedW8;
     const int k = threadIdx.x / 32;
     const int half = (threadIdx.x / 16) % 2;
     const int lane = threadIdx.x & 15;
@@ -8468,14 +8695,15 @@ __global__ void __launch_bounds__(SharedW8 ? 320 : 288) moe_down_top8_kernel(
         const uint4* x = reinterpret_cast<const uint4*>(k == 8 ? sh_act : interm_buf + k * interm) + lane * 4;
         const uint4* w = reinterpret_cast<const uint4*>(k == 8 ? shared_down_packed : down_packed);
         const uint16_t* sc = k == 8 ? shared_down_scale : down_scale;
-#pragma unroll
+        // Two channel pairs at a time keep Swift's packed dot spill-free on SM86.
+#pragma unroll 2
         for (int i = 0; i < rows / 2; ++i) {
             const int row = half + 2 * i;
             const int off = e * hidden + tile * rows + row;
             uint4 pw = w[off * 16 + lane];
             float scale = f16_to_f32(sc[off * 4 + lane / 4]);
-            float acc = (moe_dot8<packed>(x[0],pw.x) + moe_dot8<packed>(x[1],pw.y)
-                       + moe_dot8<packed>(x[2],pw.z) + moe_dot8<packed>(x[3],pw.w)) * scale;
+            float acc = (moe_dot8<Tuned, SharedW8>(x[0],pw.x) + moe_dot8<Tuned, SharedW8>(x[1],pw.y)
+                       + moe_dot8<Tuned, SharedW8>(x[2],pw.z) + moe_dot8<Tuned, SharedW8>(x[3],pw.w)) * scale;
             acc = half_warp_reduce_sum(acc);
             if (!lane) partial[k][row] = acc;
         }

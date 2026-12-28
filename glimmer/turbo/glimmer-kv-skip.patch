@@ -1,0 +1,105 @@
+diff --git a/src/llama-kv-cells.h b/src/llama-kv-cells.h
+--- a/src/llama-kv-cells.h
++++ b/src/llama-kv-cells.h
+@@ -127,8 +127,9 @@
+         return pos[i] == -1;
+     }
+
+-    // the positions of the first n cells, -1 for the cells without the sequence
+-    void get_seq_pos(llama_seq_id seq_id, llama_pos * dst, uint32_t n) const {
++    // Missing cells are -1. For compact attention only, encode the next
++    // possibly occupied 64-cell block at the start of each empty block.
++    void get_seq_pos(llama_seq_id seq_id, llama_pos * dst, uint32_t n, bool skip_empty = false) const {
+         if (seq_pos[seq_id].size() == used.size()) {
+             std::copy_n(pos.begin(), n, dst);
+             return;
+@@ -137,19 +138,26 @@
+         // In a unified cache, other slots can retain long prefixes. Visit
+         // one membership word per 64 cells instead of a bitset per cell.
+         const auto & bits = seq_bits[seq_id];
+-        for (uint32_t i = 0; i < n; ) {
+-            const uint32_t count = std::min<uint32_t>(64, n - i);
++        int32_t next = n/64;
++        for (uint32_t i = n; i > 0; ) {
++            const uint32_t count = (i - 1)%64 + 1;
++            i -= count;
+             const uint64_t mask = i/64 < bits.size() ? bits[i/64] : 0;
+             if (mask == 0) {
+                 std::fill_n(dst + i, count, -1);
+-            } else if (mask == UINT64_MAX) {
++                if (skip_empty && count == 64) {
++                    dst[i] = ~next;
++                }
++                continue;
++            }
++            next = i/64;
++            if (mask == UINT64_MAX) {
+                 std::copy_n(pos.data() + i, count, dst + i);
+             } else {
+                 for (uint32_t j = 0; j < count; ++j) {
+                     dst[i + j] = (mask >> j) & 1 ? pos[i + j] : -1;
+                 }
+             }
+-            i += count;
+         }
+     }
+
+diff --git a/src/llama-kv-cache.cpp b/src/llama-kv-cache.cpp
+--- a/src/llama-kv-cache.cpp
++++ b/src/llama-kv-cache.cpp
+@@ -2086,7 +2086,7 @@
+         GGML_ASSERT(ubatch->n_tokens == (uint32_t) attn_mask.q_pos->ne[0]);
+
+         int32_t * pos = (int32_t *) attn_mask.kv_pos->data;
+-        v_cells[0].get_seq_pos(ubatch->seq_id[0][0], pos, (uint32_t) attn_mask.kv_pos->ne[0]);
++        v_cells[0].get_seq_pos(ubatch->seq_id[0][0], pos, (uint32_t) attn_mask.kv_pos->ne[0], true);
+
+         int32_t * qp = (int32_t *) attn_mask.q_pos->data;
+         for (uint32_t i = 0; i < ubatch->n_tokens; ++i) {
+diff --git a/ggml/src/ggml-cuda/smallops-fattn.cuh b/ggml/src/ggml-cuda/smallops-fattn.cuh
+--- a/ggml/src/ggml-cuda/smallops-fattn.cuh
++++ b/ggml/src/ggml-cuda/smallops-fattn.cuh
+@@ -263,7 +263,7 @@
+     }
+ }
+
+-// MASKFREE reads cell positions kv_pos (I32, -1 for empty cells) and query positions q_pos
++// MASKFREE reads cell positions kv_pos (I32, negative for empty cells) and query positions q_pos
+ // instead of the F16 mask: keep cell c for query row i if kv_pos[c] >= 0, kv_pos[c] <= q_pos[i]
+ // and (n_swa <= 0 or q_pos[i] - kv_pos[c] < n_swa).
+ template <int W, bool MASKFREE = false, bool Q4 = false, bool Q1 = false>
+@@ -306,6 +306,8 @@
+         mask += (active ? row : 0)*mask_stride;
+     }
+
++    // Lowest position visible to any query in this block.
++    const int qmin = n_swa > 0 && qpos_min >= n_swa ? qpos_min - n_swa + 1 : 0;
+     auto find_next = [&](int kb) -> int {
+         if constexpr (!MASKFREE) {
+             return kb;
+@@ -313,18 +315,22 @@
+             while (kb < k_end) {
+                 // Fast uniform check on cell 0: avoids a CTA barrier on 99.9% of visible blocks.
+                 const int32_t p0 = __ldg(kv_pos + kb*SO_NB);
+-                if (p0 >= 0 && p0 <= qpos_max && (n_swa <= 0 || qpos_min - p0 < n_swa)) {
++                if (p0 >= qmin && p0 <= qpos_max) {
+                     break;
+                 }
+                 bool vis = false;
+                 if (threadIdx.x < SO_NB) {
+                     const int32_t p = __ldg(kv_pos + kb*SO_NB + threadIdx.x);
+-                    vis = p >= 0 && p <= qpos_max && (n_swa <= 0 || qpos_min - p < n_swa);
++                    vis = p >= qmin && p <= qpos_max;
+                 }
+                 if (__syncthreads_or(vis)) {
+                     break;
+                 }
+-                ++kb;
++                // Empty blocks carry ~next_block in their first position.
++                // For ordinary positions (including -1), ~p0 <= 0. The
++                // chunk boundary check still applies after every jump.
++                static_assert(SO_NB == 64);
++                kb = max(kb + 1, ~p0);
+             }
+             return kb;
+         }

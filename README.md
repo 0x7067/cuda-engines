@@ -1,8 +1,14 @@
 # cuda-engines
 
-[December 2026 RTX 3090 measurements, parity checks and reproduction commands](PERFORMANCE-3090.md)
+[28 December RTX 3090 scorecard and paired measurements](PERFORMANCE-2026-12-28.md) · [23 December audit](PERFORMANCE-3090.md)
 
 Custom **SM86 (NVIDIA RTX 3090, 24 GiB)** C++20 / CUDA inference engines for local self-hosted models. Each engine compiles to a single statically-linked binary (`-cudart static`) with zero Python or PyTorch runtime dependencies and an OpenAI-compatible HTTP/SSE server.
+
+In the [28 December comparison](PERFORMANCE-2026-12-28.md), mean time
+for a prompt and 64 greedy output tokens fell **6.68% on Inkling**,
+**4.09% on Swift** and **2.47% on Pi**. Each engine reproduced its
+serial output. Glimmer Turbo saved **169 ms** per 4,096-token extension
+with four cached slots. Single-slot results were flat.
 
 The [Glimmer turbo profiles](glimmer/turbo/README.md) serve Muse Glimmer, OpenUncensored and Amuse Glummer on demand. Each profile shares a 1,048,576-token hybrid KV cache across three slots and uses matched DFlash-2 drafts for sampled requests.
 
@@ -20,7 +26,7 @@ decode improved 1.15–1.56%. In 32 paired rounds on one resident model, grouped
 improved greedy DSpark throughput by a median 0.41%. Inkling now uses it
 for all two- through five-source projections at the model’s hidden width.
 
-On the same 300 W RTX 3090, paired greedy decode improved by a median
+In an earlier test on the same 300 W RTX 3090, paired greedy decode improved by a median
 **0.277%** for [Qwen4 Swift with DFlash 2](qwen4/PERFORMANCE-3090.md#small-batch-hyper-connection-normalization)
 and **0.092%** for [Qwen3.8 Pi with MTP-5](qwen/README.md#gdn-preparation-during-verification).
 Both comparisons kept the model resident and reproduced serial token

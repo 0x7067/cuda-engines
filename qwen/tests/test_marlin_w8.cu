@@ -26,6 +26,49 @@ T* upload(const std::vector<T>& host, cudaStream_t stream) {
     return device;
 }
 
+// MTP prefill and retirement only need the last 2,048 columns of QKV.
+// Slicing without the parent's split policy would use eight sums instead
+// of two for short rows, changing the BF16 rounding at some coordinates.
+void check_mtp_kv_slice(cudaStream_t stream) {
+    constexpr int Q = 12288, KV = 2048, N = Q + KV, K = 5120, max_rows = 127;
+    std::mt19937 rng(9014);
+    std::vector<uint16_t> input(max_rows * K), scales(N * (K / 128));
+    std::vector<uint32_t> packed(N * (K / 4));
+    for (auto& v : input) v = (rng() & 0x83ffu) | 0x3c00u;
+    for (auto& v : scales) v = 0x2000 + rng() % 0x1000;
+    for (auto& v : packed) v = rng();
+    auto* x = reinterpret_cast<BF*>(upload(input, stream));
+    auto* w = upload(packed, stream);
+    auto* sc = upload(scales, stream);
+    BF *full, *slice;
+    check(cudaMalloc(&full, max_rows * N * sizeof(BF)));
+    check(cudaMalloc(&slice, max_rows * KV * sizeof(BF)));
+    for (int rows : {1, 5, 8, 9, 16, 17, 32, 33, 64, max_rows}) {
+        qwen::launch_w8a16_marlin(x, w, sc, full, rows, N, K, stream);
+        qwen::launch_w8a16_marlin(x, w + Q * (K / 4), sc + Q * (K / 128),
+                                  slice, rows, KV, K, stream, N);
+        check(cudaGetLastError());
+        check(cudaStreamSynchronize(stream));
+        std::vector<uint16_t> expected(rows * KV), actual(rows * KV);
+        const size_t pitch = KV * sizeof(BF);
+        check(cudaMemcpy2D(expected.data(), pitch, full + Q, N * sizeof(BF),
+                           pitch, rows, cudaMemcpyDeviceToHost));
+        check(cudaMemcpy(actual.data(), slice, rows * pitch, cudaMemcpyDeviceToHost));
+        if (expected != actual) {
+            auto it = std::mismatch(expected.begin(), expected.end(), actual.begin());
+            std::fprintf(stderr, "MTP W8 KV slice M=%d index=%td %04x vs %04x\n",
+                         rows, it.first - expected.begin(), *it.first, *it.second);
+            std::exit(1);
+        }
+    }
+    check(cudaFree(x));
+    check(cudaFree(w));
+    check(cudaFree(sc));
+    check(cudaFree(full));
+    check(cudaFree(slice));
+    std::puts("MTP W8 Marlin KV slice vs fused QKV, 10 sizes from M=1 to 127 EXACT");
+}
+
 void run(int M, int N, int K, cudaStream_t stream, bool bench = false, bool race = false) {
     std::mt19937 rng(6592);
     std::vector<uint16_t> input(4 * M * K), scales(K / 128 * N);
@@ -144,6 +187,7 @@ int main(int argc, char** argv) {
     if (race) {
         run(3, 48, 512, stream, false, true);
     } else {
+        check_mtp_kv_slice(stream);
         for (int rows = 1; rows <= 8; ++rows) {
             run(rows, 16 * rows, 128 * rows, stream);
             run(rows, 1024, 5120, stream);

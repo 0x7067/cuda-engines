@@ -57,9 +57,10 @@ void launch_w8a16_linear(
     const __nv_bfloat16* x, const uint32_t* W_packed, const uint16_t* scales_f16,
     __nv_bfloat16* out, int M, int N, int K, cudaStream_t s);
 
+// As for W4, retain the full projection width for split-K when slicing N.
 void launch_w8a16_marlin(
     const __nv_bfloat16* x, const uint32_t* W_marlin, const uint16_t* scales_marlin,
-    __nv_bfloat16* out, int M, int N, int K, cudaStream_t s);
+    __nv_bfloat16* out, int M, int N, int K, cudaStream_t s, int split_k_parent_n = 0);
 
 // BF16 linear (for small projections like in_proj_a, in_proj_b: [48, 5120])
 void launch_bf16_linear(
@@ -136,6 +137,7 @@ void launch_rmsnorm_gated_silu(
     int z_stride = 6144);
 
 // Full attention kernels (optional block_table maps logical block pos>>4 -> physical block, KV_BLOCK_SIZE=16)
+// In all three formats, a null q_gate_in writes only the four K/V heads.
 void launch_qk_norm_rope_split_gate(
     const __nv_bfloat16* q_gate_in, // [T, qg_stride]
     const __nv_bfloat16* k_in,      // [T, kv_stride]

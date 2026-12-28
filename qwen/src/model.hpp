@@ -539,16 +539,14 @@ private:
     void run_target_t1_graph();
     void run_target_ver_graph(int T_ver, bool greedy);
     void run_ver_reject_sample_graph(int T_ver, bool is_suffix);
+    enum class MtpOutput { CacheOnly, Hidden, LastHidden };
     void emit_mtp_forward_ops(int T, const int32_t* d_toks, const __nv_bfloat16* d_prev_hids,
-                              const int32_t* d_pos_arr, int host_pos_start, const ImagePrefill* vision_input = nullptr);
+                              MtpOutput output, int32_t* d_pos_arr, int host_pos_start,
+                              const ImagePrefill* vision_input = nullptr, const int32_t* slot_table = nullptr);
     void emit_mtp_t1_ops();
     void run_mtp_draft_greedy_graph(int K);
     void run_mtp_draft_sample_graph(int K);
     void run_mtp_sync_graph(int keep_steps, bool sampled);
-    void run_mtp_forward_and_draft(const int32_t* h_toks, const __nv_bfloat16* d_prev_hids,
-                                   int T, int pos_start, const GenParams* samp,
-                                   uint64_t* rng_state, int draft_slot,
-                                   int32_t& out_draft_tok, float& out_draft_prob);
     void sample_target_probs_row(int row_idx, const GenParams& params, uint64_t& rng_state,
                                  const float* override_probs, const float* fallback_probs,
                                  int32_t& out_tok, float& out_prob);

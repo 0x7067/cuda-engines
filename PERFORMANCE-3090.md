@@ -1,5 +1,7 @@
 # RTX 3090 performance audit, 23 December 2026
 
+The [28 December scorecard](PERFORMANCE-2026-12-28.md) measures the subsequent changes against `aefb968` on the same card. The workloads differ between audits.
+
 Measured on denguinho-server, RTX 3090 24 GiB at a 300 W limit, driver 595.112.07, CUDA 13.2, SM86. The baseline is `0c01f5c`. The RTX 3080 was used for correctness and sanitizer checks only. No serving binaries were staged.
 
 These are workload-specific measurements during development. The rows use the build at which each change was tested. The full text suite was not repeated after the last tokenizer, controller and vision edits. Load time, queueing, tokenization and network latency are excluded from kernel and model timings. Ratios across different models or precision modes are not meaningful.

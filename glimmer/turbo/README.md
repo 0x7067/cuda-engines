@@ -14,7 +14,8 @@ then the local `glimmer-turbo-plus.patch`, `glimmer-q4-attn.patch`,
 `glimmer-u4-prefill.patch`, `../prefix.patch`, `../writer.patch`,
 `glimmer-serving.patch`, `glimmer-lora.patch`, `glimmer-load.patch`,
 `glimmer-conc.patch`, `glimmer-muse-parser.patch`,
-`glimmer-prefill-fast.patch`, and `glimmer-q4-unpack.patch`.
+`glimmer-prefill-fast.patch`, `glimmer-q4-unpack.patch`, and
+`glimmer-kv-skip.patch`.
 It publishes `glimmer/build/llama-server-turbo` separately from the default build.
 Diagnostic kernels are incompatible with turbo. Use
 `GLIMMER_TURBO=1 bash glimmer/stage.sh` to stage the verified binary.
@@ -218,3 +219,25 @@ Each slot processed exactly 4,096 new tokens per measured request.
 The single greedy next token matched at every length in both tests.
 Turbo builds use this mapping for Q4_0 attention. The measured benefit
 is clearest when extending a long cached prompt.
+
+## Skipping empty cache blocks
+
+With mask-free attention, the first position in a completely empty
+64-cell block now encodes the next potentially occupied block. The
+position stays negative. A partial block still gets a visibility check,
+and a jump stops at the current split boundary. This uses the existing
+position buffer and leaves the K/V formats unchanged.
+
+The [28 December scorecard](../../PERFORMANCE-2026-12-28.md) compares
+against `aefb968`, which already includes the Q4_0 unpack change. On
+the 300 W RTX 3090, four independent slots extending cached prompts
+rose from **1,514.8 to 1,615.9 prompt tokens/s** pooled, winning all
+eight rounds. Each 4,096-token extension saved about 169 ms on average.
+Single-slot long prefill changed by −0.23%. The short sampled request
+took 5.1 ms longer across eight pairs, then 4.1 ms less across 32
+additional pairs. Sampled DFlash 2 decode was flat. The benefit depends
+on how many cells belong to other slots.
+
+Run `bash glimmer/turbo/test_q4_unpack.sh --kv-skip` after the turbo
+build to compare the actual position encoder, attention values and
+softmax metadata against the previous layout.
