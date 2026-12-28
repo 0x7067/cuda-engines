@@ -1,0 +1,86 @@
+Swift W4/PLE-W8, Fable 5 dense overlay, RTX 3090, CUDA 13.2, 2026-12-28
+See qwen4/PERFORMANCE-3090.md for the command and system settings.
+
+A  4b29bbf
+SHA-256  f01ac8cfaeea4ff81f13a86d793f1b707849fdef5ad0b87eee88921254cdc9e4
+/proc/vmstat deltas over the suite
+pgscan_direct 1112679
+compact_stall 21239
+compact_fail 19331
+compact_success 1908
+thp_fault_alloc 4217
+thp_fault_fallback 5993
+
+Loaded Qwen4 qbin in 32.16s: VRAM=17.69 GiB, Host UVA=19.85 GiB
+
+================ QWEN4 BENCHMARK SUITE ================
+  PREFILL pp=128    :    34.76 ms (  3682.7 tok/s) [tok=68]
+  DECODE  ctx=128    tg=128 (mtp=0) :  611.15 ms (  4.77 ms/tok,  209.4 tok/s) [tok=320] hash=9897ed6a787dad38
+  PREFILL pp=1024   :   176.01 ms (  5817.7 tok/s) [tok=268]
+  PREFILL pp=4096   :   796.90 ms (  5139.9 tok/s) [tok=483]
+  DECODE  ctx=4096   tg=128 (mtp=0) :  656.59 ms (  5.13 ms/tok,  194.9 tok/s) [tok=612] hash=dae6f2fc35a3b807
+  Radix QSA sparse verification, restore and rollback: EXACT
+  MTP chat depth=0 : 128 tok in  0.61s ( 208.4 tok/s, 1.01 tok/step) parity=EXACT hash=70aeae9f41b48743
+  DF2 chat draft=1 : 128 tok in  0.48s ( 266.8 tok/s, 1.75 tok/step) parity=EXACT hash=70aeae9f41b48743
+  DF2 chat draft=2 : 128 tok in  0.45s ( 282.4 tok/s, 2.13 tok/step) parity=EXACT hash=70aeae9f41b48743
+  DF2 chat draft=3 : 128 tok in  0.46s ( 280.4 tok/s, 2.42 tok/step) parity=EXACT hash=70aeae9f41b48743
+  DF2 chat draft=4 : 128 tok in  0.46s ( 277.3 tok/s, 2.56 tok/step) parity=EXACT hash=70aeae9f41b48743
+  DF2 chat draft=7 : 128 tok in  0.56s ( 229.2 tok/s, 2.78 tok/step) parity=EXACT hash=70aeae9f41b48743
+  DF2 chat draft=auto : 128 tok in  0.41s ( 309.4 tok/s, 2.42 tok/step) parity=EXACT hash=70aeae9f41b48743
+  MTP code depth=0 : 128 tok in  0.61s ( 209.3 tok/s, 1.01 tok/step) parity=EXACT hash=9fb4b6b2ef4a810a
+  DF2 code draft=1 : 128 tok in  0.46s ( 281.0 tok/s, 1.80 tok/step) parity=EXACT hash=9fb4b6b2ef4a810a
+  DF2 code draft=2 : 128 tok in  0.40s ( 319.7 tok/s, 2.37 tok/step) parity=EXACT hash=9fb4b6b2ef4a810a
+  DF2 code draft=3 : 128 tok in  0.40s ( 317.8 tok/s, 2.67 tok/step) parity=EXACT hash=9fb4b6b2ef4a810a
+  DF2 code draft=4 : 128 tok in  0.39s ( 328.4 tok/s, 3.05 tok/step) parity=EXACT hash=9fb4b6b2ef4a810a
+  DF2 code draft=7 : 128 tok in  0.46s ( 275.9 tok/s, 3.37 tok/step) parity=EXACT hash=9fb4b6b2ef4a810a
+  DF2 code draft=auto : 128 tok in  0.36s ( 359.8 tok/s, 2.84 tok/step) parity=EXACT hash=9fb4b6b2ef4a810a
+  MTP math depth=0 : 128 tok in  0.61s ( 209.4 tok/s, 1.01 tok/step) parity=EXACT hash=f195aec87f29f625
+  DF2 math draft=1 : 128 tok in  0.44s ( 293.8 tok/s, 1.88 tok/step) parity=EXACT hash=f195aec87f29f625
+  DF2 math draft=2 : 128 tok in  0.37s ( 346.7 tok/s, 2.56 tok/step) parity=EXACT hash=f195aec87f29f625
+  DF2 math draft=3 : 128 tok in  0.35s ( 365.8 tok/s, 3.05 tok/step) parity=EXACT hash=f195aec87f29f625
+  DF2 math draft=4 : 128 tok in  0.35s ( 362.0 tok/s, 3.37 tok/step) parity=EXACT hash=f195aec87f29f625
+  DF2 math draft=7 : 128 tok in  0.41s ( 311.7 tok/s, 3.76 tok/step) parity=EXACT hash=f195aec87f29f625
+  DF2 math draft=auto : 128 tok in  0.32s ( 395.7 tok/s, 3.37 tok/step) parity=EXACT hash=f195aec87f29f625
+=======================================================
+
+B  Default page policy on temporary mappings
+SHA-256  f1fc3e959739a386fc87abd21ffd83716305a50d8e4c2d844c2ffba4fcd9814b
+/proc/vmstat deltas over the suite
+pgscan_direct 0
+compact_stall 0
+compact_fail 0
+compact_success 0
+thp_fault_alloc 0
+thp_fault_fallback 0
+
+Loaded Qwen4 qbin in 13.76s: VRAM=17.69 GiB, Host UVA=19.85 GiB
+
+================ QWEN4 BENCHMARK SUITE ================
+  PREFILL pp=128    :    35.07 ms (  3650.2 tok/s) [tok=68]
+  DECODE  ctx=128    tg=128 (mtp=0) :  613.93 ms (  4.80 ms/tok,  208.5 tok/s) [tok=320] hash=9897ed6a787dad38
+  PREFILL pp=1024   :   176.59 ms (  5798.6 tok/s) [tok=268]
+  PREFILL pp=4096   :   799.91 ms (  5120.6 tok/s) [tok=483]
+  DECODE  ctx=4096   tg=128 (mtp=0) :  658.34 ms (  5.14 ms/tok,  194.4 tok/s) [tok=612] hash=dae6f2fc35a3b807
+  Radix QSA sparse verification, restore and rollback: EXACT
+  MTP chat depth=0 : 128 tok in  0.61s ( 209.1 tok/s, 1.01 tok/step) parity=EXACT hash=70aeae9f41b48743
+  DF2 chat draft=1 : 128 tok in  0.47s ( 270.2 tok/s, 1.75 tok/step) parity=EXACT hash=70aeae9f41b48743
+  DF2 chat draft=2 : 128 tok in  0.45s ( 284.3 tok/s, 2.13 tok/step) parity=EXACT hash=70aeae9f41b48743
+  DF2 chat draft=3 : 128 tok in  0.45s ( 285.0 tok/s, 2.42 tok/step) parity=EXACT hash=70aeae9f41b48743
+  DF2 chat draft=4 : 128 tok in  0.47s ( 273.8 tok/s, 2.56 tok/step) parity=EXACT hash=70aeae9f41b48743
+  DF2 chat draft=7 : 128 tok in  0.56s ( 227.3 tok/s, 2.78 tok/step) parity=EXACT hash=70aeae9f41b48743
+  DF2 chat draft=auto : 128 tok in  0.42s ( 308.0 tok/s, 2.42 tok/step) parity=EXACT hash=70aeae9f41b48743
+  MTP code depth=0 : 128 tok in  0.62s ( 208.1 tok/s, 1.01 tok/step) parity=EXACT hash=9fb4b6b2ef4a810a
+  DF2 code draft=1 : 128 tok in  0.46s ( 280.8 tok/s, 1.80 tok/step) parity=EXACT hash=9fb4b6b2ef4a810a
+  DF2 code draft=2 : 128 tok in  0.40s ( 316.2 tok/s, 2.37 tok/step) parity=EXACT hash=9fb4b6b2ef4a810a
+  DF2 code draft=3 : 128 tok in  0.41s ( 315.1 tok/s, 2.67 tok/step) parity=EXACT hash=9fb4b6b2ef4a810a
+  DF2 code draft=4 : 128 tok in  0.39s ( 325.3 tok/s, 3.05 tok/step) parity=EXACT hash=9fb4b6b2ef4a810a
+  DF2 code draft=7 : 128 tok in  0.47s ( 272.4 tok/s, 3.37 tok/step) parity=EXACT hash=9fb4b6b2ef4a810a
+  DF2 code draft=auto : 128 tok in  0.36s ( 357.3 tok/s, 2.84 tok/step) parity=EXACT hash=9fb4b6b2ef4a810a
+  MTP math depth=0 : 128 tok in  0.61s ( 208.3 tok/s, 1.01 tok/step) parity=EXACT hash=f195aec87f29f625
+  DF2 math draft=1 : 128 tok in  0.44s ( 292.7 tok/s, 1.88 tok/step) parity=EXACT hash=f195aec87f29f625
+  DF2 math draft=2 : 128 tok in  0.37s ( 344.5 tok/s, 2.56 tok/step) parity=EXACT hash=f195aec87f29f625
+  DF2 math draft=3 : 128 tok in  0.35s ( 361.7 tok/s, 3.05 tok/step) parity=EXACT hash=f195aec87f29f625
+  DF2 math draft=4 : 128 tok in  0.36s ( 357.6 tok/s, 3.37 tok/step) parity=EXACT hash=f195aec87f29f625
+  DF2 math draft=7 : 128 tok in  0.41s ( 308.5 tok/s, 3.76 tok/step) parity=EXACT hash=f195aec87f29f625
+  DF2 math draft=auto : 128 tok in  0.33s ( 392.2 tok/s, 3.37 tok/step) parity=EXACT hash=f195aec87f29f625
+=======================================================

@@ -23,6 +23,48 @@ the fused Hyper-Connections path to the scalar implementation.
 `qwen4/build/test_gdn_m1` checks every retained prefix of two through
 eight verifier rows.
 
+## Swift weight loading on 28 December
+
+The 19.85 GiB host table used to request transparent huge pages on
+every load. On `denguinho-server`, Linux had both transparent huge pages
+and defragmentation set to `madvise`. Allocation could stall all the
+readers while the kernel tried to free contiguous memory. Temporary
+mappings now follow the host policy. A persistent `--host-table` mapping
+keeps the hint. Neither the pack format nor CUDA registration changed.
+
+| Swift load | `4b29bbf` | Default pages for temporary mappings |
+|---|---:|---:|
+| Time reported by the weight loader | 32.16 s | 13.76 s |
+| Host compaction stalls | 21,239 | 0 |
+| Failed compactions | 19,331 | 0 |
+| Huge-page allocation fallbacks | 5,993 | 0 |
+| GPU / mapped host weights | 17.69 / 19.85 GiB | 17.69 / 19.85 GiB |
+
+The [two suite logs and counters](../proofs/baselines/sm86/2026-12-28/swift-load.txt)
+come from fresh processes, baseline first, in one exclusive RTX 3090
+window at 300 W. Each suite passed 21 greedy parity checks and the
+radix QSA rollback check. All 23 output hashes matched. Counter deltas
+cover the whole host during each suite. The 18.40 s saving describes
+this pair and depends on memory fragmentation. It excludes token
+generation, server startup and the time to unload the previous model.
+
+To repeat after `make check`, set `before` and `after` to the two binaries
+and run from the repository root.
+
+```bash
+w=/data/development/llama-serving/qwen4-cuda
+scripts/with-gpu bash -ec '
+  w=$1
+  for bin in "$2" "$3"; do
+    "$bin" --qbin "$w/swift-qwen4-35b-a3b-w4-ple-w8.qbin" \
+      --swift-dense-w8 "$w/swift-dense-fable5-42d1ef10da22.w8" \
+      --tokenizer "$w/tokenizer.json" --ctx 8192 --kv-cache k8v5 \
+      --radix-qsa --mtp 0 --dflash2 "$w/dflash2" --dflash2-drafts 5 \
+      --dflash2-shortlist --bench-suite
+  done
+' _ "$w" "$before" "$after"
+```
+
 ## Small-batch Hyper-Connection normalization
 
 When the fused residual update and Gemma RMSNorm see four streams of

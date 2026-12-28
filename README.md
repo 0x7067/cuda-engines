@@ -9,8 +9,10 @@ for a prompt and 64 greedy output tokens fell **6.68% on Inkling**,
 **4.09% on Swift** and **2.47% on Pi**. Each engine reproduced its
 serial output. Glimmer Turbo saved **169 ms** per 4,096-token extension
 with four cached slots. Single-slot results were flat.
+In a separate [Swift model load test](qwen4/PERFORMANCE-3090.md#swift-weight-loading-on-28-december),
+the same 3090 loaded the weights in **13.76 s**, down from **32.16 s**.
 
-The [Glimmer turbo profiles](glimmer/turbo/README.md) serve Muse Glimmer, OpenUncensored and Amuse Glummer on demand. Each profile shares a 1,048,576-token hybrid KV cache across three slots and uses matched DFlash-2 drafts for sampled requests.
+The [Glimmer turbo profiles](glimmer/turbo/README.md) serve Muse Glimmer, OpenUncensored and Amuse Glummer on demand. Each deployed profile shares a 1,048,576-token hybrid KV cache across six slots and uses matched DFlash-2 drafts for sampled requests.
 
 [Historical Muse DFlash-2 coding benchmarks](glimmer/vllm/README.md#dflash-2-coding-sweep-2026-12-21) cover both vLLM profiles with drafting off and lengths 7, 11 and 15. The [adaptive FP8 trial at 512K](glimmer/vllm/README.md#sm86-adaptive-fp8-trial-at-512k) ran on SM86. No speculative setting passed all greedy parity checks.
 

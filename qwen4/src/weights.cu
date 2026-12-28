@@ -245,6 +245,9 @@ struct HostTable {
         }
         void* m = mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_SHARED, fd, PAGE);
         used = m != MAP_FAILED;
+        // Reserve the huge-page hint for persistent tables. On temporary mappings
+        // synchronous compaction can stall the readers on every model switch.
+        if (used) madvise(m, bytes, MADV_HUGEPAGE);
         return used ? m : nullptr;
     }
 
@@ -740,8 +743,7 @@ bool ModelWeights::load_qbin(const std::string& qbin_path, bool load_mtp,
         return false;
     }
 
-    // Allocate Host UVA backing via mmap + THP. The readers populate it and each segment is
-    // registered once it is full, instead of pinning everything page by page in cudaHostAlloc.
+    // Readers populate the mapping before registering each completed segment with CUDA.
     uint8_t* uva_host = nullptr;
     uint8_t* uva_dev = nullptr;
     size_t uva_mmap_len = 0;
@@ -753,7 +755,6 @@ bool ModelWeights::load_qbin(const std::string& qbin_path, bool load_mtp,
         if (m != MAP_FAILED) {
             uva_host = reinterpret_cast<uint8_t*>(m);
             uva_is_mmap = true;
-            madvise(m, uva_mmap_len, MADV_HUGEPAGE);  // only a hint
         } else {
             void* dev_p = nullptr;
             uva_host = reinterpret_cast<uint8_t*>(alloc_uva_pinned(uva_total, &dev_p));

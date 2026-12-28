@@ -101,6 +101,20 @@ Inkling. Their runtime library dependencies stayed the same. All four
 builds require GLIBC symbols no newer than 2.38. No deployment or
 serving configuration change was part of this measurement.
 
+## Swift model loading
+
+A separate follow-up measured the time to load a Swift weight pack
+into a fresh process. On the same 3090, this took **32.16 s → 13.76 s**,
+saving **18.40 s (57.21%)** in one matched pair. This saving applies
+when loading the model, once per switch or startup. It is excluded from
+the request times above.
+
+The temporary host table now follows the Linux page policy. The
+[load test](qwen4/PERFORMANCE-3090.md#swift-weight-loading-on-28-december)
+recorded no memory compaction stalls during the second run. Both runs
+produced the same 23 output hashes. Memory fragmentation and competing
+disk traffic can change the size of the improvement.
+
 ## Measurement protocol
 
 | Engine | Model and cache | Speculation |
