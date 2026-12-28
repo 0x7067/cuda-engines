@@ -14,6 +14,11 @@ All three encoders share [tiled BF16 vision projections](common/vision_linear.cu
 
 All three HTTP servers answer `GET /` and `GET /health` with HTTP 200 and `{"status":"ok"}` for llama-swap startup. Run `python3 common/check_preload.py PORT` on the native server's loopback interface to check both routes and the 404 fallback.
 
+The [Inkling AttnRes tuning run](inkling/README.md#screening-attnres-changes)
+cut the 3090 single-row kernel schedule by 19% with exact outputs. Serial
+decode improved 1.15–1.56%. DSpark results varied by run order, so the
+grouped implementation stays opt-in.
+
 ## Which speedups preserve the result?
 
 The [optimization inventory](proofs/HISTORY.md) links the changes to

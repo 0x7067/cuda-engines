@@ -1,0 +1,40 @@
+Inkling AttnRes T=2 H=513 raw FP32 and normalized BF16 EXACT
+Inkling AttnRes T=1 H=2304 raw FP32 and normalized BF16 EXACT
+T=1 pair=1 order=0 grouped=0 launches=119 us=448.000014
+T=1 pair=1 order=1 grouped=1 launches=119 us=363.519996
+T=1 pair=2 order=0 grouped=1 launches=119 us=361.600012
+T=1 pair=2 order=1 grouped=0 launches=119 us=446.144015
+T=1 pair=3 order=0 grouped=0 launches=119 us=446.655989
+T=1 pair=3 order=1 grouped=1 launches=119 us=361.472011
+T=1 pair=4 order=0 grouped=1 launches=119 us=362.271994
+T=1 pair=4 order=1 grouped=0 launches=119 us=446.431994
+T=1 pair=5 order=0 grouped=0 launches=119 us=446.336001
+T=1 pair=5 order=1 grouped=1 launches=119 us=361.472011
+T=1 pair=6 order=0 grouped=1 launches=119 us=361.503989
+T=1 pair=6 order=1 grouped=0 launches=119 us=446.303993
+Inkling AttnRes T=8 H=2304 raw FP32 and normalized BF16 EXACT
+T=8 pair=1 order=0 grouped=0 launches=119 us=460.159987
+T=8 pair=1 order=1 grouped=1 launches=119 us=374.783993
+T=8 pair=2 order=0 grouped=1 launches=119 us=374.368012
+T=8 pair=2 order=1 grouped=0 launches=119 us=460.543990
+T=8 pair=3 order=0 grouped=0 launches=119 us=459.776014
+T=8 pair=3 order=1 grouped=1 launches=119 us=373.760015
+T=8 pair=4 order=0 grouped=1 launches=119 us=374.368012
+T=8 pair=4 order=1 grouped=0 launches=119 us=459.776014
+T=8 pair=5 order=0 grouped=0 launches=119 us=459.648013
+T=8 pair=5 order=1 grouped=1 launches=119 us=374.783993
+T=8 pair=6 order=0 grouped=1 launches=119 us=374.336004
+T=8 pair=6 order=1 grouped=0 launches=119 us=460.799992
+Inkling AttnRes T=512 H=2304 raw FP32 and normalized BF16 EXACT
+T=512 pair=1 order=0 grouped=0 launches=119 us=2528.863907
+T=512 pair=1 order=1 grouped=1 launches=119 us=2329.600096
+T=512 pair=2 order=0 grouped=1 launches=119 us=2336.191893
+T=512 pair=2 order=1 grouped=0 launches=119 us=2538.496017
+T=512 pair=3 order=0 grouped=0 launches=119 us=2532.768011
+T=512 pair=3 order=1 grouped=1 launches=119 us=2332.672119
+T=512 pair=4 order=0 grouped=1 launches=119 us=2351.455927
+T=512 pair=4 order=1 grouped=0 launches=119 us=2649.087906
+T=512 pair=5 order=0 grouped=0 launches=119 us=2642.944098
+T=512 pair=5 order=1 grouped=1 launches=119 us=2389.728069
+T=512 pair=6 order=0 grouped=1 launches=119 us=2397.664070
+T=512 pair=6 order=1 grouped=0 launches=119 us=2649.728060

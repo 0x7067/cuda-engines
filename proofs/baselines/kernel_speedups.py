@@ -59,7 +59,7 @@ class Log:
         require(next(self.lines, None) is None, f"Trailing records in {self.name}")
 
     def trial(self, kernel, shape, prefix, calls, pairs=10, field="tuned", first=0, exact=False):
-        ink = field in ("warp", "cached")
+        ink = field in ("warp", "cached", "grouped")
         unit = "launches" if ink else "calls"
         end = " EXACT" if exact else ""
         runs = ([], [])
@@ -87,6 +87,14 @@ def radix(root, name):
                           for line in timed if " radix=1 " in line]
 
 
+def attn_res(log, field):
+    log.expect("Inkling AttnRes T=2 H=513 raw FP32 and normalized BF16 EXACT")
+    for t in (1, 8, 512):
+        log.expect(f"Inkling AttnRes T={t} H=2304 raw FP32 and normalized BF16 EXACT")
+        yield log.trial("Inkling AttnRes", f"T={t}", f"T={t}", 119, 6, field)
+    log.done()
+
+
 def cases(root=ROOT):
     log = Log(root, "inkling_route.txt")
     for t in (1, 8, 512):
@@ -94,12 +102,7 @@ def cases(root=ROOT):
         yield log.trial("Inkling router", f"T={t}", f"T={t}", 256, 6, "warp", exact=True)
     log.done()
 
-    log = Log(root, "attn_res.txt")
-    log.expect("Inkling AttnRes T=2 H=513 raw FP32 and normalized BF16 EXACT")
-    for t in (1, 8, 512):
-        log.expect(f"Inkling AttnRes T={t} H=2304 raw FP32 and normalized BF16 EXACT")
-        yield log.trial("Inkling AttnRes", f"T={t}", f"T={t}", 119, 6, "cached")
-    log.done()
+    yield from attn_res(Log(root, "attn_res.txt"), "cached")
 
     log = Log(root, "gdn.txt")
     for n, warp, compact in ((1,0,0), (2,1,1), (5,1,1), (8,1,1), (4,0,1),

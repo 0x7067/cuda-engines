@@ -17,6 +17,67 @@ full-vocabulary rows from the separate forced-history test.
 See [AttnRes](../proofs/AttnRes.lean) and [routing](../proofs/WarpRoute.lean)
 for the assumptions behind the transformations.
 
+## Screening AttnRes changes
+
+The [GPU Lab Inkling experiment](https://github.com/Dyluhn/gpu-lab/blob/main/docs/RADIANCE_RESULTS.md#inkling-2-mini-decode)
+used a different model build and GPU. We borrowed the practice of alternating
+timed runs. Both checks below use native Inkling binaries and Python 3.11+
+with no additional packages.
+
+For two through five sources, each of the eight warps writes one partial
+pair per source. A separate warp finishes each source using the same XOR
+partners and zero padding as the serial implementation. Two block barriers
+cover all sources. The softmax and mixture still consume them in order.
+
+The grouped path remains **opt-in**. On the 300 W RTX 3090, CUDA 13.2,
+the [119-launch graph](../proofs/baselines/attn-res/3090.txt) took
+446.384 → 361.552 µs at T=1, 459.968 → 374.368 µs at T=8 and
+2590.720 → 2343.824 µs at T=512 (medians). The AX RTX 3080 also
+passed all three shapes with 1.227×, 1.226× and 1.057× speedups.
+
+The [full-model comparison](../proofs/baselines/attn-res/greedy.json)
+against `c03f3ae` used the v3 pack on the same 3090 with context 4096,
+WHT-KV4+FP8 global KV, BF16 sliding attention and greedy decoding.
+All IDs and serial logit hashes matched. DSpark acceptance was identical
+across builds and rounds. Its timing advantage changed sign across run
+orders, so the candidate failed the combined speed check.
+
+| Policy | Baseline first (tok/s) | Candidate first (tok/s) |
+|---|---:|---:|
+| Serial | 120.62 → 122.01 | 119.37 → 121.23 |
+| DSpark | 134.91 → 134.16 | 131.24 → 132.20 |
+
+Both columns show baseline → candidate. On AX's RTX 3080, run the following after building and checking all engines
+with the sandbox CUDA root. The test compares FP32 and BF16 bytes, warms
+both graphs and times six alternating pairs of 119 launches. The command
+returns success only when the slowest grouped sample beats the fastest
+baseline for each of T=1, 8 and 512. Omit `--binary` to audit a saved capture.
+
+```sh
+python3 proofs/baselines/tune_attn_res.py /tmp/attn-res.txt --binary inkling/build/test_attn_res
+```
+
+On denguinho-server, build both drivers in fresh directories. Run from
+the repository root with the candidate checked out.
+
+```sh
+out=$(mktemp -d)
+mkdir "$out/base"
+git archive c03f3ae common inkling | tar -x -C "$out/base"
+make -C "$out/base/inkling" -j4 build/test_greedy
+NVCC_PREPEND_FLAGS=-DINKLING_GROUPED_ATTN_RES make -C inkling -j4 BUILD_DIR="$out/new" "$out/new/test_greedy"
+scripts/with-gpu python3 scripts/compare_inkling.py \
+    "$out/base/inkling/build/test_greedy" "$out/new/test_greedy" --out "$out/report.json"
+```
+
+The runner executes baseline, candidate, candidate, baseline sequentially.
+For each process it measures five rounds of Python, Portuguese and arithmetic
+prompts. Each round covers 164 decode transitions across the three prompts.
+The report includes all timings, prompt and output IDs, and hashes of the
+167 full-vocabulary FP32 rows replayed outside the timers. A pass requires
+identical IDs and serial logits plus higher median aggregate throughput
+for both serial and DSpark in both orders. The runner never installs a binary.
+
 ## Vision and prefill kernels
 
 The 23-layer vision encoder runs bidirectional attention in tiles of 64 queries and 32 keys per head. On an RTX 3090 (300 W, CUDA 13.2), median synchronized encode time over five runs fell from 83.57 ms to 23.03 ms with resident BF16 weights and a 640×640 RGB gradient (1,024 patches plus CLS). Minimum cosine similarity across the 256 output rows was 0.99695 against the previous encoder. These measurements exclude preprocessing, weight loading and text generation. The live Qwen4 worker remained resident.

@@ -1,4 +1,5 @@
 // AttnRes parity against e6c575f, before source and mixture caching.
+// --tune compares cached serial vs grouped reductions.
 // --bench times a graph of the 119 AttnRes launches per Inkling forward.
 #include "kernels.cuh"
 #include "weights.hpp"
@@ -187,7 +188,7 @@ std::vector<Call> schedule() {
     return calls;
 }
 
-void run(int T, int H, bool bench, bool racecheck) {
+void run(int T, int H, bool bench, bool racecheck, bool tune = false) {
     const size_t rows = size_t(T) * H;
     const size_t stride = rows + 17;  // detect assuming packed stack slices
     std::mt19937 rng(42);
@@ -215,9 +216,10 @@ void run(int T, int H, bool bench, bool racecheck) {
         B* norm = c.norm ? stack + 9 * stride : nullptr;
         B* y = c.norm ? reinterpret_cast<B*>(out[cached]) : nullptr;
         float* z = c.norm ? nullptr : out[cached];
-        if (cached) {
+        if (cached || tune) {
             inkling::launch_attn_res(stack, stride, c.sources - 1, last, add, q, c.queries,
-                                     norm, y, z, T, H, Config::RMS_NORM_EPS, stream);
+                                     norm, y, z, T, H, Config::RMS_NORM_EPS, stream,
+                                     tune ? cached : (racecheck || inkling::grouped_attn_res));
         } else {
             original<<<dim3(c.queries, T), 256, 0, stream>>>(
                 stack, stride, c.sources - 1, last, add, q, norm, y, z, T, H, Config::RMS_NORM_EPS);
@@ -296,8 +298,8 @@ void run(int T, int H, bool bench, bool racecheck) {
                 check(cudaEventSynchronize(end));
                 float ms;
                 check(cudaEventElapsedTime(&ms, start, end));
-                std::printf("T=%d pair=%d order=%d cached=%d launches=%zu us=%.6f\n",
-                            T, pair, order, cached, calls.size(), ms * 1000.0);
+                std::printf("T=%d pair=%d order=%d %s=%d launches=%zu us=%.6f\n",
+                            T, pair, order, tune ? "grouped" : "cached", cached, calls.size(), ms * 1000.0);
             }
             verify(calls.back());
         }
@@ -313,16 +315,20 @@ void run(int T, int H, bool bench, bool racecheck) {
 }  // namespace
 
 int main(int argc, char** argv) {
+    const bool tune = argc == 2 && std::strcmp(argv[1], "--tune") == 0;
     const bool bench = argc == 2 && std::strcmp(argv[1], "--bench") == 0;
     const bool racecheck = argc == 2 && std::strcmp(argv[1], "--racecheck") == 0;
-    if (argc != 1 && !bench && !racecheck) {
-        std::fprintf(stderr, "Usage: test_attn_res [--bench|--racecheck]\n");
+    if (argc != 1 && !bench && !racecheck && !tune) {
+        std::fprintf(stderr, "Usage: test_attn_res [--bench|--racecheck|--tune]\n");
         return 2;
     }
     if (racecheck) {
         run(1, Config::HIDDEN, false, true);
     } else {
         run(2, 513, false, false);
-        for (int T : {1, 8, 512}) run(T, Config::HIDDEN, bench, false);
+        for (int T : {1, 8, 512}) {
+            run(T, Config::HIDDEN, bench || tune, false, tune);
+            if (!bench && !tune) run(T, Config::HIDDEN, false, false, true);
+        }
     }
 }

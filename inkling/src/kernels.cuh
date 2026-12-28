@@ -57,6 +57,13 @@ void launch_rms_norm(const __nv_bfloat16* X, const __nv_bfloat16* W,
                      __nv_bfloat16* Y, int T, int H, float eps,
                      cudaStream_t stream);
 
+// Experimental until both serial and DSpark win in both run orders.
+#ifdef INKLING_GROUPED_ATTN_RES
+inline constexpr bool grouped_attn_res = true;
+#else
+inline constexpr bool grouped_attn_res = false;
+#endif
+
 // Block Attention Residuals (exact match to vllm/models/inkling2/nvidia/ops/attn_res.py):
 //   Sources: stack[0..n_stack-1] (each [T, H] BF16, strided by stack_stride),
 //            plus last ([T, H] BF16) + optional addend ([T, H] BF16).
@@ -70,7 +77,7 @@ void launch_attn_res(const __nv_bfloat16* stack, size_t stack_stride_elems, int 
                      const __nv_bfloat16* norm_w,
                      __nv_bfloat16* out_bf16, float* out_f32,
                      int T, int H, float eps,
-                     cudaStream_t stream);
+                     cudaStream_t stream, bool grouped = grouped_attn_res);
 
 // Loop message controller step 1: pair_rms_norm
 // dest: [dest_streams, T, H] FP32 (dest_streams == 1 broadcasts across S streams)

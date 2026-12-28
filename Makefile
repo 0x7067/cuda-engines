@@ -37,6 +37,8 @@ check: check-static tests
 	bash qwen4/tests/test_swift_profiles.sh
 	python3 -B qwen4/experiments/swift-gptq/test_heretic.py
 	python3 -B scripts/test_with_gpu.py
+	python3 -B scripts/test_compare_inkling.py
+	python3 -B proofs/baselines/test_tune_attn_res.py
 	./qwen/build/test_golden
 	./qwen/build/test_parsers
 	./qwen/build/test_kernels

@@ -888,7 +888,7 @@ __global__ void rms_norm_kernel(const __nv_bfloat16* __restrict__ X,
 
 // Block AttnRes: 1 block per (query_idx, token)
 // Matches vllm/models/inkling2/nvidia/ops/attn_res.py (normalize_values = true)
-template<int Sources = 0>
+template<int Sources, bool Grouped>
 __global__ void attn_res_kernel(
     const __nv_bfloat16* __restrict__ stack,
     size_t stack_stride_elems,
@@ -924,6 +924,11 @@ __global__ void attn_res_kernel(
     };
 
     float logits[MAX_SRC], inv_rms[MAX_SRC];
+    // Each source keeps the same XOR reduction tree. Give each a
+    // separate row so all sources can share the same two barriers.
+    __shared__ float2 partial[Grouped ? MAX_SRC : 1][8];
+    __shared__ float2 totals_by_source[Grouped ? MAX_SRC : 1];
+    const int warp = tid / 32, lane = tid % 32;
     float cache[MAX_SRC][COLS];
     #pragma unroll
     for (int n = 0; n < n_src; ++n) {
@@ -936,10 +941,30 @@ __global__ void attn_res_kernel(
             sq = fmaf(x, x, sq);
             dot = fmaf(q_ptr[d], x, dot);
         }
-        auto totals = cuda_engines::block_sum_pair<256>(sq, dot);
-        float rstd = rsqrt_approx(totals.x / static_cast<float>(H) + eps);
-        inv_rms[n] = rstd;
-        logits[n] = totals.y * rstd;
+        if constexpr (Grouped) {
+            float2 v = cuda_engines::warp_sum_pair(make_float2(sq, dot));
+            if (!lane) partial[n][warp] = v;
+        } else {
+            auto totals = cuda_engines::block_sum_pair<256>(sq, dot);
+            inv_rms[n] = rsqrt_approx(totals.x / static_cast<float>(H) + eps);
+            logits[n] = totals.y * inv_rms[n];
+        }
+    }
+    if constexpr (Grouped) {
+        static_assert(Sources > 0 && Sources <= 8);
+        __syncthreads();
+        if (warp < Sources) {
+            float2 v = cuda_engines::warp_sum_pair(
+                lane < 8 ? partial[warp][lane] : make_float2(0.f, 0.f));
+            if (!lane) totals_by_source[warp] = v;
+        }
+        __syncthreads();
+        #pragma unroll
+        for (int n = 0; n < Sources; ++n) {
+            auto totals = totals_by_source[n];
+            inv_rms[n] = rsqrt_approx(totals.x / static_cast<float>(H) + eps);
+            logits[n] = totals.y * inv_rms[n];
+        }
     }
 
     if (tid == 0) {
@@ -3800,11 +3825,19 @@ void launch_attn_res(const __nv_bfloat16* stack, size_t stack_stride_elems, int 
                      const __nv_bfloat16* norm_w,
                      __nv_bfloat16* out_bf16, float* out_f32,
                      int T, int H, float eps,
-                     cudaStream_t stream) {
+                     cudaStream_t stream, bool grouped) {
     if (T <= 0 || num_queries <= 0) return;
     dim3 grid(num_queries, T);
     auto launch = [&]<int Sources>() {
-        attn_res_kernel<Sources><<<grid, 256, 0, stream>>>(
+        if constexpr (Sources > 0) {
+            if (grouped) {
+                attn_res_kernel<Sources, true><<<grid, 256, 0, stream>>>(
+                    stack, stack_stride_elems, n_stack, last, addend, queries,
+                    norm_w, out_bf16, out_f32, T, H, eps);
+                return;
+            }
+        }
+        attn_res_kernel<Sources, false><<<grid, 256, 0, stream>>>(
             stack, stack_stride_elems, n_stack, last, addend, queries,
             norm_w, out_bf16, out_f32, T, H, eps);
     };
