@@ -97,6 +97,9 @@ attest to the clocks, integrity of the build machine or source of the files.
 - [GdnDot](GdnDot.lean) maps Qwen3.8 state cells to pairs, preserving the
   order of operations in normalization, both dot products and recurrent
   updates. The short path uses the MLP workspace before the MLP runs.
+  For each prepared row, 16 blocks normalize query/key pairs and one
+  block writes all 48 decay and beta pairs. The proof checks coverage
+  of the 4,192 floats and the bounds on both sets of writes.
   [GdnM1](GdnM1.lean) proves Qwen4's one-block head returns the same
   state and normalized output as the four-block schedule. Across 30
   layers this drops 3,840 completion atomics per single-token step.

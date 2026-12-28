@@ -8,6 +8,47 @@ uses deterministic compaction and renormalization. Older builds could
 select a different token set across identical runs. This changes some
 sampled outputs. See [the tie controls](../proofs/COVERAGE.md#sampling).
 
+## GDN preparation during verification
+
+For two through eight rows, the prepared recurrent path now uses 17 thread
+blocks per row. Sixteen normalize the query/key pairs once each, and one
+evaluates all 48 independent decay and beta pairs. The old kernel launched
+48 blocks per row and computed each normalization three times. Single-token
+decode bypasses this preparation.
+
+On AX's RTX 3080 (SM86, CUDA 13.2), six-row compact verification fell from
+17.557 to 16.960 μs per layer for preparation plus recurrence. This synthetic
+benchmark rotates six independent states over 48 calls per CUDA graph. In
+ten alternating pairs for each shape (compact T=2,4,5,6,8 and state updates
+T=2,8), the new graph won all 70 pairs. Output and compact or state buffers
+matched byte for byte. The preparation kernel used 19 registers per thread
+instead of 24 with zero spills. Reproduce from the repository root with
+`make -C qwen build/test_decode_exact` followed by
+`qwen/build/test_decode_exact --bench-prep`.
+
+On the 300 W RTX 3090 with CUDA 13.2 the [same test](../proofs/baselines/sm86/prep.txt)
+won 70 of 70 pairs. At six rows, median time fell from 16.480 to
+15.979 µs. The [Pi comparison](../proofs/baselines/sm86/pi.csv) used
+one resident W4A16 model, context 4096, WHT4, greedy MTP-5, no suffix
+and no prefix reuse. Each round sums decode time over four prompts
+with 64 output tokens each. All generated IDs matched serial greedy,
+draft counts stayed fixed and no verifier graphs were recaptured.
+
+The new kernel won 13 of 16 rounds, with a median throughput gain of
+0.097% or 1.934 ms saved per round. The eight interleaved baseline
+pairs differed by a median −0.003%. Individual prompt medians varied
+by order (+0.203% baseline first and −0.045% candidate first).
+
+A [balanced repeat](../proofs/baselines/sm86/pi-balanced.csv) ran
+each prompt in both directions, ABBA or BAAB, summing the two
+measurements per graph. The new path won seven of eight rounds
+(median +0.092%, pooled +0.026%). Including both experiments with
+equal weight per round, it won **20 of 24** with a median +0.092%
+versus +0.006% for the control. This is a small aggregate effect.
+Individual prompts still varied. In both files, `other=1` selects
+the new path, `other=2` selects a second baseline graph, and
+`first=0` starts with the baseline.
+
 ## Optimization checks
 
 The [matched-build tests](../proofs/baselines/SPEEDUPS.md) compare

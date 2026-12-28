@@ -260,9 +260,32 @@ static void check_cdf() {
     std::puts("Sampling CDF chunk, token, fallback and boundary draws: PASS");
 }
 
-// The pre-change four full-warp reductions, retained here only for matched
-// CUDA graph timings. The main tests independently check against T=1's CTA.
+// Keep the previous preparation and four full-warp reductions only for
+// matched graph timings. The main tests independently check against T=1's CTA.
 namespace qwen {
+__global__ void original_gdn_prepare_kernel(
+    const __nv_bfloat16* qkv, const __nv_bfloat16* gate_a, const __nv_bfloat16* gate_b,
+    const float* decay_weight, const float* bias, int stride, float* workspace) {
+    int head = blockIdx.x;
+    int step = blockIdx.y;
+    int index = threadIdx.x;
+    int key_head = head / 3;
+    const __nv_bfloat16* row = qkv + static_cast<int64_t>(step) * stride;
+    float query = bf16_to_f32(row[key_head * 128 + index]);
+    float key = bf16_to_f32(row[2048 + key_head * 128 + index]);
+    auto norms = cuda_engines::block_sum_pair<128>(query * query, key * key);
+    if (head % 3 == 0) {
+        workspace[step * 4192 + key_head * 128 + index] = query * rsqrtf(norms.x + 1e-6f) * 0.08838834764831845f;
+        workspace[step * 4192 + 2048 + key_head * 128 + index] = key * rsqrtf(norms.y + 1e-6f);
+    }
+    if (index == 0) {
+        float time_delta = bf16_to_f32(gate_a[step * 48 + head]) + bias[head];
+        float softplus = time_delta <= 20.0f ? log1pf(expf(time_delta)) : time_delta;
+        workspace[step * 4192 + 4096 + head] = expf(-expf(decay_weight[head]) * softplus);
+        workspace[step * 4192 + 4144 + head] = 1.0f / (1.0f + expf(-bf16_to_f32(gate_b[step * 48 + head])));
+    }
+}
+
 __global__ void original_gdn_warp_kernel(
     const __nv_bfloat16* __restrict__ qkv_conv,
     const float* __restrict__ workspace,
@@ -378,7 +401,7 @@ static void check_gdn_trees() {
     std::puts("GDN FP32 dot, query/key norms and edge cases EXACT");
 }
 
-static void benchmark_gdn() {
+static void benchmark_gdn(bool prep = false) {
     // Rotate six independent 3-MiB states through the graph, as a single
     // repeated layer fits in L2 on the 3090. Reuse one temporary workspace.
     constexpr int stride = 16384, launches = 48, layers = 6, cells = 48 * 128 * 128;
@@ -403,6 +426,9 @@ static void benchmark_gdn() {
              Case{1, false, false}, Case{2, true, true}, Case{5, true, true}, Case{8, true, true},
              Case{4, false, true}, Case{5, false, true}, Case{6, false, true},
              Case{2, false, false}, Case{8, false, false}}) {
+        // Isolate preparation by holding the downstream warp kernel fixed.
+        // Skip T=1 (no preparation) and the duplicate T=5 control.
+        if (prep && (rows == 1 || (rows == 5 && !old_warp))) continue;
         state.fill(0.5f, 79);
         reference_state.copy(state);
         cudaGraphExec_t exec[2]{};
@@ -421,11 +447,16 @@ static void benchmark_gdn() {
                 if (tuned) {
                     qwen::launch_gated_deltanet_recurrent(x, a, b, decay_weight.data, bias.data,
                         s, out, rows, d, k, dt, stream, stride, workspace.data);
-                } else if (old_warp) {
-                    qwen::gdn_prepare_decode_kernel<<<dim3(48, rows), 128, 0, stream>>>(
+                } else if (prep || old_warp) {
+                    qwen::original_gdn_prepare_kernel<<<dim3(48, rows), 128, 0, stream>>>(
                         x, a, b, decay_weight.data, bias.data, stride, workspace.data);
-                    qwen::original_gdn_warp_kernel<<<dim3(8, 48), 128, 0, stream>>>(
-                        x, workspace.data, s, out, rows, stride, d, k, dt);
+                    if (prep) {
+                        qwen::gated_deltanet_recurrent_warp_kernel<false><<<dim3(8, 48), 128, 0, stream>>>(
+                            x, nullptr, nullptr, nullptr, nullptr, s, out, workspace.data, rows, stride, d, k, dt);
+                    } else {
+                        qwen::original_gdn_warp_kernel<<<dim3(8, 48), 128, 0, stream>>>(
+                            x, workspace.data, s, out, rows, stride, d, k, dt);
+                    }
                 } else {
                     qwen::gated_deltanet_recurrent_kernel<<<dim3(8, 48), 128, 0, stream>>>(
                         x, a, b, decay_weight.data, bias.data, s, out, rows, stride, d, k, dt);
@@ -458,8 +489,9 @@ static void benchmark_gdn() {
                 reference_state.equal(state, state.count, "GDN graph state");
             }
             if (pair) for (int order = 0; order < 2; ++order)
-                std::printf("gdn rows=%d old_warp=%d compact=%d pair=%d order=%d tuned=%d calls=%d us=%.6f EXACT\n",
-                            rows, old_warp, compact, pair, order, (pair + order) % 2, launches, us[order]);
+                std::printf("%s rows=%d old_warp=%d compact=%d pair=%d order=%d tuned=%d calls=%d us=%.6f EXACT\n",
+                            prep ? "gdn_prep" : "gdn", rows, prep ? 0 : old_warp, compact, pair, order,
+                            (pair + order) % 2, launches, us[order]);
         }
         for (auto graph : exec) check(cudaGraphExecDestroy(graph));
     }
@@ -558,6 +590,7 @@ static void check_gdn_recurrent(bool racecheck) {
 }
 
 int main(int argc, char** argv) {
+    if (argc == 2 && !std::strcmp(argv[1], "--bench-prep")) { benchmark_gdn(true); return 0; }
     if (argc == 2 && !std::strcmp(argv[1], "--bench-gdn")) { benchmark_gdn(); return 0; }
     if (argc == 2 && !std::strcmp(argv[1], "--cdf")) { check_cdf(); return 0; }
     if (argc == 2 && !std::strcmp(argv[1], "--racecheck")) {

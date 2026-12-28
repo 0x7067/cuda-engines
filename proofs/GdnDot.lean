@@ -212,23 +212,24 @@ theorem workspace_bounds {rows t head : Nat} (size : rows ≤ 8)
   dsimp only
   omega
 
--- gdn_prepare_decode_kernel assigns each query/key cell to thread i in
--- exactly one of three value heads. Thread zero of every head writes its
--- own decay and beta. Slots can start with arbitrary stale MLP results.
+-- Blocks 0..15 prepare one query/key pair each. Threads 0..47 of
+-- block 16 write decay and beta. The scratch may contain stale MLP data.
 theorem prepared_cell {offset : Nat} (inRow : offset < 4192) :
-    (∃ h i, h < 48 ∧ h % 3 = 0 ∧ i < 128 ∧
-      (offset = h/3 * 128 + i ∨ offset = 2048 + h/3 * 128 + i)) ∨
+    (∃ h i, h < 16 ∧ i < 128 ∧
+      (offset = h * 128 + i ∨ offset = 2048 + h * 128 + i)) ∨
     (∃ h, h < 48 ∧ (offset = 4096 + h ∨ offset = 4144 + h)) := by
   by_cases h : offset < 4096
-  · exact .inl ⟨offset % 2048 / 128 * 3, offset % 128, by omega⟩
+  · exact .inl ⟨offset % 2048 / 128, offset % 128, by omega⟩
   · exact .inr ⟨(offset - 4096) % 48, by omega⟩
 
-theorem writer {h i : Nat} (head : h < 48) (owns : h % 3 = 0) (col : i < 128) :
-    let q := h / 3 * 128 + i
-    q < 2048 ∧ q / 128 * 3 = h ∧ q % 128 = i ∧
-    2048 + q < 4096 ∧ 4096 + h < 4144 ∧ 4144 + h < 4192 := by
+theorem writer {h i : Nat} (head : h < 16) (col : i < 128) :
+    let q := h * 128 + i
+    q < 2048 ∧ q / 128 = h ∧ q % 128 = i ∧ 2048 + q < 4096 := by
   dsimp only
   omega
+
+theorem gate_writer {h : Nat} (head : h < 48) :
+    h / 3 < 16 ∧ 4096 + h < 4144 ∧ 4144 + h < 4192 := by omega
 
 -- Each producer overwrites the prefix that its immediate consumer sees.
 -- The launches use one CUDA stream. In stream order the consumer finishes

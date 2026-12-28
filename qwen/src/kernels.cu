@@ -1438,27 +1438,29 @@ __global__ void gated_deltanet_recurrent_kernel(
     }
 }
 
+// The 48 value heads share 16 query/key pairs. Normalize each pair
+// once and evaluate all independent gates concurrently in the last CTA.
 __global__ void gdn_prepare_decode_kernel(
     const __nv_bfloat16* qkv, const __nv_bfloat16* gate_a, const __nv_bfloat16* gate_b,
     const float* decay_weight, const float* bias, int stride, float* workspace) {
-    int head = blockIdx.x;
+    int key_head = blockIdx.x;
     int step = blockIdx.y;
     int index = threadIdx.x;
-    int key_head = head / 3;
-    const __nv_bfloat16* row = qkv + static_cast<int64_t>(step) * stride;
-    float query = bf16_to_f32(row[key_head * 128 + index]);
-    float key = bf16_to_f32(row[2048 + key_head * 128 + index]);
-    auto norms = cuda_engines::block_sum_pair<128>(query * query, key * key);
-    if (head % 3 == 0) {
-        workspace[step * 4192 + key_head * 128 + index] = query * rsqrtf(norms.x + 1e-6f) * 0.08838834764831845f;
-        workspace[step * 4192 + 2048 + key_head * 128 + index] = key * rsqrtf(norms.y + 1e-6f);
-    }
-    if (index == 0) {
+    if (key_head == 16) {
+        if (index >= 48) return;
+        int head = index;
         float time_delta = bf16_to_f32(gate_a[step * 48 + head]) + bias[head];
         float softplus = time_delta <= 20.0f ? log1pf(expf(time_delta)) : time_delta;
         workspace[step * 4192 + 4096 + head] = expf(-expf(decay_weight[head]) * softplus);
         workspace[step * 4192 + 4144 + head] = 1.0f / (1.0f + expf(-bf16_to_f32(gate_b[step * 48 + head])));
+        return;
     }
+    const __nv_bfloat16* row = qkv + static_cast<int64_t>(step) * stride;
+    float query = bf16_to_f32(row[key_head * 128 + index]);
+    float key = bf16_to_f32(row[2048 + key_head * 128 + index]);
+    auto norms = cuda_engines::block_sum_pair<128>(query * query, key * key);
+    workspace[step * 4192 + key_head * 128 + index] = query * rsqrtf(norms.x + 1e-6f) * 0.08838834764831845f;
+    workspace[step * 4192 + 2048 + key_head * 128 + index] = key * rsqrtf(norms.y + 1e-6f);
 }
 
 // A half-warp owns two complete value rows. Within each 32-column group,
@@ -1617,7 +1619,7 @@ void launch_gated_deltanet_recurrent(
     }
     if (T > 1 && T <= 8 && workspace && aligned(ssm_state) && aligned(workspace) &&
         (!compact_decay || aligned(compact_knorm))) {
-        gdn_prepare_decode_kernel<<<dim3(48, T), 128, 0, s>>>(
+        gdn_prepare_decode_kernel<<<dim3(17, T), 128, 0, s>>>(
             qkv_conv, a, b, A_log, dt_bias, qkv_stride, workspace);
         gated_deltanet_recurrent_warp_kernel<false><<<dim3(8, 48), 128, 0, s>>>(
             qkv_conv, nullptr, nullptr, nullptr, nullptr, ssm_state, core_out,
