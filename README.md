@@ -16,8 +16,9 @@ All three HTTP servers answer `GET /` and `GET /health` with HTTP 200 and `{"sta
 
 The [Inkling AttnRes tuning run](inkling/README.md#screening-attnres-changes)
 cut the 3090 single-row kernel schedule by 19% with exact outputs. Serial
-decode improved 1.15–1.56%. DSpark results varied by run order, so the
-grouped implementation stays opt-in.
+decode improved 1.15–1.56%. In 32 paired rounds on one resident model, grouped AttnRes
+improved greedy DSpark throughput by a median 0.41%. Inkling now uses it
+for all two- through five-source projections at the model’s hidden width.
 
 ## Which speedups preserve the result?
 

@@ -29,7 +29,9 @@ pair per source. A separate warp finishes each source using the same XOR
 partners and zero padding as the serial implementation. Two block barriers
 cover all sources. The softmax and mixture still consume them in order.
 
-The grouped path remains **opt-in**. On the 300 W RTX 3090, CUDA 13.2,
+Inkling uses grouped reductions automatically at width 2304 for two to
+five sources. Other shapes keep the generic kernel. On the 300 W RTX 3090
+with CUDA 13.2,
 the [119-launch graph](../proofs/baselines/attn-res/3090.txt) took
 446.384 → 361.552 µs at T=1, 459.968 → 374.368 µs at T=8 and
 2590.720 → 2343.824 µs at T=512 (medians). The AX RTX 3080 also
@@ -47,7 +49,26 @@ orders, so the candidate failed the combined speed check.
 | Serial | 120.62 → 122.01 | 119.37 → 121.23 |
 | DSpark | 134.91 → 134.16 | 131.24 → 132.20 |
 
-Both columns show baseline → candidate. On AX's RTX 3080, run the following after building and checking all engines
+Both columns show baseline → candidate. The four process medians increased
+in chronological order, so the first build in each pair had an advantage.
+
+A [follow-up on the same 3090](../proofs/baselines/attn-res/dspark.csv)
+kept one model resident and alternated warmed DSpark graphs on adjacent
+requests. Grouped AttnRes won **32 of 32 three-prompt rounds** with a median
+throughput gain of **0.409%**. The median saving was 4.999 ms per round,
+close to the 4.965 ms predicted by 58 verification steps × 85.600 µs.
+Two independent baseline graphs differed by a median 0.022% over 16 rounds.
+Every request matched the saved IDs, finish reason and draft counts.
+
+In the CSV, `other=1` is grouped and `other=2` is the second baseline.
+`first=0` means baseline first. Prompt indices 0–2 denote Python, Portuguese
+and arithmetic. For each pair index, sum each time column over all three
+prompts and compute `100 * (base_ms / other_ms - 1)` before taking the
+median for each comparison. This test isolated the decode graph and kept
+prefill fixed. It informed the promotion after the separate-process check
+above proved sensitive to timing drift.
+
+On AX's RTX 3080, run the following after building and checking all engines
 with the sandbox CUDA root. The test compares FP32 and BF16 bytes, warms
 both graphs and times six alternating pairs of 119 launches. The command
 returns success only when the slowest grouped sample beats the fastest
@@ -65,7 +86,7 @@ out=$(mktemp -d)
 mkdir "$out/base"
 git archive c03f3ae common inkling | tar -x -C "$out/base"
 make -C "$out/base/inkling" -j4 build/test_greedy
-NVCC_PREPEND_FLAGS=-DINKLING_GROUPED_ATTN_RES make -C inkling -j4 BUILD_DIR="$out/new" "$out/new/test_greedy"
+make -C inkling -j4 BUILD_DIR="$out/new" "$out/new/test_greedy"
 scripts/with-gpu python3 scripts/compare_inkling.py \
     "$out/base/inkling/build/test_greedy" "$out/new/test_greedy" --out "$out/report.json"
 ```

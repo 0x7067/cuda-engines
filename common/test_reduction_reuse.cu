@@ -129,9 +129,12 @@ void exercise() {
     inkling::launch_pair_rms_norm(dest.ptr, 1, msg.ptr, out.ptr, 1, 1, h, 1e-6f, nullptr);
     out.expect(0, h, 1);
     out.expect(h, h, -1);
-    inkling::attn_res_kernel<<<1,256>>>(stack.ptr, h, 2, last.ptr, nullptr, queries.ptr,
-                                        nullptr, nullptr, mixed.ptr, 1, h, 1e-6f);
-    mixed.expect(0, h, 1, 2e-5f);
+    // Exercise grouped reductions and the generic path that reuses scratch.
+    for (int width : {h, h - 1}) {
+        inkling::launch_attn_res(stack.ptr, h, 2, last.ptr, nullptr, queries.ptr, 1,
+                                 nullptr, nullptr, mixed.ptr, 1, width, 1e-6f, nullptr);
+        mixed.expect(0, width, 1, 2e-5f);
+    }
     // K/V convolution reuses the norm scratch for each time step.
     constexpr int rows = 8;
     using C = inkling::InklingConfig;

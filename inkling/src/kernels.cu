@@ -3819,28 +3819,8 @@ void launch_rms_norm(const __nv_bfloat16* X, const __nv_bfloat16* W,
     rms_norm_kernel<<<T, 256, 0, stream>>>(X, W, Y, H, eps);
 }
 
-void launch_attn_res(const __nv_bfloat16* stack, size_t stack_stride_elems, int n_stack,
-                     const __nv_bfloat16* last, const __nv_bfloat16* addend,
-                     const float* queries, int num_queries,
-                     const __nv_bfloat16* norm_w,
-                     __nv_bfloat16* out_bf16, float* out_f32,
-                     int T, int H, float eps,
-                     cudaStream_t stream, bool grouped) {
-    if (T <= 0 || num_queries <= 0) return;
-    dim3 grid(num_queries, T);
-    auto launch = [&]<int Sources>() {
-        if constexpr (Sources > 0) {
-            if (grouped) {
-                attn_res_kernel<Sources, true><<<grid, 256, 0, stream>>>(
-                    stack, stack_stride_elems, n_stack, last, addend, queries,
-                    norm_w, out_bf16, out_f32, T, H, eps);
-                return;
-            }
-        }
-        attn_res_kernel<Sources, false><<<grid, 256, 0, stream>>>(
-            stack, stack_stride_elems, n_stack, last, addend, queries,
-            norm_w, out_bf16, out_f32, T, H, eps);
-    };
+template<class Launch>
+static void dispatch_attn_res(int H, int n_stack, Launch launch) {
     if (H == InklingConfig::HIDDEN) {
         switch (n_stack) {
             case 1: return launch.template operator()<2>();
@@ -3850,6 +3830,23 @@ void launch_attn_res(const __nv_bfloat16* stack, size_t stack_stride_elems, int 
         }
     }
     launch.template operator()<0>();
+}
+
+void launch_attn_res(const __nv_bfloat16* stack, size_t stack_stride_elems, int n_stack,
+                     const __nv_bfloat16* last, const __nv_bfloat16* addend,
+                     const float* queries, int num_queries,
+                     const __nv_bfloat16* norm_w,
+                     __nv_bfloat16* out_bf16, float* out_f32,
+                     int T, int H, float eps,
+                     cudaStream_t stream) {
+    if (T <= 0 || num_queries <= 0) return;
+    dim3 grid(num_queries, T);
+    auto launch = [&]<int Sources>() {
+        attn_res_kernel<Sources, (Sources != 0)><<<grid, 256, 0, stream>>>(
+            stack, stack_stride_elems, n_stack, last, addend, queries,
+            norm_w, out_bf16, out_f32, T, H, eps);
+    };
+    dispatch_attn_res(H, n_stack, launch);
 }
 
 void launch_pair_rms_norm(const float* dest, int dest_streams,

@@ -29,7 +29,12 @@ $(BUILD_DIR)/safetensors.o: src/safetensors.cpp src/safetensors.hpp src/json.hpp
 $(BUILD_DIR)/http_server.o: src/http_server.cpp ../common/stream_writer.hpp ../common/http_clients.hpp src/http_server.hpp src/json.hpp ../common/json.hpp src/parsers.hpp src/model.hpp src/tokenizer.hpp src/vision.hpp | $(BUILD_DIR)
 	$(CXX) $(CXXFLAGS) -I$(CUDA_ROOT)/targets/x86_64-linux/include -c $< -o $@
 
-$(BUILD_DIR)/kernels.o: src/kernels.cu src/kernels.cuh src/bf16_gemm.cuh ../common/bf16_tile.cuh src/weights.hpp src/gumbel.cuh src/nvfp4.cuh ../common/wht4.cuh ../common/paired_sum.cuh | $(BUILD_DIR)
+KERNEL_DEPS := src/kernels.cu src/kernels.cuh src/bf16_gemm.cuh ../common/bf16_tile.cuh src/weights.hpp src/gumbel.cuh src/nvfp4.cuh ../common/wht4.cuh ../common/paired_sum.cuh
+
+$(BUILD_DIR)/test_attn_res: tests/test_attn_res.cu $(KERNEL_DEPS) | $(BUILD_DIR)
+	$(NVCC) $(NVCCFLAGS) -Isrc $< -o $@ $(LDFLAGS)
+
+$(BUILD_DIR)/kernels.o: $(KERNEL_DEPS) | $(BUILD_DIR)
 	$(NVCC) $(NVCCFLAGS) -c $< -o $@
 
 $(BUILD_DIR)/vision.o: src/vision.cu src/vision.hpp src/kernels.cuh src/safetensors.hpp ../common/vision_preprocess.hpp ../common/vision_linear.cuh ../common/bf16_tile.cuh src/vision_attention.cuh third_party/stb_image.h | $(BUILD_DIR)
@@ -59,13 +64,13 @@ $(BUILD_DIR)/test_loader: tests/test_loader.cpp $(BUILD_DIR)/safetensors.o | $(B
 $(BUILD_DIR)/test_dspark_verify: tests/test_dspark_verify.cpp src/dspark_verify.hpp | $(BUILD_DIR)
 	$(CXX) $(CXXFLAGS) -Isrc $< -o $@
 
-$(BUILD_DIR)/test_reduction_reuse: ../common/test_reduction_reuse.cu src/kernels.cu src/kernels.cuh src/bf16_gemm.cuh ../common/bf16_tile.cuh src/weights.hpp src/gumbel.cuh src/nvfp4.cuh src/weights.hpp ../common/wht4.cuh ../common/paired_sum.cuh | $(BUILD_DIR)
+$(BUILD_DIR)/test_reduction_reuse: ../common/test_reduction_reuse.cu $(KERNEL_DEPS) | $(BUILD_DIR)
 	$(NVCC) $(NVCCFLAGS) -lineinfo $< -o $@ $(LDFLAGS)
 
 $(BUILD_DIR)/test_norm_reuse: tests/test_norm_reuse.cu src/vision.cu src/vision.hpp src/kernels.cuh src/safetensors.hpp third_party/stb_image.h $(BUILD_DIR)/kernels.o $(BUILD_DIR)/safetensors.o ../common/vision_preprocess.hpp ../common/vision_linear.cuh ../common/bf16_tile.cuh src/vision_attention.cuh | $(BUILD_DIR)
 	$(NVCC) $(NVCCFLAGS) -lineinfo -Isrc $< $(filter %.o,$^) -o $@ $(LDFLAGS)
 
-$(BUILD_DIR)/test_route $(BUILD_DIR)/test_attn_res $(BUILD_DIR)/test_markov $(BUILD_DIR)/test_experts $(BUILD_DIR)/test_linear $(BUILD_DIR)/test_attention_replay: $(BUILD_DIR)/%: tests/%.cu $(BUILD_DIR)/kernels.o | $(BUILD_DIR)
+$(BUILD_DIR)/test_route $(BUILD_DIR)/test_markov $(BUILD_DIR)/test_experts $(BUILD_DIR)/test_linear $(BUILD_DIR)/test_attention_replay: $(BUILD_DIR)/%: tests/%.cu $(BUILD_DIR)/kernels.o | $(BUILD_DIR)
 	$(NVCC) $(NVCCFLAGS) -Isrc $^ -o $@ $(LDFLAGS)
 
 $(BUILD_DIR)/test_arena_upload: ../common/test_arena_upload.cu ../common/arena_upload.hpp | $(BUILD_DIR)

@@ -1,9 +1,8 @@
 // AttnRes parity against e6c575f, before source and mixture caching.
 // --tune compares cached serial vs grouped reductions.
 // --bench times a graph of the 119 AttnRes launches per Inkling forward.
-#include "kernels.cuh"
-#include "weights.hpp"
-#include "../../common/paired_sum.cuh"
+// Instantiate the cached serial control only in this test binary.
+#include "kernels.cu"
 
 #include <algorithm>
 #include <cmath>
@@ -216,10 +215,14 @@ void run(int T, int H, bool bench, bool racecheck, bool tune = false) {
         B* norm = c.norm ? stack + 9 * stride : nullptr;
         B* y = c.norm ? reinterpret_cast<B*>(out[cached]) : nullptr;
         float* z = c.norm ? nullptr : out[cached];
-        if (cached || tune) {
+        if (cached) {
             inkling::launch_attn_res(stack, stride, c.sources - 1, last, add, q, c.queries,
-                                     norm, y, z, T, H, Config::RMS_NORM_EPS, stream,
-                                     tune ? cached : (racecheck || inkling::grouped_attn_res));
+                                     norm, y, z, T, H, Config::RMS_NORM_EPS, stream);
+        } else if (tune) {
+            inkling::dispatch_attn_res(H, c.sources - 1, [&]<int Sources>() {
+                inkling::attn_res_kernel<Sources, false><<<dim3(c.queries, T), 256, 0, stream>>>(
+                    stack, stride, c.sources - 1, last, add, q, norm, y, z, T, H, Config::RMS_NORM_EPS);
+            });
         } else {
             original<<<dim3(c.queries, T), 256, 0, stream>>>(
                 stack, stride, c.sources - 1, last, add, q, norm, y, z, T, H, Config::RMS_NORM_EPS);
