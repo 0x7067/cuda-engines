@@ -1,0 +1,96 @@
+#include "slots.hpp"
+#include <cassert>
+#include <thread>
+
+int main() {
+    NemoQueue<int> q;
+    q.submit("GEN 100 rid=21 1,2,3");
+    auto first = q.take();
+    assert(first->rid == "21" && !q.contended());
+    assert(!q.should_yield_decode(100, 512));
+    first->saved = std::make_unique<int>(99);
+    q.submit("GEN 100 rid=22 1,2,3");
+    assert(q.contended());
+    assert(!q.should_yield_decode(100, 47) && q.should_yield_decode(100, 48));
+    assert(!q.should_yield_decode(16384, 191) && q.should_yield_decode(16384, 192));
+    assert(!q.should_yield_decode(131072, 383) && q.should_yield_decode(131072, 384));
+    q.yield(first);
+    auto second = q.take();
+    assert(second->rid == "22" && !second->saved);
+    q.submit("STOP 21");
+    assert(first->cancelled && !second->cancelled);
+    assert(*q.take()->saved == 99);
+    q.submit("GEN 128 temp=0 1,2,3");
+    auto solo = q.take();
+    q.submit("STOP");
+    assert(solo->rid.empty() && solo->cancelled);
+    q.submit("GEN 8 rid=31 1,2");
+    std::thread reader([&] { q.close(); });
+    assert(q.take()->rid == "31");
+    assert(!q.take());
+    reader.join();
+    NemoQueue<int> abort;
+    abort.submit("GEN 8 rid=41 1,2");
+    auto active = abort.take();
+    abort.submit("GEN 8 rid=42 1,2");
+    abort.close(true);
+    assert(active->cancelled && !abort.take());
+    NemoQueue<int> group;
+    group.submit("GEN 10 rid=1 1");
+    auto a = group.take();
+    group.track(0, a);
+    group.submit("GEN 10 rid=2 2");
+    auto b = group.take();
+    group.track(1, b);
+    group.submit("GEN 10 rid=3 3");
+    auto c = group.take();
+    group.track(2, c);
+    group.submit("STOP 2");
+    assert(!a->cancelled && b->cancelled && !c->cancelled);
+    group.track(1, {});
+    group.close(true);
+    assert(a->cancelled && c->cancelled);
+    // Prefill preemption + cancellation during prefill
+    NemoQueue<int> pq;
+    pq.submit("GEN 64 rid=51 1,2,3,4,5");
+    auto long_job = pq.take();
+    pq.submit("GEN 32 rid=52 6,7");
+    assert(pq.contended());
+    long_job->prompt_ids = {1, 2, 3, 4, 5};
+    long_job->prompt = 260259;
+    long_job->prefill_done = 3;
+    long_job->prefill_paused = true;
+    long_job->mtp_was_live = true;
+    long_job->prefill_have_prev = false;
+    long_job->saved = std::make_unique<int>(77);
+    pq.yield(long_job);
+    auto short_job = pq.take();
+    assert(short_job->rid == "52" && !short_job->prefill_paused);
+    assert(!pq.should_yield_decode(100, 383) && pq.should_yield_decode(100, 384));
+    // A new third client should not wait through a 384-token extension.
+    pq.submit("GEN 32 rid=53 8,9");
+    assert(pq.should_yield_decode(100, 48));
+    short_job->emitted = 48;
+    pq.yield(short_job);
+    auto active_long = pq.take();
+    assert(active_long == long_job);
+    pq.yield(active_long);
+    auto new_job = pq.take();
+    assert(new_job->rid == "53");
+    assert(!pq.should_yield_decode(100, 383) && pq.should_yield_decode(100, 384));
+    new_job->emitted = 384;
+    pq.yield(new_job);
+    assert(pq.take() == short_job);
+    pq.yield(short_job);
+    pq.submit("STOP 51");
+    assert(pq.should_yield_decode(100, 48));
+    auto resumed_long = pq.take();
+    assert(resumed_long->rid == "51" && resumed_long->prefill_paused && resumed_long->prefill_done == 3);
+    assert(resumed_long->prompt_ids.size() == 5 && resumed_long->mtp_was_live && *resumed_long->saved == 77);
+    assert(resumed_long->cancelled && !short_job->cancelled);
+    auto third = pq.take();
+    assert(third->rid == "53" && !third->cancelled && !third->saved);
+    pq.submit("STOP 53");
+    assert(third->cancelled && !short_job->cancelled && pq.take() == short_job);
+    std::puts("NCX queue, prefill preemption, cancellation and shutdown PASS");
+}

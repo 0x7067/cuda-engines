@@ -1,0 +1,1251 @@
+--- a/engine/src/nemochonk/nc_kernels.cu
++++ b/engine/src/nemochonk/nc_kernels.cu
+@@ -1139,7 +1139,7 @@
+ template <typename OutT>
+ static bool try_launch_bf16_tc(const __nv_bfloat16* A, const __nv_bfloat16* W,
+                                OutT* C, int M, int N, int K, cudaStream_t stream) {
+-    if (!nc_bf16_tc_enabled() || M < 1 || M > 16 || (N & 15) != 0 || (K & 63) != 0) return false;
++    if (!nc_bf16_tc_enabled() || M < 1 || M > 16 || N <= 0 || (K & 63) != 0) return false;
+     if (((reinterpret_cast<uintptr_t>(A) | reinterpret_cast<uintptr_t>(W)) & 15) != 0) return false;
+     const int blocks = (N + 15) / 16;
+     if (N <= 768 && K >= 2048) {
+--- a/engine/src/nemochonk/ncx/ncx_kernels.hpp
++++ b/engine/src/nemochonk/ncx/ncx_kernels.hpp
+@@ -195,6 +195,19 @@
+     int32_t n_tiles;  // active 32-row tiles in proxy head
+     int32_t pad;
+ };
++struct MtpRingBatch {
++    int8_t* kc[12];
++    int8_t* vc[12];
++    float* ks[12];
++    float* vs[12];
++    int32_t pos[12];
++    int32_t pos_lo[12];
++};
++struct MtpProxyBatch {
++    const int32_t* ctx_vocab[3];
++    const uint4* ctx_codes[3];
++    const __half2* ctx_scales[3];
++};
+ struct MtpActBlk32 {
+     int32_t qw[8];    // 32 symmetric int8 quantized activations
+     float d;          // amax / 127
+@@ -243,6 +256,19 @@
+                            int n_tiles, float* d_x_rot, MtpActBlk32* d_act_blk,
+                            float* d_tile_m, float* d_tile_z, float* d_cand_val, int32_t* d_cand_row,
+                            MtpProxyResult* d_out, cudaStream_t st);
++void launch_mtp_kv_ring_append_batch(const __nv_bfloat16* k, const __nv_bfloat16* v,
++                                     const MtpRingBatch* d_batch, int N, int W_mtp, cudaStream_t st);
++void launch_mtp_mqa_ring_batch(const __nv_bfloat16* q, const MtpRingBatch* d_batch,
++                               int N, int W_mtp, int n_splits,
++                               float* split_o, float* split_ml, __nv_bfloat16* out, cudaStream_t st);
++void launch_mtp_proxy_head_batch(const __nv_bfloat16* x, int N, bool fwht,
++                                 const MtpLmHeadView& lm,
++                                 const int32_t* base_vocab, const uint4* base_codes, const __half2* base_scales,
++                                 int base_tiles, int ctx_tiles,
++                                 const MtpProxyBatch* d_pbatch,
++                                 float* d_x_rot, MtpActBlk32* d_act_blk,
++                                 float* d_tile_m, float* d_tile_z, float* d_cand_val, int32_t* d_cand_row,
++                                 MtpProxyResult* d_out, cudaStream_t st);
+ 
+ struct LogitCand { int32_t id; float val; };
+ void launch_filter_logits(const float* logits, int vocab, const float* d_max_val, float offset, int32_t* d_cnt,
+--- a/engine/src/nemochonk/ncx/ncx_kernels.cu
++++ b/engine/src/nemochonk/ncx/ncx_kernels.cu
+@@ -910,7 +910,7 @@
+ #if !defined(STRATA_USE_HIP)
+     // P15: FP64 summation on prefill (T > 8) makes forward() and prefill_super() bit-identical regardless of VRAM pool order;
+     // decode/verify (T <= 8) keeps exact FP32 summation.
+-    if (T > 8) k_expert_combine_f64<<<T, 256, 0, st>>>(y, wts, K10, z_out);
++    if (T > 12) k_expert_combine_f64<<<T, 256, 0, st>>>(y, wts, K10, z_out);
+     else       k_expert_combine<<<T, 256, 0, st>>>(y, wts, K10, z_out);
+ #else
+     k_expert_combine<<<T, 256, 0, st>>>(y, wts, K10, z_out);
+@@ -2330,7 +2330,7 @@
+     }
+ #else
+     static const int iq_fp32 = std::getenv("NCX_IQ_FP32") ? std::atoi(std::getenv("NCX_IQ_FP32")) : 0;
+-    if (!iq_fp32 && M >= 1 && M <= 8 && K <= 12288 && (K & 255) == 0) {
++    if (!iq_fp32 && M >= 1 && M <= 16 && K <= 12288 && (K & 255) == 0) {
+         iqtrunk::launch_gemv_iq_q8_impl<__nv_bfloat16>(code, raw, x, M, N, K, act, cs, y, st);
+         return;
+     }
+@@ -2345,7 +2345,7 @@
+     if (hip_iq_on && hipiq::launch_gemv_iq_hip<false, float>(code, raw, x, M, N, K, 0.0f, y, st)) return;
+ #else
+     static const int iq_fp32 = std::getenv("NCX_IQ_FP32") ? std::atoi(std::getenv("NCX_IQ_FP32")) : 0;
+-    if (!iq_fp32 && M >= 1 && M <= 8 && K <= 12288 && (K & 255) == 0) {
++    if (!iq_fp32 && M >= 1 && M <= 16 && K <= 12288 && (K & 255) == 0) {
+         iqtrunk::launch_gemv_iq_q8_impl<float>(code, raw, x, M, N, K, false, 0.0f, y, st);
+         return;
+     }
+--- a/engine/src/nemochonk/ncx/ncx_iq_trunk.cuh
++++ b/engine/src/nemochonk/ncx/ncx_iq_trunk.cuh
+@@ -140,12 +140,19 @@
+ inline void dispatch_mt(const uint8_t* raw, const int8_t* xq, const float2* xd,
+                         int M, int N, int K, int ld_y, int col_off, OutT* y, cudaStream_t st) {
+     const dim3 grid((N + 7) / 8);
+-    if (M == 1)      ncpdl::launch(k_gemv_iq_q8<CODE, 1, OutT>, grid, dim3(256), 0, st, raw, xq, xd, M, N, K, ld_y, col_off, y);
+-    else if (M == 2) ncpdl::launch(k_gemv_iq_q8<CODE, 2, OutT>, grid, dim3(256), 0, st, raw, xq, xd, M, N, K, ld_y, col_off, y);
+-    else if (M == 3) ncpdl::launch(k_gemv_iq_q8<CODE, 3, OutT>, grid, dim3(256), 0, st, raw, xq, xd, M, N, K, ld_y, col_off, y);
+-    else if (M == 4) ncpdl::launch(k_gemv_iq_q8<CODE, 4, OutT>, grid, dim3(256), 0, st, raw, xq, xd, M, N, K, ld_y, col_off, y);
+-    else if (M == 5) ncpdl::launch(k_gemv_iq_q8<CODE, 5, OutT>, grid, dim3(256), 0, st, raw, xq, xd, M, N, K, ld_y, col_off, y);
+-    else             ncpdl::launch(k_gemv_iq_q8<CODE, 8, OutT>, grid, dim3(256), 0, st, raw, xq, xd, M, N, K, ld_y, col_off, y);
++    const int nb32 = K >> 5;
++    for (int m0 = 0; m0 < M; m0 += 8) {
++        const int mc = (M - m0 < 8) ? (M - m0) : 8;
++        const int8_t* xqm = xq + (size_t)m0 * K;
++        const float2* xdm = xd + (size_t)m0 * nb32;
++        OutT* ym = y + (size_t)m0 * ld_y;
++        if (mc == 1)      ncpdl::launch(k_gemv_iq_q8<CODE, 1, OutT>, grid, dim3(256), 0, st, raw, xqm, xdm, mc, N, K, ld_y, col_off, ym);
++        else if (mc == 2) ncpdl::launch(k_gemv_iq_q8<CODE, 2, OutT>, grid, dim3(256), 0, st, raw, xqm, xdm, mc, N, K, ld_y, col_off, ym);
++        else if (mc == 3) ncpdl::launch(k_gemv_iq_q8<CODE, 3, OutT>, grid, dim3(256), 0, st, raw, xqm, xdm, mc, N, K, ld_y, col_off, ym);
++        else if (mc == 4) ncpdl::launch(k_gemv_iq_q8<CODE, 4, OutT>, grid, dim3(256), 0, st, raw, xqm, xdm, mc, N, K, ld_y, col_off, ym);
++        else if (mc == 5) ncpdl::launch(k_gemv_iq_q8<CODE, 5, OutT>, grid, dim3(256), 0, st, raw, xqm, xdm, mc, N, K, ld_y, col_off, ym);
++        else              ncpdl::launch(k_gemv_iq_q8<CODE, 8, OutT>, grid, dim3(256), 0, st, raw, xqm, xdm, mc, N, K, ld_y, col_off, ym);
++    }
+ }
+ 
+ #if defined(__CUDACC__) && !defined(STRATA_USE_HIP)
+@@ -526,28 +533,49 @@
+                         is_gguf_iq_code(codes[2]) && is_gguf_iq_code(codes[3]);
+     const bool can_fuse = (all_r4 || (mix_fuse && all_iq)) &&
+                           ((ns[0] | ns[1] | ns[2] | ns[3]) & 7) == 0 && (K & 1023) == 0;
++    const int nb32 = K >> 5;
++#if defined(__CUDACC__) && !defined(STRATA_USE_HIP)
++    const bool all_tc = trunk_tc_enabled() && is_tc_trunk_code(codes[0]) && is_tc_trunk_code(codes[1]) &&
++                        is_tc_trunk_code(codes[2]) && is_tc_trunk_code(codes[3]);
++#else
++    const bool all_tc = false;
++#endif
+     if (can_fuse && all_r4) {
+ #if defined(__CUDACC__) && !defined(STRATA_USE_HIP)
+         if (try_launch_gdp_in_r4_tc(codes, raws, ns, w_decay, n_decay, w_beta, n_beta,
+                                     x, s.xq, s.xd, M, K, dst, st)) return;
+ #endif
+         const dim3 grid((ld_y + 7) / 8);
+-        if (M == 1)      ncpdl::launch(k_gdp_in_r4_fused<1>, grid, dim3(256), 0, st, codes[0], raws[0], ns[0], codes[1], raws[1], ns[1], codes[2], raws[2], ns[2], codes[3], raws[3], ns[3], w_decay, n_decay, w_beta, n_beta, x, s.xq, s.xd, M, K, dst);
+-        else if (M == 2) ncpdl::launch(k_gdp_in_r4_fused<2>, grid, dim3(256), 0, st, codes[0], raws[0], ns[0], codes[1], raws[1], ns[1], codes[2], raws[2], ns[2], codes[3], raws[3], ns[3], w_decay, n_decay, w_beta, n_beta, x, s.xq, s.xd, M, K, dst);
+-        else if (M == 3) ncpdl::launch(k_gdp_in_r4_fused<3>, grid, dim3(256), 0, st, codes[0], raws[0], ns[0], codes[1], raws[1], ns[1], codes[2], raws[2], ns[2], codes[3], raws[3], ns[3], w_decay, n_decay, w_beta, n_beta, x, s.xq, s.xd, M, K, dst);
+-        else if (M == 4) ncpdl::launch(k_gdp_in_r4_fused<4>, grid, dim3(256), 0, st, codes[0], raws[0], ns[0], codes[1], raws[1], ns[1], codes[2], raws[2], ns[2], codes[3], raws[3], ns[3], w_decay, n_decay, w_beta, n_beta, x, s.xq, s.xd, M, K, dst);
+-        else if (M == 5) ncpdl::launch(k_gdp_in_r4_fused<5>, grid, dim3(256), 0, st, codes[0], raws[0], ns[0], codes[1], raws[1], ns[1], codes[2], raws[2], ns[2], codes[3], raws[3], ns[3], w_decay, n_decay, w_beta, n_beta, x, s.xq, s.xd, M, K, dst);
+-        else             ncpdl::launch(k_gdp_in_r4_fused<8>, grid, dim3(256), 0, st, codes[0], raws[0], ns[0], codes[1], raws[1], ns[1], codes[2], raws[2], ns[2], codes[3], raws[3], ns[3], w_decay, n_decay, w_beta, n_beta, x, s.xq, s.xd, M, K, dst);
++        for (int m0 = 0; m0 < M; m0 += 8) {
++            const int mc = (M - m0 < 8) ? (M - m0) : 8;
++            const __nv_bfloat16* xm = x + (size_t)m0 * K;
++            const int8_t* xqm = s.xq + (size_t)m0 * K;
++            const float2* xdm = s.xd + (size_t)m0 * nb32;
++            __nv_bfloat16* dm = dst + (size_t)m0 * ld_y;
++            if (mc == 1)      ncpdl::launch(k_gdp_in_r4_fused<1>, grid, dim3(256), 0, st, codes[0], raws[0], ns[0], codes[1], raws[1], ns[1], codes[2], raws[2], ns[2], codes[3], raws[3], ns[3], w_decay, n_decay, w_beta, n_beta, xm, xqm, xdm, mc, K, dm);
++            else if (mc == 2) ncpdl::launch(k_gdp_in_r4_fused<2>, grid, dim3(256), 0, st, codes[0], raws[0], ns[0], codes[1], raws[1], ns[1], codes[2], raws[2], ns[2], codes[3], raws[3], ns[3], w_decay, n_decay, w_beta, n_beta, xm, xqm, xdm, mc, K, dm);
++            else if (mc == 3) ncpdl::launch(k_gdp_in_r4_fused<3>, grid, dim3(256), 0, st, codes[0], raws[0], ns[0], codes[1], raws[1], ns[1], codes[2], raws[2], ns[2], codes[3], raws[3], ns[3], w_decay, n_decay, w_beta, n_beta, xm, xqm, xdm, mc, K, dm);
++            else if (mc == 4) ncpdl::launch(k_gdp_in_r4_fused<4>, grid, dim3(256), 0, st, codes[0], raws[0], ns[0], codes[1], raws[1], ns[1], codes[2], raws[2], ns[2], codes[3], raws[3], ns[3], w_decay, n_decay, w_beta, n_beta, xm, xqm, xdm, mc, K, dm);
++            else if (mc == 5) ncpdl::launch(k_gdp_in_r4_fused<5>, grid, dim3(256), 0, st, codes[0], raws[0], ns[0], codes[1], raws[1], ns[1], codes[2], raws[2], ns[2], codes[3], raws[3], ns[3], w_decay, n_decay, w_beta, n_beta, xm, xqm, xdm, mc, K, dm);
++            else              ncpdl::launch(k_gdp_in_r4_fused<8>, grid, dim3(256), 0, st, codes[0], raws[0], ns[0], codes[1], raws[1], ns[1], codes[2], raws[2], ns[2], codes[3], raws[3], ns[3], w_decay, n_decay, w_beta, n_beta, xm, xqm, xdm, mc, K, dm);
++        }
+         return;
+     }
+-    if (can_fuse) {
++    if (can_fuse && !all_tc) {
+         const dim3 grid((ld_y + 7) / 8);
+-        if (M == 1)      ncpdl::launch(k_gdp_in_iq6_fused<1>, grid, dim3(256), 0, st, codes[0], raws[0], ns[0], codes[1], raws[1], ns[1], codes[2], raws[2], ns[2], codes[3], raws[3], ns[3], w_decay, n_decay, w_beta, n_beta, x, s.xq, s.xd, M, K, dst);
+-        else if (M == 2) ncpdl::launch(k_gdp_in_iq6_fused<2>, grid, dim3(256), 0, st, codes[0], raws[0], ns[0], codes[1], raws[1], ns[1], codes[2], raws[2], ns[2], codes[3], raws[3], ns[3], w_decay, n_decay, w_beta, n_beta, x, s.xq, s.xd, M, K, dst);
+-        else if (M == 3) ncpdl::launch(k_gdp_in_iq6_fused<3>, grid, dim3(256), 0, st, codes[0], raws[0], ns[0], codes[1], raws[1], ns[1], codes[2], raws[2], ns[2], codes[3], raws[3], ns[3], w_decay, n_decay, w_beta, n_beta, x, s.xq, s.xd, M, K, dst);
+-        else if (M == 4) ncpdl::launch(k_gdp_in_iq6_fused<4>, grid, dim3(256), 0, st, codes[0], raws[0], ns[0], codes[1], raws[1], ns[1], codes[2], raws[2], ns[2], codes[3], raws[3], ns[3], w_decay, n_decay, w_beta, n_beta, x, s.xq, s.xd, M, K, dst);
+-        else if (M == 5) ncpdl::launch(k_gdp_in_iq6_fused<5>, grid, dim3(256), 0, st, codes[0], raws[0], ns[0], codes[1], raws[1], ns[1], codes[2], raws[2], ns[2], codes[3], raws[3], ns[3], w_decay, n_decay, w_beta, n_beta, x, s.xq, s.xd, M, K, dst);
+-        else             ncpdl::launch(k_gdp_in_iq6_fused<8>, grid, dim3(256), 0, st, codes[0], raws[0], ns[0], codes[1], raws[1], ns[1], codes[2], raws[2], ns[2], codes[3], raws[3], ns[3], w_decay, n_decay, w_beta, n_beta, x, s.xq, s.xd, M, K, dst);
++        for (int m0 = 0; m0 < M; m0 += 8) {
++            const int mc = (M - m0 < 8) ? (M - m0) : 8;
++            const __nv_bfloat16* xm = x + (size_t)m0 * K;
++            const int8_t* xqm = s.xq + (size_t)m0 * K;
++            const float2* xdm = s.xd + (size_t)m0 * nb32;
++            __nv_bfloat16* dm = dst + (size_t)m0 * ld_y;
++            if (mc == 1)      ncpdl::launch(k_gdp_in_iq6_fused<1>, grid, dim3(256), 0, st, codes[0], raws[0], ns[0], codes[1], raws[1], ns[1], codes[2], raws[2], ns[2], codes[3], raws[3], ns[3], w_decay, n_decay, w_beta, n_beta, xm, xqm, xdm, mc, K, dm);
++            else if (mc == 2) ncpdl::launch(k_gdp_in_iq6_fused<2>, grid, dim3(256), 0, st, codes[0], raws[0], ns[0], codes[1], raws[1], ns[1], codes[2], raws[2], ns[2], codes[3], raws[3], ns[3], w_decay, n_decay, w_beta, n_beta, xm, xqm, xdm, mc, K, dm);
++            else if (mc == 3) ncpdl::launch(k_gdp_in_iq6_fused<3>, grid, dim3(256), 0, st, codes[0], raws[0], ns[0], codes[1], raws[1], ns[1], codes[2], raws[2], ns[2], codes[3], raws[3], ns[3], w_decay, n_decay, w_beta, n_beta, xm, xqm, xdm, mc, K, dm);
++            else if (mc == 4) ncpdl::launch(k_gdp_in_iq6_fused<4>, grid, dim3(256), 0, st, codes[0], raws[0], ns[0], codes[1], raws[1], ns[1], codes[2], raws[2], ns[2], codes[3], raws[3], ns[3], w_decay, n_decay, w_beta, n_beta, xm, xqm, xdm, mc, K, dm);
++            else if (mc == 5) ncpdl::launch(k_gdp_in_iq6_fused<5>, grid, dim3(256), 0, st, codes[0], raws[0], ns[0], codes[1], raws[1], ns[1], codes[2], raws[2], ns[2], codes[3], raws[3], ns[3], w_decay, n_decay, w_beta, n_beta, xm, xqm, xdm, mc, K, dm);
++            else              ncpdl::launch(k_gdp_in_iq6_fused<8>, grid, dim3(256), 0, st, codes[0], raws[0], ns[0], codes[1], raws[1], ns[1], codes[2], raws[2], ns[2], codes[3], raws[3], ns[3], w_decay, n_decay, w_beta, n_beta, xm, xqm, xdm, mc, K, dm);
++        }
+         return;
+     }
+     int off = 0;
+@@ -556,11 +584,16 @@
+         off += ns[p];
+     }
+     const dim3 g_db((n_decay + n_beta + 7) / 8);
+-    if (M == 1)      ncpdl::launch(k_gemv_bf16_pair_strided<1>, g_db, dim3(256), 0, st, w_decay, n_decay, off, w_beta, n_beta, off + n_decay, x, M, K, ld_y, dst);
+-    else if (M == 2) ncpdl::launch(k_gemv_bf16_pair_strided<2>, g_db, dim3(256), 0, st, w_decay, n_decay, off, w_beta, n_beta, off + n_decay, x, M, K, ld_y, dst);
+-    else if (M == 3) ncpdl::launch(k_gemv_bf16_pair_strided<3>, g_db, dim3(256), 0, st, w_decay, n_decay, off, w_beta, n_beta, off + n_decay, x, M, K, ld_y, dst);
+-    else if (M == 4) ncpdl::launch(k_gemv_bf16_pair_strided<4>, g_db, dim3(256), 0, st, w_decay, n_decay, off, w_beta, n_beta, off + n_decay, x, M, K, ld_y, dst);
+-    else             ncpdl::launch(k_gemv_bf16_pair_strided<8>, g_db, dim3(256), 0, st, w_decay, n_decay, off, w_beta, n_beta, off + n_decay, x, M, K, ld_y, dst);
++    for (int m0 = 0; m0 < M; m0 += 8) {
++        const int mc = (M - m0 < 8) ? (M - m0) : 8;
++        const __nv_bfloat16* xm = x + (size_t)m0 * K;
++        __nv_bfloat16* dm = dst + (size_t)m0 * ld_y;
++        if (mc == 1)      ncpdl::launch(k_gemv_bf16_pair_strided<1>, g_db, dim3(256), 0, st, w_decay, n_decay, off, w_beta, n_beta, off + n_decay, xm, mc, K, ld_y, dm);
++        else if (mc == 2) ncpdl::launch(k_gemv_bf16_pair_strided<2>, g_db, dim3(256), 0, st, w_decay, n_decay, off, w_beta, n_beta, off + n_decay, xm, mc, K, ld_y, dm);
++        else if (mc == 3) ncpdl::launch(k_gemv_bf16_pair_strided<3>, g_db, dim3(256), 0, st, w_decay, n_decay, off, w_beta, n_beta, off + n_decay, xm, mc, K, ld_y, dm);
++        else if (mc == 4) ncpdl::launch(k_gemv_bf16_pair_strided<4>, g_db, dim3(256), 0, st, w_decay, n_decay, off, w_beta, n_beta, off + n_decay, xm, mc, K, ld_y, dm);
++        else              ncpdl::launch(k_gemv_bf16_pair_strided<8>, g_db, dim3(256), 0, st, w_decay, n_decay, off, w_beta, n_beta, off + n_decay, xm, mc, K, ld_y, dm);
++    }
+ }
+ 
+ // Fast R4 -> OutT (bf16 / fp16 / f32) superblock-parallel decoder (for prefill cuBLAS / FP16 TC trunk)
+--- a/engine/src/nemochonk/ncx/ncx_mtp_kernels.cuh
++++ b/engine/src/nemochonk/ncx/ncx_mtp_kernels.cuh
+@@ -1079,3 +1079,515 @@
+     k_mtp_proxy_rescore<<<1, 512, 0, st>>>(d_x_rot, lm, d_dvocab,
+                                            d_tile_m, d_tile_z, d_cand_val, d_cand_row, n_tiles, d_out);
+ }
++
++// ------------------------------------------------------------------------------------------------
++// Batched multi-slot MTP kernels (N=1..12 append, N=1..3 MQA ring & shared-base 2-bit proxy head)
++// ------------------------------------------------------------------------------------------------
++__global__ void __launch_bounds__(256) k_mtp_kv_ring_append_batch_i8(
++    const __nv_bfloat16* __restrict__ k,
++    const __nv_bfloat16* __restrict__ v,
++    const MtpRingBatch* __restrict__ d_batch,
++    int W_mtp) {
++    const int t = blockIdx.x;
++    const int d = threadIdx.x;
++    const int warp = d >> 5;
++    const int lane = d & 31;
++
++    const int slot = d_batch->pos[t] & (W_mtp - 1);
++    int8_t* kc_i8 = d_batch->kc[t];
++    int8_t* vc_i8 = d_batch->vc[t];
++    float* ks_f32 = d_batch->ks[t];
++    float* vs_f32 = d_batch->vs[t];
++
++    const float kv = __bfloat162float(k[(size_t)t * 256 + d]);
++    const float vv = __bfloat162float(v[(size_t)t * 256 + d]);
++
++    float ak = fabsf(kv), av = fabsf(vv);
++    #pragma unroll
++    for (int off = 16; off > 0; off >>= 1) {
++        ak = fmaxf(ak, __shfl_xor_sync(0xffffffffu, ak, off));
++        av = fmaxf(av, __shfl_xor_sync(0xffffffffu, av, off));
++    }
++    __shared__ float sk[8], sv[8];
++    if (lane == 0) { sk[warp] = ak; sv[warp] = av; }
++    __syncthreads();
++    if (warp == 0) {
++        float bk = (lane < 8) ? sk[lane] : 0.0f;
++        float bv = (lane < 8) ? sv[lane] : 0.0f;
++        #pragma unroll
++        for (int off = 4; off > 0; off >>= 1) {
++            bk = fmaxf(bk, __shfl_xor_sync(0xffffffffu, bk, off));
++            bv = fmaxf(bv, __shfl_xor_sync(0xffffffffu, bv, off));
++        }
++        if (lane == 0) { sk[0] = bk; sv[0] = bv; }
++    }
++    __syncthreads();
++    const float amax_k = sk[0], amax_v = sv[0];
++    const float ks = (amax_k > 0.0f) ? (amax_k * (1.0f / 127.0f)) : 1.0f;
++    const float vs = (amax_v > 0.0f) ? (amax_v * (1.0f / 127.0f)) : 1.0f;
++    const float iks = (amax_k > 0.0f) ? (127.0f / amax_k) : 0.0f;
++    const float ivs = (amax_v > 0.0f) ? (127.0f / amax_v) : 0.0f;
++    kc_i8[(size_t)slot * 256 + d] = (int8_t)max(-127, min(127, __float2int_rn(kv * iks)));
++    vc_i8[(size_t)slot * 256 + d] = (int8_t)max(-127, min(127, __float2int_rn(vv * ivs)));
++    if (d == 0) { ks_f32[slot] = ks; vs_f32[slot] = vs; }
++}
++
++void launch_mtp_kv_ring_append_batch(const __nv_bfloat16* k, const __nv_bfloat16* v,
++                                     const MtpRingBatch* d_batch, int N, int W_mtp, cudaStream_t st) {
++    if (N <= 0) return;
++    k_mtp_kv_ring_append_batch_i8<<<N, 256, 0, st>>>(k, v, d_batch, W_mtp);
++}
++
++__global__ void __launch_bounds__(512) k_mtp_mqa_ring_batch_i8(
++    const __nv_bfloat16* __restrict__ q,
++    const MtpRingBatch* __restrict__ d_batch,
++    int W_mtp,
++    int n_splits,
++    float* __restrict__ split_o,
++    float* __restrict__ split_ml,
++    __nv_bfloat16* __restrict__ out) {
++    constexpr int HEADS = 16, HD = 256, BK = 16;
++    constexpr float INV_SQRT_HD = 0.0625f;
++    const int sp = blockIdx.x, t = blockIdx.y;
++    const int tid = threadIdx.x, h = tid >> 5, lane = tid & 31;
++
++    const int8_t* kc_i8 = d_batch->kc[t];
++    const int8_t* vc_i8 = d_batch->vc[t];
++    const float* ks_f32 = d_batch->ks[t];
++    const float* vs_f32 = d_batch->vs[t];
++    const int q_pos = d_batch->pos[t];
++    const int p_lo = d_batch->pos_lo[t];
++    const int hi = q_pos + 1;
++    int lo = hi - W_mtp;
++    if (p_lo > lo) lo = p_lo;
++    if (lo > q_pos) lo = q_pos;
++    const int total_kv = hi - lo;
++
++    const int per = (total_kv + n_splits - 1) / n_splits;
++    const int s_beg = sp * per;
++    const int s_end = min(total_kv, s_beg + per);
++    if (s_beg >= s_end) {
++        if (n_splits > 1 && lane == 0) {
++            const size_t ml_off = ((size_t)t * n_splits + sp) * HEADS * 2 + h * 2;
++            split_ml[ml_off + 0] = -3.4e38f;
++            split_ml[ml_off + 1] = 0.0f;
++        }
++        return;
++    }
++
++    float qr[8];
++    const __nv_bfloat16* q_ptr = q + (((size_t)t * HEADS + h) * HD) + lane * 8;
++    #pragma unroll
++    for (int j = 0; j < 8; ++j) qr[j] = __bfloat162float(q_ptr[j]) * INV_SQRT_HD;
++
++    float m_i = -3.4e38f, l_i = 0.0f;
++    float o_acc[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
++
++    __shared__ __align__(16) int8_t sm_k[BK][HD];
++    __shared__ __align__(16) int8_t sm_v[BK][HD];
++    __shared__ float sm_ks[BK], sm_vs[BK];
++    const int ld_r = tid >> 5, ld_c = (tid & 31) * 8;
++
++    for (int base = s_beg; base < s_end; base += BK) {
++        const int count = min(BK, s_end - base);
++        if (ld_r < count) {
++            const int slot = (lo + base + ld_r) & (W_mtp - 1);
++            *reinterpret_cast<int2*>(&sm_k[ld_r][ld_c]) = *reinterpret_cast<const int2*>(kc_i8 + (size_t)slot * HD + ld_c);
++            *reinterpret_cast<int2*>(&sm_v[ld_r][ld_c]) = *reinterpret_cast<const int2*>(vc_i8 + (size_t)slot * HD + ld_c);
++            if ((tid & 31) == 0) { sm_ks[ld_r] = ks_f32[slot]; sm_vs[ld_r] = vs_f32[slot]; }
++        }
++        __syncthreads();
++        for (int r = 0; r < count; ++r) {
++            const int2 kw = *reinterpret_cast<const int2*>(&sm_k[r][lane * 8]);
++            const int8_t* kb = reinterpret_cast<const int8_t*>(&kw);
++            float dot = 0.0f;
++            #pragma unroll
++            for (int j = 0; j < 8; ++j) dot = fmaf(qr[j], (float)kb[j], dot);
++            #pragma unroll
++            for (int off = 16; off > 0; off >>= 1) dot += __shfl_xor_sync(0xffffffffu, dot, off);
++            const float score = dot * sm_ks[r];
++            const float m_new = fmaxf(m_i, score);
++            const float alpha = (m_i > -3.0e38f) ? __expf(m_i - m_new) : 0.0f;
++            const float p = __expf(score - m_new);
++            l_i = l_i * alpha + p;
++            m_i = m_new;
++            const float pv = p * sm_vs[r];
++            const int2 vw = *reinterpret_cast<const int2*>(&sm_v[r][lane * 8]);
++            const int8_t* vb = reinterpret_cast<const int8_t*>(&vw);
++            #pragma unroll
++            for (int j = 0; j < 8; ++j) o_acc[j] = fmaf(pv, (float)vb[j], o_acc[j] * alpha);
++        }
++        __syncthreads();
++    }
++    if (n_splits == 1) {
++        const float inv_l = (l_i > 0.0f) ? (1.0f / l_i) : 0.0f;
++        __nv_bfloat16* dst = out + (((size_t)t * HEADS + h) * HD) + lane * 8;
++        #pragma unroll
++        for (int j = 0; j < 8; ++j) dst[j] = __float2bfloat16_rn(o_acc[j] * inv_l);
++    } else {
++        float* so = split_o + ((((size_t)t * n_splits + sp) * HEADS + h) * HD) + lane * 8;
++        #pragma unroll
++        for (int j = 0; j < 8; ++j) so[j] = o_acc[j];
++        if (lane == 0) {
++            const size_t ml_off = ((size_t)t * n_splits + sp) * HEADS * 2 + h * 2;
++            split_ml[ml_off + 0] = m_i;
++            split_ml[ml_off + 1] = l_i;
++        }
++    }
++}
++
++void launch_mtp_mqa_ring_batch(const __nv_bfloat16* q, const MtpRingBatch* d_batch,
++                               int N, int W_mtp, int n_splits,
++                               float* split_o, float* split_ml, __nv_bfloat16* out, cudaStream_t st) {
++    if (N <= 0) return;
++    k_mtp_mqa_ring_batch_i8<<<dim3(n_splits, N), 512, 0, st>>>(q, d_batch, W_mtp, n_splits, split_o, split_ml, out);
++    if (n_splits > 1) k_mtp_mqa_combine<<<dim3(16, N), 256, 0, st>>>(split_o, split_ml, n_splits, out);
++}
++
++__global__ void __launch_bounds__(32) k_mtp_proxy_quant_x_batch(
++    const __nv_bfloat16* __restrict__ x, int fwht,
++    float* __restrict__ x_rot, MtpActBlk32* __restrict__ act_blk) {
++    const int ch = blockIdx.x;
++    const int r  = blockIdx.y;
++    const int lane = threadIdx.x;
++    const __nv_bfloat16* xp = x + (size_t)r * 3072 + ch * 128 + lane * 4;
++    float v[4];
++    #pragma unroll
++    for (int i = 0; i < 4; ++i) v[i] = __bfloat162float(xp[i]);
++    if (fwht) warp_fwht128(v, lane);
++    *reinterpret_cast<float4*>(x_rot + (size_t)r * 3072 + ch * 128 + lane * 4) = make_float4(v[0], v[1], v[2], v[3]);
++
++    const int sub = lane >> 3, sl = lane & 7;
++    float am = fmaxf(fmaxf(fabsf(v[0]), fabsf(v[1])), fmaxf(fabsf(v[2]), fabsf(v[3])));
++    #pragma unroll
++    for (int off = 4; off > 0; off >>= 1) am = fmaxf(am, __shfl_xor_sync(0xffffffffu, am, off));
++    const float d = (am > 0.0f) ? (am * (1.0f / 127.0f)) : 0.0f;
++    const float inv = (am > 0.0f) ? (127.0f / am) : 0.0f;
++    uint32_t qw = 0u;
++    int qsum = 0;
++    #pragma unroll
++    for (int i = 0; i < 4; ++i) {
++        int q = max(-127, min(127, __float2int_rn(v[i] * inv)));
++        qsum += q;
++        qw |= ((uint32_t)(uint8_t)(int8_t)q) << (8 * i);
++    }
++    #pragma unroll
++    for (int off = 4; off > 0; off >>= 1) qsum += __shfl_xor_sync(0xffffffffu, qsum, off);
++    MtpActBlk32& blk = act_blk[r * 96 + ch * 4 + sub];
++    blk.qw[sl] = (int32_t)qw;
++    if (sl == 0) { blk.d = d; blk.s = d * (float)qsum; }
++}
++
++// Shared-base 2-bit proxy scanner for N=1..3 active slots: reads the 32,768 immutable base rows ONCE
++// across all N clients, and reads each client's 512 private context rows directly from MtpProxyBatch.
++template <int NB>
++__global__ void __launch_bounds__(128) k_mtp_proxy_score_batch(
++    const MtpActBlk32* __restrict__ act_blk,
++    const int32_t* __restrict__ base_vocab,
++    const uint4* __restrict__ base_codes,
++    const __half2* __restrict__ base_scales,
++    int base_tiles, int n_tiles,
++    const MtpProxyBatch* __restrict__ d_pbatch,
++    float* __restrict__ tile_m, float* __restrict__ tile_z,
++    float* __restrict__ cand_val, int32_t* __restrict__ cand_row) {
++    const int tile = blockIdx.x;
++    const int tid = threadIdx.x;
++    const int warp = tid >> 5;
++    const int lane = tid & 31;
++
++    __shared__ __align__(16) MtpActBlk32 sm_act[NB][96];
++    constexpr int N_INTS = (int)(sizeof(sm_act) / sizeof(int32_t));
++    const int32_t* src_i = reinterpret_cast<const int32_t*>(act_blk);
++    int32_t* dst_i = reinterpret_cast<int32_t*>(sm_act);
++    for (int i = tid; i < N_INTS; i += 128) dst_i[i] = src_i[i];
++    __syncthreads();
++
++    float acc[NB];
++    #pragma unroll
++    for (int r = 0; r < NB; ++r) acc[r] = 0.0f;
++
++    const int gp_start = warp * 12;
++    const bool is_base = (tile < base_tiles);
++    if (is_base) {
++        #pragma unroll
++        for (int k = 0; k < 12; ++k) {
++            const int gp = gp_start + k;
++            const size_t idx = ((size_t)tile * 48 + (size_t)gp) * 32 + (size_t)lane;
++            const uint4 cw = ncx_ldcs_u4(base_codes + idx);
++            const __half2 sh = base_scales[idx];
++            const float s0 = __low2float(sh), s1 = __high2float(sh);
++            const int g0 = gp * 2, g1 = g0 + 1;
++            const int c00 = (int)(cw.x & 0x03030303u), c01 = (int)((cw.x >> 2) & 0x03030303u);
++            const int c02 = (int)((cw.x >> 4) & 0x03030303u), c03 = (int)((cw.x >> 6) & 0x03030303u);
++            const int c04 = (int)(cw.y & 0x03030303u), c05 = (int)((cw.y >> 2) & 0x03030303u);
++            const int c06 = (int)((cw.y >> 4) & 0x03030303u), c07 = (int)((cw.y >> 6) & 0x03030303u);
++            const int c10 = (int)(cw.z & 0x03030303u), c11 = (int)((cw.z >> 2) & 0x03030303u);
++            const int c12 = (int)((cw.z >> 4) & 0x03030303u), c13 = (int)((cw.z >> 6) & 0x03030303u);
++            const int c14 = (int)(cw.w & 0x03030303u), c15 = (int)((cw.w >> 2) & 0x03030303u);
++            const int c16 = (int)((cw.w >> 4) & 0x03030303u), c17 = (int)((cw.w >> 6) & 0x03030303u);
++            #pragma unroll
++            for (int r = 0; r < NB; ++r) {
++                const MtpActBlk32& a0 = sm_act[r][g0];
++                int dp0 = __dp4a(c00, a0.qw[0], 0); dp0 = __dp4a(c01, a0.qw[1], dp0);
++                dp0 = __dp4a(c02, a0.qw[2], dp0);   dp0 = __dp4a(c03, a0.qw[3], dp0);
++                dp0 = __dp4a(c04, a0.qw[4], dp0);   dp0 = __dp4a(c05, a0.qw[5], dp0);
++                dp0 = __dp4a(c06, a0.qw[6], dp0);   dp0 = __dp4a(c07, a0.qw[7], dp0);
++                acc[r] = fmaf(s0, fmaf(a0.d, (float)dp0, -1.5f * a0.s), acc[r]);
++                const MtpActBlk32& a1 = sm_act[r][g1];
++                int dp1 = __dp4a(c10, a1.qw[0], 0); dp1 = __dp4a(c11, a1.qw[1], dp1);
++                dp1 = __dp4a(c12, a1.qw[2], dp1);   dp1 = __dp4a(c13, a1.qw[3], dp1);
++                dp1 = __dp4a(c14, a1.qw[4], dp1);   dp1 = __dp4a(c15, a1.qw[5], dp1);
++                dp1 = __dp4a(c16, a1.qw[6], dp1);   dp1 = __dp4a(c17, a1.qw[7], dp1);
++                acc[r] = fmaf(s1, fmaf(a1.d, (float)dp1, -1.5f * a1.s), acc[r]);
++            }
++        }
++    } else {
++        const int ctile = tile - base_tiles;
++        #pragma unroll
++        for (int r = 0; r < NB; ++r) {
++            const uint4* pc = d_pbatch->ctx_codes[r];
++            const __half2* ps = d_pbatch->ctx_scales[r];
++            #pragma unroll
++            for (int k = 0; k < 12; ++k) {
++                const int gp = gp_start + k;
++                const size_t idx = ((size_t)ctile * 48 + (size_t)gp) * 32 + (size_t)lane;
++                const uint4 cw = ncx_ldcs_u4(pc + idx);
++                const __half2 sh = ps[idx];
++                const float s0 = __low2float(sh), s1 = __high2float(sh);
++                const MtpActBlk32& a0 = sm_act[r][gp * 2];
++                int dp0 = __dp4a((int)(cw.x & 0x03030303u), a0.qw[0], 0);
++                dp0 = __dp4a((int)((cw.x >> 2) & 0x03030303u), a0.qw[1], dp0);
++                dp0 = __dp4a((int)((cw.x >> 4) & 0x03030303u), a0.qw[2], dp0);
++                dp0 = __dp4a((int)((cw.x >> 6) & 0x03030303u), a0.qw[3], dp0);
++                dp0 = __dp4a((int)(cw.y & 0x03030303u), a0.qw[4], dp0);
++                dp0 = __dp4a((int)((cw.y >> 2) & 0x03030303u), a0.qw[5], dp0);
++                dp0 = __dp4a((int)((cw.y >> 4) & 0x03030303u), a0.qw[6], dp0);
++                dp0 = __dp4a((int)((cw.y >> 6) & 0x03030303u), a0.qw[7], dp0);
++                acc[r] = fmaf(s0, fmaf(a0.d, (float)dp0, -1.5f * a0.s), acc[r]);
++                const MtpActBlk32& a1 = sm_act[r][gp * 2 + 1];
++                int dp1 = __dp4a((int)(cw.z & 0x03030303u), a1.qw[0], 0);
++                dp1 = __dp4a((int)((cw.z >> 2) & 0x03030303u), a1.qw[1], dp1);
++                dp1 = __dp4a((int)((cw.z >> 4) & 0x03030303u), a1.qw[2], dp1);
++                dp1 = __dp4a((int)((cw.z >> 6) & 0x03030303u), a1.qw[3], dp1);
++                dp1 = __dp4a((int)(cw.w & 0x03030303u), a1.qw[4], dp1);
++                dp1 = __dp4a((int)((cw.w >> 2) & 0x03030303u), a1.qw[5], dp1);
++                dp1 = __dp4a((int)((cw.w >> 4) & 0x03030303u), a1.qw[6], dp1);
++                dp1 = __dp4a((int)((cw.w >> 6) & 0x03030303u), a1.qw[7], dp1);
++                acc[r] = fmaf(s1, fmaf(a1.d, (float)dp1, -1.5f * a1.s), acc[r]);
++            }
++        }
++    }
++
++    __shared__ float part[NB][4][32];
++    #pragma unroll
++    for (int r = 0; r < NB; ++r) part[r][warp][lane] = acc[r];
++    __syncthreads();
++
++    if (warp == 0) {
++        const int row = tile * 32 + lane;
++        const int crow = (tile - base_tiles) * 32 + lane;
++        #pragma unroll
++        for (int r = 0; r < NB; ++r) {
++            const int tok = is_base ? base_vocab[row] : d_pbatch->ctx_vocab[r][crow];
++            const float y = (tok >= 0) ? (part[r][0][lane] + part[r][1][lane] + part[r][2][lane] + part[r][3][lane]) : -3.4e38f;
++            float mt = y;
++            #pragma unroll
++            for (int off = 16; off > 0; off >>= 1) mt = fmaxf(mt, __shfl_xor_sync(0xffffffffu, mt, off));
++            float zt = (tok >= 0 && mt > -3.0e38f) ? __expf(y - mt) : 0.0f;
++            #pragma unroll
++            for (int off = 16; off > 0; off >>= 1) zt += __shfl_xor_sync(0xffffffffu, zt, off);
++            if (lane == 0) {
++                tile_m[r * n_tiles + tile] = mt;
++                tile_z[r * n_tiles + tile] = zt;
++            }
++            float yt = y;
++            int rt = (tok >= 0) ? row : -1;
++            #pragma unroll
++            for (int k = 0; k < 4; ++k) {
++                float bv = yt;
++                int br = rt;
++                #pragma unroll
++                for (int off = 16; off > 0; off >>= 1) {
++                    const float ov = __shfl_xor_sync(0xffffffffu, bv, off);
++                    const int orow = __shfl_xor_sync(0xffffffffu, br, off);
++                    if (ov > bv || (ov == bv && orow >= 0 && (br < 0 || orow < br))) { bv = ov; br = orow; }
++                }
++                if (lane == 0) {
++                    cand_val[(r * n_tiles + tile) * 4 + k] = bv;
++                    cand_row[(r * n_tiles + tile) * 4 + k] = br;
++                }
++                if (rt == br) { yt = -3.4e38f; rt = -1; }
++            }
++        }
++    }
++}
++
++__global__ void __launch_bounds__(512) k_mtp_proxy_rescore_batch(
++    const float* __restrict__ x_rot_all,
++    MtpLmHeadView lm,
++    const int32_t* __restrict__ base_vocab,
++    int base_rows,
++    const MtpProxyBatch* __restrict__ d_pbatch,
++    const float* __restrict__ tile_m_all,
++    const float* __restrict__ tile_z_all,
++    const float* __restrict__ cand_val_all,
++    const int32_t* __restrict__ cand_row_all,
++    int n_tiles,
++    MtpProxyResult* __restrict__ d_out_all) {
++    const int r = blockIdx.x;
++    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
++    const float* x_rot = x_rot_all + (size_t)r * 3072;
++    const float* tile_m = tile_m_all + (size_t)r * n_tiles;
++    const float* tile_z = tile_z_all + (size_t)r * n_tiles;
++    const float* cand_val = cand_val_all + (size_t)r * n_tiles * 4;
++    const int32_t* cand_row = cand_row_all + (size_t)r * n_tiles * 4;
++    const int32_t* ctx_vocab = d_pbatch->ctx_vocab[r];
++    MtpProxyResult* d_out = d_out_all + r;
++
++    __shared__ __align__(16) float sx[3072];
++    for (int i = tid; i < 3072; i += 512) sx[i] = x_rot[i];
++
++    const int total_cands = n_tiles * 4;
++    __shared__ float s_cval[128], s_exact[64], s_best_exact;
++    __shared__ int32_t s_crow[128], s_best_tok, s_best_row;
++    __shared__ int s_ncand;
++
++    float lv[10]; int32_t lr[10]; int nloc = 0;
++    for (int idx = tid; idx < total_cands && nloc < 10; idx += 512) {
++        lv[nloc] = cand_val[idx]; lr[nloc] = cand_row[idx]; ++nloc;
++    }
++    for (int k = 0; k < 8; ++k) {
++        float bv = -3.4e38f; int32_t br = -1; int bi = -1;
++        for (int j = 0; j < nloc; ++j) {
++            if (lr[j] >= 0 && (lv[j] > bv || (lv[j] == bv && (br < 0 || lr[j] < br)))) {
++                bv = lv[j]; br = lr[j]; bi = j;
++            }
++        }
++        float wv = bv; int32_t wr = br;
++        #pragma unroll
++        for (int off = 16; off > 0; off >>= 1) {
++            const float ov = __shfl_xor_sync(0xffffffffu, wv, off);
++            const int32_t orow = __shfl_xor_sync(0xffffffffu, wr, off);
++            if (ov > wv || (ov == wv && orow >= 0 && (wr < 0 || orow < wr))) { wv = ov; wr = orow; }
++        }
++        if (lane == 0) { s_cval[warp * 8 + k] = wv; s_crow[warp * 8 + k] = wr; }
++        if (bi >= 0 && lr[bi] == wr) { lv[bi] = -3.4e38f; lr[bi] = -1; }
++    }
++    __syncthreads();
++
++    for (int sz = 2; sz <= 128; sz <<= 1) {
++        for (int stride = sz >> 1; stride > 0; stride >>= 1) {
++            if (tid < 128) {
++                const int ixj = tid ^ stride;
++                if (ixj > tid) {
++                    const bool desc = (tid & sz) == 0;
++                    const float va = s_cval[tid], vb = s_cval[ixj];
++                    const int32_t ra = s_crow[tid], rb = s_crow[ixj];
++                    const bool a_better = (va > vb) || (va == vb && ra >= 0 && (rb < 0 || ra < rb));
++                    if (desc ? (!a_better) : a_better) {
++                        s_cval[tid] = vb; s_crow[tid] = rb; s_cval[ixj] = va; s_crow[ixj] = ra;
++                    }
++                }
++            }
++            __syncthreads();
++        }
++    }
++    if (tid == 0) {
++        int nc = 0;
++        for (int c = 0; c < 64; ++c) { if (s_crow[c] >= 0 && s_cval[c] > -3.0e38f) ++nc; else break; }
++        s_ncand = nc;
++    }
++    __syncthreads();
++
++    auto row_to_tok = [&](int32_t rw) -> int32_t {
++        return (rw < base_rows) ? base_vocab[rw] : ctx_vocab[rw - base_rows];
++    };
++    const int n_cand = s_ncand;
++    for (int c = warp; c < n_cand; c += 16) {
++        const int tok = row_to_tok(s_crow[c]);
++        float acc = 0.0f;
++        if (lm.code == DC_R4_IQ3S_32) {
++            const uint8_t* rowp = lm.raw + (size_t)tok * 12 * 144;
++            #pragma unroll 1
++            for (int sbi = 0; sbi < 12; ++sbi) {
++                float xv[8];
++                load_x8(sx + sbi * 256, lane, xv);
++                acc += nemo_r4_iq3s_dot(rowp + sbi * 144, xv, lane);
++            }
++        } else if (is_gguf_iq_code(lm.code)) {
++            const size_t sbb = (size_t)iq_sb_bytes(lm.code);
++            const uint8_t* rowp = lm.raw + (size_t)tok * 12 * sbb;
++            #pragma unroll
++            for (int sbi = 0; sbi < 12; ++sbi) {
++                float xv[8];
++                load_x8(sx + sbi * 256, lane, xv);
++                acc += iq_lane_dot_sb_f32(lm.code, rowp + (size_t)sbi * sbb, xv, lane);
++            }
++        } else if (lm.bf) {
++            const __nv_bfloat16* br = lm.bf + (size_t)tok * 3072;
++            #pragma unroll
++            for (int k = 0; k < 3072; k += 512) {
++                const int base = k + lane * 16;
++                const float4* xp = reinterpret_cast<const float4*>(sx + base);
++                #pragma unroll
++                for (int i = 0; i < 4; ++i) {
++                    const float4 xv = xp[i];
++                    acc = fmaf(__bfloat162float(br[base + 4 * i + 0]), xv.x, acc);
++                    acc = fmaf(__bfloat162float(br[base + 4 * i + 1]), xv.y, acc);
++                    acc = fmaf(__bfloat162float(br[base + 4 * i + 2]), xv.z, acc);
++                    acc = fmaf(__bfloat162float(br[base + 4 * i + 3]), xv.w, acc);
++                }
++            }
++        }
++        #pragma unroll
++        for (int off = 16; off > 0; off >>= 1) acc += __shfl_xor_sync(0xffffffffu, acc, off);
++        if (lane == 0) s_exact[c] = acc;
++    }
++    __syncthreads();
++    if (tid == 0) {
++        float bx = -3.4e38f; int bc = 0;
++        for (int c = 0; c < n_cand; ++c) if (s_exact[c] > bx) { bx = s_exact[c]; bc = c; }
++        s_best_exact = bx;
++        s_best_row = (n_cand > 0) ? s_crow[bc] : 0;
++        s_best_tok = (n_cand > 0) ? row_to_tok(s_best_row) : 0;
++    }
++    __syncthreads();
++    const float best_ex = s_best_exact;
++    float z_part = 0.0f;
++    for (int t = tid; t < n_tiles; t += 512) {
++        const float zt = tile_z[t];
++        if (zt > 0.0f) z_part += zt * __expf(tile_m[t] - best_ex);
++    }
++    #pragma unroll
++    for (int off = 16; off > 0; off >>= 1) z_part += __shfl_xor_sync(0xffffffffu, z_part, off);
++    __shared__ float s_wz[16];
++    if (lane == 0) s_wz[warp] = z_part;
++    __syncthreads();
++    if (tid == 0) {
++        float z_tot = 0.0f;
++        for (int w = 0; w < 16; ++w) z_tot += s_wz[w];
++        for (int c = 0; c < n_cand; ++c) z_tot += __expf(s_exact[c] - best_ex) - __expf(s_cval[c] - best_ex);
++        d_out->tok = s_best_tok;
++        d_out->prob = 1.0f / fmaxf(1.0f, z_tot);
++        d_out->logit = best_ex;
++        d_out->row = s_best_row;
++    }
++}
++
++void launch_mtp_proxy_head_batch(const __nv_bfloat16* x, int N, bool fwht,
++                                 const MtpLmHeadView& lm,
++                                 const int32_t* base_vocab, const uint4* base_codes, const __half2* base_scales,
++                                 int base_tiles, int ctx_tiles,
++                                 const MtpProxyBatch* d_pbatch,
++                                 float* d_x_rot, MtpActBlk32* d_act_blk,
++                                 float* d_tile_m, float* d_tile_z, float* d_cand_val, int32_t* d_cand_row,
++                                 MtpProxyResult* d_out, cudaStream_t st) {
++    if (N <= 0 || N > 3) return;
++    const int n_tiles = base_tiles + ctx_tiles;
++    k_mtp_proxy_quant_x_batch<<<dim3(24, N), 32, 0, st>>>(x, fwht ? 1 : 0, d_x_rot, d_act_blk);
++    if (N == 1)      k_mtp_proxy_score_batch<1><<<n_tiles, 128, 0, st>>>(d_act_blk, base_vocab, base_codes, base_scales, base_tiles, n_tiles, d_pbatch, d_tile_m, d_tile_z, d_cand_val, d_cand_row);
++    else if (N == 2) k_mtp_proxy_score_batch<2><<<n_tiles, 128, 0, st>>>(d_act_blk, base_vocab, base_codes, base_scales, base_tiles, n_tiles, d_pbatch, d_tile_m, d_tile_z, d_cand_val, d_cand_row);
++    else             k_mtp_proxy_score_batch<3><<<n_tiles, 128, 0, st>>>(d_act_blk, base_vocab, base_codes, base_scales, base_tiles, n_tiles, d_pbatch, d_tile_m, d_tile_z, d_cand_val, d_cand_row);
++    k_mtp_proxy_rescore_batch<<<N, 512, 0, st>>>(d_x_rot, lm, base_vocab, base_tiles * 32, d_pbatch,
++                                                 d_tile_m, d_tile_z, d_cand_val, d_cand_row, n_tiles, d_out);
++}
+--- a/engine/src/nemochonk/ncx/ncx_iq_experts.cuh
++++ b/engine/src/nemochonk/ncx/ncx_iq_experts.cuh
+@@ -8,7 +8,7 @@
+ 
+ namespace iqexp {
+ 
+-constexpr int MAX_VP = 80;  // max T=8 * TOPK=10
++constexpr int MAX_VP = 120;  // max T=12 * TOPK=10
+ 
+ struct VerifyBuf {
+     int* it_exp = nullptr;
+@@ -1295,6 +1295,49 @@
+                 hs[0][warp * 8 + r + 1] = a1;
+             }
+         }
++    } else if (cnt == 2) {
++        #pragma unroll 1
++        for (int r = 0; r < 8; r += 2) {
++            const uint8_t* row0 = d.base + (size_t)(r0 + r + 0) * (size_t)(3 * SBB);
++            const uint8_t* row1 = row0 + (size_t)(3 * SBB);
++            float a00 = 0.f, a01 = 0.f, a10 = 0.f, a11 = 0.f;
++            #pragma unroll
++            for (int sbi = 0; sbi < 3; ++sbi) {
++                IqLaneW w0, w1;
++                iq_decode_lane<CODE>(row0 + (size_t)sbi * SBB, lane, w0);
++                iq_decode_lane<CODE>(row1 + (size_t)sbi * SBB, lane, w1);
++                a00 += iq_lane_dot_q8<CODE>(w0, xq[0] + sbi * 256, xd[0] + sbi * 8, lane);
++                a01 += iq_lane_dot_q8<CODE>(w0, xq[1] + sbi * 256, xd[1] + sbi * 8, lane);
++                a10 += iq_lane_dot_q8<CODE>(w1, xq[0] + sbi * 256, xd[0] + sbi * 8, lane);
++                a11 += iq_lane_dot_q8<CODE>(w1, xq[1] + sbi * 256, xd[1] + sbi * 8, lane);
++            }
++            a00 = warp_sum_f32(a00); a01 = warp_sum_f32(a01);
++            a10 = warp_sum_f32(a10); a11 = warp_sum_f32(a11);
++            if (lane == 0) {
++                hs[0][warp * 8 + r + 0] = a00; hs[1][warp * 8 + r + 0] = a01;
++                hs[0][warp * 8 + r + 1] = a10; hs[1][warp * 8 + r + 1] = a11;
++            }
++        }
++    } else if (cnt == 3) {
++        #pragma unroll 1
++        for (int r = 0; r < 8; ++r) {
++            const uint8_t* rowp = d.base + (size_t)(r0 + r) * (size_t)(3 * SBB);
++            float a0 = 0.f, a1 = 0.f, a2 = 0.f;
++            #pragma unroll
++            for (int sbi = 0; sbi < 3; ++sbi) {
++                IqLaneW w;
++                iq_decode_lane<CODE>(rowp + (size_t)sbi * SBB, lane, w);
++                a0 += iq_lane_dot_q8<CODE>(w, xq[0] + sbi * 256, xd[0] + sbi * 8, lane);
++                a1 += iq_lane_dot_q8<CODE>(w, xq[1] + sbi * 256, xd[1] + sbi * 8, lane);
++                a2 += iq_lane_dot_q8<CODE>(w, xq[2] + sbi * 256, xd[2] + sbi * 8, lane);
++            }
++            a0 = warp_sum_f32(a0); a1 = warp_sum_f32(a1); a2 = warp_sum_f32(a2);
++            if (lane == 0) {
++                hs[0][warp * 8 + r] = a0;
++                hs[1][warp * 8 + r] = a1;
++                hs[2][warp * 8 + r] = a2;
++            }
++        }
+     } else {
+         #pragma unroll 1
+         for (int r = 0; r < 8; ++r) {
+@@ -1401,6 +1424,123 @@
+         return;
+     }
+ 
++    if (cnt == 2) {
++        int8_t* xq2 = &xq[0][0];   // [2][2048]
++        float2* xd2 = &xd[0][0];   // [2][64]
++        const int p0 = s_ps[0], p1 = s_ps[1];
++        const int8_t* ap0 = aq + (size_t)p0 * 8192;
++        const int8_t* ap1 = aq + (size_t)p1 * 8192;
++        const float2* adp0 = reinterpret_cast<const float2*>(ap0 + 4096);
++        const float2* adp1 = reinterpret_cast<const float2*>(ap1 + 4096);
++        float acc2[RW][2];
++        #pragma unroll
++        for (int j = 0; j < RW; ++j) { acc2[j][0] = 0.0f; acc2[j][1] = 0.0f; }
++
++        #pragma unroll 1
++        for (int half = 0; half < 2; ++half) {
++            const int k0 = half * 2048;
++            const int sb0 = half * 8;
++            const int q = tid >> 7, c16 = tid & 127;
++            *reinterpret_cast<uint4*>(xq2 + (size_t)q * 2048 + c16 * 16) =
++                *reinterpret_cast<const uint4*>((q == 0 ? ap0 : ap1) + k0 + c16 * 16);
++            if (tid < 128) {
++                const int dq = tid >> 6, sub = tid & 63;
++                xd2[dq * 64 + sub] = (dq == 0 ? adp0 : adp1)[half * 64 + sub];
++            }
++            __syncthreads();
++            #pragma unroll 1
++            for (int u = 0; u < 8; ++u) {
++                const bool nz0 = (xd2[u * 8 + ib].x != 0.0f);
++                const bool nz1 = (xd2[64 + u * 8 + ib].x != 0.0f);
++                const bool any_l = nz0 || nz1;
++                if (!__any_sync(0xffffffffu, any_l)) continue;
++                if (any_l) {
++                    #pragma unroll
++                    for (int j = 0; j < RW; ++j) {
++                        const uint8_t* sb = base + ((size_t)(r0 + j) * 16 + (size_t)(sb0 + u)) * (size_t)SBB;
++                        IqLaneW w;
++                        iq_decode_lane<CODE>(sb, lane, w);
++                        if (nz0) acc2[j][0] += iq_lane_dot_q8<CODE>(w, xq2 + u * 256, xd2 + u * 8, lane);
++                        if (nz1) acc2[j][1] += iq_lane_dot_q8<CODE>(w, xq2 + 2048 + u * 256, xd2 + 64 + u * 8, lane);
++                    }
++                }
++            }
++            __syncthreads();
++        }
++        #pragma unroll
++        for (int j = 0; j < RW; ++j) {
++            const float v0 = warp_sum_f32(acc2[j][0]);
++            const float v1 = warp_sum_f32(acc2[j][1]);
++            if (lane == 0) {
++                y[(size_t)p0 * ROWS + r0 + j] = v0;
++                y[(size_t)p1 * ROWS + r0 + j] = v1;
++            }
++        }
++        return;
++    }
++
++    if (cnt == 3) {
++        const int p0 = s_ps[0], p1 = s_ps[1], p2 = s_ps[2];
++        const int8_t* ap0 = aq + (size_t)p0 * 8192;
++        const int8_t* ap1 = aq + (size_t)p1 * 8192;
++        const int8_t* ap2 = aq + (size_t)p2 * 8192;
++        const float2* adp0 = reinterpret_cast<const float2*>(ap0 + 4096);
++        const float2* adp1 = reinterpret_cast<const float2*>(ap1 + 4096);
++        const float2* adp2 = reinterpret_cast<const float2*>(ap2 + 4096);
++        float acc3[RW][3];
++        #pragma unroll
++        for (int j = 0; j < RW; ++j) { acc3[j][0] = 0.0f; acc3[j][1] = 0.0f; acc3[j][2] = 0.0f; }
++
++        #pragma unroll 1
++        for (int st4 = 0; st4 < COLS / KT; ++st4) {
++            const int k0 = st4 * KT;
++            const int sb0 = st4 * 4;
++            if (tid < 192) {
++                const int q = tid >> 6, c16 = tid & 63;
++                const int8_t* ap = (q == 0) ? ap0 : ((q == 1) ? ap1 : ap2);
++                *reinterpret_cast<uint4*>(&xq[q][c16 * 16]) = *reinterpret_cast<const uint4*>(ap + k0 + c16 * 16);
++            }
++            if (tid < 96) {
++                const int q = tid >> 5, sub = tid & 31;
++                const float2* adp = (q == 0) ? adp0 : ((q == 1) ? adp1 : adp2);
++                xd[q][sub] = adp[st4 * 32 + sub];
++            }
++            __syncthreads();
++            #pragma unroll
++            for (int u = 0; u < 4; ++u) {
++                const bool nz0 = (xd[0][u * 8 + ib].x != 0.0f);
++                const bool nz1 = (xd[1][u * 8 + ib].x != 0.0f);
++                const bool nz2 = (xd[2][u * 8 + ib].x != 0.0f);
++                const bool any_l = nz0 || nz1 || nz2;
++                if (!__any_sync(0xffffffffu, any_l)) continue;
++                if (any_l) {
++                    #pragma unroll
++                    for (int j = 0; j < RW; ++j) {
++                        const uint8_t* sb = base + ((size_t)(r0 + j) * 16 + (size_t)(sb0 + u)) * (size_t)SBB;
++                        IqLaneW w;
++                        iq_decode_lane<CODE>(sb, lane, w);
++                        if (nz0) acc3[j][0] += iq_lane_dot_q8<CODE>(w, xq[0] + u * 256, xd[0] + u * 8, lane);
++                        if (nz1) acc3[j][1] += iq_lane_dot_q8<CODE>(w, xq[1] + u * 256, xd[1] + u * 8, lane);
++                        if (nz2) acc3[j][2] += iq_lane_dot_q8<CODE>(w, xq[2] + u * 256, xd[2] + u * 8, lane);
++                    }
++                }
++            }
++            __syncthreads();
++        }
++        #pragma unroll
++        for (int j = 0; j < RW; ++j) {
++            const float v0 = warp_sum_f32(acc3[j][0]);
++            const float v1 = warp_sum_f32(acc3[j][1]);
++            const float v2 = warp_sum_f32(acc3[j][2]);
++            if (lane == 0) {
++                y[(size_t)p0 * ROWS + r0 + j] = v0;
++                y[(size_t)p1 * ROWS + r0 + j] = v1;
++                y[(size_t)p2 * ROWS + r0 + j] = v2;
++            }
++        }
++        return;
++    }
++
+     float acc[RW][4];
+     #pragma unroll
+     for (int j = 0; j < RW; ++j)
+@@ -2008,7 +2086,7 @@
+     static const int dedup_env = std::getenv("NCX_IQ_DEDUP") ? std::atoi(std::getenv("NCX_IQ_DEDUP")) : -1;
+     static const int dedup_min_t = std::getenv("NCX_IQ_DEDUP_MIN_T") ? std::atoi(std::getenv("NCX_IQ_DEDUP_MIN_T")) : 2;
+     const bool dedup_on = ((dedup_env >= 0) ? (dedup_env != 0) : (g_iq_dedup_default != 0)) && g_cur_T >= dedup_min_t;
+-    const bool dedup_active = dedup_on && g_cur_T >= 2 && g_cur_T <= 8 && np >= 2 && np <= MAX_VP;
++    const bool dedup_active = dedup_on && g_cur_T >= 2 && g_cur_T <= 12 && np >= 2 && np <= MAX_VP;
+     const bool spec1 = is_gsq_spec_code(g_layer_c1) && g_cur_T >= 1;
+     const bool spec2 = is_gsq_spec_code(g_layer_c2);
+     if (spec1 && g_expert_mode != 2) {
+--- a/engine/src/nemochonk/ncx/ncx_main.cu
++++ b/engine/src/nemochonk/ncx/ncx_main.cu
+@@ -218,7 +218,7 @@
+ namespace {
+ 
+ constexpr int H = 3072, R = 3, VOCAB = 262144, LAT = 768, IDIM = 4096, NEXP = 512, TOPK = 10;
+-constexpr int HIST_SLOTS = 8;  // nc-fastmtp: verify windows of up to 8 rows
++constexpr int HIST_SLOTS = 12;  // nc-fastmtp + packed: verify windows of up to 12 rows
+ constexpr int GDP_HEADS = 24, GDP_QK = 128, GDP_V = 64, GDP_HH = 3;
+ constexpr int DQ = GDP_HEADS * GDP_QK, DK = GDP_HEADS * GDP_HH * GDP_QK, DV = GDP_HEADS * GDP_HH * GDP_V, DG = GDP_HEADS * GDP_V;
+ constexpr int DD = GDP_HEADS, DB = GDP_HEADS * GDP_HH;
+@@ -1363,7 +1363,7 @@
+     void qlin(const QLin& w, const bf16* x, int M, bf16* y) {
+         if (w.bf) { bf16_linear(x, w.bf, y, M, w.N, w.K); return; }
+         if (w.is_iq()) {
+-            if (M <= 8) { ncx::launch_gemv_iq_bf16(w.code, w.raw, x, M, w.N, w.K, false, CLAMP, y, st); return; }
++            if (M <= HIST_SLOTS) { ncx::launch_gemv_iq_bf16(w.code, w.raw, x, M, w.N, w.K, false, CLAMP, y, st); return; }
+             if (!d_wscratch) d_wscratch = dalloc<bf16>(std::max<size_t>(wscratch_elems, (size_t)w.N * w.K));
+             if (trunk_f16(w, x, M, y, nullptr, d_wscratch)) return;
+             ncx::launch_decode_bf16(w.code, w.raw, w.N, w.K, false, nullptr, d_wscratch, st);
+@@ -1407,7 +1407,7 @@
+     // y = W relu2(x): the activation of the shared / dense expert middle layer fused into the GEMV when possible
+     void qlin_act(const QLin& w, bf16* x, int M, bf16* y) {
+         if (w.is_iq()) {
+-            if (M <= 8) { ncx::launch_gemv_iq_bf16(w.code, w.raw, x, M, w.N, w.K, true, CLAMP, y, st); return; }
++            if (M <= HIST_SLOTS) { ncx::launch_gemv_iq_bf16(w.code, w.raw, x, M, w.N, w.K, true, CLAMP, y, st); return; }
+             nc_clamped_relu2_inplace(x, (int64_t)M * w.K, CLAMP, st);
+             qlin(w, x, M, y);
+             return;
+@@ -1472,7 +1472,7 @@
+     void qlin_f32(const QLin& w, const bf16* x, int M, float* y) {
+         if (w.bf) { bf16_linear(x, w.bf, y, M, w.N, w.K); return; }
+         if (w.is_iq()) {
+-            if (M <= 8) { ncx::launch_gemv_iq_f32(w.code, w.raw, x, M, w.N, w.K, y, st); return; }
++            if (M <= HIST_SLOTS) { ncx::launch_gemv_iq_f32(w.code, w.raw, x, M, w.N, w.K, y, st); return; }
+             constexpr int NCH = 32768;
+             if (!d_lm_scratch) {
+                 if (cudaMalloc(&d_lm_scratch, (size_t)NCH * w.K * 2) != cudaSuccess ||
+@@ -1746,6 +1746,14 @@
+         float *ks_f32 = nullptr, *vs_f32 = nullptr;
+         ncx::MtpRingMeta* d_ring_meta = nullptr;
+         ncx::MtpRingMeta* h_ring_meta = nullptr;
++        ncx::MtpRingBatch* d_ring_batch = nullptr;
++        ncx::MtpRingBatch* h_ring_batch = nullptr;
++        ncx::MtpRingBatch* d_ring_batch_kv = nullptr;
++        ncx::MtpRingBatch* h_ring_batch_kv = nullptr;
++        ncx::MtpProxyBatch* d_proxy_batch = nullptr;
++        ncx::MtpProxyBatch* h_proxy_batch = nullptr;
++        cudaGraphExec_t g_batch[3][2] = {};
++        cudaGraphExec_t g_kv_batch[HIST_SLOTS] = {};
+         // 2-Bit Unshrunk Proxy Draft Head (32,768 base + 512 dynamic context = 33,280 rows, ~30.5 MiB L2-resident)
+         static constexpr int PROXY_BASE = 32768;
+         static constexpr int PROXY_CTX = 512;
+@@ -1792,6 +1799,11 @@
+     ncx::MtpProxyResult mtp_score_head(const bf16* h_row);
+     void mtp_step_graph_body(const bf16* h_in, bf16* h_out, bool reuse_row);
+     ncx::MtpProxyResult mtp_draft_step(const int* tok_or_null, int cell_pos, int step_kind);
++    void mtp_batch_graph_body(int N, const bf16* h_in, bf16* h_out);
++    void mtp_draft_batch(int N, const int* toks, const bf16* h_in,
++                         const ncx::MtpRingBatch& rb, const ncx::MtpProxyBatch& pb,
++                         bf16* h_out, ncx::MtpProxyResult* results);
++    void mtp_kv_only_batch(int N, const int* toks, const bf16* h_in, const ncx::MtpRingBatch& rb);
+     void mtp_forward(const int* tok, const bf16* hidden, int N, const bf16* slot_off, bool commit);
+     void argmax_rows(int n, int* out);
+     int spec_generate(const std::vector<int>& prompt, int max_new, std::vector<int>& out, bool use_spec);
+@@ -2143,9 +2155,9 @@
+     d_idx_scores = dalloc<float>(idx_scores_elems);
+     idx_topk_scratch_words = std::max<size_t>((size_t)2052 + (size_t)max_ctx, (size_t)8 * (2048 + 8 + 2 * 256));
+     d_idx_topk_scratch = dalloc<uint32_t>(idx_topk_scratch_words);
+-    logit_rows = want_golden ? std::min(Tmax, 128) : 8;
++    logit_rows = want_golden ? std::min(Tmax, 128) : HIST_SLOTS;
+     d_logits = dalloc<float>((size_t)logit_rows * VOCAB);
+-    d_xh = dalloc<float>((size_t)8 * 12288);
++    d_xh = dalloc<float>((size_t)HIST_SLOTS * 12288);
+     wscratch_elems = std::max<size_t>(wscratch_elems, 1);
+ #if !defined(STRATA_USE_HIP)
+     use_pp_dp4a = Tmax >= 32 && arch.sm >= 61 && pp_dp4a_requested(acfg.pp_dp4a);
+@@ -2217,13 +2229,13 @@
+     d_ffn_out = dalloc<bf16>(T * H);
+     d_shared_out = dalloc<bf16>(T * H);
+     d_routed_out = dalloc<bf16>(T * H);
+-    const size_t split_slots = std::max<size_t>(T, 256);  // nc-fastmtp: a decode window of up to 8 rows runs 32 splits each
++    const size_t split_slots = std::max<size_t>(T, (size_t)HIST_SLOTS * 32);  // decode window runs 32 splits per row
+     static const bool gdp_fast_env = (!std::getenv("NCX_GDP_FAST") || std::atoi(std::getenv("NCX_GDP_FAST")) != 0) && !std::getenv("NCX_NO_WY");
+     static const bool mqa_wr_env = !std::getenv("NCX_MQA_WR") || std::atoi(std::getenv("NCX_MQA_WR")) != 0;
+     static const bool no_grp_env = std::getenv("NCX_NO_GROUPED") != nullptr && std::atoi(std::getenv("NCX_NO_GROUPED")) != 0;
+     const bool skip_gdp_split = !pack.is_gguf && pp_aliasing && gdp_fast_env && GDP_QK == 128 && GDP_V == 64 && GDP_HH == 3;
+     const bool compact_split = pp_aliasing && mqa_wr_env && (T > 8) && (kv_type == NcKvType::BF16) && (ATT_HEADS == 16);
+-    const size_t mqa_split_slots = compact_split ? size_t{256} : split_slots;  // keep 8x32 split scratch for prefill_super tail chunks (Tc <= 8)
++    const size_t mqa_split_slots = compact_split ? (size_t)HIST_SLOTS * 32 : split_slots;
+     const bool bw_active = (acfg.bw_experts && !(std::getenv("NCX_BW") && std::atoi(std::getenv("NCX_BW")) == 0)) ||
+                            (std::getenv("NCX_BW") && std::atoi(std::getenv("NCX_BW")) != 0);
+     const bool i8_active = (acfg.grouped_i8 > 0) || (std::getenv("NCX_GROUPED_I8") && std::atoi(std::getenv("NCX_GROUPED_I8")) > 0);
+@@ -5017,7 +5029,7 @@
+     auto run_in = [&](bf16* dst) {
+         if (g.split_in) {
+             static const bool gdp6_on = !std::getenv("NCX_HIP_GDP6") || std::atoi(std::getenv("NCX_HIP_GDP6")) != 0;
+-            if (gdp6_on && T <= 8 && g.w_in_parts[0].is_iq() && g.w_in_parts[1].is_iq() && g.w_in_parts[2].is_iq() &&
++            if (gdp6_on && T <= HIST_SLOTS && g.w_in_parts[0].is_iq() && g.w_in_parts[1].is_iq() && g.w_in_parts[2].is_iq() &&
+                 g.w_in_parts[3].is_iq() && g.w_in_parts[4].bf && g.w_in_parts[5].bf) {
+                 const int codes[4] = {g.w_in_parts[0].code, g.w_in_parts[1].code, g.w_in_parts[2].code, g.w_in_parts[3].code};
+                 const uint8_t* raws[4] = {g.w_in_parts[0].raw, g.w_in_parts[1].raw, g.w_in_parts[2].raw, g.w_in_parts[3].raw};
+@@ -5214,7 +5226,7 @@
+ }
+ 
+ void Engine::forward(const int* ids, int T) {
+-    if (pp_on && T <= 8) pp_end();  // decode steps / verify windows run on the captured graphs of the small scratch
++    if (pp_on && T <= HIST_SLOTS) pp_end();  // decode steps / verify windows run on the captured graphs of the small scratch
+     ++promo_gen;
+     if (T > (pp_on ? Tcap : Tmax) || pos + T > max_ctx) { std::fprintf(stderr, "forward: T=%d pos=%d exceeds limits (pp_on=%d Tcap=%d Tmax=%d max_ctx=%d)\n", T, pos, pp_on ? 1 : 0, Tcap, Tmax, max_ctx); std::fflush(stderr); std::exit(4); }
+     const double th_fwd0 = now_s();
+@@ -5329,7 +5341,7 @@
+         }
+         CK(cudaMemsetAsync(next_miss, 0, sizeof(int), st));
+     }
+-    const bool direct_pin_ok = (stage || tier.direct_pin) && T <= 8 && !pp_on && !peer && taps_dir.empty() && !sub_cb;
++    const bool direct_pin_ok = (stage || tier.direct_pin) && T <= HIST_SLOTS && !pp_on && !peer && taps_dir.empty() && !sub_cb;
+     auto run_layer = [&](Layer& l) {
+         hts(0);
+         sh_early_done = false;
+@@ -5337,7 +5349,7 @@
+         ffn_in_ready = false;
+         // nc-fastmtp: the routed experts read the PRE-mixer residual (ShortcutMoE), so a decode window runs the mixer on a second stream
+         // beside the router / host id round trip / experts / up projection (BW-big entry of the arch table; NCX_OVERLAP=0 turns it off)
+-        const bool ov = l.ffn == 2 && l.mixer && acfg.shortcut_overlap && st2 && T <= 8 && !prof && !sub_cb && !peer && ((!tier.full && !direct_pin_ok) || overlap_in_graphs);
++        const bool ov = l.ffn == 2 && l.mixer && acfg.shortcut_overlap && st2 && T <= HIST_SLOTS && !prof && !sub_cb && !peer && ((!tier.full && !direct_pin_ok) || overlap_in_graphs);
+         const bool defer_pool = l.ffn == 2 && !tier.full && !direct_pin_ok && pool_overlap && !ov && (T <= 8 || (pp_defer && pp_cls_ok("NCX_PP_DEFER") && (std::getenv("NCX_PP_DEFER") || (double)arch.vram_bytes >= 7.5 * 1073741824.0))) && taps_dir.empty() && !sub_cb && !peer;
+         const bool spec_tail = spec_on && ov && !tier.full && !direct_pin_ok && early_on && d_tab_all && taps_dir.empty();
+         const bool fuse_mix_ffn = use_wstep && l.mixer != 0 && ((ov && sh_early_on) || (!ov && (l.ffn == 1 || l.ffn == 2)));
+@@ -5521,7 +5533,7 @@
+         if (l.ffn == 1) {
+             if (!ffn_in_ready) nc_wide_read_rmsnorm(d_streams, l.f_read, l.ffn_norm, d_ffn_in, T, H, R, EPS, st, pack.is_gguf, nullptr);
+             qlin(l.d_w1, d_ffn_in, T, d_dense_inter);
+-            const bool fuse_dact = (T <= 8 && !l.d_w2.bf && !sub_cb);
++            const bool fuse_dact = (T <= HIST_SLOTS && !l.d_w2.bf && !sub_cb);
+             if (!fuse_dact) nc_clamped_relu2_inplace(d_dense_inter, (int64_t)T * 12288, CLAMP, st);
+             if (use_wstep) {
+                 if (fuse_dact) qlin_act(l.d_w2, d_dense_inter, T, d_ffn_out);
+--- a/engine/src/nemochonk/ncx/ncx_dmtp.inc
++++ b/engine/src/nemochonk/ncx/ncx_dmtp.inc
+@@ -52,8 +52,9 @@
+     const double budget_gib = (vram_cap_gib > 0 ? std::min(vram_cap_gib, tb_before / 1073741824.0) : tb_before / 1073741824.0);
+     m.hot_experts = default_mtp_hot_experts(budget_gib);
+     m.router_mode = std::getenv("NCX_MTP_ROUTER_MODE") ? std::atoi(std::getenv("NCX_MTP_ROUTER_MODE")) : 0;
++    const bool packed_env = std::getenv("NCX_PACKED") && std::atoi(std::getenv("NCX_PACKED")) > 0;
+     m.topk = std::getenv("NCX_MTP_TOPK") ? std::max(1, std::min(TOPK, std::atoi(std::getenv("NCX_MTP_TOPK"))))
+-                                         : ((m.hot_experts >= NEXP || m.router_mode == 1) ? TOPK : 6);
++                                         : ((packed_env || (m.hot_experts < NEXP && m.router_mode == 0)) ? 6 : TOPK);
+     {
+         int w_req = std::getenv("NCX_MTP_WINDOW") ? std::atoi(std::getenv("NCX_MTP_WINDOW"))
+                                                   : ((arch.vram_bytes >= (size_t)36 << 30) ? 16384 : 8192);
+@@ -108,6 +109,12 @@
+     m.vs_f32 = dalloc<float>((size_t)m.W_mtp, &bytes_state);
+     m.d_ring_meta = dalloc<ncx::MtpRingMeta>(1, &bytes_state);
+     CK(cudaMallocHost(&m.h_ring_meta, sizeof(ncx::MtpRingMeta)));
++    m.d_ring_batch = dalloc<ncx::MtpRingBatch>(1, &bytes_state);
++    CK(cudaMallocHost(&m.h_ring_batch, sizeof(ncx::MtpRingBatch)));
++    m.d_ring_batch_kv = dalloc<ncx::MtpRingBatch>(1, &bytes_state);
++    CK(cudaMallocHost(&m.h_ring_batch_kv, sizeof(ncx::MtpRingBatch)));
++    m.d_proxy_batch = dalloc<ncx::MtpProxyBatch>(1, &bytes_state);
++    CK(cudaMallocHost(&m.h_proxy_batch, sizeof(ncx::MtpProxyBatch)));
+     l.ffn_norm = up_bf16(p + "ffn_norm.weight", 1, H);
+     l.sc_norm = up_bf16(p + "shortcut_moe_pre_norm.weight", 1, H);
+     l.gate = up_bf16(p + "gate.weight", NEXP, H);
+@@ -252,18 +258,18 @@
+         m.d_dvocab = dalloc<int32_t>((size_t)Mtp::PROXY_ROWS, &bytes_trunk);
+         m.d_proxy_codes = dalloc<uint4>((size_t)Mtp::PROXY_TILES * 48 * 32, &bytes_trunk);
+         m.d_proxy_scales = dalloc<__half2>((size_t)Mtp::PROXY_TILES * 48 * 32, &bytes_trunk);
+-        m.d_proxy_xrot = dalloc<float>((size_t)H);
+-        m.d_proxy_act = dalloc<ncx::MtpActBlk32>(96);
+-        m.d_proxy_tm = dalloc<float>((size_t)Mtp::PROXY_TILES);
+-        m.d_proxy_tz = dalloc<float>((size_t)Mtp::PROXY_TILES);
+-        m.d_proxy_cval = dalloc<float>((size_t)Mtp::PROXY_TILES * 4);
+-        m.d_proxy_crow = dalloc<int32_t>((size_t)Mtp::PROXY_TILES * 4);
+-        m.d_ctx_rows = dalloc<int32_t>((size_t)Mtp::PROXY_CTX);
+-        m.d_ctx_toks = dalloc<int32_t>((size_t)Mtp::PROXY_CTX);
+-        CK(cudaMallocHost(&m.h_ctx_rows, (size_t)Mtp::PROXY_CTX * sizeof(int32_t)));
+-        CK(cudaMallocHost(&m.h_ctx_toks, (size_t)Mtp::PROXY_CTX * sizeof(int32_t)));
+-        m.d_proxy_out = dalloc<ncx::MtpProxyResult>(1);
+-        CK(cudaMallocHost(&m.h_proxy_out, sizeof(ncx::MtpProxyResult)));
++        m.d_proxy_xrot = dalloc<float>((size_t)3 * H);
++        m.d_proxy_act = dalloc<ncx::MtpActBlk32>(3 * 96);
++        m.d_proxy_tm = dalloc<float>((size_t)3 * Mtp::PROXY_TILES);
++        m.d_proxy_tz = dalloc<float>((size_t)3 * Mtp::PROXY_TILES);
++        m.d_proxy_cval = dalloc<float>((size_t)3 * Mtp::PROXY_TILES * 4);
++        m.d_proxy_crow = dalloc<int32_t>((size_t)3 * Mtp::PROXY_TILES * 4);
++        m.d_ctx_rows = dalloc<int32_t>((size_t)3 * Mtp::PROXY_CTX);
++        m.d_ctx_toks = dalloc<int32_t>((size_t)3 * Mtp::PROXY_CTX);
++        CK(cudaMallocHost(&m.h_ctx_rows, (size_t)3 * Mtp::PROXY_CTX * sizeof(int32_t)));
++        CK(cudaMallocHost(&m.h_ctx_toks, (size_t)3 * Mtp::PROXY_CTX * sizeof(int32_t)));
++        m.d_proxy_out = dalloc<ncx::MtpProxyResult>(3);
++        CK(cudaMallocHost(&m.h_proxy_out, 3 * sizeof(ncx::MtpProxyResult)));
+ 
+         // Initialize unused context slots to -1 and pack all 16,384 base rows straight from lm_head.q/sc
+         CK(cudaMemsetAsync(m.d_dvocab + Mtp::PROXY_BASE, 0xFF, (size_t)Mtp::PROXY_CTX * sizeof(int32_t), st));
+@@ -285,7 +291,7 @@
+     m.u1 = dalloc<bf16>(T * H);
+     m.out = dalloc<bf16>(T * H);
+     m.h_prev = dalloc<bf16>(H);
+-    m.out_b = dalloc<bf16>(H);
++    m.out_b = dalloc<bf16>(3 * H);
+     m.u0_anchor = dalloc<bf16>(H);
+     m.x_attn_anchor = dalloc<bf16>(H);
+ #if defined(STRATA_USE_HIP)
+@@ -528,6 +534,139 @@
+     return *m.h_proxy_out;
+ }
+ 
++
++// Graph-capturable batched N=1..3 MTP step (dual-stream ShortcutMoE + shared-base 2-bit proxy head).
++void Engine::mtp_batch_graph_body(int N, const bf16* h_in, bf16* h_out) {
++    Mtp& m = mtp;
++    Layer& l = m.l;
++    Dsa& d = l.dsa;
++    const int64_t NH = (int64_t)N * H;
++    const bool dual = m.mtp_dual_stream && (st2 != nullptr);
++
++    nc_rmsnorm_bf16(d_emb, m.norm_e, m.pe, N, H, EPS, st);
++    nc_rmsnorm_bf16(h_in, m.norm_h, m.ph, N, H, EPS, st);
++    qlin(m.lin_e, m.pe, N, m.u0_e);
++    qlin(m.lin_h, m.ph, N, m.u0);
++    nc_add_bf16(m.u0, m.u0_e, m.u0, NH, st);
++
++    if (dual) {
++        CK(cudaEventRecord(ev_fork, st));
++        CK(cudaStreamWaitEvent(st2, ev_fork, 0));
++        nc_rmsnorm_bf16(m.u0, l.sc_norm, d_shortcut, N, H, EPS, st2);
++        nc_bf16_linear_f32(cb, d_shortcut, l.gate, d_router, N, NEXP, H, st2);
++        ncx::launch_mtp_router_topk(d_router, l.router_bias, m.d_res_mask, d_topk_ids, d_topk_wts,
++                                    N, NEXP, m.topk, ROUTED_SCALE, m.router_mode, st2);
++        nc_bf16_linear(cb, d_shortcut, l.down, d_latent, N, LAT, H, st2);
++        ncx::set_gguf_iq_experts(false);
++        ncx::launch_routed_experts(m.d_exp, d_topk_ids, d_topk_wts, d_latent, N, m.topk, CLAMP, d_e8p, xs, d_zroute, st2);
++        ncx::set_gguf_iq_experts(pack.is_gguf);
++        nc_rmsnorm_bf16(d_zroute, ones768, d_znorm, N, LAT, EPS, st2);
++        nc_bf16_linear(cb, d_znorm, l.up, d_routed_out, N, H, LAT, st2);
++        CK(cudaEventRecord(ev_join, st2));
++    }
++
++    nc_rmsnorm_bf16(m.u0, l.attn_norm, d_normed, N, H, EPS, st);
++    nc_bf16_linear(cb, d_normed, d.wk, d_dsa_k, N, ATT_HD, H, st);
++    nc_bf16_linear(cb, d_normed, d.wv, d_dsa_v, N, ATT_HD, H, st);
++    ncx::launch_mtp_kv_ring_append_batch(d_dsa_k, d_dsa_v, m.d_ring_batch, N, m.W_mtp, st);
++    qlin(d.wq, d_normed, N, d_dsa_q);
++    ncx::launch_mtp_mqa_ring_batch(d_dsa_q, m.d_ring_batch, N, m.W_mtp, 16, d_split_o, d_split_ml, d_dsa_o, st);
++    qlin(d.wo, d_dsa_o, N, d_mixer);
++    nc_add_bf16(m.u0, d_mixer, m.u1, NH, st);
++    nc_rmsnorm_bf16(m.u1, l.ffn_norm, d_ffn_in, N, H, EPS, st);
++    qlin(l.sh_w1, d_ffn_in, N, d_shared_inter);
++    qlin_act(l.sh_w2, d_shared_inter, N, d_shared_out);
++
++    if (dual) {
++        CK(cudaStreamWaitEvent(st, ev_join, 0));
++    } else {
++        nc_rmsnorm_bf16(m.u0, l.sc_norm, d_shortcut, N, H, EPS, st);
++        nc_bf16_linear_f32(cb, d_shortcut, l.gate, d_router, N, NEXP, H, st);
++        ncx::launch_mtp_router_topk(d_router, l.router_bias, m.d_res_mask, d_topk_ids, d_topk_wts,
++                                    N, NEXP, m.topk, ROUTED_SCALE, m.router_mode, st);
++        nc_bf16_linear(cb, d_shortcut, l.down, d_latent, N, LAT, H, st);
++        ncx::set_gguf_iq_experts(false);
++        ncx::launch_routed_experts(m.d_exp, d_topk_ids, d_topk_wts, d_latent, N, m.topk, CLAMP, d_e8p, xs, d_zroute, st);
++        ncx::set_gguf_iq_experts(pack.is_gguf);
++        nc_rmsnorm_bf16(d_zroute, ones768, d_znorm, N, LAT, EPS, st);
++        nc_bf16_linear(cb, d_znorm, l.up, d_routed_out, N, H, LAT, st);
++    }
++
++    ncx::launch_mtp_res3_rmsnorm(m.u1, d_shared_out, d_routed_out, m.norm_out, h_out, N, H, EPS, st);
++    ncx::launch_mtp_proxy_head_batch(h_out, N, lm_head.fwht, make_lm_view(lm_head),
++                                     m.d_dvocab, m.d_proxy_codes, m.d_proxy_scales,
++                                     Mtp::PROXY_BASE / 32, Mtp::PROXY_CTX / 32, m.d_proxy_batch,
++                                     m.d_proxy_xrot, m.d_proxy_act, m.d_proxy_tm, m.d_proxy_tz,
++                                     m.d_proxy_cval, m.d_proxy_crow, m.d_proxy_out, st);
++}
++
++void Engine::mtp_draft_batch(int N, const int* toks, const bf16* h_in,
++                             const ncx::MtpRingBatch& rb, const ncx::MtpProxyBatch& pb,
++                             bf16* h_out, ncx::MtpProxyResult* results) {
++    Mtp& m = mtp;
++    if (pp_on) pp_end();
++    embed_rows(toks, N);
++    *m.h_ring_batch = rb;
++    *m.h_proxy_batch = pb;
++    CK(cudaMemcpyAsync(m.d_ring_batch, m.h_ring_batch, sizeof(ncx::MtpRingBatch), cudaMemcpyHostToDevice, st));
++    CK(cudaMemcpyAsync(m.d_proxy_batch, m.h_proxy_batch, sizeof(ncx::MtpProxyBatch), cudaMemcpyHostToDevice, st));
++    const int dir = (h_out == m.out_b) ? 0 : 1;
++    cudaGraphExec_t* ge = &m.g_batch[N - 1][dir];
++    if (m.mtp_graphs_on) {
++        if (!*ge) {
++            CK(cudaStreamSynchronize(st));
++            cudaGraph_t g = nullptr;
++            CK(cudaStreamBeginCapture(st, cudaStreamCaptureModeThreadLocal));
++            mtp_batch_graph_body(N, h_in, h_out);
++            CK(cudaStreamEndCapture(st, &g));
++            CK(cudaGraphInstantiate(ge, g, 0));
++            CK(cudaGraphDestroy(g));
++        }
++        CK(cudaGraphLaunch(*ge, st));
++    } else {
++        mtp_batch_graph_body(N, h_in, h_out);
++    }
++    CK(cudaMemcpyAsync(m.h_proxy_out, m.d_proxy_out, (size_t)N * sizeof(ncx::MtpProxyResult), cudaMemcpyDeviceToHost, st));
++    CK(cudaStreamSynchronize(st));
++    for (int i = 0; i < N; ++i) results[i] = m.h_proxy_out[i];
++}
++
++void Engine::mtp_kv_only_batch(int N, const int* toks, const bf16* h_in, const ncx::MtpRingBatch& rb) {
++    Mtp& m = mtp;
++    Layer& l = m.l;
++    Dsa& d = l.dsa;
++    if (N <= 0) return;
++    embed_rows(toks, N);
++    *m.h_ring_batch_kv = rb;
++    CK(cudaMemcpyAsync(m.d_ring_batch_kv, m.h_ring_batch_kv, sizeof(ncx::MtpRingBatch), cudaMemcpyHostToDevice, st));
++    auto body = [&]() {
++        nc_rmsnorm_bf16(d_emb, m.norm_e, m.pe, N, H, EPS, st);
++        nc_rmsnorm_bf16(h_in, m.norm_h, m.ph, N, H, EPS, st);
++        qlin(m.lin_e, m.pe, N, m.u0_e);
++        qlin(m.lin_h, m.ph, N, m.u0);
++        nc_add_bf16(m.u0, m.u0_e, m.u0, (int64_t)N * H, st);
++        nc_rmsnorm_bf16(m.u0, l.attn_norm, d_normed, N, H, EPS, st);
++        bf16_linear(d_normed, d.wk, d_dsa_k, N, ATT_HD, H);
++        bf16_linear(d_normed, d.wv, d_dsa_v, N, ATT_HD, H);
++        ncx::launch_mtp_kv_ring_append_batch(d_dsa_k, d_dsa_v, m.d_ring_batch_kv, N, m.W_mtp, st);
++    };
++    if (m.mtp_graphs_on && h_in == m.u1 && N <= HIST_SLOTS) {
++        cudaGraphExec_t* ge = &m.g_kv_batch[N - 1];
++        if (!*ge) {
++            CK(cudaStreamSynchronize(st));
++            cudaGraph_t g = nullptr;
++            CK(cudaStreamBeginCapture(st, cudaStreamCaptureModeThreadLocal));
++            body();
++            CK(cudaStreamEndCapture(st, &g));
++            CK(cudaGraphInstantiate(ge, g, 0));
++            CK(cudaGraphDestroy(g));
++        }
++        CK(cudaGraphLaunch(*ge, st));
++    } else {
++        body();
++    }
++}
++
+ // MTP block on N (token, trunk-hidden) pairs: out = m.out [N, 3072] (batched / fallback path)
+ void Engine::mtp_forward(const int* tok, const bf16* hidden, int N, const bf16* slot_off, bool commit) {
+     Mtp& m = mtp;

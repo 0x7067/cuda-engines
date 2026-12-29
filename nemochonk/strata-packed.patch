@@ -1,0 +1,244 @@
+--- a/engine/src/nemochonk/ncx/ncx_main.cu
++++ b/engine/src/nemochonk/ncx/ncx_main.cu
+@@ -303,6 +303,7 @@
+     bool is_iq() const { return ncx::code_is_gguf_iq(code); }
+ };
+ 
++struct PackedRows;
+ struct Gdp {
+     QLin w_in, wo;
+     QLin w_in_parts[6];  // GGUF heterogeneous split GDP input projections: q, k, v, gate, decay, beta
+@@ -804,6 +805,7 @@
+     bool pp_aliasing = false;        // true during pp_begin() arena sizing/carving (T > 8, shortcut_overlap & pp.early are always false)
+     bool keep_homeless = false;      // avoid evicting VRAM-only (HOME_PACK) experts while RAM-backed victims exist (#10665)
+     bool want_golden = false;
++    PackedRows* packed = nullptr;
+     bool want_hist = false;
+     std::vector<ncx::ExpDesc> h_tab_meta;  // per global expert: codecs, flags, w2 offset (base filled per use)
+     std::vector<uint8_t> moe_c1, moe_c2;   // per MoE layer uniform quant code (0 if mixed)
+@@ -4971,6 +4973,9 @@
+     }
+ }
+ 
++#include "packed-gdp.inc"
++#include "packed-rows.inc"
++
+ void Engine::run_gdp(Layer& l, int T, bool skip_wo) {
+     Gdp& g = l.gdp;
+     pmark("g_pre");
+@@ -5008,6 +5013,15 @@
+     if (rec_commit) {
+         run_in(g.ver_fused);
+         pmark("g_in");
++        if (packed) {
++            if (packed->direct()) packed->plain(*this, l, T);
++            else for (int s = 0; s < 3; ++s) {
++                auto w = packed->win[s];
++                if (w.count) packed->gdp.verify(*this, l, s, w.start, w.count);
++            }
++            if (!skip_wo) qlin(g.wo, d_gdp_onorm, T, d_mixer);
++            return;
++        }
+         ncx::GdpCommitDesc desc{g.ver_fused, g.q_conv, g.k_conv, g.v_conv, g.conv_w, g.A_log, g.dt_bias, g.ssm};
+         ncx::launch_gdp_verify_ro(desc, g.o_norm, d_gdp_o, d_gdp_onorm, T, GDP_HEADS, -1e30f, EPS, st);
+         pmark("g_ver_ro");
+@@ -5094,6 +5107,11 @@
+     qlin(d.wq, d_normed, T, d_dsa_q);
+     bf16_linear(d_normed, d.wk, d_dsa_k, T, ATT_HD, H);
+     bf16_linear(d_normed, d.wv, d_dsa_v, T, ATT_HD, H);
++    if (packed) {
++        packed->attention(*this, d);
++        if (!skip_wo) qlin(d.wo, d_dsa_o, T, d_mixer);
++        return;
++    }
+     bf16_linear(d_normed, d.idx_wk, d_idx_k, T, IDX_HD, H);
+     nc_kv_cache_append(d_dsa_k, d_dsa_v, d.kc, d.vc, p0, T, ATT_HD, st, kv_type);
+     nc_layernorm_bf16(d_idx_k, d.kn_w, d.kn_b, d_idx_kn, T, IDX_HD, DSA_EPS, st);
+@@ -5528,7 +5546,7 @@
+         if (graphs && L[(size_t)i].mixer != 2) {
+             int j = i;
+             while (j < nl && L[(size_t)j].mixer != 2) ++j;
+-            const uint64_t key = ((uint64_t)i * 1000 + (uint64_t)j) * 64 + (uint64_t)T * 2 + (record_hist ? 1u : 0u);
++            const uint64_t key = (packed ? packed->key() : 0) + ((uint64_t)i * 1000 + (uint64_t)j) * 64 + (uint64_t)T * 2 + (record_hist ? 1u : 0u);
+             cudaGraphExec_t ge = nullptr;
+             for (auto& g : seg_graphs) if (g.first == key) ge = g.second;
+             if (!ge) {
+@@ -6076,6 +6094,8 @@
+         // GDP verify-window history (~9 MiB ver_fused) is reserved separately via want_hist / history_reserve.
+         e.mtp_gib_plan = (hot_req > 0 && hot_req < NEXP) ? 0.36 : 1.07;
+     }
++    if (cmd == "serve" && std::getenv("NCX_PACKED") && std::atoi(std::getenv("NCX_PACKED")) > 0)
++        e.mtp_gib_plan += 0.25;  // private GDP, dense KV, draft rings and graph instances
+     if (cmd == "longctx") {
+         // Reserve decode headroom when a requested checkpoint size equals --ctx (e.g. --ids 524288,1048576 --ctx 1048576 --gen 32).
+         const int gen_need = gen > 0 ? gen : 32;
+--- a/engine/src/nemochonk/ncx/ncx_serve.inc
++++ b/engine/src/nemochonk/ncx/ncx_serve.inc
+@@ -490,7 +490,7 @@
+ 
+ // GPU-side logit filter (#10659): runs atomics strictly in device VRAM (portable across CUDA & HIP/WDDM) and
+ // transfers only the surviving candidates instead of 1 MiB + 262k host partial_sort. Falls back losslessly to host on overflow.
+-static int ncx_sample_gpu_ptr(Engine& e, const float* d_row_logits, std::vector<float>& row, float temp, float top_p, float min_p, int top_k, std::mt19937_64& rng) {
++static int ncx_sample_gpu_ptr(Engine& e, const float* d_row_logits, std::vector<float>& row, float temp, float top_p, float min_p, int top_k, std::mt19937_64& rng, const float* known_max = nullptr) {
+     static const bool gpu_sample_on = !std::getenv("NCX_GPU_SAMPLE") || std::atoi(std::getenv("NCX_GPU_SAMPLE")) != 0;
+     static constexpr int MAX_CAND = 2048;
+     static int32_t* h_cnt = nullptr;
+@@ -514,13 +514,16 @@
+         }
+     }
+     if (gpu_sample_on && init_ok) {
+-        nc_argmax_f32(d_row_logits, VOCAB, e.d_amax_id, e.d_amax_val, e.st);
++        if (!known_max) {
++            nc_argmax_f32(d_row_logits, VOCAB, e.d_amax_id, e.d_amax_val, e.st);
++            known_max = e.d_amax_val;
++        }
+         const float minp_off = (min_p > 0.f) ? (temp * std::log(min_p) - 1e-4f) : -1e30f;
+         const float offset = (top_p >= 1.0f && min_p > 0.f)
+             ? minp_off
+             : (min_p > 0.f ? std::min(minp_off, -16.0f * temp) : -16.0f * temp);
+         CK(cudaMemsetAsync(d_cnt, 0, sizeof(int32_t), e.st));
+-        ncx::launch_filter_logits(d_row_logits, VOCAB, e.d_amax_val, offset, d_cnt, d_cands, MAX_CAND, e.st,
++        ncx::launch_filter_logits(d_row_logits, VOCAB, known_max, offset, d_cnt, d_cands, MAX_CAND, e.st,
+                                   top_k, d_hist, d_cut);
+         CK(cudaMemcpyAsync(h_cnt, d_cnt, sizeof(int32_t), cudaMemcpyDeviceToHost, e.st));
+         CK(cudaStreamSynchronize(e.st));
+@@ -611,6 +614,9 @@
+ }
+ 
+ #include "nemo-slots.hpp"
++
++#include "draft-slot.inc"
++#include "packed-serve.inc"
+ 
+ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, NcxVision* vis,
+                          int conv_cache_mib = 0, int conv_cache_slots = 12, int conv_min_tokens = 1024) {
+@@ -752,7 +758,11 @@
+         cks.push_back(std::move(c));
+     };
+ 
+-    while (auto job = q.take()) {
++    PackedServe batch(e, q, row, multi && !prefix_cache);
++    for (;;) {
++        while (batch.active && (batch.active == 3 || !q.contended())) batch.step();
++        auto job = q.take();
++        if (!job) break;
+         auto stop_req = [&]() { return job->cancelled.load(); };
+         const auto& line = job->line;
+         const bool resumed = bool(job->saved);
+@@ -768,6 +778,7 @@
+         max_new = std::max(0, std::atoi(mn.c_str()));
+         float temp = 0.f, top_p = 1.f, min_p = 0.005f;
+         int top_k = 0;
++        int packed_width = batch.width;
+         int hold_n = -1, hold_id = -1;
+         uint64_t seed = 0;
+         bool has_seed = false;
+@@ -800,7 +811,8 @@
+             const size_t eq = tok.find('=');
+             if (eq == std::string::npos) { csv = tok; continue; }
+             const std::string k = tok.substr(0, eq), v = tok.substr(eq + 1);
+-            if (k == "temperature" || k == "temp") temp = (float)std::atof(v.c_str());
++            if (k == "packed" && batch.width) packed_width = std::clamp(std::atoi(v.c_str()), 0, batch.width);
++            else if (k == "temperature" || k == "temp") temp = (float)std::atof(v.c_str());
+             else if (k == "top_p") top_p = (float)std::atof(v.c_str());
+             else if (k == "min_p") min_p = (float)std::atof(v.c_str());
+             else if (k == "top_k") top_k = std::atoi(v.c_str());
+@@ -847,6 +859,13 @@
+             job->prompt = (int)ids.size();
+             job->rng.seed(has_seed ? seed : strata::nemochonk::nc_random_seed());
+         }
++        if (packed_width && !serial && !resumed && !job->rid.empty() && max_new > 0 &&
++            ids.size() + size_t(max_new) <= size_t(std::min(e.max_ctx, DSA_TOPK)) &&
++            image_paths.empty() && predcsv.empty()) {
++            batch.add(job, ids, max_new, packed_width, temp, top_p, min_p, top_k, hold_n, hold_id);
++            continue;
++        }
++        while (batch.active) batch.step();
+         auto& rng = job->rng;
+         const uint64_t h0 = e.tier.hits, m0 = e.tier.misses;
+ 
+@@ -1290,6 +1309,7 @@
+         // ---- decode ----
+         if (!std::isfinite(temp) || temp < 0.f) temp = 0.f;
+         auto pick = [&]() -> int {
++            if (serial && batch.audit.enabled) batch.audit.capture(e, job->rid);
+             if (temp <= 0.f) return e.argmax_row0();
+             return ncx_sample_gpu(e, row, temp, top_p, min_p, top_k, rng);
+         };
+@@ -1462,6 +1482,7 @@
+                          gen_cnt, tg_ms);
+         std::fflush(stdout);
+     }
++    batch.release();
+     rd.detach();
+     return 0;
+ }
+--- a/engine/src/nemochonk/nc_kernels.cuh
++++ b/engine/src/nemochonk/nc_kernels.cuh
+@@ -194,6 +194,15 @@
+                        float* ssm_state, __nv_bfloat16* out,
+                        int T, int n_heads, int dk, int dv, int n_hh, float decay_lower_bound, cudaStream_t stream,
+                        float* ssm_hist = nullptr, bool neg_exp_a_prebaked = false, bool hh_outer = false);
++
++// Each row of a plain batch owns its convolution tails and recurrent state.
++struct NcGdpBatch {
++    __nv_bfloat16 *q[3], *k[3], *v[3];
++    float* ssm[3];
++};
++void nc_gdp_batch(const NcGdpBatch& states, const __nv_bfloat16* fused, const __nv_bfloat16* conv_w,
++                  const float* a, const float* bias, const __nv_bfloat16* norm, __nv_bfloat16* out,
++                  int rows, int heads, float lower, float eps, cudaStream_t stream);
+ 
+ // sp-mega: conv1d+SiLU + recurrence + gated o-norm of one decode token (T = 1) in one launch (bit-identical to the three launches)
+ void nc_gdp_t1_fused(const __nv_bfloat16* q_in, __nv_bfloat16* q_st, const __nv_bfloat16* q_w,
+--- a/engine/src/nemochonk/nc_kernels.cu
++++ b/engine/src/nemochonk/nc_kernels.cu
+@@ -2387,7 +2387,7 @@
+ 
+ // 256 threads per head (8 warps, 8 dv rows per warp): small enough to be resident beside the streaming GEMV blocks of the PDL-launched predecessor
+ // (the 1024-thread version needed a whole SM's register file and started late). The rows of a warp are independent, so their reductions are interleaved.
+-__global__ void __launch_bounds__(256) k_gdp_t1_fused(
++__device__ __forceinline__ void gdp_t1_body(
+     const __nv_bfloat16* __restrict__ q_in, __nv_bfloat16* __restrict__ q_st, const __nv_bfloat16* __restrict__ q_w,
+     const __nv_bfloat16* __restrict__ k_in, __nv_bfloat16* __restrict__ k_st, const __nv_bfloat16* __restrict__ k_w,
+     const __nv_bfloat16* __restrict__ v_in, __nv_bfloat16* __restrict__ v_st, const __nv_bfloat16* __restrict__ v_w,
+@@ -2514,6 +2514,39 @@
+         const float inv_rms = rsqrtf((s_w[0] + s_w[1]) / (float)DV + eps);
+         out[(int64_t)h * DV + tid] = nc_f32_to_bf16_dev(g * inv_rms * onw_t);
+     }
++}
++
++__global__ void __launch_bounds__(256) k_gdp_t1_fused(
++    const __nv_bfloat16* __restrict__ q_in, __nv_bfloat16* __restrict__ q_st, const __nv_bfloat16* __restrict__ q_w,
++    const __nv_bfloat16* __restrict__ k_in, __nv_bfloat16* __restrict__ k_st, const __nv_bfloat16* __restrict__ k_w,
++    const __nv_bfloat16* __restrict__ v_in, __nv_bfloat16* __restrict__ v_st, const __nv_bfloat16* __restrict__ v_w,
++    const __nv_bfloat16* __restrict__ decay_raw, const __nv_bfloat16* __restrict__ beta_raw,
++    const float* __restrict__ A_log, const float* __restrict__ dt_bias, float* __restrict__ ssm_state,
++    const __nv_bfloat16* __restrict__ gate, const __nv_bfloat16* __restrict__ onw, __nv_bfloat16* __restrict__ out,
++    int H, float decay_lower_bound, float eps) {
++    gdp_t1_body(q_in, q_st, q_w, k_in, k_st, k_w, v_in, v_st, v_w, decay_raw, beta_raw,
++                A_log, dt_bias, ssm_state, gate, onw, out, H, decay_lower_bound, eps);
++}
++
++// Dispatch independent states in grid.y. The arithmetic and reduction
++// order for each (row, head) are the same as in ordinary T=1 decode.
++__global__ void __launch_bounds__(256) k_gdp_batch(
++    const __grid_constant__ NcGdpBatch states, const __nv_bfloat16* fused, const __nv_bfloat16* conv_w,
++    const float* a, const float* bias, const __nv_bfloat16* norm, __nv_bfloat16* out,
++    int heads, float lower, float eps) {
++    const int r = blockIdx.y;
++    const int dq = heads * 128, dk = 3 * dq, dv = heads * 3 * 64, dg = heads * 64;
++    auto q = fused + r * (dq + dk + dv + dg + 4 * heads);
++    auto gate = q + dq + dk + dv;
++    gdp_t1_body(q, states.q[r], conv_w, q + dq, states.k[r], conv_w + dq * 4,
++                q + dq + dk, states.v[r], conv_w + (dq + dk) * 4, gate + dg, gate + dg + heads,
++                a, bias, states.ssm[r], gate, norm, out + r * dg, heads, lower, eps);
++}
++
++void nc_gdp_batch(const NcGdpBatch& states, const __nv_bfloat16* fused, const __nv_bfloat16* conv_w,
++                  const float* a, const float* bias, const __nv_bfloat16* norm, __nv_bfloat16* out,
++                  int rows, int heads, float lower, float eps, cudaStream_t stream) {
++    k_gdp_batch<<<dim3(heads, rows), 256, 0, stream>>>(states, fused, conv_w, a, bias, norm, out, heads, lower, eps);
+ }
+ 
+ void nc_gdp_t1_fused(const __nv_bfloat16* q_in, __nv_bfloat16* q_st, const __nv_bfloat16* q_w,

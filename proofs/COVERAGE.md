@@ -47,6 +47,21 @@ reader and authentic capture files. Python computes floating metrics and
 hashes. The Lean kernel proves properties of the pure checks. It does not
 attest to the clocks, integrity of the build machine or source of the files.
 
+## NemoChonk batching
+
+[NemoPacked](NemoPacked.lean) proves width-one state and score equivalence
+for distinct slots, the recurrence count and break-even condition, cached
+argmax sampling equivalence, coalesced 16-row R4 and Q8_0 warp-staging
+bijections, fixed-schedule Tensor Core row-invariance across `M = 1..16`,
+device-resident packed DSA equivalence, fused RMSNorm + BF16 TC row
+equivalence, async expert-plan and async GDP-commit overlap exactness and
+latency bounds, and lossless speculative verification (`verify_drafts_exact`).
+It bounds the gain on the [matched three-client runs](../nemochonk/THREE-SESSIONS.md#lean-proof-and-full-logit-check)
+from rounded ABBA/BAAB rates (`>42.8%` and `>48.0%` on the prior baseline;
+`>62.1%` at `width=1`, `>81.2%` at `width=2`, and `>78.8%` at `width=3` on
+the current SM86 TC + unified graph + batched DMTP5 build). The CUDA
+603,979,776-element FP32 logit comparison is a separate runtime test.
+
 ## Packing
 
 - [Packing](Packing.lean) proves Marlin W4 and W8 local coordinate recovery,

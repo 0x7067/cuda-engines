@@ -496,3 +496,61 @@ check-glimmer-four:
 	    -- --require four3 60 --faster-than pool $(GLIMMER_RESULTS)/tensor/*-sort.jsonl $(GLIMMER_RESULTS)/tensor/*-chat.jsonl
 	$(LEAN) -DwarningAsError=true --run proofs/glimmer/CheckGlimmerFour.lean \
 	    -- --require four3 50 --faster-than aligned $(GLIMMER_RESULTS)/legacy/*-sort.jsonl
+
+# Separate, opt-in pinned GGUF backend, like glimmer-turbo.
+.PHONY: nemochonk check-nemochonk check-nemochonk-proofs
+nemochonk:
+	bash nemochonk/build.sh
+
+# Fast iteration on the batching proof. check-proofs also audits all axioms
+# and replays the full repository's historical measurements.
+check-nemochonk-proofs:
+	@set -eu; cd proofs; \
+	build=$$(mktemp -d); trap 'rm -rf "$$build"' EXIT; \
+	export LEAN_PATH="$$build"; \
+	$(LEAN) -DwarningAsError=true -o "$$build/Rates.olean" Rates.lean; \
+	$(LEAN) -DwarningAsError=true NemoPacked.lean
+
+check-nemochonk: CUDA_ROOT ?= $(shell awk '/^CUDA_ROOT *:=/{print $$3;exit}' qwen/Makefile)
+check-nemochonk:
+	@set -eu; temp=$$(mktemp -d); trap 'rm -rf "$$temp"' EXIT; \
+	$(CXX) -std=c++20 -O2 -pthread nemochonk/test_slots.cpp -o "$$temp/slots"; "$$temp/slots"; \
+	for test in gather hc r4; do \
+	    "$(CUDA_ROOT)/bin/nvcc" -arch=sm_86 -std=c++20 -O3 -use_fast_math -cudart static \
+	        -Xcompiler=-fno-math-errno -Xptxas=-v nemochonk/test_$$test.cu -lcublas -o "$$temp/$$test"; \
+	    "$$temp/$$test"; \
+	done; \
+	if [ -f nemochonk/build/strata-src/engine/src/nemochonk/ncx/ncx_iq_codec.cuh ]; then \
+	    engine=nemochonk/build/strata-src/engine; src=$$engine/src/nemochonk; \
+	    set -- "$(CUDA_ROOT)/bin/nvcc" -arch=sm_86 -std=c++17 -O3 --expt-relaxed-constexpr -cudart static \
+	        -Xcompiler=-fno-math-errno --split-compile=8 -I"$$src/ncx" -I"$$src" -I"$$engine/include"; \
+	    "$$@" -Xptxas=-v nemochonk/test_iq_sm86.cu -o "$$temp/iq_sm86"; \
+	    "$$temp/iq_sm86"; \
+	    "$$@" -Xptxas=-v nemochonk/test_trunk_tc.cu -o "$$temp/trunk_tc"; \
+	    "$$temp/trunk_tc"; \
+	    core_obj=nemochonk/build/strata-86/CMakeFiles/nemochonk_core.dir/nc_kernels.cu.o; \
+	    if [ ! -f "$$core_obj" ] || [ "$$src/nc_kernels.cu" -nt "$$core_obj" ] || [ "$$src/nc_trunk_fused.inc" -nt "$$core_obj" ] || [ "$$src/nc_kernels.cuh" -nt "$$core_obj" ]; then \
+	        "$$@" --use_fast_math -c "$$src/nc_kernels.cu" -o "$$temp/core.o"; \
+	        core_obj="$$temp/core.o"; \
+	    fi; \
+	    quant_obj=nemochonk/build/strata-86/CMakeFiles/nemochonk_core.dir/nc_kquant_kernels.cu.o; \
+	    if [ ! -f "$$quant_obj" ] || [ "$$src/nc_kquant_kernels.cu" -nt "$$quant_obj" ] || [ "$$src/nc_kernels.cuh" -nt "$$quant_obj" ]; then \
+	        "$$@" --use_fast_math -c "$$src/nc_kquant_kernels.cu" -o "$$temp/quant.o"; \
+	        quant_obj="$$temp/quant.o"; \
+	    fi; \
+	    for test in dsa argmax rms_up stage packed_gdp packed_fast; do \
+	        "$$@" nemochonk/test_$$test.cu "$$core_obj" "$$quant_obj" -lcublas -o "$$temp/$$test"; \
+	        "$$temp/$$test"; \
+	    done; \
+	    ncx_kobj=nemochonk/build/strata-86/CMakeFiles/ncx.dir/ncx/ncx_kernels.cu.o; \
+	    if [ ! -f "$$ncx_kobj" ] || [ "$$src/ncx/ncx_kernels.cu" -nt "$$ncx_kobj" ] || [ "$$src/ncx/ncx_kernels.hpp" -nt "$$ncx_kobj" ]; then \
+	        "$$@" --use_fast_math -c "$$src/ncx/ncx_kernels.cu" -o "$$temp/ncx_kernels.o"; \
+	        ncx_kobj="$$temp/ncx_kernels.o"; \
+	    fi; \
+	    "$$@" nemochonk/test_batch_mtp.cu "$$ncx_kobj" "$$core_obj" "$$quant_obj" -lcublas -o "$$temp/batch_mtp"; \
+	    "$$temp/batch_mtp"; \
+	fi
+
+.PHONY: nemochonk-strata
+nemochonk-strata:
+	bash nemochonk/build-strata.sh

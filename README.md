@@ -2,7 +2,32 @@
 
 [28 December RTX 3090 scorecard and paired measurements](PERFORMANCE-2026-12-28.md) · [23 December audit](PERFORMANCE-3090.md)
 
-Custom **SM86 (NVIDIA RTX 3090, 24 GiB)** C++20 / CUDA inference engines for local self-hosted models. Each engine compiles to a single statically-linked binary (`-cudart static`) with zero Python or PyTorch runtime dependencies and an OpenAI-compatible HTTP/SSE server.
+Custom **SM86 (NVIDIA RTX 3090, 24 GiB)** C++20 / CUDA inference engines for local self-hosted models. Each core engine compiles to a single statically-linked binary (`-cudart static`) with zero Python or PyTorch runtime dependencies and an OpenAI-compatible HTTP/SSE server.
+
+[NemoChonk Nano 95B-A7B](nemochonk/README.md) runs on this 3090 with
+a **262,144-token** default context on GSQ-RCO IQ2_XXS. The patched
+Strata NCX engine with DMTP5 time-slices **three active text sessions**
+on one model. Three simultaneous greedy HTTP code streams matched their
+isolated outputs at **208.17 tok/s combined**, including reasoning tokens.
+Native single-request decode with BF16 KV measured **207.21 tok/s** greedy
+and **189.56 tok/s** sampled. Three mixed native requests delivered
+**174.83 tok/s** combined. A 260,259-token retrieval completed in 87.18 s
+while two code streams finished in 14.43 s and 14.33 s from retrieval start.
+For short requests, [opt-in continuous batching](nemochonk/THREE-SESSIONS.md)
+with the SM86 `cp.async` INT8/BF16 Tensor Core trunk, unified 40-layer CUDA
+graph, and batched DMTP5 reached **334.52 tok/s aggregate** (**368.77 tok/s**
+all three streaming) at `width=3`, **328.28 tok/s** (**369.11** live) at
+`width=2`, and **293.99 tok/s** (**321.04** live) at `width=1` on three mixed
+native streams (balanced ABBA/BAAB vs time-slicing: +79.0% at `width=3`,
++81.4% at `width=2`, +62.3% at `width=1`), and **377.31 tok/s** across three
+concurrent HTTP code streams (`NCX_PACKED=3`, **369.39 tok/s** at `NCX_PACKED=2`)
+with prefix caching off. This path is limited
+to 2,048 tokens per client including the requested output. All three widths
+matched [every FP32 logit](nemochonk/THREE-SESSIONS.md#lean-proof-and-full-logit-check)
+at all 768 tested output positions per width (603,979,776 exact comparisons).
+The standalone GGUF build adds CUDA expert staging and
+specialized hyperconnection kernels for Unsloth, GSQ and AtomicChat.
+Both builds are opt-in.
 
 In the [28 December comparison](PERFORMANCE-2026-12-28.md), mean time
 for a prompt and 64 greedy output tokens fell **6.68% on Inkling**,

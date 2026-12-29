@@ -1,0 +1,40 @@
+diff --git i/engine/src/nemochonk/ncx/ncx_serve.inc w/engine/src/nemochonk/ncx/ncx_serve.inc
+index 948d5fc..811a7a6 100644
+--- i/engine/src/nemochonk/ncx/ncx_serve.inc
++++ w/engine/src/nemochonk/ncx/ncx_serve.inc
+@@ -645,6 +645,7 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts,
+         uint64_t seed = 0;
+         bool has_seed = false;
+         bool prefill_only = false;
++        bool serial = false;
+         std::vector<std::string> image_paths;
+         std::string tok, csv, predcsv;
+         auto parse_hold = [](const std::string& val, int& out_n, int& out_id) -> bool {
+@@ -681,6 +682,9 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts,
+                 const unsigned long long uv = std::strtoull(v.c_str(), &endp, 10);
+                 if (endp != v.c_str() && *endp == '\0') { seed = (uint64_t)uv; has_seed = true; }
+             }
++            // Local parity benchmark only. Switching modes across cached
++            // prefixes would require invalidating the draft checkpoint.
++            else if (k == "serial" && !prefix_cache) serial = v == "1";
+             else if (k == "prefill") prefill_only = std::atoi(v.c_str()) != 0;
+             else if (k == "image") image_paths.push_back(ncx_pct_decode(v));
+             else if (k == "predict") predcsv = v;  // nc-fastmtp: predicted output (token ids): a draft source of the verify loop
+@@ -803,7 +807,7 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts,
+             e.img_active = has_new_img_tokens;
+         }
+         const double t0 = now_s();
+-        bool mtp_live = e.mtp.loaded && g_serve_spec && !has_new_img_tokens;  // the MTP cells are kept in step through this request
++        bool mtp_live = e.mtp.loaded && g_serve_spec && !serial && !has_new_img_tokens;  // the MTP cells are kept in step through this request
+         bool have_prev = false;
+         if (use_parked) {
+             best_parked->used = ++park_clock;
+@@ -1105,7 +1109,7 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts,
+         unsigned long long mtp_drafted = 0, mtp_accepted = 0, mtp_used = 0, mtp_cycles = 0, mtp_emitted = 0;
+         // Speculative decode: lossless Target Direct Sample Match for sampled requests when enabled by arch default or NCX_SPEC_SAMPLED=1.
+         // Lossless: each verified row calls the exact same target sampler/RNG as plain decode and stops at the first mismatch.
+-        if (g_serve_spec && (temp <= 0.f || e.acfg.spec_sampled)) {
++        if (g_serve_spec && !serial && (temp <= 0.f || e.acfg.spec_sampled)) {
+             static Spec2* sp_greedy = nullptr;   // keep greedy and sampled cost/acceptance calibration separate
+             static Spec2* sp_sampled = nullptr;
+             static float last_sampled_temp = -1.f;

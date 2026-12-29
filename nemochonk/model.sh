@@ -1,0 +1,53 @@
+# shellcheck shell=bash disable=SC2034
+# The fetch and launch scripts source this manifest.
+cache=/data/development/model-cache/nemochonk
+base=NemoChonk-Nano-95B-A7B-Preview
+case ${1:-unsloth} in
+    unsloth)
+        repo=unsloth/$base-GGUF
+        rev=230bd63684ec5070de38c6feecec8ce2767de429
+        file=$base-UD-IQ2_XXS.gguf
+        sha=72a642e0b534291b6af359d08813d31d674d33cd0c5312ee035c0dc081b55839
+        bytes=26760020512
+        banks='15|17'
+        ;;
+    gsq)
+        repo=ISTA-DASLab/$base-GSQ-RCO-GGUF
+        rev=e91443894077fb5c48c426c242fe05e277bf9137
+        file=$base-GSQ-RCO-IQ2_XXS.gguf
+        sha=b989bc6f1353aae89e4678e8c46031fb3d699c4a245674e8d875a4c1f46b7906
+        bytes=28141301344
+        banks='3|4|5'
+        ;;
+    atomic)
+        repo=AtomicChat/NemoChonk-Nano-95B-A7B-Uncensored-GGUF
+        rev=2d97c7fa3125be8cd9be881d815518bfcdbe8d71
+        file=$base-Uncensored-IQ1_S/$base-Uncensored-IQ1_S.gguf
+        sha=3ae22497f3ac5434c0d3c9f2f4397d45420fccf9e4d5fae457e606715a82afff
+        bytes=23510710784
+        banks=''
+        ;;
+    compact)
+        repo=strata-engine/$base-Strata
+        rev=d0bfcb0caf0f74feb6537c84bc82a1efff98fb36
+        file=NemoChonk-Nano-95B-A7B-Compact.strata
+        sha=27d479070590101277acbeed0efdc0c525b0ee06bbc5b14d464e208560a60812
+        bytes=38153666560
+        ;;
+    tekken)
+        repo=strata-engine/$base-Strata
+        rev=d0bfcb0caf0f74feb6537c84bc82a1efff98fb36
+        file=tokenizer/tekken.json
+        sha=27aeaa4a09f008272de4fb4636d39e11822ac0fe6b6c7431344a191d8f1bb70c
+        bytes=33528416
+        ;;
+    dmtp)
+        repo=strata-engine/$base-Strata
+        rev=d0bfcb0caf0f74feb6537c84bc82a1efff98fb36
+        file=NemoChonk-Nano-95B-A7B-DMTP5.strata
+        sha=af6e03223b72cf7533fee38bd378751f35c94bb081b6051ea75d68ab227aa86a
+        bytes=1075544064
+        ;;
+    *) echo "Choose unsloth, gsq, atomic, compact, tekken or dmtp" >&2; exit 2 ;;
+esac
+model=$cache/${file##*/}

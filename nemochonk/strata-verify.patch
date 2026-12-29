@@ -1,0 +1,444 @@
+diff --git a/engine/src/nemochonk/nc_kernels.cu b/engine/src/nemochonk/nc_kernels.cu
+--- a/engine/src/nemochonk/nc_kernels.cu
++++ b/engine/src/nemochonk/nc_kernels.cu
+@@ -4794,8 +4794,14 @@
+ // ============================================================================
+ // 7. Fast GPU Argmax over FP32 logits [V=262144]
+ // ============================================================================
++template <bool Batched = false>
+ __global__ void k_argmax_f32_p1(const float* __restrict__ logits, int V,
+                                 float* __restrict__ blk_val, int32_t* __restrict__ blk_idx) {
++    if constexpr (Batched) {
++        logits += (size_t)blockIdx.y * V;
++        blk_val += blockIdx.y * gridDim.x;
++        blk_idx += blockIdx.y * gridDim.x;
++    }
+     __shared__ float s_val[8];
+     __shared__ int32_t s_idx[8];
+     int tid = threadIdx.x;
+@@ -4830,8 +4836,15 @@
+     }
+ }
+ 
++template <bool Batched = false>
+ __global__ void k_argmax_f32_p2(const float* __restrict__ blk_val, const int32_t* __restrict__ blk_idx,
+                                 int n, int32_t* __restrict__ out_id, float* __restrict__ out_val) {
++    if constexpr (Batched) {
++        blk_val += blockIdx.y * n;
++        blk_idx += blockIdx.y * n;
++        out_id += blockIdx.y;
++        out_val += blockIdx.y;
++    }
+     int tid = threadIdx.x;
+     float bv = (tid < n) ? blk_val[tid] : -FLT_MAX;
+     int32_t bi = (tid < n) ? blk_idx[tid] : 0;
+@@ -4844,10 +4857,19 @@
+     if (tid == 0) { *out_id = bi; *out_val = bv; }
+ }
+ 
++template <bool Batched>
++static void launch_argmax_f32(const float* logits, int V, int rows, int32_t* ids, float* vals, cudaStream_t stream) {
++    constexpr int blocks = NC_ARGMAX_F32_WORDS - 1;
++    k_argmax_f32_p1<Batched><<<dim3(blocks, rows), 256, 0, stream>>>(logits, V, vals + rows, ids + rows);
++    k_argmax_f32_p2<Batched><<<dim3(1, rows), 32, 0, stream>>>(vals + rows, ids + rows, blocks, ids, vals);
++}
++
+ void nc_argmax_f32(const float* logits, int V, int32_t* d_out_id, float* d_out_val, cudaStream_t stream) {
+-    int blocks = 32;
+-    k_argmax_f32_p1<<<blocks, 256, 0, stream>>>(logits, V, d_out_val + 1, d_out_id + 1);
+-    k_argmax_f32_p2<<<1, 32, 0, stream>>>(d_out_val + 1, d_out_id + 1, blocks, d_out_id, d_out_val);
++    launch_argmax_f32<false>(logits, V, 1, d_out_id, d_out_val, stream);
++}
++
++void nc_argmax_f32_rows(const float* logits, int V, int rows, int32_t* d_out_id, float* d_out_val, cudaStream_t stream) {
++    launch_argmax_f32<true>(logits, V, rows, d_out_id, d_out_val, stream);
+ }
+ 
+ __device__ __forceinline__ float nc_splitmix_u01(uint64_t seed, uint32_t idx) {
+diff --git a/engine/src/nemochonk/nc_kernels.cuh b/engine/src/nemochonk/nc_kernels.cuh
+--- a/engine/src/nemochonk/nc_kernels.cuh
++++ b/engine/src/nemochonk/nc_kernels.cuh
+@@ -355,7 +355,9 @@
+                     const NcBlockQ8_1_G64* x_q8, float* out,
+                     int nrows, int ncols, cudaStream_t stream);
+ 
+-// Fast GPU argmax for greedy decoding
++// The first rows entries contain results. Each output buffer also holds 32 partials per row.
++constexpr int NC_ARGMAX_F32_WORDS = 1 + 32;
++void nc_argmax_f32_rows(const float* logits, int V, int rows, int32_t* d_out_id, float* d_out_val, cudaStream_t stream);
+ void nc_argmax_f32(const float* logits, int V, int32_t* d_out_id, float* d_out_val, cudaStream_t stream);
+ void nc_sample_gumbel_f32(const float* logits, int V, float temp, float min_p, uint64_t seed,
+                           int32_t* d_out_id, float* d_out_val, cudaStream_t stream);
+@@ -383,9 +385,9 @@
+                      uint64_t timeout_ns = 5000000000ULL,
+                      uint32_t* d_timed_out = nullptr);
+ 
+-// sp-trunk: fused T == 1 kernels of the MoE routed branch (nc_trunk_fused.inc); bit-identical to the unfused chains
++// sp-trunk: fused route/down (T=1) and RMS-up (T=1..3) kernels of the MoE routed branch (nc_trunk_fused.inc); bit-identical to the unfused chains
+ void nc_route_down_fused(const float* streams, const float* read_param, const __nv_bfloat16* norm_w, const __nv_bfloat16* Wg, const __nv_bfloat16* Wd,
+                          float* router, __nv_bfloat16* latent, int NG, int ND, float eps, cudaStream_t stream);
+-void nc_rmsnorm_up_fused(const __nv_bfloat16* in, const __nv_bfloat16* nw, const __nv_bfloat16* Wu, __nv_bfloat16* out, int N, float eps, cudaStream_t stream);
++void nc_rmsnorm_up_fused(const __nv_bfloat16* in, const __nv_bfloat16* nw, const __nv_bfloat16* Wu, __nv_bfloat16* out, int M, int N, float eps, cudaStream_t stream);
+ 
+ }  // namespace strata::nemochonk
+diff --git a/engine/src/nemochonk/nc_trunk_fused.inc b/engine/src/nemochonk/nc_trunk_fused.inc
+--- a/engine/src/nemochonk/nc_trunk_fused.inc
++++ b/engine/src/nemochonk/nc_trunk_fused.inc
+@@ -1,4 +1,4 @@
+-// nc_trunk_fused.inc - fused single-token (decode) kernels of the MoE routed branch (sp-trunk lane, 12-19).
++// nc_trunk_fused.inc - fused decode and verify kernels of the MoE routed branch (sp-trunk lane, 12-19).
+ // Included at the end of nc_kernels.cu, inside namespace strata::nemochonk, so the helpers of that file are in scope.
+ //
+ // Each kernel replaces a short chain of launches by one and computes every value with the SAME expression order as the kernels it
+@@ -6,7 +6,7 @@
+ //   nc_route_down_fused : wide read + RMSNorm of the shortcut stream, router logits (gate GEMV, f32) and the latent down projection (bf16) in one launch.
+ //                         Each block recomputes the 3072-wide norm in shared memory (36 KB of streams from L2), then 8 warps do one weight row each.
+ //   nc_rmsnorm_up_fused : RMSNorm(768, ones) of the combined expert output + the up projection to 3072.
+-// T == 1 only (a verify window keeps the unfused kernels; its rows see the same arithmetic).
++// Route/down is single-row only. RMS-up shares weights across up to three rows.
+ 
+ __global__ void __launch_bounds__(256) k_route_down_fused(const float* __restrict__ streams, const float* __restrict__ read_param,
+                                                           const __nv_bfloat16* __restrict__ norm_w, const __nv_bfloat16* __restrict__ Wg,
+@@ -104,11 +104,12 @@
+     ncpdl::launch(k_route_down_fused, dim3((NG + ND + 7) / 8), dim3(256), 0, stream, streams, read_param, norm_w, Wg, Wd, router, latent, NG, ND, eps);
+ }
+ 
+-__global__ void __launch_bounds__(256) k_rmsnorm_up_fused(const __nv_bfloat16* __restrict__ in, const __nv_bfloat16* __restrict__ nw,
++template<int M>
++__global__ void __launch_bounds__(256, 4) k_rmsnorm_up_fused(const __nv_bfloat16* __restrict__ in, const __nv_bfloat16* __restrict__ nw,
+                                                           const __nv_bfloat16* __restrict__ Wu, __nv_bfloat16* __restrict__ out, int N, float eps) {
+     constexpr int H = 768, K8 = H / 8;
+-    __shared__ __align__(16) __nv_bfloat16 s_n[H];
+-    __shared__ float s_warp[8];
++    __shared__ __align__(16) __nv_bfloat16 s_n[M][H];
++    __shared__ float s_warp[M][8];
+     const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+     const int row = blockIdx.x * 8 + warp;
+     const bool valid = row < N;
+@@ -120,42 +121,65 @@
+     }
+     ncpdl::trigger();
+     ncpdl::wait();
+-    // ---- identical to k_rmsnorm_tmpl<__nv_bfloat16> (T = 1, 256 threads) ----
+-    float sumsq = 0.0f;
++    // Same reduction tree as k_rmsnorm_tmpl: eight warp sums per token.
++    // Compute all tokens between barriers, then use one warp per token
++    // for the final reduction. Round to bf16 before the projection.
++    #pragma unroll
++    for (int m = 0; m < M; ++m) {
++        float sumsq = 0.0f;
++        #pragma unroll
++        for (int h = tid; h < H; h += 256) {
++            const float x = nc_bf16_to_f32_dev(in[m * H + h]);
++            sumsq = fmaf(x, x, sumsq);
++        }
++        sumsq = warp_reduce_sum(sumsq);
++        if (lane == 0) s_warp[m][warp] = sumsq;
++    }
++    __syncthreads();
++    if (warp < M) {
++        const float tot = warp_reduce_sum(lane < 8 ? s_warp[warp][lane] : 0.0f);
++        if (lane == 0) s_warp[warp][0] = rsqrtf(tot / (float)H + eps);
++    }
++    __syncthreads();
++    #pragma unroll
+     for (int h = tid; h < H; h += 256) {
+-        const float x = nc_bf16_to_f32_dev(in[h]);
+-        sumsq = fmaf(x, x, sumsq);
+-    }
+-    sumsq = warp_reduce_sum(sumsq);
+-    if (lane == 0) s_warp[warp] = sumsq;
+-    __syncthreads();
+-    float tot = (tid < 8) ? s_warp[tid] : 0.0f;
+-    if (warp == 0) tot = warp_reduce_sum(tot);
+-    if (tid == 0) s_warp[0] = rsqrtf(tot / (float)H + eps);
+-    __syncthreads();
+-    const float inv_rms = s_warp[0];
+-    for (int h = tid; h < H; h += 256) {
+-        const float x = nc_bf16_to_f32_dev(in[h]);
+-        s_n[h] = nc_f32_to_bf16_dev(x * inv_rms * nc_bf16_to_f32_dev(nw[h]));
++        const float w = nc_bf16_to_f32_dev(nw[h]);
++        #pragma unroll
++        for (int m = 0; m < M; ++m) {
++            const float x = nc_bf16_to_f32_dev(in[m * H + h]);
++            s_n[m][h] = nc_f32_to_bf16_dev(x * s_warp[m][0] * w);
++        }
+     }
+     __syncthreads();
+     if (!valid) return;
+-    const uint4* a_row = reinterpret_cast<const uint4*>(s_n);
+-    float acc0 = 0.0f, acc1 = 0.0f;
++    float acc[M] = {}, accb[M] = {};
++    #pragma unroll 1
+     for (int j = lane; j < K8; j += 32) {
+-        uint4 wv = (j == lane) ? wv_first : nc_ld_cs_u4(w_row + j);
+-        uint4 av = a_row[j];
+-        float2 w0 = nc_bf162_to_f32x2_dev(wv.x), a0 = nc_bf162_to_f32x2_dev(av.x);
+-        float2 w1 = nc_bf162_to_f32x2_dev(wv.y), a1 = nc_bf162_to_f32x2_dev(av.y);
+-        float2 w2 = nc_bf162_to_f32x2_dev(wv.z), a2 = nc_bf162_to_f32x2_dev(av.z);
+-        float2 w3 = nc_bf162_to_f32x2_dev(wv.w), a3 = nc_bf162_to_f32x2_dev(av.w);
+-        acc0 = fmaf(w0.x, a0.x, fmaf(w0.y, a0.y, fmaf(w1.x, a1.x, fmaf(w1.y, a1.y, acc0))));
+-        acc1 = fmaf(w2.x, a2.x, fmaf(w2.y, a2.y, fmaf(w3.x, a3.x, fmaf(w3.y, a3.y, acc1))));
++        const uint4 wv = (j == lane) ? wv_first : nc_ld_cs_u4(w_row + j);
++        const float2 w0 = nc_bf162_to_f32x2_dev(wv.x), w1 = nc_bf162_to_f32x2_dev(wv.y);
++        const float2 w2 = nc_bf162_to_f32x2_dev(wv.z), w3 = nc_bf162_to_f32x2_dev(wv.w);
++        #pragma unroll
++        for (int m = 0; m < M; ++m) {
++            const uint4 av = reinterpret_cast<const uint4*>(s_n[m])[j];
++            const float2 a0 = nc_bf162_to_f32x2_dev(av.x), a1 = nc_bf162_to_f32x2_dev(av.y);
++            const float2 a2 = nc_bf162_to_f32x2_dev(av.z), a3 = nc_bf162_to_f32x2_dev(av.w);
++            acc[m]  = fmaf(w0.x, a0.x, fmaf(w0.y, a0.y, fmaf(w1.x, a1.x, fmaf(w1.y, a1.y, acc[m]))));
++            accb[m] = fmaf(w2.x, a2.x, fmaf(w2.y, a2.y, fmaf(w3.x, a3.x, fmaf(w3.y, a3.y, accb[m]))));
++        }
+     }
+-    const float s = warp_reduce_sum(acc0 + acc1);
+-    if (lane == 0) out[row] = nc_f32_to_bf16_dev(s);
++    #pragma unroll
++    for (int m = 0; m < M; ++m) {
++        const float s = warp_reduce_sum(acc[m] + accb[m]);
++        if (lane == 0) out[m * N + row] = nc_f32_to_bf16_dev(s);
++    }
+ }
+ 
+-void nc_rmsnorm_up_fused(const __nv_bfloat16* in, const __nv_bfloat16* nw, const __nv_bfloat16* Wu, __nv_bfloat16* out, int N, float eps, cudaStream_t stream) {
+-    ncpdl::launch(k_rmsnorm_up_fused, dim3((N + 7) / 8), dim3(256), 0, stream, in, nw, Wu, out, N, eps);
++void nc_rmsnorm_up_fused(const __nv_bfloat16* in, const __nv_bfloat16* nw, const __nv_bfloat16* Wu, __nv_bfloat16* out, int M, int N, float eps, cudaStream_t stream) {
++    const dim3 grid((N + 7) / 8);
++    switch (M) {
++        case 1: ncpdl::launch(k_rmsnorm_up_fused<1>, grid, dim3(256), 0, stream, in, nw, Wu, out, N, eps); break;
++        case 2: ncpdl::launch(k_rmsnorm_up_fused<2>, grid, dim3(256), 0, stream, in, nw, Wu, out, N, eps); break;
++        case 3: ncpdl::launch(k_rmsnorm_up_fused<3>, grid, dim3(256), 0, stream, in, nw, Wu, out, N, eps); break;
++        default: std::abort();
++    }
+ }
+diff --git a/engine/src/nemochonk/ncx/ncx_dmtp.inc b/engine/src/nemochonk/ncx/ncx_dmtp.inc
+--- a/engine/src/nemochonk/ncx/ncx_dmtp.inc
++++ b/engine/src/nemochonk/ncx/ncx_dmtp.inc
+@@ -308,7 +308,7 @@
+     m.n_gdp_commit = (int)cdesc.size();
+     m.d_gdp_commit = dalloc<ncx::GdpCommitDesc>(cdesc.size());
+     CK(cudaMemcpy(m.d_gdp_commit, cdesc.data(), cdesc.size() * sizeof(ncx::GdpCommitDesc), cudaMemcpyHostToDevice));
+-    if (!d_amax_id) { d_amax_id = dalloc<int32_t>(8); d_amax_val = dalloc<float>(8); }
++    ensure_argmax_buffers();
+     m.dcut = acfg.dcut;
+     m.loaded = true;
+     size_t fb_after = 0, tb_after = 0;
+@@ -574,8 +574,9 @@
+ }
+ 
+ void Engine::argmax_rows(int n, int* out) {
+-    for (int i = 0; i < n; ++i) nc_argmax_f32(d_logits + (size_t)i * VOCAB, VOCAB, d_amax_id + i, d_amax_val + i, st);
+-    int32_t r[8] = {};
++    if (n < 1 || n > HIST_SLOTS) std::abort();
++    nc_argmax_f32_rows(d_logits, VOCAB, n, d_amax_id, d_amax_val, st);
++    int32_t r[HIST_SLOTS] = {};
+     CK(cudaMemcpyAsync(r, d_amax_id, (size_t)n * 4, cudaMemcpyDeviceToHost, st));
+     CK(cudaStreamSynchronize(st));
+     for (int i = 0; i < n; ++i) out[i] = (int)r[i];
+diff --git a/engine/src/nemochonk/ncx/ncx_main.cu b/engine/src/nemochonk/ncx/ncx_main.cu
+--- a/engine/src/nemochonk/ncx/ncx_main.cu
++++ b/engine/src/nemochonk/ncx/ncx_main.cu
+@@ -461,6 +461,8 @@
+ 
+ struct Engine;
+ static Engine* g_prof_engine = nullptr;
++#include "nemo-stage.cuh"
++
+ struct Engine {
+     ~Engine() {
+         if (cpool) cpool.reset();
+@@ -562,6 +564,49 @@
+     long tl_n = 0;
+     std::vector<ncx::ExpDesc> h_tab_all;
+     std::vector<char> tab_dirty;
++    NemoSource* cold = nullptr;
++    NemoPlan* plans = nullptr;
++    int* next_miss = nullptr;
++    std::vector<NemoPlan> steps;
++    // The graph reads only the resident table and scratch. Promote misses
++    // after its final layer, protecting every hit and earlier promotion.
++    void finish_plans(int n) {
++        CK(cudaMemcpyAsync(steps.data(), plans, steps.size() * sizeof(NemoPlan), cudaMemcpyDeviceToHost, st));
++        CK(cudaStreamSynchronize(st));
++        std::vector<char> protect(tier.nhot_active);
++        for (int l = 0; l < (int)steps.size(); ++l) for (int i = 0; i < n; ++i) {
++            const int e = steps[l].used[i];
++            if (e < 0) continue;
++            const int g = l * NEXP + e, s = tier.res[g];
++            if (s < 0 || s >= tier.nhot_active) std::abort();
++            tier.last[s] = tier.clock++;
++            vlru.touch(s, g);
++            protect[s] = 1;
++            ++tier.hits;
++        }
++        for (int l = 0; l < (int)steps.size(); ++l) for (int i = 0; i < steps[l].count; ++i) {
++            const int2 m = steps[l].miss[i];
++            const int g = l * NEXP + m.x;
++            const uint32_t bytes = pack.experts[g].bytes;
++            ++tier.misses;
++            tier.fetch_bytes += bytes;
++            if (m.y >= tier.nscratch) continue;
++            const int s = pick_victim(protect, true, bytes);
++            if (s < 0) continue;
++            int old = tier.slot_g[s];
++            if (old >= 0) {
++                tier.res[old] = -1;
++                tab_dirty[old / NEXP] = 1;
++            }
++            CK(cudaMemcpyAsync(tier.d_pool + tier.slot_off[s], tier.d_pool + tier.slot_off[tier.nhot + m.y],
++                               bytes, cudaMemcpyDeviceToDevice, st));
++            tier.slot_g[s] = g;
++            tier.res[g] = s;
++            tier.last[s] = tier.clock++;
++            vlru.touch(s, g);
++            protect[s] = tab_dirty[l] = 1;
++        }
++    }
+ #if defined(STRATA_USE_HIP)
+     // sp-hip 12-19: on the R9700 (Compact, bench 4096 + 128) the early launch costs decode 76.0 -> 27.5 tok/s (gen with short prompts 74 -> 72.7): off by default on HIP, NCX_EARLY=1 turns it on
+     bool early_on = std::getenv("NCX_EARLY") != nullptr && std::atoi(std::getenv("NCX_EARLY")) != 0;
+@@ -891,6 +936,12 @@
+     cudaEvent_t ev_emb_done = nullptr;
+     bool emb_inflight = false;
+     void* d_cublas_ws = nullptr;
++    void ensure_argmax_buffers() {
++        if (d_amax_id) return;
++        constexpr int words = HIST_SLOTS * NC_ARGMAX_F32_WORDS;
++        d_amax_id = dalloc<int32_t>(words);
++        d_amax_val = dalloc<float>(words);
++    }
+     int argmax_row0() {
+         nc_argmax_f32(d_logits, VOCAB, d_amax_id, d_amax_val, st);
+         int32_t r = 0;
+@@ -1882,8 +1933,7 @@
+     cublasSetStream(cb, st);
+     CK(cudaMalloc(&d_cublas_ws, 32u << 20));
+     cublasSetWorkspace(cb, d_cublas_ws, 32u << 20);
+-    d_amax_id = dalloc<int32_t>(64);
+-    d_amax_val = dalloc<float>(64);
++    ensure_argmax_buffers();
+     d_e8p = dalloc<uint8_t>(2048);
+     CK(cudaMemcpy(d_e8p, pack.e8p, 2048, cudaMemcpyHostToDevice));
+ 
+@@ -3291,6 +3341,23 @@
+         for (size_t sl = 0; sl < n_moe_layers; ++sl) tab_build_layer((int)sl);
+         CK(cudaMemcpy(d_tab_all, h_tab_all.data(), total_experts * sizeof(ncx::ExpDesc), cudaMemcpyHostToDevice));
+     }
++    if (pack.is_gguf && arch.sm == 86 && d_tab_all && !pool_heat && !acfg.direct_pin && !peer &&
++        cpu_threads == 0 && tier.d_pin_dev && tier.nscratch > 0 && !(tier.slot_bytes % 16)) {
++        std::vector<NemoSource> sources;
++        for (size_t g = 0; g < total_experts; ++g) {
++            const auto bytes = pack.experts[g].bytes;
++            if (tier.pin_off[g] < 0 || tier.pin_off[g] % 16 || bytes % 16 || bytes > tier.slot_bytes) break;
++            sources.push_back({tier.d_pin_dev + tier.pin_off[g], int(bytes / 16)});
++        }
++        if (sources.size() == total_experts) {
++            cold = dalloc<NemoSource>(total_experts);
++            CK(cudaMemcpy(cold, sources.data(), total_experts * sizeof(NemoSource), cudaMemcpyHostToDevice));
++            steps.resize(n_moe_layers);
++            plans = dalloc<NemoPlan>(steps.size());
++            next_miss = dalloc<int>(1);
++            std::fprintf(stderr, "[ncx] GPU expert staging enabled\n");
++        }
++    }
+     // Zero-sync Tier-1 direct-mapped pinned RAM: when 100% of experts fit in VRAM hot slots + device-mapped pinned RAM,
+     // populate a static d_exp table so decode/verify (T<=8) runs with ZERO host ev_ids syncs and unlocks hipGraph capture!
+     tier.direct_pin = false;
+@@ -4875,8 +4942,10 @@
+             tier.heat[i] = std::min(2.0f, std::max(0.05f, pack.experts[i].p_hit * 25.0f));
+         heat_rows = 0;
+     }
++    // Private resumes restore all four GDP buffers for every recurrent layer.
++    // Skip clearing state that the checkpoint immediately overwrites.
+     for (auto& l : L) {
+-        if (l.mixer == 1) {
++        if (!keep_mapping && l.mixer == 1) {
+             CK(cudaMemsetAsync(l.gdp.q_conv, 0, (size_t)DQ * 3 * 2, st));
+             CK(cudaMemsetAsync(l.gdp.k_conv, 0, (size_t)DK * 3 * 2, st));
+             CK(cudaMemsetAsync(l.gdp.v_conv, 0, (size_t)DV * 3 * 2, st));
+@@ -5183,13 +5252,28 @@
+         tl_rec[li] = 1;
+     };
+     auto moe_tail = [&](Layer& l, bool fr_) {
+-        if (fr_) nc_rmsnorm_up_fused(d_zroute, l.latent_norm, l.up, d_routed_out, H, EPS, st);
++        // GGUF shortcut weights are prebaked. Only fuse the latent up
++        // projection, independently of the route/down dispatch.
++        if (fr_ || (pack.is_gguf && arch.sm == 86 && T <= 3 && !sub_cb && !peer && !(dbgp & 16)))
++            nc_rmsnorm_up_fused(d_zroute, l.latent_norm, l.up, d_routed_out, T, H, EPS, st);
+         else if (!(dbgp & 16)) {
+             nc_rmsnorm_bf16(d_zroute, l.latent_norm, d_znorm, T, LAT, EPS, st);
+             bf16_linear(d_znorm, l.up, d_routed_out, T, H, LAT);
+         }
+     };
+-    const bool direct_pin_ok = tier.direct_pin && T <= 8 && !pp_on && !peer && taps_dir.empty() && !sub_cb;
++    const bool stage = cold && dbgp == 0 && use_graph && acfg.graphs && T <= acfg.graph_max_t && T <= HIST_SLOTS &&
++                       !prof && !tap_cb && !sub_cb && taps_dir.empty() && !pp_on;
++    if (stage) {
++        for (int l = 0; l < (int)steps.size(); ++l) {
++            if (promo_pending[l]) {
++                CK(cudaStreamWaitEvent(st, ev_promo[l], 0));
++                promo_pending[l] = 0;
++            }
++            tab_flush(l);
++        }
++        CK(cudaMemsetAsync(next_miss, 0, sizeof(int), st));
++    }
++    const bool direct_pin_ok = (stage || tier.direct_pin) && T <= 8 && !pp_on && !peer && taps_dir.empty() && !sub_cb;
+     auto run_layer = [&](Layer& l) {
+         hts(0);
+         sh_early_done = false;
+@@ -5324,13 +5408,15 @@
+             } else if (tier.full || direct_pin_ok) {
+                 static const int dbg_skip = std::getenv("NCX_DBG_SKIP") ? std::atoi(std::getenv("NCX_DBG_SKIP")) : 0;  // timing probes only (wrong tokens): 1 = no routed experts, 2 = no LM head
+                 if (!(dbg_skip & 1)) {
+-#if defined(STRATA_USE_HIP)
+-                if (pack.is_gguf) {
+-                    const auto& dm = h_tab_meta[(size_t)l.moe_slot * NEXP];
+-                    ncx::set_gguf_iq_layer_codes(dm.c1, dm.c2);
+-                }
+-#endif
+-                ncx::launch_routed_experts(d_exp + (size_t)l.moe_slot * NEXP, d_topk_ids, d_topk_wts, d_latent, T, TOPK, CLAMP, d_e8p, xs,
++                if (pack.is_gguf) set_moe_layer_codes(l.moe_slot);
++                const int base = l.moe_slot * NEXP;
++                if (stage) {
++                    uint8_t* scratch = tier.d_pool + tier.slot_off[tier.nhot];
++                    nemo_plan<<<1,128,0,st>>>(d_tab_all + base, cold + base, d_topk_ids, T * TOPK, d_tab,
++                                             plans + l.moe_slot, next_miss, scratch, tier.slot_bytes, tier.nscratch);
++                    nemo_stage<<<128,256,0,st>>>(cold + base, plans + l.moe_slot, scratch, tier.slot_bytes, tier.nscratch);
++                }
++                ncx::launch_routed_experts(stage ? d_tab : d_exp + base, d_topk_ids, d_topk_wts, d_latent, T, TOPK, CLAMP, d_e8p, xs,
+                                            d_zroute, st);
+                 }
+             } else if (defer_pool) {
+@@ -5569,6 +5655,7 @@
+     if (pf_pending) { CK(cudaStreamWaitEvent(st, ev_pfj, 0)); pf_pending = false; }
+     if (use_wstep) flush_wstep(readout, final_norm, d_final_h, nullptr, nullptr, nullptr);
+     else nc_wide_read_rmsnorm(d_streams, readout, final_norm, d_final_h, T, H, R, EPS, st, pack.is_gguf, nullptr);
++    if (stage) finish_plans(T * TOPK);
+     pmark("lastnorm");
+     pflush();
+     pos += T;
+diff --git a/engine/src/nemochonk/ncx/ncx_spec2.inc b/engine/src/nemochonk/ncx/ncx_spec2.inc
+--- a/engine/src/nemochonk/ncx/ncx_spec2.inc
++++ b/engine/src/nemochonk/ncx/ncx_spec2.inc
+@@ -29,7 +29,7 @@
+     m.n_gdp_commit = (int)cdesc.size();
+     m.d_gdp_commit = e.dalloc<ncx::GdpCommitDesc>(cdesc.size());
+     CK(cudaMemcpy(m.d_gdp_commit, cdesc.data(), cdesc.size() * sizeof(ncx::GdpCommitDesc), cudaMemcpyHostToDevice));
+-    if (!e.d_amax_id) { e.d_amax_id = e.dalloc<int32_t>(8); e.d_amax_val = e.dalloc<float>(8); }
++    e.ensure_argmax_buffers();
+ }
+ 
+ // Milestone 4: Cleanroom dual-table stateful cursor SuffixDrafter.
+diff --git a/engine/src/nemochonk/ncx/ncx_tkbench.inc b/engine/src/nemochonk/ncx/ncx_tkbench.inc
+--- a/engine/src/nemochonk/ncx/ncx_tkbench.inc
++++ b/engine/src/nemochonk/ncx/ncx_tkbench.inc
+@@ -124,7 +124,7 @@
+     }
+     tm("rmsnorm(768)", [&] { nc_rmsnorm_bf16(e.d_zroute, e.ones768, e.d_znorm, 1, LAT, EPS, st); }, n_moe);
+     tm("up GEMV bf16 3072x768", [&] { nc_bf16_linear(e.cb, e.d_znorm, l.up, e.d_routed_out, 1, H, LAT, st); }, n_moe);
+-    tm("rmsnorm_up_fused", [&] { nc_rmsnorm_up_fused(e.d_zroute, e.ones768, l.up, e.d_routed_out, H, EPS, st); }, n_moe);
++    tm("rmsnorm_up_fused", [&] { nc_rmsnorm_up_fused(e.d_zroute, e.ones768, l.up, e.d_routed_out, 1, H, EPS, st); }, n_moe);
+     tm("shared w1 GEMV 4096x3072", [&] { e.qlin(l.sh_w1, e.d_ffn_in, 1, e.d_shared_inter); }, n_moe);
+     tm("shared w2 GEMV 3072x4096 (relu2)", [&] { e.qlin_act(l.sh_w2, e.d_shared_inter, 1, e.d_shared_out); }, n_moe);
+     if (ds) {

@@ -1,0 +1,49 @@
+diff --git a/ggml/src/ggml-cuda/mmq.cu b/ggml/src/ggml-cuda/mmq.cu
+index d2b5fc5..3d9e729 100644
+--- a/ggml/src/ggml-cuda/mmq.cu
++++ b/ggml/src/ggml-cuda/mmq.cu
+@@ -3,6 +3,10 @@
+ #include "mmq-config.cuh"
+ #include "quantize.cuh"
+ #include "mmid.cuh"
++#include "nemo-prefill.cuh"
++
++#include <cstdlib>
++#include <cstring>
+ 
+ #include <climits>
+ #include <cstdint>
+@@ -406,6 +410,33 @@ void ggml_cuda_mul_mat_q(
+         ne03, ne13, s03, s13, s3,
+         ntj, J_best, fusion_device};
+ 
++    if (!fusion && ne02 == 512 && ne03 == 1 && n_expert_used == 10 &&
++            ((ne00 == 768 && ne01 == 4096) || (ne00 == 4096 && ne01 == 768)) &&
++            ggml_is_contiguous(src0) && nb02 % sizeof(uint4) == 0 &&
++            (uintptr_t) src0_d % alignof(uint4) == 0 &&
++            strcmp(ggml_backend_buffer_name(src0->buffer), "CUDAMapped0") == 0 &&
++            !getenv("NEMO_DIRECT") && !getenv("NEMO_NO_PREFILL")) {
++        static_assert(512 % nemo_slab == 0);
++        const int vectors = nb02 / sizeof(uint4);
++        ggml_cuda_pool_alloc<uint4> buffer(ctx.pool(), nemo_slab * vectors);
++        ggml_cuda_pool_alloc<int> used(ctx.pool(), nemo_slab);
++        ggml_cuda_pool_alloc<ggml_cuda_mm_id_tile_spec> tiles(ctx.pool(), ntj);
++        mmq_args pass = args;
++        pass.x = (const char *) buffer.get();
++        pass.tile_spec = tiles.get();
++        for (int first = 0; first < 512; first += nemo_slab) {
++            CUDA_CHECK(cudaMemsetAsync(used.get(), 0, nemo_slab * sizeof(int), stream));
++            nemo_select_tiles<<<(ntj + 255)/256, 256, 0, stream>>>(
++                    tile_spec.get(), tiles.get(), ntj, first, used.get());
++            CUDA_CHECK(cudaGetLastError());
++            nemo_stage_slab<<<dim3((vectors + 255)/256, nemo_slab), 256, 0, stream>>>(
++                    (const uint4 *) src0_d + first * vectors, buffer.get(), used.get(), vectors);
++            CUDA_CHECK(cudaGetLastError());
++            ggml_cuda_mul_mat_q_switch_type(ctx, pass, stream, prec_src1);
++        }
++        return;
++    }
++
+     ggml_cuda_mul_mat_q_switch_type(ctx, args, stream, prec_src1);
+ }
+ 

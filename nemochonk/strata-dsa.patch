@@ -1,0 +1,55 @@
+diff --git a/engine/src/nemochonk/ncx/ncx_topk_par.cuh b/engine/src/nemochonk/ncx/ncx_topk_par.cuh
+index 5fd3969..a9e3140 100644
+--- a/engine/src/nemochonk/ncx/ncx_topk_par.cuh
++++ b/engine/src/nemochonk/ncx/ncx_topk_par.cuh
+@@ -136,7 +136,7 @@ static bool launch_topk_par(
+     static const bool tkp_on = !std::getenv("NCX_TOPK_PAR") || std::atoi(std::getenv("NCX_TOPK_PAR")) != 0;
+     if (!tkp_on) return false;
+     const int chunks = (pos_start + T + TKP_CHUNK - 1) / TKP_CHUNK;
+-    if (T <= 0 || T > 8 || topk <= 0 || pos_start < 4 * TKP_CHUNK || pos_start < topk || chunks > TKP_MAX_CHUNKS ||
++    if (T <= 0 || T > 64 || topk <= 0 || pos_start < 4 * TKP_CHUNK || pos_start < topk || chunks > TKP_MAX_CHUNKS ||
+         !scratch || scratch_words < (size_t)T * TKP_ROW_WORDS) return false;
+     const dim3 grid(chunks, T);
+     cudaMemsetAsync(scratch, 0, (size_t)T * TKP_ROW_WORDS * sizeof(uint32_t), st);
+diff --git a/engine/src/nemochonk/ncx/ncx_main.cu b/engine/src/nemochonk/ncx/ncx_main.cu
+--- a/engine/src/nemochonk/ncx/ncx_main.cu
++++ b/engine/src/nemochonk/ncx/ncx_main.cu
+@@ -5045,22 +5045,31 @@
+         }
+         static const bool idx_fast = !std::getenv("NCX_IDX_FAST") || std::atoi(std::getenv("NCX_IDX_FAST")) != 0;
+         const int smv = nc_device_sm_version(0);
+-        for (int t0 = 0; t0 < T; t0 += dyn_tile) {
+-            const int tc = std::min(dyn_tile, T - t0);
++        // GDP and DSA run on the same stream in different layers. Borrow the
++        // idle WY workspace for a full 64-row MMA tile without shrinking the
++        // expert pool. Merge only complete TC tiles: a tail below 16 rows
++        // uses a different (vector) reduction and must keep its boundary.
++        const bool widen = smv == 86 && idx_fast && topk_fast && dyn_tile >= 16 && dyn_tile <= 32 &&
++                           T >= 2 * dyn_tile && d_gdp_wy && gdp_wy_bytes >= 64ull * (p0 + T) * sizeof(float);
++        float* scores = widen ? static_cast<float*>(d_gdp_wy) : d_idx_scores;
++        const int group = widen ? (64 / dyn_tile) * dyn_tile : dyn_tile;
++        for (int t0 = 0; t0 < T;) {
++            const int tc = T - t0 >= group ? group : std::min(dyn_tile, T - t0);
+             const bool did_fast_idx = det_topk && idx_fast &&
+                 ncx::launch_dsa_indexer_scores_fast(d_idx_q + (size_t)t0 * IDX_HEADS * IDX_HD, d_idx_w + (size_t)t0 * IDX_HEADS,
+-                                                    d.ikc, d_idx_scores, p0 + t0, tc, IDX_HEADS, IDX_HD, smv, st);
++                                                    d.ikc, scores, p0 + t0, tc, IDX_HEADS, IDX_HD, smv, st);
+             if (!did_fast_idx) {
+-                nc_dsa_indexer_topk(d_idx_q + (size_t)t0 * IDX_HEADS * IDX_HD, d_idx_w + (size_t)t0 * IDX_HEADS, d.ikc, d_idx_scores,
++                nc_dsa_indexer_topk(d_idx_q + (size_t)t0 * IDX_HEADS * IDX_HD, d_idx_w + (size_t)t0 * IDX_HEADS, d.ikc, scores,
+                                     d_idx_topk + (size_t)t0 * DSA_TOPK, p0 + t0, tc, IDX_HEADS, IDX_HD, DSA_TOPK, st, d_idx_topk_scratch,
+                                     smv >= 80, det_topk);
+             }
+             if (det_topk) {
+-                if (topk_fast && T <= 8 && ncx::launch_topk_par(d_idx_scores, p0 + t0 + tc, d_idx_topk + (size_t)t0 * DSA_TOPK, p0 + t0, tc, DSA_TOPK,
++                if (topk_fast && (T <= 8 || p0 + t0 >= 65536) && ncx::launch_topk_par(scores, p0 + t0 + tc, d_idx_topk + (size_t)t0 * DSA_TOPK, p0 + t0, tc, DSA_TOPK,
+                                                                 d_idx_topk_scratch, idx_topk_scratch_words, st)) {}
+-                else if (topk_fast) ncx::launch_topk_det_fast(d_idx_scores, p0 + t0 + tc, d_idx_topk + (size_t)t0 * DSA_TOPK, p0 + t0, tc, DSA_TOPK, st);
+-                else ncx::launch_topk_det(d_idx_scores, p0 + t0 + tc, d_idx_topk + (size_t)t0 * DSA_TOPK, p0 + t0, tc, DSA_TOPK, st);
++                else if (topk_fast) ncx::launch_topk_det_fast(scores, p0 + t0 + tc, d_idx_topk + (size_t)t0 * DSA_TOPK, p0 + t0, tc, DSA_TOPK, st);
++                else ncx::launch_topk_det(scores, p0 + t0 + tc, d_idx_topk + (size_t)t0 * DSA_TOPK, p0 + t0, tc, DSA_TOPK, st);
+             }
++            t0 += tc;
+         }
+         if (!det_topk) ncx::launch_sort_topk_rows(d_idx_topk, T, DSA_TOPK, st);
+         sparse = d_idx_topk;

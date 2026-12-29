@@ -1,0 +1,53 @@
+diff --git a/ggml/src/ggml-cuda/mm.cu b/ggml/src/ggml-cuda/mm.cu
+index ab73945..0841186 100644
+--- a/ggml/src/ggml-cuda/mm.cu
++++ b/ggml/src/ggml-cuda/mm.cu
+@@ -10,7 +10,10 @@
+ #include "mmvf.cuh"
+ #include "mmvq.cuh"
+ 
++#include "nemo-hc.cuh"
++
+ #include <cctype>
++#include <cstdlib>
+ #include <cstring>
+ 
+ static __global__ void k_compute_batched_ptrs(
+@@ -436,6 +439,37 @@ static bool ggml_cuda_mul_mat_cublas(ggml_backend_cuda_context & ctx, const ggml
+ static bool ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
+     GGML_TENSOR_BINARY_OP_LOCALS
+ 
++    // NemoChonk decode has hundreds of tiny 3-stream SGEMMs per token.
++    // Match only unscaled, contiguous F32 projections on SM86.
++    if (ne11 == 3072 && (ne00 == 1 || ne00 == 3) && (ne01 == 1 || ne01 == 3) &&
++            src0->type == GGML_TYPE_F32 && src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32 &&
++            ggml_is_matrix(dst) && ggml_is_contiguous(src0) && ggml_is_contiguous(src1) && ggml_is_contiguous(dst) &&
++            ggml_cuda_info().devices[ctx.device].cc == 860 && !ggml_get_src_scale(dst, 0) &&
++            ggml_prec_get_src(dst, 1) == GGML_PREC_UNDEFINED && ggml_prec_get_acc(dst) == GGML_PREC_UNDEFINED &&
++            std::strstr((src0->view_src ? src0->view_src : src0)->name, "hc_")) {
++        static const bool enabled = [] {
++            const char * value = std::getenv("GGML_CUDA_NEMO_HC");
++            if (value && std::strcmp(value, "1") == 0 && !std::getenv("GGML_CUDA_CUBLAS_COMPUTE_TYPE")) {
++                GGML_LOG_INFO("NemoChonk: SM86 three-stream decode enabled\n");
++                return true;
++            }
++            return false;
++        }();
++        if (enabled && (ne00 == 3 || ne01 == 3)) {
++            const float * w = (const float *) src0->data;
++            const float * x = (const float *) src1->data;
++            float * y = (float *) dst->data;
++            if (ne01 == 1) {
++                nemo_hc_launch<3, 1>(ctx.stream(), w, x, y);
++            } else if (ne00 == 1) {
++                nemo_hc_launch<1, 3>(ctx.stream(), w, x, y);
++            } else {
++                nemo_hc_launch<3, 3>(ctx.stream(), w, x, y);
++            }
++            return false;
++        }
++    }
++
+     if (ggml_cuda_op_mul_mat_use_fwht(dst) && ggml_cuda_op_fwht(ctx, src1, dst)) {
+         return false;
+     }

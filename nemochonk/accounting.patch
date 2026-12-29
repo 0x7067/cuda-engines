@@ -1,0 +1,13 @@
+diff --git i/common/fit.cpp w/common/fit.cpp
+index 161a2e8..d5ab698 100644
+--- i/common/fit.cpp
++++ w/common/fit.cpp
+@@ -1043,7 +1043,7 @@ std::vector<common_memory_breakdown_row> common_memory_breakdown_rows(const stru
+     for (const auto & buft_mb : memory_breakdown) {
+         ggml_backend_buffer_type_t          buft = buft_mb.first;
+         const llama_memory_breakdown_data & mb   = buft_mb.second;
+-        if (ggml_backend_buft_is_host(buft)) {
++        if (ggml_backend_buft_is_host(buft) || std::string(ggml_backend_buft_name(buft)) == "CUDAMapped0") {
+             mb_host.model   += mb.model;
+             mb_host.context += mb.context;
+             mb_host.compute += mb.compute;

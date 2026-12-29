@@ -1,0 +1,52 @@
+--- a/engine/src/nemochonk/ncx/ncx_iq_trunk.cuh
++++ b/engine/src/nemochonk/ncx/ncx_iq_trunk.cuh
+@@ -13,8 +13,8 @@
+ namespace iqtrunk {
+ 
+ struct TrunkSlot {
+-    int8_t* xq = nullptr;   // [8][12288] quantized int8 activations
+-    float2* xd = nullptr;   // [8][384]   per-32 (d, d * sum_q)
++    int8_t* xq = nullptr;   // [16][12288] quantized int8 activations
++    float2* xd = nullptr;   // [16][384]   per-32 (d, d * sum_q)
+ };
+ static TrunkSlot g_slot[2];
+ static cudaStream_t g_stream1 = nullptr;
+@@ -23,8 +23,8 @@
+     if (second_st) g_stream1 = second_st;
+     for (int i = 0; i < 2; ++i) {
+         if (!g_slot[i].xq) {
+-            cudaMalloc(&g_slot[i].xq, (size_t)8 * 12288);
+-            cudaMalloc(&g_slot[i].xd, (size_t)8 * 384 * sizeof(float2));
++            cudaMalloc(&g_slot[i].xq, (size_t)16 * 12288);
++            cudaMalloc(&g_slot[i].xd, (size_t)16 * 384 * sizeof(float2));
+         }
+     }
+ }
+@@ -148,9 +148,16 @@
+     else             ncpdl::launch(k_gemv_iq_q8<CODE, 8, OutT>, grid, dim3(256), 0, st, raw, xq, xd, M, N, K, ld_y, col_off, y);
+ }
+ 
++#if defined(__CUDACC__) && !defined(STRATA_USE_HIP)
++#include "nemo-trunk-tc.cuh"
++#endif
++
+ template <typename OutT>
+ inline void dispatch_code(int code, const uint8_t* raw, const int8_t* xq, const float2* xd,
+                           int M, int N, int K, int ld_y, int col_off, OutT* y, cudaStream_t st) {
++#if defined(__CUDACC__) && !defined(STRATA_USE_HIP)
++    if (try_dispatch_tc<OutT>(code, raw, xq, xd, M, N, K, ld_y, col_off, y, st)) return;
++#endif
+     if constexpr (sizeof(OutT) == 4) {
+         // Float output is only used by lm_head (IQ4_XS / Q4_K / Q8_0, plus fallback to R4/IQ if ever needed)
+         switch (code) {
+@@ -520,6 +527,10 @@
+     const bool can_fuse = (all_r4 || (mix_fuse && all_iq)) &&
+                           ((ns[0] | ns[1] | ns[2] | ns[3]) & 7) == 0 && (K & 1023) == 0;
+     if (can_fuse && all_r4) {
++#if defined(__CUDACC__) && !defined(STRATA_USE_HIP)
++        if (try_launch_gdp_in_r4_tc(codes, raws, ns, w_decay, n_decay, w_beta, n_beta,
++                                    x, s.xq, s.xd, M, K, dst, st)) return;
++#endif
+         const dim3 grid((ld_y + 7) / 8);
+         if (M == 1)      ncpdl::launch(k_gdp_in_r4_fused<1>, grid, dim3(256), 0, st, codes[0], raws[0], ns[0], codes[1], raws[1], ns[1], codes[2], raws[2], ns[2], codes[3], raws[3], ns[3], w_decay, n_decay, w_beta, n_beta, x, s.xq, s.xd, M, K, dst);
+         else if (M == 2) ncpdl::launch(k_gdp_in_r4_fused<2>, grid, dim3(256), 0, st, codes[0], raws[0], ns[0], codes[1], raws[1], ns[1], codes[2], raws[2], ns[2], codes[3], raws[3], ns[3], w_decay, n_decay, w_beta, n_beta, x, s.xq, s.xd, M, K, dst);

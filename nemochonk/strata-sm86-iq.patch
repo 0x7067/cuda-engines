@@ -1,0 +1,1346 @@
+diff --git a/engine/src/nemochonk/ncx/ncx_iq_codec.cuh b/engine/src/nemochonk/ncx/ncx_iq_codec.cuh
+index 3a9987a..8c76697 100644
+--- a/engine/src/nemochonk/ncx/ncx_iq_codec.cuh
++++ b/engine/src/nemochonk/ncx/ncx_iq_codec.cuh
+@@ -406,7 +406,11 @@ __device__ __forceinline__ void iq_decode_lane(const uint8_t* __restrict__ sb, i
+         out.w1 = static_cast<int>(r1);
+ #endif
+     } else if constexpr (CODE == DC_IQ1_M) {
+-        const uint16_t s0 = iq_rd16(sb + 48), s1 = iq_rd16(sb + 50), s2 = iq_rd16(sb + 52), s3 = iq_rd16(sb + 54);
++        const uint2 sw2 = *reinterpret_cast<const uint2*>(sb + 48);
++        const uint16_t s0 = static_cast<uint16_t>(sw2.x);
++        const uint16_t s1 = static_cast<uint16_t>(sw2.x >> 16);
++        const uint16_t s2 = static_cast<uint16_t>(sw2.y);
++        const uint16_t s3 = static_cast<uint16_t>(sw2.y >> 16);
+         const uint16_t d_bits = static_cast<uint16_t>((s0 >> 12) | ((s1 >> 8) & 0x00F0u) | ((s2 >> 4) & 0x0F00u) | (s3 & 0xF000u));
+         const float d = iq_fp16(d_bits);
+         const uint16_t sw = (ib < 2) ? s0 : (ib < 4) ? s1 : (ib < 6) ? s2 : s3;
+@@ -561,6 +565,81 @@ __device__ __forceinline__ float iq_lane_dot_q8(const IqLaneW& w, const int8_t*
+     }
+ }
+ 
++#if defined(__CUDACC__) && !defined(STRATA_USE_HIP)
++// Shared-memory codebook LUTs + warp-coalesced decoders for the 6 GSQ-RCO expert codes.
++// Eliminates divergent 32-lane L1/TEX __ldg codebook replays on SM86 while remaining 100% bit-identical.
++template <int CODE>
++struct IqLutSmem {
++    __device__ __forceinline__ void load(int) {}
++};
++
++template <>
++struct IqLutSmem<DC_IQ2_XXS> {
++    uint32_t lo[256], hi[256];
++    __device__ __forceinline__ void load(int tid) {
++        const uint64_t v = __ldg(&iqtab::iq2xxs_grid[tid]);
++        lo[tid] = static_cast<uint32_t>(v);
++        hi[tid] = static_cast<uint32_t>(v >> 32);
++    }
++};
++
++template <>
++struct IqLutSmem<DC_IQ2_XS> {
++    uint32_t lo[512], hi[512];
++    __device__ __forceinline__ void load(int tid) {
++        #pragma unroll
++        for (int i = tid; i < 512; i += 256) {
++            const uint64_t v = __ldg(&iqtab::iq2xs_grid[i]);
++            lo[i] = static_cast<uint32_t>(v);
++            hi[i] = static_cast<uint32_t>(v >> 32);
++        }
++    }
++};
++
++template <>
++struct IqLutSmem<DC_IQ2_S> {
++    uint32_t lo[1024], hi[1024];
++    __device__ __forceinline__ void load(int tid) {
++        #pragma unroll
++        for (int i = tid; i < 1024; i += 256) {
++            const uint64_t v = __ldg(&iqtab::iq2s_grid[i]);
++            lo[i] = static_cast<uint32_t>(v);
++            hi[i] = static_cast<uint32_t>(v >> 32);
++        }
++    }
++};
++
++template <>
++struct IqLutSmem<DC_IQ1_M> {
++    uint32_t lo[2048];
++    __device__ __forceinline__ void load(int tid) {
++        #pragma unroll
++        for (int i = tid; i < 2048; i += 256) {
++            lo[i] = __ldg(&iqtab::iq1s_grid_gpu[i]);
++        }
++    }
++};
++
++template <>
++struct IqLutSmem<DC_IQ1_S> {
++    uint32_t lo[2048];
++    __device__ __forceinline__ void load(int tid) {
++        #pragma unroll
++        for (int i = tid; i < 2048; i += 256) {
++            lo[i] = __ldg(&iqtab::iq1s_grid_gpu[i]);
++        }
++    }
++};
++
++template <>
++struct IqLutSmem<DC_IQ3_XXS> {
++    uint32_t lo[256];
++    __device__ __forceinline__ void load(int tid) {
++        lo[tid] = __ldg(&iqtab::iq3xxs_grid[tid]);
++    }
++};
++#endif
++
+ // Warp-cooperative dot product: lane l (0..31) owns 8 elements [8*l .. 8*l+7] of one 256-weight GGUF block!
+ // Matches ncx's exact 32-lane x 8-weight/lane superblock convention (works on CUDA and AMD HIP Wave32).
+ __device__ __forceinline__ float iq_lane_dot_sb_f32(int code, const uint8_t* sb, const float (&xv)[8], int lane) {
+diff --git a/engine/src/nemochonk/ncx/ncx_iq_experts.cuh b/engine/src/nemochonk/ncx/ncx_iq_experts.cuh
+index a52e4e6..3bac0ed 100644
+--- a/engine/src/nemochonk/ncx/ncx_iq_experts.cuh
++++ b/engine/src/nemochonk/ncx/ncx_iq_experts.cuh
+@@ -220,6 +220,33 @@ __global__ void __launch_bounds__(256) k_iq_w2_single(
+ }
+ 
+ static int g_iq_dedup_default = 0;  // P10/P20: default OFF on fast-link CUDA; enabled selectively on slow-link IQ3_S or via NCX_IQ_DEDUP=1
++static int g_layer_c1 = 0, g_layer_c2 = 0;
++inline void warm_spec();
++inline void set_layer_codes(int c1, int c2) {
++    g_layer_c1 = c1;
++    g_layer_c2 = c2;
++    if (c1 == 0 && c2 == 0) warm_spec();
++}
++
++inline bool is_gsq_spec_code(int c) {
++    return c == DC_IQ2_XXS || c == DC_IQ2_XS || c == DC_IQ2_S ||
++           c == DC_IQ1_M || c == DC_IQ1_S || c == DC_IQ3_XXS;
++}
++
++template <int CODE>
++inline constexpr int iq_sbb_ct() {
++    if constexpr (CODE == DC_IQ1_S) return 50;
++    else if constexpr (CODE == DC_IQ1_M) return 56;
++    else if constexpr (CODE == DC_IQ2_XXS) return 66;
++    else if constexpr (CODE == DC_IQ2_XS) return 74;
++    else if constexpr (CODE == DC_IQ2_S) return 82;
++    else if constexpr (CODE == DC_IQ3_XXS) return 98;
++    else if constexpr (CODE == DC_IQ3_S) return 110;
++    else if constexpr (CODE == DC_IQ4_XS) return 136;
++    else if constexpr (CODE == DC_Q4_K) return 144;
++    else if constexpr (CODE == DC_Q8_0) return 272;
++    else return 144;
++}
+ 
+ // ============================================================================
+ // 2. Deduplicated T=2..8 Speculative Verify W1/W2 (100% bit-exact with T=1!)
+@@ -1080,6 +1107,774 @@ static int8_t* g_iq_zq[16] = {};
+ static float2* g_iq_zd[16] = {};
+ static int g_iq_zq_cap[16] = {};
+ 
++inline void ensure_zq(int dev, int T) {
++    if (T > g_iq_zq_cap[dev]) {
++        if (g_iq_zq[dev]) { cudaFree(g_iq_zq[dev]); cudaFree(g_iq_zd[dev]); }
++        g_iq_zq_cap[dev] = std::max(T, 1024);
++        if (cudaMalloc(&g_iq_zq[dev], (size_t)g_iq_zq_cap[dev] * 768) != cudaSuccess ||
++            cudaMalloc(&g_iq_zd[dev], (size_t)g_iq_zq_cap[dev] * 24 * sizeof(float2)) != cudaSuccess) {
++            std::fprintf(stderr, "ncx: iq latent scratch alloc failed\n");
++            std::abort();
++        }
++    }
++}
++
++// ============================================================================
++// 4. SM86 Template-Specialized IQ Experts (shared-mem LUT, coalesced warp loads, pre-quantized z)
++// ============================================================================
++template <int CODE>
++__global__ void __launch_bounds__(256) k_iq_w1_spec(
++    const ExpDesc* __restrict__ tab, const int* __restrict__ ids, const int* __restrict__ pl,
++    const int8_t* __restrict__ zq, const float2* __restrict__ zd,
++    int K10, float clamp_scale, int8_t* __restrict__ aq) {
++    constexpr int COLS = 768;
++    constexpr int SBB = iq_sbb_ct<CODE>();
++    const int p = pl ? pl[blockIdx.y] : blockIdx.y;
++    const ExpDesc d = tab[ids[p]];
++    if (d.base == nullptr || d.c1 != CODE) return;
++
++    __shared__ __align__(16) int8_t xq[COLS];
++    __shared__ __align__(16) float2 xd[COLS / 32];
++    __shared__ __align__(16) float hs[64];
++
++    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
++    const int chunk = blockIdx.x;
++    const int tok = p / K10;
++
++    if (tid < 48) {
++        *reinterpret_cast<uint4*>(xq + tid * 16) = *reinterpret_cast<const uint4*>(zq + (size_t)tok * COLS + tid * 16);
++    }
++    if (tid < 24) {
++        xd[tid] = zd[(size_t)tok * 24 + tid];
++    }
++    __syncthreads();
++
++    const int r0 = chunk * 64 + warp * 8;
++    #pragma unroll 1
++    for (int r = 0; r < 8; r += 2) {
++        const uint8_t* row0 = d.base + (size_t)(r0 + r + 0) * (size_t)(3 * SBB);
++        const uint8_t* row1 = row0 + (size_t)(3 * SBB);
++        float a0 = 0.0f, a1 = 0.0f;
++        #pragma unroll
++        for (int sbi = 0; sbi < 3; ++sbi) {
++            IqLaneW w0, w1;
++            iq_decode_lane<CODE>(row0 + (size_t)sbi * SBB, lane, w0);
++            iq_decode_lane<CODE>(row1 + (size_t)sbi * SBB, lane, w1);
++            a0 += iq_lane_dot_q8<CODE>(w0, xq + sbi * 256, xd + sbi * 8, lane);
++            a1 += iq_lane_dot_q8<CODE>(w1, xq + sbi * 256, xd + sbi * 8, lane);
++        }
++        a0 = warp_sum_f32(a0);
++        a1 = warp_sum_f32(a1);
++        if (lane == 0) {
++            hs[warp * 8 + r + 0] = a0;
++            hs[warp * 8 + r + 1] = a1;
++        }
++    }
++    __syncthreads();
++
++    if (warp == 0) {
++        float v[4] = {0.f, 0.f, 0.f, 0.f};
++        if (lane < 16) {
++            const float4 hv = *reinterpret_cast<const float4*>(hs + lane * 4);
++            v[0] = act_relu2(hv.x, clamp_scale);
++            v[1] = act_relu2(hv.y, clamp_scale);
++            v[2] = act_relu2(hv.z, clamp_scale);
++            v[3] = act_relu2(hv.w, clamp_scale);
++        }
++        uint32_t qw;
++        float2 ds;
++        iq_quant32_warp(v, lane, qw, ds);
++        if (lane < 16) {
++            int8_t* ap = aq + (size_t)p * 8192;
++            *reinterpret_cast<uint32_t*>(ap + chunk * 64 + lane * 4) = qw;
++            if ((lane & 7) == 0) reinterpret_cast<float2*>(ap + 4096)[chunk * 2 + (lane >> 3)] = ds;
++        }
++    }
++}
++
++template <int CODE, int RW>
++__global__ void __launch_bounds__(256) k_iq_w2_spec(
++    const ExpDesc* __restrict__ tab, const int* __restrict__ ids, const int* __restrict__ pl,
++    const int8_t* __restrict__ aq, float* __restrict__ y) {
++    constexpr int ROWS = 768, COLS = 4096;
++    constexpr int SBB = iq_sbb_ct<CODE>();
++    const int p = pl ? pl[blockIdx.y] : blockIdx.y;
++    const ExpDesc d = tab[ids[p]];
++    if (d.base == nullptr || d.c2 != CODE) return;
++
++    __shared__ __align__(16) int8_t xq[COLS];
++    __shared__ __align__(16) float2 xd[COLS / 32];
++
++    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
++    const int r0 = blockIdx.x * (8 * RW) + warp * RW;
++    const int ib = lane >> 2;
++
++    const int8_t* ap = aq + (size_t)p * 8192;
++    *reinterpret_cast<uint4*>(xq + tid * 16) = *reinterpret_cast<const uint4*>(ap + tid * 16);
++    if (tid < 128) xd[tid] = reinterpret_cast<const float2*>(ap + 4096)[tid];
++    __syncthreads();
++
++    float acc[RW];
++    #pragma unroll
++    for (int j = 0; j < RW; ++j) acc[j] = 0.0f;
++
++    const uint8_t* base = d.base + d.w2off;
++    #pragma unroll 1
++    for (int sbi = 0; sbi < 16; ++sbi) {
++        const float dx = xd[sbi * 8 + ib].x;
++        if (!__any_sync(0xffffffffu, dx != 0.0f)) continue;
++        if (dx != 0.0f) {
++            #pragma unroll
++            for (int j = 0; j < RW; ++j) {
++                const uint8_t* sb = base + ((size_t)(r0 + j) * 16 + (size_t)sbi) * (size_t)SBB;
++                IqLaneW w;
++                iq_decode_lane<CODE>(sb, lane, w);
++                acc[j] += iq_lane_dot_q8<CODE>(w, xq + sbi * 256, xd + sbi * 8, lane);
++            }
++        }
++    }
++
++    #pragma unroll
++    for (int j = 0; j < RW; ++j) {
++        const float v = warp_sum_f32(acc[j]);
++        if (lane == 0) y[(size_t)p * ROWS + r0 + j] = v;
++    }
++}
++
++template <int CODE>
++__global__ void __launch_bounds__(256) k_iq_w1_dedup_spec(
++    const ExpDesc* __restrict__ tab, const int* __restrict__ it_exp, const int* __restrict__ it_cnt,
++    const int* __restrict__ it_p, const int* __restrict__ n_it,
++    const int8_t* __restrict__ zq, const float2* __restrict__ zd, int K10, float clamp_scale, int8_t* __restrict__ aq) {
++    const int it = (int)blockIdx.y;
++    if (it >= *n_it) return;
++    const ExpDesc d = tab[it_exp[it]];
++    if (d.base == nullptr || d.c1 != CODE) return;
++    const int cnt = it_cnt[it];
++
++    constexpr int COLS = 768;
++    constexpr int SBB = iq_sbb_ct<CODE>();
++    __shared__ __align__(16) int8_t xq[4][COLS];
++    __shared__ __align__(16) float2 xd[4][COLS / 32];
++    __shared__ __align__(16) float hs[4][64];
++
++    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
++    const int chunk = (int)blockIdx.x;
++
++    for (int i = tid; i < cnt * 48; i += 256) {
++        const int q = i / 48, c16 = i - q * 48;
++        const int tok = it_p[it * 4 + q] / K10;
++        *reinterpret_cast<uint4*>(&xq[q][c16 * 16]) = *reinterpret_cast<const uint4*>(zq + (size_t)tok * COLS + c16 * 16);
++    }
++    for (int i = tid; i < cnt * 24; i += 256) {
++        const int q = i / 24, j = i - q * 24;
++        const int tok = it_p[it * 4 + q] / K10;
++        xd[q][j] = zd[(size_t)tok * 24 + j];
++    }
++    __syncthreads();
++
++    const int r0 = chunk * 64 + warp * 8;
++    if (cnt == 1) {
++        #pragma unroll 1
++        for (int r = 0; r < 8; r += 2) {
++            const uint8_t* row0 = d.base + (size_t)(r0 + r + 0) * (size_t)(3 * SBB);
++            const uint8_t* row1 = row0 + (size_t)(3 * SBB);
++            float a0 = 0.0f, a1 = 0.0f;
++            #pragma unroll
++            for (int sbi = 0; sbi < 3; ++sbi) {
++                IqLaneW w0, w1;
++                iq_decode_lane<CODE>(row0 + (size_t)sbi * SBB, lane, w0);
++                iq_decode_lane<CODE>(row1 + (size_t)sbi * SBB, lane, w1);
++                a0 += iq_lane_dot_q8<CODE>(w0, xq[0] + sbi * 256, xd[0] + sbi * 8, lane);
++                a1 += iq_lane_dot_q8<CODE>(w1, xq[0] + sbi * 256, xd[0] + sbi * 8, lane);
++            }
++            a0 = warp_sum_f32(a0);
++            a1 = warp_sum_f32(a1);
++            if (lane == 0) {
++                hs[0][warp * 8 + r + 0] = a0;
++                hs[0][warp * 8 + r + 1] = a1;
++            }
++        }
++    } else {
++        #pragma unroll 1
++        for (int r = 0; r < 8; ++r) {
++            const uint8_t* rowp = d.base + (size_t)(r0 + r) * (size_t)(3 * SBB);
++            float acc[4] = {0.f, 0.f, 0.f, 0.f};
++            #pragma unroll
++            for (int sbi = 0; sbi < 3; ++sbi) {
++                IqLaneW w;
++                iq_decode_lane<CODE>(rowp + (size_t)sbi * SBB, lane, w);
++                #pragma unroll
++                for (int q = 0; q < 4; ++q) {
++                    if (q < cnt) acc[q] += iq_lane_dot_q8<CODE>(w, xq[q] + sbi * 256, xd[q] + sbi * 8, lane);
++                }
++            }
++            #pragma unroll
++            for (int q = 0; q < 4; ++q) {
++                if (q < cnt) {
++                    const float v = warp_sum_f32(acc[q]);
++                    if (lane == 0) hs[q][warp * 8 + r] = v;
++                }
++            }
++        }
++    }
++    __syncthreads();
++
++    if (warp < cnt) {
++        const int p = it_p[it * 4 + warp];
++        float v[4] = {0.f, 0.f, 0.f, 0.f};
++        if (lane < 16) {
++            const float4 hv = *reinterpret_cast<const float4*>(&hs[warp][lane * 4]);
++            v[0] = act_relu2(hv.x, clamp_scale);
++            v[1] = act_relu2(hv.y, clamp_scale);
++            v[2] = act_relu2(hv.z, clamp_scale);
++            v[3] = act_relu2(hv.w, clamp_scale);
++        }
++        uint32_t qw;
++        float2 ds;
++        iq_quant32_warp(v, lane, qw, ds);
++        if (lane < 16) {
++            int8_t* ap = aq + (size_t)p * 8192;
++            *reinterpret_cast<uint32_t*>(ap + chunk * 64 + lane * 4) = qw;
++            if ((lane & 7) == 0) reinterpret_cast<float2*>(ap + 4096)[chunk * 2 + (lane >> 3)] = ds;
++        }
++    }
++}
++
++template <int CODE, int RW>
++__global__ void __launch_bounds__(256, RW >= 4 ? 4 : 5) k_iq_w2_dedup_spec(
++    const ExpDesc* __restrict__ tab, const int* __restrict__ it_exp, const int* __restrict__ it_cnt,
++    const int* __restrict__ it_p, const int* __restrict__ n_it,
++    const int8_t* __restrict__ aq, float* __restrict__ y) {
++    const int it = (int)blockIdx.y;
++    if (it >= *n_it) return;
++    const ExpDesc d = tab[it_exp[it]];
++    if (d.base == nullptr || d.c2 != CODE) return;
++    const int cnt = it_cnt[it];
++
++    constexpr int ROWS = 768, COLS = 4096, KT = 1024;
++    constexpr int SBB = iq_sbb_ct<CODE>();
++    __shared__ __align__(16) int8_t xq[4][KT];
++    __shared__ __align__(16) float2 xd[4][KT / 32];
++    __shared__ int s_ps[4];
++
++    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
++    const int r0 = (int)blockIdx.x * (8 * RW) + warp * RW;
++    const int ib = lane >> 2;
++    const uint8_t* base = d.base + d.w2off;
++
++    if (tid < 4) s_ps[tid] = (tid < cnt) ? it_p[it * 4 + tid] : 0;
++    __syncthreads();
++
++    if (cnt == 1) {
++        int8_t* xq1 = &xq[0][0];
++        float2* xd1 = &xd[0][0];
++        const int p0 = s_ps[0];
++        const int8_t* ap = aq + (size_t)p0 * 8192;
++        *reinterpret_cast<uint4*>(xq1 + tid * 16) = *reinterpret_cast<const uint4*>(ap + tid * 16);
++        if (tid < 128) xd1[tid] = reinterpret_cast<const float2*>(ap + 4096)[tid];
++        __syncthreads();
++
++        float acc[RW];
++        #pragma unroll
++        for (int j = 0; j < RW; ++j) acc[j] = 0.0f;
++
++        #pragma unroll 1
++        for (int sbi = 0; sbi < 16; ++sbi) {
++            const float dx = xd1[sbi * 8 + ib].x;
++            if (!__any_sync(0xffffffffu, dx != 0.0f)) continue;
++            if (dx != 0.0f) {
++                #pragma unroll
++                for (int j = 0; j < RW; ++j) {
++                    const uint8_t* sb = base + ((size_t)(r0 + j) * 16 + (size_t)sbi) * (size_t)SBB;
++                    IqLaneW w;
++                    iq_decode_lane<CODE>(sb, lane, w);
++                    acc[j] += iq_lane_dot_q8<CODE>(w, xq1 + sbi * 256, xd1 + sbi * 8, lane);
++                }
++            }
++        }
++        #pragma unroll
++        for (int j = 0; j < RW; ++j) {
++            const float v = warp_sum_f32(acc[j]);
++            if (lane == 0) y[(size_t)p0 * ROWS + r0 + j] = v;
++        }
++        return;
++    }
++
++    float acc[RW][4];
++    #pragma unroll
++    for (int j = 0; j < RW; ++j)
++        #pragma unroll
++        for (int q = 0; q < 4; ++q) acc[j][q] = 0.0f;
++
++    #pragma unroll 1
++    for (int st4 = 0; st4 < COLS / KT; ++st4) {
++        const int k0 = st4 * KT;
++        const int sb0 = st4 * 4;
++        if (tid < cnt * 64) {
++            const int q = tid >> 6, c16 = tid & 63;
++            const int8_t* ap = aq + (size_t)s_ps[q] * 8192;
++            *reinterpret_cast<uint4*>(&xq[q][c16 * 16]) = *reinterpret_cast<const uint4*>(ap + k0 + c16 * 16);
++        }
++        if (tid < cnt * 32) {
++            const int q = tid >> 5, sub = tid & 31;
++            const float2* adp = reinterpret_cast<const float2*>(aq + (size_t)s_ps[q] * 8192 + 4096);
++            xd[q][sub] = adp[st4 * 32 + sub];
++        }
++        __syncthreads();
++
++        #pragma unroll
++        for (int u = 0; u < 4; ++u) {
++            bool any_lane = false;
++            #pragma unroll
++            for (int q = 0; q < 4; ++q) {
++                if (q < cnt && xd[q][u * 8 + ib].x != 0.0f) any_lane = true;
++            }
++            if (!__any_sync(0xffffffffu, any_lane)) continue;
++            if (any_lane) {
++                #pragma unroll
++                for (int j = 0; j < RW; ++j) {
++                    const uint8_t* sb = base + ((size_t)(r0 + j) * 16 + (size_t)(sb0 + u)) * (size_t)SBB;
++                    IqLaneW w;
++                    iq_decode_lane<CODE>(sb, lane, w);
++                    #pragma unroll
++                    for (int q = 0; q < 4; ++q) {
++                        if (q < cnt && xd[q][u * 8 + ib].x != 0.0f) {
++                            acc[j][q] += iq_lane_dot_q8<CODE>(w, xq[q] + u * 256, xd[q] + u * 8, lane);
++                        }
++                    }
++                }
++            }
++        }
++        __syncthreads();
++    }
++
++    #pragma unroll
++    for (int j = 0; j < RW; ++j) {
++        #pragma unroll
++        for (int q = 0; q < 4; ++q) {
++            if (q < cnt) {
++                const float v = warp_sum_f32(acc[j][q]);
++                if (lane == 0) y[(size_t)s_ps[q] * ROWS + r0 + j] = v;
++            }
++        }
++    }
++}
++
++// 2x load-halving for 16-subblock TC prefill (DC_IQ2_XS, DC_IQ2_S, DC_IQ1_M):
++// even lane decodes sub_own = (tig>>1), odd lane decodes sub_own = (tig>>1)+2; one shfl_xor exchanges halves.
++template <int CODE>
++__device__ __forceinline__ void iq_tc16_row_smem(
++    const uint8_t* __restrict__ sb, int ib, int tig, const IqLutSmem<CODE>& lut,
++    uint32_t& a_lo, uint32_t& a_hi, float& d_sup, int& is_lo, int& is_hi) {
++    const int h4 = tig & 1;
++    const int sub_own = (tig >> 1) + 2 * h4;
++    uint32_t w0 = 0, w1 = 0;
++    if constexpr (CODE == DC_IQ1_M) {
++        const uint2 sw2 = *reinterpret_cast<const uint2*>(sb + 48);
++        const uint16_t s0 = static_cast<uint16_t>(sw2.x);
++        const uint16_t s1 = static_cast<uint16_t>(sw2.x >> 16);
++        const uint16_t s2 = static_cast<uint16_t>(sw2.y);
++        const uint16_t s3 = static_cast<uint16_t>(sw2.y >> 16);
++        const uint16_t d_bits = static_cast<uint16_t>((s0 >> 12) | ((s1 >> 8) & 0x00F0u) | ((s2 >> 4) & 0x0F00u) | (s3 & 0xF000u));
++        d_sup = iq_fp16(d_bits) * 0.125f;
++        const uint16_t sw = (ib < 2) ? s0 : (ib < 4) ? s1 : (ib < 6) ? s2 : s3;
++        const int sh = 6 * (ib & 1);
++        is_lo = 1 + 2 * static_cast<int>((sw >> sh) & 7u);
++        is_hi = 1 + 2 * static_cast<int>((sw >> (sh + 3)) & 7u);
++        const uint8_t hb = sb[32 + ib * 2 + h4];
++        const uint32_t idx = static_cast<uint32_t>(sb[ib * 4 + sub_own]) |
++                             ((sub_own & 1) ? ((static_cast<uint32_t>(hb) << 4) & 0x700u) : ((static_cast<uint32_t>(hb) << 8) & 0x700u));
++        const uint32_t bias = (hb & ((sub_own & 1) ? 0x80u : 0x08u)) ? 0x09090909u : 0x07070707u;
++        const uint32_t g = lut.lo[idx];
++#if defined(__CUDA_ARCH__)
++        w0 = __vsub4((g & 0x0F0F0F0Fu) << 3, bias);
++        w1 = __vsub4(((g >> 4) & 0x0F0F0F0Fu) << 3, bias);
++#endif
++    } else if constexpr (CODE == DC_IQ2_XS) {
++        d_sup = iq_fp16(iq_rd16(sb)) * 0.125f;
++        const uint8_t scb = sb[66 + ib];
++        is_lo = 1 + 2 * static_cast<int>(scb & 0x0Fu);
++        is_hi = 1 + 2 * static_cast<int>(scb >> 4);
++        const uint16_t qw = iq_rd16(sb + 2 + (ib * 4 + sub_own) * 2);
++        const uint32_t gi = static_cast<uint32_t>(qw & 511u);
++        const uint32_t g_lo = lut.lo[gi];
++        const uint32_t g_hi = lut.hi[gi];
++        const uint8_t sgn = iq_sign_byte(static_cast<uint32_t>(qw >> 9));
++        w0 = iq_neg_bytes(g_lo, iq_sign_mask4(sgn & 0xFu));
++        w1 = iq_neg_bytes(g_hi, iq_sign_mask4(sgn >> 4));
++    } else if constexpr (CODE == DC_IQ2_S) {
++        d_sup = iq_fp16(iq_rd16(sb)) * 0.125f;
++        const uint8_t scb = sb[74 + ib];
++        is_lo = 1 + 2 * static_cast<int>(scb & 0x0Fu);
++        is_hi = 1 + 2 * static_cast<int>(scb >> 4);
++        const uint8_t qhb = sb[66 + ib];
++        const uint32_t idx = static_cast<uint32_t>(sb[2 + ib * 4 + sub_own]) |
++                             ((static_cast<uint32_t>(qhb) << (8 - 2 * sub_own)) & 0x300u);
++        const uint32_t g_lo = lut.lo[idx];
++        const uint32_t g_hi = lut.hi[idx];
++        const uint8_t sgn = sb[34 + ib * 4 + sub_own];
++        w0 = iq_neg_bytes(g_lo, iq_sign_mask4(sgn & 0xFu));
++        w1 = iq_neg_bytes(g_hi, iq_sign_mask4(sgn >> 4));
++    }
++    const uint32_t ex = __shfl_xor_sync(0xffffffffu, h4 ? w0 : w1, 1);
++    a_lo = h4 ? ex : w0;
++    a_hi = h4 ? w1 : ex;
++}
++
++template <int CODE, int NT>
++__device__ __forceinline__ void iq_tc_sb_smem(
++    const uint8_t* __restrict__ base, int nsb_row, int row0, int sbi, int g, int tig,
++    const IqLutSmem<CODE>& lut,
++    const int8_t* __restrict__ xq, int xs, int kloc, const float2* __restrict__ xd, int d_stride, int dloc, int ntl,
++    float (&acc)[NT][4]) {
++    constexpr int SBB = iq_sbb_ct<CODE>();
++    const uint8_t* sbA = base + ((size_t)row0 * (size_t)nsb_row + (size_t)sbi) * (size_t)SBB;
++    const uint8_t* sbB = sbA + (size_t)8 * (size_t)nsb_row * (size_t)SBB;
++    constexpr bool IS_16 = (CODE == DC_IQ1_M || CODE == DC_IQ2_XS || CODE == DC_IQ2_S);
++    const int quad0 = g * 4;
++
++    #pragma unroll
++    for (int ib = 0; ib < 8; ++ib) {
++        if constexpr (IS_16) {
++            uint32_t a0, a2, a1, a3;
++            float dA, dB;
++            int sAlo, sAhi, sBlo, sBhi;
++            iq_tc16_row_smem<CODE>(sbA, ib, tig, lut, a0, a2, dA, sAlo, sAhi);
++            iq_tc16_row_smem<CODE>(sbB, ib, tig, lut, a1, a3, dB, sBlo, sBhi);
++            #pragma unroll
++            for (int n = 0; n < NT; ++n) {
++                if (n < ntl) {
++                    const int off = (n * 8 + g) * xs + kloc + ib * 32 + tig * 4;
++                    const uint32_t b0 = *reinterpret_cast<const uint32_t*>(xq + off);
++                    const uint32_t b1 = *reinterpret_cast<const uint32_t*>(xq + off + 16);
++                    int cl[4] = {0, 0, 0, 0}, ch[4] = {0, 0, 0, 0};
++                    iq_mma_s8_m16n8k16(cl, a0, a1, b0);
++                    iq_mma_s8_m16n8k16(ch, a2, a3, b1);
++                    const float dx0 = xd[(n * 8 + 2 * tig + 0) * d_stride + dloc + ib].x;
++                    const float dx1 = xd[(n * 8 + 2 * tig + 1) * d_stride + dloc + ib].x;
++                    acc[n][0] = fmaf(dA * dx0, iq_i2f_fast(sAlo * cl[0] + sAhi * ch[0]), acc[n][0]);
++                    acc[n][1] = fmaf(dA * dx1, iq_i2f_fast(sAlo * cl[1] + sAhi * ch[1]), acc[n][1]);
++                    acc[n][2] = fmaf(dB * dx0, iq_i2f_fast(sBlo * cl[2] + sBhi * ch[2]), acc[n][2]);
++                    acc[n][3] = fmaf(dB * dx1, iq_i2f_fast(sBlo * cl[3] + sBhi * ch[3]), acc[n][3]);
++                }
++            }
++        } else {
++            uint32_t a0, a1, a2, a3;
++            float sA, sB;
++            if constexpr (CODE == DC_IQ2_XXS) {
++                const uint32_t dA_b = __shfl_sync(0xffffffffu, tig == 0 ? static_cast<uint32_t>(iq_rd16(sbA)) : 0u, quad0);
++                const uint32_t g4A  = __shfl_sync(0xffffffffu, tig == 0 ? iq_rd32(sbA + 2 + ib * 8) : 0u, quad0);
++                const uint32_t auxA = __shfl_sync(0xffffffffu, tig == 0 ? iq_rd32(sbA + 6 + ib * 8) : 0u, quad0);
++                const uint32_t giA  = (g4A >> (8 * tig)) & 0xFFu;
++                const uint8_t sgnA  = iq_sign_byte((auxA >> (7 * tig)) & 127u);
++                sA = iq_fp16(static_cast<uint16_t>(dA_b)) * (0.5f + static_cast<float>(auxA >> 28)) * 0.25f;
++                a0 = iq_neg_bytes(lut.lo[giA], iq_sign_mask4(sgnA & 0xFu));
++                a2 = iq_neg_bytes(lut.hi[giA], iq_sign_mask4(sgnA >> 4));
++
++                const uint32_t dB_b = __shfl_sync(0xffffffffu, tig == 0 ? static_cast<uint32_t>(iq_rd16(sbB)) : 0u, quad0);
++                const uint32_t g4B  = __shfl_sync(0xffffffffu, tig == 0 ? iq_rd32(sbB + 2 + ib * 8) : 0u, quad0);
++                const uint32_t auxB = __shfl_sync(0xffffffffu, tig == 0 ? iq_rd32(sbB + 6 + ib * 8) : 0u, quad0);
++                const uint32_t giB  = (g4B >> (8 * tig)) & 0xFFu;
++                const uint8_t sgnB  = iq_sign_byte((auxB >> (7 * tig)) & 127u);
++                sB = iq_fp16(static_cast<uint16_t>(dB_b)) * (0.5f + static_cast<float>(auxB >> 28)) * 0.25f;
++                a1 = iq_neg_bytes(lut.lo[giB], iq_sign_mask4(sgnB & 0xFu));
++                a3 = iq_neg_bytes(lut.hi[giB], iq_sign_mask4(sgnB >> 4));
++            } else if constexpr (CODE == DC_IQ1_S) {
++                const uint32_t dA_b = __shfl_sync(0xffffffffu, tig == 0 ? static_cast<uint32_t>(iq_rd16(sbA)) : 0u, quad0);
++                const uint32_t q4A  = __shfl_sync(0xffffffffu, tig == 0 ? iq_rd32(sbA + 2 + ib * 4) : 0u, quad0);
++                const uint32_t hwA  = __shfl_sync(0xffffffffu, tig == 0 ? static_cast<uint32_t>(iq_rd16(sbA + 34 + ib * 2)) : 0u, quad0);
++                sA = iq_fp16(static_cast<uint16_t>(dA_b)) * static_cast<float>(2 * ((hwA >> 12) & 7u) + 1) * 0.125f;
++                const uint32_t idxA = ((q4A >> (8 * tig)) & 0xFFu) | (((hwA >> (3 * tig)) & 7u) << 8);
++                const uint32_t biasA = (hwA & 0x8000u) ? 0x09090909u : 0x07070707u;
++                const uint32_t gA = lut.lo[idxA];
++#if defined(__CUDA_ARCH__)
++                a0 = __vsub4((gA & 0x0F0F0F0Fu) << 3, biasA);
++                a2 = __vsub4(((gA >> 4) & 0x0F0F0F0Fu) << 3, biasA);
++#else
++                a0 = 0; a2 = 0;
++#endif
++                const uint32_t dB_b = __shfl_sync(0xffffffffu, tig == 0 ? static_cast<uint32_t>(iq_rd16(sbB)) : 0u, quad0);
++                const uint32_t q4B  = __shfl_sync(0xffffffffu, tig == 0 ? iq_rd32(sbB + 2 + ib * 4) : 0u, quad0);
++                const uint32_t hwB  = __shfl_sync(0xffffffffu, tig == 0 ? static_cast<uint32_t>(iq_rd16(sbB + 34 + ib * 2)) : 0u, quad0);
++                sB = iq_fp16(static_cast<uint16_t>(dB_b)) * static_cast<float>(2 * ((hwB >> 12) & 7u) + 1) * 0.125f;
++                const uint32_t idxB = ((q4B >> (8 * tig)) & 0xFFu) | (((hwB >> (3 * tig)) & 7u) << 8);
++                const uint32_t biasB = (hwB & 0x8000u) ? 0x09090909u : 0x07070707u;
++                const uint32_t gB = lut.lo[idxB];
++#if defined(__CUDA_ARCH__)
++                a1 = __vsub4((gB & 0x0F0F0F0Fu) << 3, biasB);
++                a3 = __vsub4(((gB >> 4) & 0x0F0F0F0Fu) << 3, biasB);
++#else
++                a1 = 0; a3 = 0;
++#endif
++            } else {  // DC_IQ3_XXS
++                const uint32_t dA_b = __shfl_sync(0xffffffffu, tig == 0 ? static_cast<uint32_t>(iq_rd16(sbA)) : 0u, quad0);
++                const uint32_t auxA = __shfl_sync(0xffffffffu, tig == 0 ? iq_rd32(sbA + 66 + ib * 4) : 0u, quad0);
++                const uint32_t qpA  = static_cast<uint32_t>(iq_rd16(sbA + 2 + (ib * 4 + tig) * 2));
++                const uint8_t sgnA  = iq_sign_byte((auxA >> (7 * tig)) & 127u);
++                sA = iq_fp16(static_cast<uint16_t>(dA_b)) * (0.5f + static_cast<float>(auxA >> 28)) * 0.5f;
++                a0 = iq_neg_bytes(lut.lo[qpA & 0xFFu], iq_sign_mask4(sgnA & 0xFu));
++                a2 = iq_neg_bytes(lut.lo[qpA >> 8], iq_sign_mask4(sgnA >> 4));
++
++                const uint32_t dB_b = __shfl_sync(0xffffffffu, tig == 0 ? static_cast<uint32_t>(iq_rd16(sbB)) : 0u, quad0);
++                const uint32_t auxB = __shfl_sync(0xffffffffu, tig == 0 ? iq_rd32(sbB + 66 + ib * 4) : 0u, quad0);
++                const uint32_t qpB  = static_cast<uint32_t>(iq_rd16(sbB + 2 + (ib * 4 + tig) * 2));
++                const uint8_t sgnB  = iq_sign_byte((auxB >> (7 * tig)) & 127u);
++                sB = iq_fp16(static_cast<uint16_t>(dB_b)) * (0.5f + static_cast<float>(auxB >> 28)) * 0.5f;
++                a1 = iq_neg_bytes(lut.lo[qpB & 0xFFu], iq_sign_mask4(sgnB & 0xFu));
++                a3 = iq_neg_bytes(lut.lo[qpB >> 8], iq_sign_mask4(sgnB >> 4));
++            }
++            #pragma unroll
++            for (int n = 0; n < NT; ++n) {
++                if (n < ntl) {
++                    const int off = (n * 8 + g) * xs + kloc + ib * 32 + tig * 8;
++                    const int2 bh = *reinterpret_cast<const int2*>(xq + off);
++                    int c[4] = {0, 0, 0, 0};
++                    iq_mma_s8_m16n8k32(c, a0, a1, a2, a3, (uint32_t)bh.x, (uint32_t)bh.y);
++                    const float dx0 = xd[(n * 8 + 2 * tig + 0) * d_stride + dloc + ib].x;
++                    const float dx1 = xd[(n * 8 + 2 * tig + 1) * d_stride + dloc + ib].x;
++                    acc[n][0] = fmaf(sA * dx0, iq_i2f_fast(c[0]), acc[n][0]);
++                    acc[n][1] = fmaf(sA * dx1, iq_i2f_fast(c[1]), acc[n][1]);
++                    acc[n][2] = fmaf(sB * dx0, iq_i2f_fast(c[2]), acc[n][2]);
++                    acc[n][3] = fmaf(sB * dx1, iq_i2f_fast(c[3]), acc[n][3]);
++                }
++            }
++        }
++    }
++}
++
++constexpr int IQ_TC_XS1_S = 768 + 16;
++constexpr int IQ_TC_XS2_S = 1024 + 16;
++
++template <int CODE, int NT>
++__global__ void __launch_bounds__(256, NT == 4 ? 2 : 3) k_iq_tc_w1_spec(
++    const ExpDesc* __restrict__ tab, const int* __restrict__ order, const int* __restrict__ wl_e,
++    const int* __restrict__ wl_s, const int* __restrict__ wl_c, const int* __restrict__ ng,
++    const int8_t* __restrict__ zq, const float2* __restrict__ zd, int K10, float clamp_scale, int8_t* __restrict__ aq) {
++#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800
++    constexpr int PLANE = (8 * NT) * IQ_TC_XS1_S;
++    const int rtile = blockIdx.x & 31;
++    const int it = blockIdx.x >> 5;
++    if (it >= *ng) return;
++    const ExpDesc d = tab[wl_e[it]];
++    if (d.base == nullptr || d.c1 != CODE) return;
++
++    __shared__ __align__(16) IqLutSmem<CODE> lut;
++    extern __shared__ __align__(16) int8_t sm1[];
++    int8_t* xq = sm1;
++    float2* xd = reinterpret_cast<float2*>(sm1 + PLANE);
++    const int cnt = wl_c[it], s0 = wl_s[it];
++    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, g = lane >> 2, tig = lane & 3;
++
++    lut.load(tid);
++    for (int i = tid; i < (8 * NT) * 48; i += 256) {
++        const int q = i / 48, c16 = i - q * 48;
++        uint4 v = make_uint4(0, 0, 0, 0);
++        if (q < cnt) {
++            const int tok = order[s0 + q] / K10;
++            v = *reinterpret_cast<const uint4*>(zq + (size_t)tok * 768 + c16 * 16);
++        }
++        *reinterpret_cast<uint4*>(xq + q * IQ_TC_XS1_S + c16 * 16) = v;
++    }
++    for (int i = tid; i < (8 * NT) * 24; i += 256) {
++        const int q = i / 24, j = i - q * 24;
++        xd[q * 24 + j] = (q < cnt) ? zd[(size_t)(order[s0 + q] / K10) * 24 + j] : make_float2(0.0f, 0.0f);
++    }
++    __syncthreads();
++
++    const int row0 = rtile * 128 + warp * 16 + g;
++    const int ntl = (cnt + 7) >> 3;
++    float acc[NT][4];
++    #pragma unroll
++    for (int n = 0; n < NT; ++n)
++        #pragma unroll
++        for (int j = 0; j < 4; ++j) acc[n][j] = 0.0f;
++
++    #pragma unroll 1
++    for (int sbi = 0; sbi < 3; ++sbi) {
++        iq_tc_sb_smem<CODE, NT>(d.base, 3, row0, sbi, g, tig, lut, xq, IQ_TC_XS1_S, sbi * 256, xd, 24, sbi * 8, ntl, acc);
++    }
++
++    float* sh = reinterpret_cast<float*>(sm1);  // [8][128] = 4096 B
++    const int rA = warp * 16 + g, rB = rA + 8;
++    #pragma unroll 1
++    for (int n = 0; n < NT; ++n) {
++        if (n * 8 >= cnt) break;
++        __syncthreads();
++        sh[(2 * tig + 0) * 128 + rA] = acc[n][0];
++        sh[(2 * tig + 1) * 128 + rA] = acc[n][1];
++        sh[(2 * tig + 0) * 128 + rB] = acc[n][2];
++        sh[(2 * tig + 1) * 128 + rB] = acc[n][3];
++        __syncthreads();
++        const int q = n * 8 + warp;
++        if (q < cnt) {
++            const int p = order[s0 + q];
++            const float4 hv = *reinterpret_cast<const float4*>(sh + warp * 128 + lane * 4);
++            float v[4] = {act_relu2(hv.x, clamp_scale), act_relu2(hv.y, clamp_scale),
++                          act_relu2(hv.z, clamp_scale), act_relu2(hv.w, clamp_scale)};
++            uint32_t qw;
++            float2 ds;
++            iq_quant32_warp(v, lane, qw, ds);
++            int8_t* ap = aq + (size_t)p * 8192;
++            *reinterpret_cast<uint32_t*>(ap + rtile * 128 + lane * 4) = qw;
++            if ((lane & 7) == 0) reinterpret_cast<float2*>(ap + 4096)[rtile * 4 + (lane >> 3)] = ds;
++        }
++    }
++#else
++    (void)tab; (void)order; (void)wl_e; (void)wl_s; (void)wl_c; (void)ng; (void)zq; (void)zd; (void)K10; (void)clamp_scale; (void)aq;
++#endif
++}
++
++template <int CODE, int NT>
++__global__ void __launch_bounds__(256, NT == 4 ? 2 : 3) k_iq_tc_w2_spec(
++    const ExpDesc* __restrict__ tab, const int* __restrict__ order, const int* __restrict__ wl_e,
++    const int* __restrict__ wl_s, const int* __restrict__ wl_c, const int* __restrict__ ng,
++    const int8_t* __restrict__ aq, float* __restrict__ y) {
++#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800
++    constexpr int ROWS = 768, COLS = 4096, PLANE = (8 * NT) * IQ_TC_XS2_S;
++    const int it = blockIdx.x / 6;
++    const int rtile = blockIdx.x - it * 6;
++    if (it >= *ng) return;
++    const ExpDesc d = tab[wl_e[it]];
++    if (d.base == nullptr || d.c2 != CODE) return;
++
++    __shared__ __align__(16) IqLutSmem<CODE> lut;
++    extern __shared__ __align__(16) int8_t sm2[];
++    int8_t* xq = sm2;
++    float2* xd = reinterpret_cast<float2*>(sm2 + PLANE);
++    const int cnt = wl_c[it], s0 = wl_s[it];
++    const uint8_t* base = d.base + d.w2off;
++    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, g = lane >> 2, tig = lane & 3;
++    const int row0 = rtile * 128 + warp * 16 + g;
++    const int ntl = (cnt + 7) >> 3;
++
++    lut.load(tid);
++    float acc[NT][4];
++    #pragma unroll
++    for (int n = 0; n < NT; ++n)
++        #pragma unroll
++        for (int j = 0; j < 4; ++j) acc[n][j] = 0.0f;
++
++    #pragma unroll 1
++    for (int kt = 0; kt < COLS / 1024; ++kt) {
++        __syncthreads();
++        for (int i = tid; i < (8 * NT) * 64; i += 256) {
++            const int q = i >> 6, c16 = i & 63;
++            uint4 v = make_uint4(0, 0, 0, 0);
++            if (q < cnt) {
++                const int8_t* ap = aq + (size_t)order[s0 + q] * 8192 + kt * 1024 + c16 * 16;
++                v = *reinterpret_cast<const uint4*>(ap);
++            }
++            *reinterpret_cast<uint4*>(xq + q * IQ_TC_XS2_S + c16 * 16) = v;
++        }
++        for (int i = tid; i < (8 * NT) * 32; i += 256) {
++            const int q = i >> 5, j = i & 31;
++            if (q < cnt) {
++                const float2* adp = reinterpret_cast<const float2*>(aq + (size_t)order[s0 + q] * 8192 + 4096);
++                xd[q * 32 + j] = adp[kt * 32 + j];
++            } else {
++                xd[q * 32 + j] = make_float2(0.0f, 0.0f);
++            }
++        }
++        __syncthreads();
++        #pragma unroll 1
++        for (int s = 0; s < 4; ++s) {
++            iq_tc_sb_smem<CODE, NT>(base, 16, row0, kt * 4 + s, g, tig, lut, xq, IQ_TC_XS2_S, s * 256, xd, 32, s * 8, ntl, acc);
++        }
++    }
++
++    #pragma unroll
++    for (int n = 0; n < NT; ++n) {
++        #pragma unroll
++        for (int j = 0; j < 4; ++j) {
++            const int q = n * 8 + 2 * tig + (j & 1);
++            if (q < cnt) y[(size_t)order[s0 + q] * ROWS + row0 + (j >> 1) * 8] = acc[n][j];
++        }
++    }
++#else
++    (void)tab; (void)order; (void)wl_e; (void)wl_s; (void)wl_c; (void)ng; (void)aq; (void)y;
++#endif
++}
++
++inline void warm_spec() {
++    static bool warmed[16] = {};
++    int dev = 0;
++    if (cudaGetDevice(&dev) != cudaSuccess) { (void)cudaGetLastError(); return; }
++    dev &= 15;
++    if (warmed[dev]) return;
++    cudaStreamCaptureStatus cs = cudaStreamCaptureStatusNone;
++    if (cudaStreamIsCapturing(nullptr, &cs) == cudaSuccess && cs != cudaStreamCaptureStatusNone) return;
++    warmed[dev] = true;
++    ensure_zq(dev, 1024);
++}
++
++#define IQ_SPEC_CASE_W1(C) case C: k_iq_w1_spec<C><<<dim3(4096 / 64, np), 256, 0, st>>>(tab, d_ids, d_pairs, zq, zd, K10, clamp_scale, sc.aq); break
++#define IQ_SPEC_CASE_W2(C, RW) case C: k_iq_w2_spec<C, RW><<<dim3(768 / (8 * RW), np), 256, 0, st>>>(tab, d_ids, d_pairs, sc.aq, sc.y); break
++#define IQ_DEDUP_CASE_W1(C) case C: k_iq_w1_dedup_spec<C><<<dim3(4096 / 64, np), 256, 0, st>>>(tab, vb->it_exp, vb->it_cnt, vb->it_p, vb->n_it, zq, zd, K10, clamp_scale, sc.aq); break
++#define IQ_DEDUP_CASE_W2(C, RW) case C: k_iq_w2_dedup_spec<C, RW><<<dim3(768 / (8 * RW), np), 256, 0, st>>>(tab, vb->it_exp, vb->it_cnt, vb->it_p, vb->n_it, sc.aq, sc.y); break
++
++template <int C, int NT>
++inline void launch_iq_tc_spec_w1_one(int dev, int need2, size_t smem1, const ExpDesc* tab, const int* order,
++                                     const int* wl_e, const int* wl_s, const int* wl_c, const int* ng,
++                                     const int8_t* zq, const float2* zd, int K10, float clamp_scale, int8_t* aq, cudaStream_t st) {
++    static bool attr[16] = {};
++    if (!attr[dev]) {
++        cudaStreamCaptureStatus cs = cudaStreamCaptureStatusNone;
++        if (cudaStreamIsCapturing(st, &cs) != cudaSuccess || cs == cudaStreamCaptureStatusNone) {
++            attr[dev] = true;
++            cudaFuncSetAttribute(k_iq_tc_w1_spec<C, NT>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem1);
++            cudaFuncSetAttribute(k_iq_tc_w1_spec<C, NT>, cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared);
++        }
++    }
++    k_iq_tc_w1_spec<C, NT><<<32 * need2, 256, smem1, st>>>(tab, order, wl_e, wl_s, wl_c, ng, zq, zd, K10, clamp_scale, aq);
++}
++
++template <int NT>
++inline void launch_iq_tc_spec_w1(int code, int dev, int need2, size_t smem1, const ExpDesc* tab, const int* order,
++                                 const int* wl_e, const int* wl_s, const int* wl_c, const int* ng,
++                                 const int8_t* zq, const float2* zd, int K10, float clamp_scale, int8_t* aq, cudaStream_t st) {
++    switch (code) {
++        case DC_IQ2_XXS: launch_iq_tc_spec_w1_one<DC_IQ2_XXS, NT>(dev, need2, smem1, tab, order, wl_e, wl_s, wl_c, ng, zq, zd, K10, clamp_scale, aq, st); break;
++        case DC_IQ2_XS:  launch_iq_tc_spec_w1_one<DC_IQ2_XS, NT>(dev, need2, smem1, tab, order, wl_e, wl_s, wl_c, ng, zq, zd, K10, clamp_scale, aq, st); break;
++        case DC_IQ2_S:   launch_iq_tc_spec_w1_one<DC_IQ2_S, NT>(dev, need2, smem1, tab, order, wl_e, wl_s, wl_c, ng, zq, zd, K10, clamp_scale, aq, st); break;
++        case DC_IQ1_M:   launch_iq_tc_spec_w1_one<DC_IQ1_M, NT>(dev, need2, smem1, tab, order, wl_e, wl_s, wl_c, ng, zq, zd, K10, clamp_scale, aq, st); break;
++        case DC_IQ1_S:   launch_iq_tc_spec_w1_one<DC_IQ1_S, NT>(dev, need2, smem1, tab, order, wl_e, wl_s, wl_c, ng, zq, zd, K10, clamp_scale, aq, st); break;
++        case DC_IQ3_XXS: launch_iq_tc_spec_w1_one<DC_IQ3_XXS, NT>(dev, need2, smem1, tab, order, wl_e, wl_s, wl_c, ng, zq, zd, K10, clamp_scale, aq, st); break;
++        default: break;
++    }
++}
++
++template <int C, int NT>
++inline void launch_iq_tc_spec_w2_one(int dev, int need2, size_t smem2, const ExpDesc* tab, const int* order,
++                                     const int* wl_e, const int* wl_s, const int* wl_c, const int* ng,
++                                     const int8_t* aq, float* y, cudaStream_t st) {
++    static bool attr[16] = {};
++    if (!attr[dev]) {
++        cudaStreamCaptureStatus cs = cudaStreamCaptureStatusNone;
++        if (cudaStreamIsCapturing(st, &cs) != cudaSuccess || cs == cudaStreamCaptureStatusNone) {
++            attr[dev] = true;
++            cudaFuncSetAttribute(k_iq_tc_w2_spec<C, NT>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem2);
++            cudaFuncSetAttribute(k_iq_tc_w2_spec<C, NT>, cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared);
++        }
++    }
++    k_iq_tc_w2_spec<C, NT><<<6 * need2, 256, smem2, st>>>(tab, order, wl_e, wl_s, wl_c, ng, aq, y);
++}
++
++template <int NT>
++inline void launch_iq_tc_spec_w2(int code, int dev, int need2, size_t smem2, const ExpDesc* tab, const int* order,
++                                 const int* wl_e, const int* wl_s, const int* wl_c, const int* ng,
++                                 const int8_t* aq, float* y, cudaStream_t st) {
++    switch (code) {
++        case DC_IQ2_XXS: launch_iq_tc_spec_w2_one<DC_IQ2_XXS, NT>(dev, need2, smem2, tab, order, wl_e, wl_s, wl_c, ng, aq, y, st); break;
++        case DC_IQ2_XS:  launch_iq_tc_spec_w2_one<DC_IQ2_XS, NT>(dev, need2, smem2, tab, order, wl_e, wl_s, wl_c, ng, aq, y, st); break;
++        case DC_IQ2_S:   launch_iq_tc_spec_w2_one<DC_IQ2_S, NT>(dev, need2, smem2, tab, order, wl_e, wl_s, wl_c, ng, aq, y, st); break;
++        case DC_IQ1_M:   launch_iq_tc_spec_w2_one<DC_IQ1_M, NT>(dev, need2, smem2, tab, order, wl_e, wl_s, wl_c, ng, aq, y, st); break;
++        case DC_IQ1_S:   launch_iq_tc_spec_w2_one<DC_IQ1_S, NT>(dev, need2, smem2, tab, order, wl_e, wl_s, wl_c, ng, aq, y, st); break;
++        case DC_IQ3_XXS: launch_iq_tc_spec_w2_one<DC_IQ3_XXS, NT>(dev, need2, smem2, tab, order, wl_e, wl_s, wl_c, ng, aq, y, st); break;
++        default: break;
++    }
++}
++
+ inline bool device_has_sm80(int dev) {
+     static int sm_cache[16] = {};
+     if (sm_cache[dev] == 0) {
+@@ -1119,8 +1914,10 @@ inline void launch_iq_tc_chain(
+             std::abort();
+         }
+     }
+-    const size_t smem1 = std::max<size_t>((size_t)(8 * NT) * IQ_TC_XS1 + (size_t)(8 * NT) * 24 * sizeof(float2), 4096u);
+-    const size_t smem2 = (size_t)(8 * NT) * IQ_TC_XS2 + (size_t)(8 * NT) * 32 * sizeof(float2);
++    const bool spec1 = is_gsq_spec_code(g_layer_c1);
++    const bool spec2 = is_gsq_spec_code(g_layer_c2);
++    const size_t smem1 = std::max<size_t>((size_t)(8 * NT) * (spec1 ? IQ_TC_XS1_S : IQ_TC_XS1) + (size_t)(8 * NT) * 24 * sizeof(float2), 4096u);
++    const size_t smem2 = (size_t)(8 * NT) * (spec2 ? IQ_TC_XS2_S : IQ_TC_XS2) + (size_t)(8 * NT) * 32 * sizeof(float2);
+     static bool attr_set[16][5] = {};
+     if (!attr_set[dev][NT]) {
+         attr_set[dev][NT] = true;
+@@ -1133,11 +1930,13 @@ inline void launch_iq_tc_chain(
+     k_group_pairs_t<8 * NT><<<1, 1024, 0, st>>>(tab, d_ids, d_pairs, np, gs.order, wl_e, wl_s, wl_c, gs.ng);
+     k_iq_zq<<<g_cur_T, 192, 0, st>>>(sc.z, g_iq_zq[dev], g_iq_zd[dev]);
+     if (g_expert_mode != 2) {
+-        k_iq_tc_w1<NT><<<32 * need2, 256, smem1, st>>>(tab, gs.order, wl_e, wl_s, wl_c, gs.ng, g_iq_zq[dev], g_iq_zd[dev], K10, clamp_scale, sc.aq);
++        if (spec1) launch_iq_tc_spec_w1<NT>(g_layer_c1, dev, need2, smem1, tab, gs.order, wl_e, wl_s, wl_c, gs.ng, g_iq_zq[dev], g_iq_zd[dev], K10, clamp_scale, sc.aq, st);
++        else       k_iq_tc_w1<NT><<<32 * need2, 256, smem1, st>>>(tab, gs.order, wl_e, wl_s, wl_c, gs.ng, g_iq_zq[dev], g_iq_zd[dev], K10, clamp_scale, sc.aq);
+     }
+     if (g_probe) g_probe("x_w1");
+     if (g_expert_mode != 1) {
+-        k_iq_tc_w2<NT><<<6 * need2, 256, smem2, st>>>(tab, gs.order, wl_e, wl_s, wl_c, gs.ng, sc.aq, sc.y);
++        if (spec2) launch_iq_tc_spec_w2<NT>(g_layer_c2, dev, need2, smem2, tab, gs.order, wl_e, wl_s, wl_c, gs.ng, sc.aq, sc.y, st);
++        else       k_iq_tc_w2<NT><<<6 * need2, 256, smem2, st>>>(tab, gs.order, wl_e, wl_s, wl_c, gs.ng, sc.aq, sc.y);
+     }
+     if (g_probe) g_probe("x_w2");
+ }
+@@ -1206,18 +2005,63 @@ inline void launch_iq_experts(
+ 
+     // 2. Speculative verify (T = 2..8): zero-sync on-device expert deduplication (100% bit-exact with T=1!)
+     static const int dedup_env = std::getenv("NCX_IQ_DEDUP") ? std::atoi(std::getenv("NCX_IQ_DEDUP")) : -1;
+-    const bool dedup_on = (dedup_env >= 0) ? (dedup_env != 0) : (g_iq_dedup_default != 0);
+-    if (dedup_on && g_cur_T >= 2 && g_cur_T <= 8 && np >= 2 && np <= MAX_VP) {
++    static const int dedup_min_t = std::getenv("NCX_IQ_DEDUP_MIN_T") ? std::atoi(std::getenv("NCX_IQ_DEDUP_MIN_T")) : 2;
++    const bool dedup_on = ((dedup_env >= 0) ? (dedup_env != 0) : (g_iq_dedup_default != 0)) && g_cur_T >= dedup_min_t;
++    const bool dedup_active = dedup_on && g_cur_T >= 2 && g_cur_T <= 8 && np >= 2 && np <= MAX_VP;
++    const bool spec1 = is_gsq_spec_code(g_layer_c1) && g_cur_T >= 1;
++    const bool spec2 = is_gsq_spec_code(g_layer_c2);
++    if (spec1 && g_expert_mode != 2) {
++        ensure_zq(dev, g_cur_T);
++        k_iq_zq<<<g_cur_T, 192, 0, st>>>(sc.z, g_iq_zq[dev], g_iq_zd[dev]);
++    }
++    const int8_t* zq = g_iq_zq[dev];
++    const float2* zd = g_iq_zd[dev];
++
++    if (dedup_active) {
+         if (VerifyBuf* vb = ensure_vbuf()) {
+             k_group_verify_iq<<<1, 128, 0, st>>>(tab, d_ids, d_pairs, np, vb->it_exp, vb->it_cnt, vb->it_p, vb->n_it);
+             if (g_expert_mode != 2) {
+-                k_iq_w1_dedup<<<dim3(4096 / 64, np), 256, 0, st>>>(tab, vb->it_exp, vb->it_cnt, vb->it_p, vb->n_it, sc.z, K10, clamp_scale, sc.aq);
++                if (spec1) {
++                    switch (g_layer_c1) {
++                        IQ_DEDUP_CASE_W1(DC_IQ2_XXS);
++                        IQ_DEDUP_CASE_W1(DC_IQ2_XS);
++                        IQ_DEDUP_CASE_W1(DC_IQ2_S);
++                        IQ_DEDUP_CASE_W1(DC_IQ1_M);
++                        IQ_DEDUP_CASE_W1(DC_IQ1_S);
++                        IQ_DEDUP_CASE_W1(DC_IQ3_XXS);
++                        default: break;
++                    }
++                } else {
++                    k_iq_w1_dedup<<<dim3(4096 / 64, np), 256, 0, st>>>(tab, vb->it_exp, vb->it_cnt, vb->it_p, vb->n_it, sc.z, K10, clamp_scale, sc.aq);
++                }
+             }
+             if (g_probe) g_probe("x_w1");
+             if (g_expert_mode != 1) {
+-                if (g_w2p == 1)      k_iq_w2_dedup<1><<<dim3(768 / 8, np), 256, 0, st>>>(tab, vb->it_exp, vb->it_cnt, vb->it_p, vb->n_it, sc.aq, sc.y);
+-                else if (g_w2p >= 4) k_iq_w2_dedup<4><<<dim3(768 / 32, np), 256, 0, st>>>(tab, vb->it_exp, vb->it_cnt, vb->it_p, vb->n_it, sc.aq, sc.y);
+-                else                 k_iq_w2_dedup<2><<<dim3(768 / 16, np), 256, 0, st>>>(tab, vb->it_exp, vb->it_cnt, vb->it_p, vb->n_it, sc.aq, sc.y);
++                if (spec2) {
++                    if (g_w2p == 1) {
++                        switch (g_layer_c2) {
++                            IQ_DEDUP_CASE_W2(DC_IQ2_XXS, 1); IQ_DEDUP_CASE_W2(DC_IQ2_XS, 1); IQ_DEDUP_CASE_W2(DC_IQ2_S, 1);
++                            IQ_DEDUP_CASE_W2(DC_IQ1_M, 1);   IQ_DEDUP_CASE_W2(DC_IQ1_S, 1);  IQ_DEDUP_CASE_W2(DC_IQ3_XXS, 1);
++                            default: break;
++                        }
++                    } else if (g_w2p >= 4) {
++                        switch (g_layer_c2) {
++                            IQ_DEDUP_CASE_W2(DC_IQ2_XXS, 4); IQ_DEDUP_CASE_W2(DC_IQ2_XS, 4); IQ_DEDUP_CASE_W2(DC_IQ2_S, 4);
++                            IQ_DEDUP_CASE_W2(DC_IQ1_M, 4);   IQ_DEDUP_CASE_W2(DC_IQ1_S, 4);  IQ_DEDUP_CASE_W2(DC_IQ3_XXS, 4);
++                            default: break;
++                        }
++                    } else {
++                        switch (g_layer_c2) {
++                            IQ_DEDUP_CASE_W2(DC_IQ2_XXS, 2); IQ_DEDUP_CASE_W2(DC_IQ2_XS, 2); IQ_DEDUP_CASE_W2(DC_IQ2_S, 2);
++                            IQ_DEDUP_CASE_W2(DC_IQ1_M, 2);   IQ_DEDUP_CASE_W2(DC_IQ1_S, 2);  IQ_DEDUP_CASE_W2(DC_IQ3_XXS, 2);
++                            default: break;
++                        }
++                    }
++                } else {
++                    if (g_w2p == 1)      k_iq_w2_dedup<1><<<dim3(768 / 8, np), 256, 0, st>>>(tab, vb->it_exp, vb->it_cnt, vb->it_p, vb->n_it, sc.aq, sc.y);
++                    else if (g_w2p >= 4) k_iq_w2_dedup<4><<<dim3(768 / 32, np), 256, 0, st>>>(tab, vb->it_exp, vb->it_cnt, vb->it_p, vb->n_it, sc.aq, sc.y);
++                    else                 k_iq_w2_dedup<2><<<dim3(768 / 16, np), 256, 0, st>>>(tab, vb->it_exp, vb->it_cnt, vb->it_p, vb->n_it, sc.aq, sc.y);
++                }
+             }
+             if (g_probe) g_probe("x_w2");
+             return;
+@@ -1226,13 +2070,47 @@ inline void launch_iq_experts(
+ 
+     // 3. Single-token decode (T = 1) or fallback
+     if (g_expert_mode != 2) {
+-        k_iq_w1_single<<<dim3(4096 / 64, np), 256, 0, st>>>(tab, d_ids, d_pairs, sc.z, K10, clamp_scale, sc.aq);
++        if (spec1) {
++            switch (g_layer_c1) {
++                IQ_SPEC_CASE_W1(DC_IQ2_XXS);
++                IQ_SPEC_CASE_W1(DC_IQ2_XS);
++                IQ_SPEC_CASE_W1(DC_IQ2_S);
++                IQ_SPEC_CASE_W1(DC_IQ1_M);
++                IQ_SPEC_CASE_W1(DC_IQ1_S);
++                IQ_SPEC_CASE_W1(DC_IQ3_XXS);
++                default: break;
++            }
++        } else {
++            k_iq_w1_single<<<dim3(4096 / 64, np), 256, 0, st>>>(tab, d_ids, d_pairs, sc.z, K10, clamp_scale, sc.aq);
++        }
+     }
+     if (g_probe) g_probe("x_w1");
+     if (g_expert_mode != 1) {
+-        if (g_w2p == 1)      k_iq_w2_single<1><<<dim3(768 / 8, np), 256, 0, st>>>(tab, d_ids, d_pairs, sc.aq, sc.y);
+-        else if (g_w2p >= 4) k_iq_w2_single<4><<<dim3(768 / 32, np), 256, 0, st>>>(tab, d_ids, d_pairs, sc.aq, sc.y);
+-        else                 k_iq_w2_single<2><<<dim3(768 / 16, np), 256, 0, st>>>(tab, d_ids, d_pairs, sc.aq, sc.y);
++        if (spec2) {
++            if (g_w2p == 1) {
++                switch (g_layer_c2) {
++                    IQ_SPEC_CASE_W2(DC_IQ2_XXS, 1); IQ_SPEC_CASE_W2(DC_IQ2_XS, 1); IQ_SPEC_CASE_W2(DC_IQ2_S, 1);
++                    IQ_SPEC_CASE_W2(DC_IQ1_M, 1);   IQ_SPEC_CASE_W2(DC_IQ1_S, 1);  IQ_SPEC_CASE_W2(DC_IQ3_XXS, 1);
++                    default: break;
++                }
++            } else if (g_w2p >= 4) {
++                switch (g_layer_c2) {
++                    IQ_SPEC_CASE_W2(DC_IQ2_XXS, 4); IQ_SPEC_CASE_W2(DC_IQ2_XS, 4); IQ_SPEC_CASE_W2(DC_IQ2_S, 4);
++                    IQ_SPEC_CASE_W2(DC_IQ1_M, 4);   IQ_SPEC_CASE_W2(DC_IQ1_S, 4);  IQ_SPEC_CASE_W2(DC_IQ3_XXS, 4);
++                    default: break;
++                }
++            } else {
++                switch (g_layer_c2) {
++                    IQ_SPEC_CASE_W2(DC_IQ2_XXS, 2); IQ_SPEC_CASE_W2(DC_IQ2_XS, 2); IQ_SPEC_CASE_W2(DC_IQ2_S, 2);
++                    IQ_SPEC_CASE_W2(DC_IQ1_M, 2);   IQ_SPEC_CASE_W2(DC_IQ1_S, 2);  IQ_SPEC_CASE_W2(DC_IQ3_XXS, 2);
++                    default: break;
++                }
++            }
++        } else {
++            if (g_w2p == 1)      k_iq_w2_single<1><<<dim3(768 / 8, np), 256, 0, st>>>(tab, d_ids, d_pairs, sc.aq, sc.y);
++            else if (g_w2p >= 4) k_iq_w2_single<4><<<dim3(768 / 32, np), 256, 0, st>>>(tab, d_ids, d_pairs, sc.aq, sc.y);
++            else                 k_iq_w2_single<2><<<dim3(768 / 16, np), 256, 0, st>>>(tab, d_ids, d_pairs, sc.aq, sc.y);
++        }
+     }
+     if (g_probe) g_probe("x_w2");
+ }
+diff --git a/engine/src/nemochonk/ncx/ncx_iq_trunk.cuh b/engine/src/nemochonk/ncx/ncx_iq_trunk.cuh
+index 77d005c..9ff1659 100644
+--- a/engine/src/nemochonk/ncx/ncx_iq_trunk.cuh
++++ b/engine/src/nemochonk/ncx/ncx_iq_trunk.cuh
+@@ -144,6 +144,7 @@ inline void dispatch_mt(const uint8_t* raw, const int8_t* xq, const float2* xd,
+     else if (M == 2) ncpdl::launch(k_gemv_iq_q8<CODE, 2, OutT>, grid, dim3(256), 0, st, raw, xq, xd, M, N, K, ld_y, col_off, y);
+     else if (M == 3) ncpdl::launch(k_gemv_iq_q8<CODE, 3, OutT>, grid, dim3(256), 0, st, raw, xq, xd, M, N, K, ld_y, col_off, y);
+     else if (M == 4) ncpdl::launch(k_gemv_iq_q8<CODE, 4, OutT>, grid, dim3(256), 0, st, raw, xq, xd, M, N, K, ld_y, col_off, y);
++    else if (M == 5) ncpdl::launch(k_gemv_iq_q8<CODE, 5, OutT>, grid, dim3(256), 0, st, raw, xq, xd, M, N, K, ld_y, col_off, y);
+     else             ncpdl::launch(k_gemv_iq_q8<CODE, 8, OutT>, grid, dim3(256), 0, st, raw, xq, xd, M, N, K, ld_y, col_off, y);
+ }
+ 
+@@ -388,6 +389,121 @@ __global__ void __launch_bounds__(256) k_gemv_bf16_pair_strided(
+     }
+ }
+ 
++// R4-only fused 6-way GDP input: cuts register pressure from 64 down to <=40 on SM86 (100% occupancy).
++template <int MT>
++__global__ void __launch_bounds__(256) k_gdp_in_r4_fused(
++    int c0, const uint8_t* __restrict__ r0, int n0,
++    int c1, const uint8_t* __restrict__ r1, int n1,
++    int c2, const uint8_t* __restrict__ r2, int n2,
++    int c3, const uint8_t* __restrict__ r3, int n3,
++    const __nv_bfloat16* __restrict__ wd, int nd,
++    const __nv_bfloat16* __restrict__ wb, int nb,
++    const __nv_bfloat16* __restrict__ x, const int8_t* __restrict__ xq, const float2* __restrict__ xd,
++    int M, int K, __nv_bfloat16* __restrict__ dst) {
++    ncpdl::trigger();
++    ncpdl::wait();
++    const int tid  = threadIdx.x;
++    const int warp = tid >> 5;
++    const int lane = tid & 31;
++    const int n01   = n0 + n1;
++    const int n012  = n01 + n2;
++    const int n0123 = n012 + n3;
++    const int ld_y  = n0123 + nd + nb;
++    const int g_row = blockIdx.x * 8 + warp;
++
++    if (blockIdx.x * 8 >= n0123) {
++        const int idx = g_row - n0123;
++        if (idx >= nd + nb) return;
++        const bool is_b = (idx >= nd);
++        const int r = is_b ? (idx - nd) : idx;
++        const __nv_bfloat16* wr = (is_b ? wb : wd) + (size_t)r * K;
++        float acc[MT];
++        #pragma unroll
++        for (int m = 0; m < MT; ++m) acc[m] = 0.0f;
++        for (int c = lane * 4; c < K; c += 128) {
++            const uint2 wb4 = *reinterpret_cast<const uint2*>(wr + c);
++            const __nv_bfloat16* wp = reinterpret_cast<const __nv_bfloat16*>(&wb4);
++            const float wv0 = __bfloat162float(wp[0]), wv1 = __bfloat162float(wp[1]);
++            const float wv2 = __bfloat162float(wp[2]), wv3 = __bfloat162float(wp[3]);
++            #pragma unroll
++            for (int m = 0; m < MT; ++m) {
++                if (m < M) {
++                    const uint2 xb = *reinterpret_cast<const uint2*>(x + (size_t)m * K + c);
++                    const __nv_bfloat16* xp = reinterpret_cast<const __nv_bfloat16*>(&xb);
++                    acc[m] = fmaf(wv0, __bfloat162float(xp[0]), acc[m]);
++                    acc[m] = fmaf(wv1, __bfloat162float(xp[1]), acc[m]);
++                    acc[m] = fmaf(wv2, __bfloat162float(xp[2]), acc[m]);
++                    acc[m] = fmaf(wv3, __bfloat162float(xp[3]), acc[m]);
++                }
++            }
++        }
++        #pragma unroll
++        for (int m = 0; m < MT; ++m) {
++            if (m < M) {
++                float v = acc[m];
++                #pragma unroll
++                for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
++                if (lane == 0) dst[(size_t)m * ld_y + g_row] = __float2bfloat16_rn(v);
++            }
++        }
++        return;
++    }
++
++    int code;
++    const uint8_t* base;
++    int lrow;
++    if (g_row < n0)        { code = c0; base = r0; lrow = g_row; }
++    else if (g_row < n01)  { code = c1; base = r1; lrow = g_row - n0; }
++    else if (g_row < n012) { code = c2; base = r2; lrow = g_row - n01; }
++    else                   { code = c3; base = r3; lrow = g_row - n012; }
++
++    const int nsb  = K >> 8;
++    const int nb32 = K >> 5;
++
++    __shared__ __align__(16) int8_t s_xq[MT][1024];
++    __shared__ __align__(16) float2 s_xd[MT][32];
++
++    float acc[MT];
++    #pragma unroll
++    for (int m = 0; m < MT; ++m) acc[m] = 0.0f;
++
++    #pragma unroll 1
++    for (int sb0 = 0; sb0 < nsb; sb0 += 4) {
++        const int k0 = sb0 * 256;
++        const int d0 = sb0 * 8;
++        #pragma unroll
++        for (int m = 0; m < MT; ++m) {
++            if (m < M) {
++                *reinterpret_cast<uint32_t*>(&s_xq[m][tid * 4]) =
++                    *reinterpret_cast<const uint32_t*>(xq + (size_t)m * K + k0 + tid * 4);
++                if (tid < 32) s_xd[m][tid] = xd[(size_t)m * nb32 + d0 + tid];
++            }
++        }
++        __syncthreads();
++
++        switch (code) {
++            case DC_R4_IQ3S_32:   gdp_iq_tile<DC_R4_IQ3S_32, MT>(base, lrow, nsb, sb0, lane, M, s_xq, s_xd, acc); break;
++            case DC_R4_IQ3XXS_32: gdp_iq_tile<DC_R4_IQ3XXS_32, MT>(base, lrow, nsb, sb0, lane, M, s_xq, s_xd, acc); break;
++            case DC_R4_IQ2_32:    gdp_iq_tile<DC_R4_IQ2_32, MT>(base, lrow, nsb, sb0, lane, M, s_xq, s_xd, acc); break;
++            case DC_R4_IQ1_32:    gdp_iq_tile<DC_R4_IQ1_32, MT>(base, lrow, nsb, sb0, lane, M, s_xq, s_xd, acc); break;
++            case DC_R4_IQ2_16:    gdp_iq_tile<DC_R4_IQ2_16, MT>(base, lrow, nsb, sb0, lane, M, s_xq, s_xd, acc); break;
++            case DC_R4_IQ1_16:    gdp_iq_tile<DC_R4_IQ1_16, MT>(base, lrow, nsb, sb0, lane, M, s_xq, s_xd, acc); break;
++            default: break;
++        }
++        __syncthreads();
++    }
++
++    #pragma unroll
++    for (int m = 0; m < MT; ++m) {
++        if (m < M) {
++            float v = acc[m];
++            #pragma unroll
++            for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
++            if (lane == 0) dst[(size_t)m * ld_y + g_row] = __float2bfloat16_rn(v);
++        }
++    }
++}
++
+ // Fused 6-way GDP input for M=1..8: quantizes x[M, K] ONCE, then launches ALL 6 projections in ONE kernel across ALL IQ/Q4_K/Q8_0/R4 codecs!
+ inline void launch_gdp_in_iq6_impl(
+     const int codes[4], const uint8_t* const raws[4], const int ns[4],
+@@ -403,12 +519,23 @@ inline void launch_gdp_in_iq6_impl(
+                         is_gguf_iq_code(codes[2]) && is_gguf_iq_code(codes[3]);
+     const bool can_fuse = (all_r4 || (mix_fuse && all_iq)) &&
+                           ((ns[0] | ns[1] | ns[2] | ns[3]) & 7) == 0 && (K & 1023) == 0;
++    if (can_fuse && all_r4) {
++        const dim3 grid((ld_y + 7) / 8);
++        if (M == 1)      ncpdl::launch(k_gdp_in_r4_fused<1>, grid, dim3(256), 0, st, codes[0], raws[0], ns[0], codes[1], raws[1], ns[1], codes[2], raws[2], ns[2], codes[3], raws[3], ns[3], w_decay, n_decay, w_beta, n_beta, x, s.xq, s.xd, M, K, dst);
++        else if (M == 2) ncpdl::launch(k_gdp_in_r4_fused<2>, grid, dim3(256), 0, st, codes[0], raws[0], ns[0], codes[1], raws[1], ns[1], codes[2], raws[2], ns[2], codes[3], raws[3], ns[3], w_decay, n_decay, w_beta, n_beta, x, s.xq, s.xd, M, K, dst);
++        else if (M == 3) ncpdl::launch(k_gdp_in_r4_fused<3>, grid, dim3(256), 0, st, codes[0], raws[0], ns[0], codes[1], raws[1], ns[1], codes[2], raws[2], ns[2], codes[3], raws[3], ns[3], w_decay, n_decay, w_beta, n_beta, x, s.xq, s.xd, M, K, dst);
++        else if (M == 4) ncpdl::launch(k_gdp_in_r4_fused<4>, grid, dim3(256), 0, st, codes[0], raws[0], ns[0], codes[1], raws[1], ns[1], codes[2], raws[2], ns[2], codes[3], raws[3], ns[3], w_decay, n_decay, w_beta, n_beta, x, s.xq, s.xd, M, K, dst);
++        else if (M == 5) ncpdl::launch(k_gdp_in_r4_fused<5>, grid, dim3(256), 0, st, codes[0], raws[0], ns[0], codes[1], raws[1], ns[1], codes[2], raws[2], ns[2], codes[3], raws[3], ns[3], w_decay, n_decay, w_beta, n_beta, x, s.xq, s.xd, M, K, dst);
++        else             ncpdl::launch(k_gdp_in_r4_fused<8>, grid, dim3(256), 0, st, codes[0], raws[0], ns[0], codes[1], raws[1], ns[1], codes[2], raws[2], ns[2], codes[3], raws[3], ns[3], w_decay, n_decay, w_beta, n_beta, x, s.xq, s.xd, M, K, dst);
++        return;
++    }
+     if (can_fuse) {
+         const dim3 grid((ld_y + 7) / 8);
+         if (M == 1)      ncpdl::launch(k_gdp_in_iq6_fused<1>, grid, dim3(256), 0, st, codes[0], raws[0], ns[0], codes[1], raws[1], ns[1], codes[2], raws[2], ns[2], codes[3], raws[3], ns[3], w_decay, n_decay, w_beta, n_beta, x, s.xq, s.xd, M, K, dst);
+         else if (M == 2) ncpdl::launch(k_gdp_in_iq6_fused<2>, grid, dim3(256), 0, st, codes[0], raws[0], ns[0], codes[1], raws[1], ns[1], codes[2], raws[2], ns[2], codes[3], raws[3], ns[3], w_decay, n_decay, w_beta, n_beta, x, s.xq, s.xd, M, K, dst);
+         else if (M == 3) ncpdl::launch(k_gdp_in_iq6_fused<3>, grid, dim3(256), 0, st, codes[0], raws[0], ns[0], codes[1], raws[1], ns[1], codes[2], raws[2], ns[2], codes[3], raws[3], ns[3], w_decay, n_decay, w_beta, n_beta, x, s.xq, s.xd, M, K, dst);
+         else if (M == 4) ncpdl::launch(k_gdp_in_iq6_fused<4>, grid, dim3(256), 0, st, codes[0], raws[0], ns[0], codes[1], raws[1], ns[1], codes[2], raws[2], ns[2], codes[3], raws[3], ns[3], w_decay, n_decay, w_beta, n_beta, x, s.xq, s.xd, M, K, dst);
++        else if (M == 5) ncpdl::launch(k_gdp_in_iq6_fused<5>, grid, dim3(256), 0, st, codes[0], raws[0], ns[0], codes[1], raws[1], ns[1], codes[2], raws[2], ns[2], codes[3], raws[3], ns[3], w_decay, n_decay, w_beta, n_beta, x, s.xq, s.xd, M, K, dst);
+         else             ncpdl::launch(k_gdp_in_iq6_fused<8>, grid, dim3(256), 0, st, codes[0], raws[0], ns[0], codes[1], raws[1], ns[1], codes[2], raws[2], ns[2], codes[3], raws[3], ns[3], w_decay, n_decay, w_beta, n_beta, x, s.xq, s.xd, M, K, dst);
+         return;
+     }
+diff --git a/engine/src/nemochonk/ncx/ncx_kernels.cu b/engine/src/nemochonk/ncx/ncx_kernels.cu
+index 6f68fa4..aebc129 100644
+--- a/engine/src/nemochonk/ncx/ncx_kernels.cu
++++ b/engine/src/nemochonk/ncx/ncx_kernels.cu
+@@ -744,6 +744,7 @@ int launch_repack_iq_to_r4_hip(int src_code, const uint8_t* src, uint8_t* dst, i
+ #else
+ #include "ncx_iq_experts.cuh"
+ void set_iq_dedup(bool on) { iqexp::g_iq_dedup_default = on ? 1 : 0; }
++void set_gguf_iq_layer_codes(int c1, int c2) { iqexp::set_layer_codes(c1, c2); }
+ #endif
+ 
+ // Dedicated cleanroom GSQ-RCO IQ* / Q4_K / Q8_0 FP32 fallback (used only when sc.aq == nullptr or NCX_IQ_FP32=1)
+diff --git a/engine/src/nemochonk/ncx/ncx_kernels.hpp b/engine/src/nemochonk/ncx/ncx_kernels.hpp
+index 9ba33a2..9cdc505 100644
+--- a/engine/src/nemochonk/ncx/ncx_kernels.hpp
++++ b/engine/src/nemochonk/ncx/ncx_kernels.hpp
+@@ -242,8 +242,8 @@ void launch_filter_logits_batch(const float* logits, int n_rows, int vocab, floa
+ // GSQ-RCO GGUF IQ* / Q4_K / Q8_0 / R4 kernels
+ void set_gguf_iq_experts(bool on);
+ void set_iq_dedup(bool on);
+-#if defined(STRATA_USE_HIP)
+ void set_gguf_iq_layer_codes(int c1, int c2);
++#if defined(STRATA_USE_HIP)
+ void hip_iq_init_act_buf();
+ void hip_iq_dump_w2_zstat();
+ int hip_r4_code_for_iq(int code);
+diff --git a/engine/src/nemochonk/ncx/ncx_main.cu b/engine/src/nemochonk/ncx/ncx_main.cu
+index cc821c8..78ebb7b 100644
+--- a/engine/src/nemochonk/ncx/ncx_main.cu
++++ b/engine/src/nemochonk/ncx/ncx_main.cu
+@@ -761,6 +761,28 @@ struct Engine {
+     bool want_golden = false;
+     bool want_hist = false;
+     std::vector<ncx::ExpDesc> h_tab_meta;  // per global expert: codecs, flags, w2 offset (base filled per use)
++    std::vector<uint8_t> moe_c1, moe_c2;   // per MoE layer uniform quant code (0 if mixed)
++    void compute_moe_layer_codes() {
++        const size_t n_moe = pack.moe_ids.size();
++        moe_c1.assign(n_moe, 0);
++        moe_c2.assign(n_moe, 0);
++        for (size_t m = 0; m < n_moe; ++m) {
++            const size_t base = m * (size_t)NEXP;
++            if (base + (size_t)NEXP > h_tab_meta.size()) break;
++            uint8_t c1 = h_tab_meta[base].c1, c2 = h_tab_meta[base].c2;
++            for (int e = 1; e < NEXP; ++e) {
++                if (h_tab_meta[base + (size_t)e].c1 != c1) c1 = 0;
++                if (h_tab_meta[base + (size_t)e].c2 != c2) c2 = 0;
++            }
++            moe_c1[m] = c1;
++            moe_c2[m] = c2;
++        }
++        ncx::set_gguf_iq_layer_codes(0, 0);
++    }
++    void set_moe_layer_codes(int slot) const {
++        if (slot >= 0 && (size_t)slot < moe_c1.size()) ncx::set_gguf_iq_layer_codes(moe_c1[(size_t)slot], moe_c2[(size_t)slot]);
++        else ncx::set_gguf_iq_layer_codes(0, 0);
++    }
+     uint8_t* d_stage = nullptr;
+     size_t stage_cap = 0;
+     size_t bytes_trunk = 0, bytes_experts = 0, bytes_state = 0;
+@@ -2351,6 +2373,7 @@ void Engine::setup_experts() {
+         tab[i].flags = fix_flags(x);
+     }
+     h_tab_meta = tab;
++    compute_moe_layer_codes();
+     if (tier.full) {
+ #if defined(STRATA_USE_HIP)
+         if (pack.is_gguf) {
+@@ -2415,6 +2438,7 @@ void Engine::setup_experts() {
+                 total_alloc += (uint64_t)w1b + (uint64_t)w2b;
+             }
+             h_tab_meta = tab;
++            compute_moe_layer_codes();
+             planned_bytes = used_now + total_alloc;
+             if (r4_sides_cnt > 0) {
+                 uint8_t* p_try = nullptr;
+@@ -2440,6 +2464,7 @@ void Engine::setup_experts() {
+                         total_alloc += (uint64_t)w1b + (uint64_t)w2b;
+                     }
+                     h_tab_meta = tab;
++                    compute_moe_layer_codes();
+                     planned_bytes = used_now + total_alloc;
+                     d_sec4 = dalloc<uint8_t>((size_t)total_alloc, &bytes_experts);
+                 }
+@@ -3969,12 +3994,7 @@ bool Engine::prefill_super_chunks(const int* ids, const std::vector<SuperChunk>&
+         if (l.mixer == 1) ++gdp_idx;
+         pmark("super_mix");
+         // B2 = routed experts: resident first, then each off-card staging group ONCE across all S chunks!
+-#if defined(STRATA_USE_HIP)
+-        if (pack.is_gguf) {
+-            const auto& dm = h_tab_meta[(size_t)l.moe_slot * NEXP];
+-            ncx::set_gguf_iq_layer_codes(dm.c1, dm.c2);
+-        }
+-#endif
++        if (pack.is_gguf) set_moe_layer_codes(l.moe_slot);
+         const ncx::ExpDesc* d_tab_res = d_pp_res_tab + (size_t)l.moe_slot * NEXP;
+         for (int c = 0; c < S; ++c) {
+             const int off = chunks[(size_t)c].off;
+@@ -4391,12 +4411,7 @@ void Engine::pool_group(const std::vector<int>& experts, const std::vector<std::
+     if (!ring) { pairs = pairs_v.data(); npairs = (int)pairs_v.size(); }
+     CK(cudaMemcpyAsync(d_tab, tab, (size_t)NEXP * sizeof(ncx::ExpDesc), cudaMemcpyHostToDevice, st));
+     CK(cudaMemcpyAsync(d_pairs, pairs, (size_t)npairs * 4, cudaMemcpyHostToDevice, st));
+-#if defined(STRATA_USE_HIP)
+-    if (pack.is_gguf) {
+-        const auto& dm = h_tab_meta[(size_t)base_g];
+-        ncx::set_gguf_iq_layer_codes(dm.c1, dm.c2);
+-    }
+-#endif
++    if (pack.is_gguf) set_moe_layer_codes(base_g / NEXP);
+     ncx::set_expert_rows(T);
+     ncx::launch_expert_pairs(d_tab, d_topk_ids, d_pairs, npairs, TOPK, CLAMP, d_e8p, xs, st);
+ }
+@@ -4454,12 +4469,7 @@ void Engine::run_moe_pool(Layer& l, int T, int phase) {
+         if (hip_kick && phase == 1) (void)cudaStreamQuery(st);
+ #endif
+         if (pp.early) {  // the experts that are in the pool right now run straight away, from the device-side table; the pairs of absent experts are skipped by the kernels
+-#if defined(STRATA_USE_HIP)
+-            if (pack.is_gguf) {
+-                const auto& dm = h_tab_meta[(size_t)l.moe_slot * NEXP];
+-                ncx::set_gguf_iq_layer_codes(dm.c1, dm.c2);
+-            }
+-#endif
++            if (pack.is_gguf) set_moe_layer_codes(l.moe_slot);
+             ncx::set_expert_rows(T);
+             ncx::launch_expert_pairs(d_tab_all + (size_t)l.moe_slot * NEXP, d_topk_ids, nullptr, P, TOPK, CLAMP, d_e8p, xs, st);
+         }

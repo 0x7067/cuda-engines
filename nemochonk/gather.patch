@@ -1,0 +1,54 @@
+diff --git a/ggml/src/ggml-cuda/mmvq.cu b/ggml/src/ggml-cuda/mmvq.cu
+index ff0dbaa..70b70e7 100644
+--- a/ggml/src/ggml-cuda/mmvq.cu
++++ b/ggml/src/ggml-cuda/mmvq.cu
+@@ -10,6 +10,10 @@
+ #include "fusion.cuh"
+ #include "unary.cuh"
+ #include "vecdotq.cuh"
++#include "nemo-gather.cuh"
++
++#include <cstdlib>
++#include <cstring>
+ 
+ #include <algorithm>
+ #include <cstdint>
+@@ -1835,8 +1839,37 @@ void ggml_cuda_mul_mat_vec_q(
+ 
+     const int64_t ids_stride = ids ? ids->nb[1] / ggml_type_size(ids->type) : 0;
+ 
++    const void * weights = src0->data;
++    ggml_cuda_pool_alloc<uint4> staged;
++    ggml_cuda_pool_alloc<int32_t> slots;
++    if (ids && !fusion && ncols_dst == 1 && ne03 == 1 && ne3 == 1 &&
++            ne02 == 512 && nchannels_dst == 10 && ids->ne[0] == 10 &&
++            ((ne00 == 768 && ne01 == 4096) || (ne00 == 4096 && ne01 == 768)) &&
++            ggml_is_contiguous(src0) && nb02 % sizeof(uint4) == 0 &&
++            (uintptr_t) weights % alignof(uint4) == 0 &&
++            strcmp(ggml_backend_buffer_name(src0->buffer), "CUDAMapped0") == 0 &&
++            !getenv("NEMO_DIRECT")) {
++        static const bool traced = [] {
++            GGML_LOG_INFO("NemoChonk: staging 10 routed experts per mapped projection\n");
++            return true;
++        }();
++        (void) traced;
++        const int vectors = nb02 / sizeof(uint4);
++        const size_t padding = ggml_backend_buffer_get_alloc_size(src0->buffer, src0) - ggml_nbytes(src0);
++        staged.alloc(ctx.pool(), 10 * vectors + (padding + 15) / 16);
++        if (padding) {
++            CUDA_CHECK(cudaMemsetAsync(staged.get() + 10 * vectors, 0, padding, stream));
++        }
++        slots.alloc(ctx.pool(), 10);
++        nemo_gather<<<dim3((vectors + 255) / 256, 10), 256, 0, stream>>>(
++                (const uint4 *) weights, vectors, ids_d, staged.get(), slots.get());
++        CUDA_CHECK(cudaGetLastError());
++        weights = staged.get();
++        ids_d = slots.get();
++    }
++
+     mul_mat_vec_q_switch_type(
+-        src0->data, src0->type, src1_q8_1_d, ids_d, fusion_local, dst_d, dst->type, ne00,
++        weights, src0->type, src1_q8_1_d, ids_d, fusion_local, dst_d, dst->type, ne00,
+         ne01,              ncols_dst,     ne0, s01, stride_col_y,     stride_col_dst,
+         ne02, nchannels_y, nchannels_dst, s02, stride_channel_y, stride_channel_dst,
+         ne03,              ne3,           s03, s13,              s3,               ids_stride, stream);

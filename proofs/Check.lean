@@ -33,6 +33,7 @@ import MarlinW8
 import Memory
 import Midpoint
 import MoeDecode
+import NemoPacked
 import Online
 import Packing
 import PageRestore

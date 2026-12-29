@@ -1,0 +1,18 @@
+diff --git i/engine/src/nemochonk/ncx/ncx_main.cu w/engine/src/nemochonk/ncx/ncx_main.cu
+index e1439c8..cc821c8 100644
+--- i/engine/src/nemochonk/ncx/ncx_main.cu
++++ w/engine/src/nemochonk/ncx/ncx_main.cu
+@@ -3036,6 +3036,13 @@ void Engine::setup_experts() {
+                 std::fprintf(stderr, "[ncx] pinned RAM tier: unavailable; experts remain on pageable/PACK\n");
+             } else {
+                 std::atomic<bool> read_ok{true};
++                // The cache offsets already reflect the routing prior. Read
++                // the two GGUF banks in file order without moving their homes.
++                if (pack.is_gguf) {
++                    std::sort(pinned.begin(), pinned.end(), [&](int a, int b) {
++                        return pack.experts[a].off < pack.experts[b].off;
++                    });
++                }
+                 const int nth = 16;
+                 std::vector<std::thread> th;
+                 th.reserve(nth);

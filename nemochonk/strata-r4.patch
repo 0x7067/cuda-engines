@@ -1,0 +1,30 @@
+diff --git i/engine/src/nemochonk/ncx/ncx_mtp_kernels.cuh w/engine/src/nemochonk/ncx/ncx_mtp_kernels.cuh
+index dc8d029..cbb56f6 100644
+--- i/engine/src/nemochonk/ncx/ncx_mtp_kernels.cuh
++++ w/engine/src/nemochonk/ncx/ncx_mtp_kernels.cuh
+@@ -8,6 +8,8 @@
+ //   - 2-bit unshrunk least-squares proxy draft head packer, dp4a tile scanner, and exact S8_K rescorer (Milestone 2)
+ #pragma once
+ 
++#include "nemo-r4.cuh"
++
+ // ------------------------------------------------------------------------------------------------
+ // 1. Resident-masked top-K router for MTP (E = 512, K <= 10)
+ // ------------------------------------------------------------------------------------------------
+@@ -982,6 +984,16 @@ __global__ void __launch_bounds__(512) k_mtp_proxy_rescore(
+                 }
+                 acc = fmaf(e, s, acc);
+             }
++        } else if (lm.code == DC_R4_IQ3S_32) {
++            // GSQ-RCO's output.weight is repacked. The generic FP32 dot
++            // only handles raw IQ codes and returns zero for repacked rows.
++            const uint8_t* rowp = lm.raw + (size_t)tok * 12 * 144;
++            #pragma unroll 1
++            for (int sbi = 0; sbi < 12; ++sbi) {
++                float xv[8];
++                load_x8(sx + sbi * 256, lane, xv);
++                acc += nemo_r4_iq3s_dot(rowp + sbi * 144, xv, lane);
++            }
+         } else if (is_gguf_iq_code(lm.code)) {
+             const size_t sbb = (size_t)iq_sb_bytes(lm.code);
+             const uint8_t* rowp = lm.raw + (size_t)tok * 12 * sbb;
