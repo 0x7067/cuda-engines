@@ -1,0 +1,179 @@
+namespace sm86
+
+// SM86, 16 bytes per instruction. The upper word includes scheduling controls.
+priv fn emit(mut code: std.bytes.Bytes, low: u64, high: u64) {
+    code.push_u64_le(low)
+    code.push_u64_le(high)
+}
+
+// Four BF16 logits per thread, no tail. R2:R3 hold two packed pairs.
+// Use separate address registers so we can issue the output IMAD during LDG.
+priv fn widen() -> std.bytes.Bytes {
+    let code = std.bytes.Bytes.new()
+    emit(mut code, 0x0000000000047919, 0x000e220000002500) // S2R R4, CTAID.X -> barrier 0
+    emit(mut code, 0x0000000800057802, 0x000fe20000000f00) // MOV R5, 8
+    emit(mut code, 0x0000460000047ab9, 0x000fe40000000a00) // ULDC.64 UR4, c[0][0x118]
+    emit(mut code, 0x0000000000037919, 0x000e240000002100) // S2R R3, TID.X -> barrier 0
+    emit(mut code, 0x0000000004047a24, 0x001fc800078e0203) // wait 0, IMAD R4, R4, blockDim.x, R3
+    emit(mut code, 0x0000580004027625, 0x000fcc00078e0005) // IMAD.WIDE.U32 R2, R4, R5, in
+    emit(mut code, 0x0000000402027981, 0x000ea2000c1e1b00) // LDG.E.64 R2, [R2] -> barrier 2
+    emit(mut code, 0x00000010ff057424, 0x000fc800078e00ff) // IMAD.MOV.U32 R5, 16
+    emit(mut code, 0x00005a0004047625, 0x000fe200078e0005) // IMAD.WIDE.U32 R4, R4, R5, out
+
+    // Interleave shifts and masks. Wait for the load on the first consumer.
+    for pair in 0..2 {
+        let regs = ((2 + pair) << 24) | ((8 + 2 * pair) << 16)
+        let wait: u64 = if pair == 0 { 0x0040000000000000 } else { 0 }
+        emit(mut code, 0x0000001000007819 | regs, wait | 0x040fe400000006ff) // SHF.L.U32 lo, src, 16, RZ
+        let control: u64 = if pair == 0 { 0x000fe20000000000 } else { 0x000fca0000000000 }
+        emit(mut code, 0xffff000000017812 | regs, control | 0x078ec0ff) // LOP3.LUT hi, src, 0xffff0000, RZ, 0xc0
+    }
+    emit(mut code, 0x0000000804007986, 0x000fe2000c101d04) // STG.E.128 [R4], R8
+    emit(mut code, 0x000000000000794d, 0x000fea0003800000) // EXIT
+    code
+}
+
+priv fn section(mut elf: std.bytes.Bytes, name: u32, kind: u32, flags: u64,
+                offset: u64, size: u64, link: u32, info: u32, alignment: u64, entry: u64) {
+    elf.push_u32_le(name)
+    elf.push_u32_le(kind)
+    elf.push_u64_le(flags)
+    elf.push_u64_le(0)
+    elf.push_u64_le(offset)
+    elf.push_u64_le(size)
+    elf.push_u32_le(link)
+    elf.push_u32_le(info)
+    elf.push_u64_le(alignment)
+    elf.push_u64_le(entry)
+}
+
+priv fn segment(mut elf: std.bytes.Bytes, kind: u32, offset: u64, size: u64) {
+    elf.push_u32_le(kind)
+    elf.push_u32_le(5) // read + execute
+    elf.push_u64_le(offset)
+    elf.push_u64_le(0)
+    elf.push_u64_le(0)
+    elf.push_u64_le(size)
+    elf.push_u64_le(size)
+    elf.push_u64_le(8)
+}
+
+priv fn symbol(mut elf: std.bytes.Bytes, name: u32, attributes: u16, index: u16, size: u64) {
+    elf.push_u32_le(name)
+    elf.push_u16_le(attributes)
+    elf.push_u16_le(index)
+    elf.push_u64_le(0)
+    elf.push_u64_le(size)
+}
+
+// One entry point, two pointer arguments. Build the ELF64 container from
+// scratch so the candidate doesn't consume a template cubin or invoke ptxas.
+priv fn cubin() -> std.bytes.Bytes {
+    let code = widen()
+    let exit_offset = (code.len() - 16).to_u32()
+    emit(mut code, 0xfffffff000007947, 0x000fc0000383ffff) // BRA self
+    while code.len() % 128 != 0 {
+        emit(mut code, 0x0000000000007918, 0x000fc00000000000) // NOP
+    }
+    let names = [
+        "", ".shstrtab", ".strtab", ".symtab", ".nv.info",
+        ".nv.info.widen", ".nv.constant0.widen", ".text.widen", "widen",
+    ]
+    let table = std.bytes.Bytes.new()
+    let offsets: Vec<u32> = []
+    for name in names {
+        offsets.push(table.len().to_u32())
+        table.push_str(name)
+        table.push_byte(0)
+    }
+    let strings = table.len()
+    let elf = std.bytes.Bytes.zeroed(64)
+    elf.push_bytes(table) // section names
+    elf.push_bytes(table) // symbol names
+    while elf.len() % 8 != 0 { elf.push_byte(0) }
+    let sym = elf.len()
+    symbol(mut elf, 0, 0, 0, 0)
+    symbol(mut elf, offsets[7], 3, 7, 0)
+    symbol(mut elf, offsets[6], 3, 6, 0)
+    symbol(mut elf, offsets[8], 0x1012, 7, code.len())
+
+    let info = elf.len()
+    let registers: u32 = 12
+    // EIATTR_REGCOUNT, FRAME_SIZE, MIN_STACK_SIZE for function symbol 3.
+    let global_info: Vec<u32> = [0x82f04, 3, registers, 0x81104, 3, 0, 0x81204, 3, 0]
+    for word in global_info { elf.push_u32_le(word) }
+    let params = elf.len()
+    let kernel_info: Vec<u32> = [
+        0x43704, 124,                // CUDA API version
+        0x80a04, 2, 0x00100160,      // constant bank symbol 2, 16 bytes at 0x160
+        0x101903,                    // parameter size
+        0xc1704, 0, 0x80001, 0x21f000, // out
+        0xc1704, 0, 0, 0x21f000,       // in
+        0xff1b03, 0x41c04, exit_offset,
+    ]
+    for word in kernel_info { elf.push_u32_le(word) }
+    let bank = elf.len()
+    elf.resize(bank + 0x170, 0)
+    while elf.len() % 128 != 0 { elf.push_byte(0) }
+    let text = elf.len()
+    elf.push_bytes(code)
+    let headers = elf.len()
+    section(mut elf, 0, 0, 0, 0, 0, 0, 0, 0, 0)
+    section(mut elf, offsets[1], 3, 0, 64, strings, 0, 0, 1, 0)
+    section(mut elf, offsets[2], 3, 0, 64 + strings, strings, 0, 0, 1, 0)
+    section(mut elf, offsets[3], 2, 0, sym, info - sym, 2, 3, 8, 24)
+    section(mut elf, offsets[4], 0x70000000, 0, info, params - info, 3, 0, 4, 0)
+    section(mut elf, offsets[5], 0x70000000, 64, params, bank - params, 3, 7, 4, 0)
+    section(mut elf, offsets[6], 1, 66, bank, 0x170, 0, 7, 4, 0)
+    section(mut elf, offsets[7], 1, 6, text, code.len(), 3, (registers << 24) | 3, 128, 0)
+    let programs = elf.len()
+    segment(mut elf, 6, programs, 168)
+    segment(mut elf, 1, bank, headers - bank)
+    segment(mut elf, 1, programs, 168)
+
+    elf.put_u64_le(0, 0x33010102464c457f) // ELF64, little endian, CUDA
+    elf.put_u16_le(8, 7)
+    elf.put_u16_le(16, 2)
+    elf.put_u16_le(18, 190)
+    elf.put_u32_le(20, 124)
+    elf.put_u64_le(32, programs)
+    elf.put_u64_le(40, headers)
+    elf.put_u32_le(48, 0x00560556) // SM86
+    elf.put_u16_le(52, 64)
+    elf.put_u16_le(54, 56)
+    elf.put_u16_le(56, 3)
+    elf.put_u16_le(58, 64)
+    elf.put_u16_le(60, 8)
+    elf.put_u16_le(62, 1)
+    elf
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        std.sys.Stdio.write_out(cubin()) catch { e => { std.sys.Stdio.eprintln("$e"); return 1 } }
+        0
+    }
+}
+
+// Follow ELF section offsets independently of the string and parameter sizes.
+priv fn read64(data: [u8], at: u64) -> u64 {
+    let reader = std.bytes.Reader.new(data[at..])
+    reader.u64_le() ?? 0
+}
+
+test "text contains the kernel and the driver metadata points at EXIT" {
+    let code = widen()
+    let elf = cubin()
+    let headers = read64(elf, 40)
+    let text = read64(elf, headers + 7 * 64 + 24)
+    let size = read64(elf, headers + 7 * 64 + 32)
+    assert text % 128 == 0
+    assert size % 128 == 0
+    assert size >= code.len() + 16
+    assert std.bytes.common_prefix_len(elf.view_range(text, text + size), code) == code.len()
+    let info = read64(elf, headers + 5 * 64 + 24)
+    let length = read64(elf, headers + 5 * 64 + 32)
+    let exit_record = read64(elf, info + length - 8)
+    assert (exit_record & 0xffffffff) == 0x41c04
+    assert read64(elf, text + (exit_record >> 32)) == 0x794d
+}
