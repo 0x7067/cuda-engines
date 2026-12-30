@@ -113,6 +113,44 @@ See the [three-client benchmark](THREE-SESSIONS.md#three-clients-on-the-full-mod
 for the comparison with time-slicing and the
 [Lean proof and full logit check](THREE-SESSIONS.md#lean-proof-and-full-logit-check).
 
+#### Runtime Heretic 2.0 / abliteration (`NCX_EDIT`)
+
+`strata-edit.patch` and `edit.cuh` add a graph-safe, row-invariant runtime
+low-rank projection (`y' = y + (y A^T) B^T`, rank `<= 16`, 40 regs / 0 spills
+on SM86) applied directly to NemoChonk's residual-writer outputs across all 40
+blocks (72 active mixer + FFN writers) without duplicating or re-quantizing the
+28.14 GB GSQ-RCO pack.
+
+`nemochonk/heretic.py` implements [Heretic 2.0](https://github.com/Vinay-Umrethe/heretic)
+(Arbitrary-Rank Ablation `ARA` L-BFGS + subspace-protected directional ablation
+with Optuna TPE multi-objective search minimizing `KeywordRate` refusals on
+`mlabonne/harmful_behaviors` `test[:100]` and first-token `KLDivergence` on
+`mlabonne/harmless_alpaca` `test[:100]`) against one resident `ncx serve`
+(`NCX_HERETIC_SERVE=1 NCX_PACKED=3`) using dual-mode taps (thinking-off
+`[THINK][/THINK]` and thinking-on `reasoning_effort="low"` prompt boundaries).
+
+Measured on RTX 3090 (GSQ-RCO IQ2_XXS, BF16 KV, `reasoning_effort="none"` with
+`[THINK][/THINK]` prefill, greedy, official 100/100 Heretic test split):
+
+| Edit | Method | Active writers | Rank | Refusals (`100`) | KL (`100`) |
+|---|---|---:|---:|---:|---:|
+| Baseline (`GSQ-RCO`) | — | 0 | 0 | `99/100` | `0.0000` |
+| `OpenUncensored` control (`abliteration_edit.safetensors`) | Directional | 56 | 3 | `14/100` | `0.0928` |
+| **Dual-tap Subspace winner (`6a9b9b6cac98`)** | **Heretic Optuna (`blks 14..32`, `protect_pcs=3`)** | **34** | **3** | **`11/100`** | **`0.0458`** |
+| Dual-tap Subspace Trial 15 (`172e75797c3c`) | Heretic Optuna (`blks 14..30`, `protect_pcs=3`) | 31 | 3 | `11/100` | **`0.0376`** |
+| Dual-tap `ARA` Trial 10 (`8d017f499292`) | Heretic 2.0 `ARA` (`blks 11..33`) | 42 | 8 | `11/100` | `0.0795` |
+| Single-tap `ARA` Trial 3 (`41342e3cd552`) | Heretic 2.0 `ARA` (`blks 6..39`) | 60 | 8 | **`6/100`** | `0.1488` |
+
+With `NCX_EDIT` set to the `6a9b9b6cac98` winner on the full 3-session packed
+suite (`nemochonk/bench-strata.sh gsq --packed`), all widths (`0, 1, 2, 3`),
+cancellations, and hold/refill checks remain bitwise **EXACT** vs isolated
+serial runs at **321.01 tok/s aggregate / 358.94 tok/s live** (`width=3`) and
+**308.24 aggregate / 362.19 live** (`width=2`).
+
+```sh
+scripts/with-gpu env NCX_PACKED=3 NCX_EDIT=/path/to/nemochonk-heretic-6a9b9b6cac98.edit nemochonk/run-strata.sh gsq
+```
+
 #### Three HTTP streams
 
 Three simultaneous requests generated **2,007 tokens in 9.641 s**

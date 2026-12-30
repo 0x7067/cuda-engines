@@ -78,7 +78,8 @@ public:
             for (auto& active : packed)
                 if (auto job = active.lock(); job && job->rid == id) job->cancelled = true;
             for (auto& job : waiting) if (job->rid == id) job->cancelled = true;
-        } else if (line.rfind("GEN ", 0) == 0) {
+        } else if (line.rfind("GEN ", 0) == 0 || line.rfind("EDIT ", 0) == 0 ||
+                   line.rfind("TAP ", 0) == 0 || line.rfind("LOGITS ", 0) == 0) {
             auto job = std::make_shared<NemoJob<Snapshot>>();
             auto pos = line.find(" rid=");
             if (pos != std::string::npos)

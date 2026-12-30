@@ -14,7 +14,7 @@ fi
 [[ $(git -C "$src" rev-parse HEAD) == "$rev" ]] || { echo 'Unexpected Strata revision' >&2; exit 1; }
 # Validate earlier patches without the packed overlay, whose hunks overlap
 # slots and SM86. Work on copies so a no-op build keeps Ninja timestamps.
-patches=(strata-r4 strata-serial strata-load strata-sm86-iq strata-slots strata-dsa strata-verify strata-packed strata-tc-trunk strata-packed-fast strata-packed-batch-mtp)
+patches=(strata-r4 strata-serial strata-load strata-sm86-iq strata-slots strata-dsa strata-verify strata-packed strata-tc-trunk strata-packed-fast strata-packed-batch-mtp strata-edit)
 (
     tmp=$(mktemp -d)
     trap 'find "$tmp" -depth -delete' EXIT
@@ -43,6 +43,8 @@ target=$src/engine/src/nemochonk/ncx/nemo-stage.cuh
 cmp -s stage.cuh "$target" || cp stage.cuh "$target"
 target=$src/engine/src/nemochonk/ncx/nemo-slots.hpp
 cmp -s slots.hpp "$target" || cp slots.hpp "$target"
+target=$src/engine/src/nemochonk/ncx/nemo-edit.cuh
+cmp -s edit.cuh "$target" || cp edit.cuh "$target"
 mkdir -p "$out"
 # The linker tracks this object. Preserve its timestamp on an unchanged build.
 obj=$(mktemp "$out/libm_compat.XXXXXXXX")

@@ -515,7 +515,7 @@ check-nemochonk: CUDA_ROOT ?= $(shell awk '/^CUDA_ROOT *:=/{print $$3;exit}' qwe
 check-nemochonk:
 	@set -eu; temp=$$(mktemp -d); trap 'rm -rf "$$temp"' EXIT; \
 	$(CXX) -std=c++20 -O2 -pthread nemochonk/test_slots.cpp -o "$$temp/slots"; "$$temp/slots"; \
-	for test in gather hc r4; do \
+	for test in gather hc r4 edit; do \
 	    "$(CUDA_ROOT)/bin/nvcc" -arch=sm_86 -std=c++20 -O3 -use_fast_math -cudart static \
 	        -Xcompiler=-fno-math-errno -Xptxas=-v nemochonk/test_$$test.cu -lcublas -o "$$temp/$$test"; \
 	    "$$temp/$$test"; \
