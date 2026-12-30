@@ -63,6 +63,55 @@ Single runs with seed 42: Amuse went from 124.5 to 160.5 tok/s and Muse
 OpenUncensored (`GLIMMER_EDIT` with the adapter) from 129.4 to 152.4. Without
 an adapter the original Muse weights reach about 174 tok/s.
 
+### Converting and composing Thinkingless LoRAs
+
+[`lora_compose.py`](lora_compose.py) converts HuggingFace PEFT safetensors LoRAs
+(such as [`Ash-Eriga/Muse-Glimmer-1.5-30B-Thinkingless`](https://huggingface.co/Ash-Eriga/Muse-Glimmer-1.5-30B-Thinkingless),
+a rank-1 BF16 edit across 10 `o_proj` layers plus `L51.self_attn.gate_proj`) into
+even-rank F16 GGUF adapters and algebraically composes multiple adapters into a
+single fused-`Q4_U` GGUF (`rank <= 32`, even). When ranks differ across layers
+(e.g., `r16` untouched `fable5-clean-lora` layers and `r18` composed layers),
+it pads fused projection groups (`blk.51.attn_{q,k,v,gate}`) to a shared rank to
+satisfy `u4_same_rank` and writes `adapter.lora.alpha = 0.0` so `llama.cpp`
+applies exact scale `1.0` per tensor without rescaling untouched F16 weights.
+
+```bash
+python3 -B glimmer/turbo/lora_compose.py \
+  /data/development/model-cache/glimmer/thinkingless/thinkingless_lora.safetensors \
+  -o /data/development/model-cache/glimmer/thinkingless/thinkingless-r2-f16.gguf \
+  --name "Muse Glimmer 1.5 Thinkingless LoRA (r2 F16)"
+
+python3 -B glimmer/turbo/lora_compose.py \
+  /data/development/llama-serving/glimmer-cuda/fable5-clean-lora-710dabfa2190.gguf \
+  /data/development/model-cache/glimmer/thinkingless/thinkingless_lora.safetensors \
+  -o /data/development/model-cache/glimmer/thinkingless/fable5-thinkingless-r18-f16.gguf \
+  --name "Muse Glimmer 1.5 Fable 5 Clean + Thinkingless Composed LoRA (r16/r18 F16)"
+```
+
+RTX 3090 (300 W), 2026-12-30, `glimmer-cuda-b98407d5d5cf`, `muse-base-ded20b3bb3e9.gguf`
++ `dflash-f60ab6dee108.gguf` (15 drafts, 32-node trees), 1M unified hybrid KV
+(`GLIMMER_HYBRID_KV=1`, `GLIMMER_MASK_FREE=1`, `-ctk q8_0 -ctv q8_0 -np 6 -b 1536 -ub 512`).
+Speed uses `bench_amuse.py` (`seed 0` greedy 4×64 tok; `seeds 42, 43` sampled 4×384 tok
+at `temp=1, top_p=0.95, top_k=64`; `long` 12.8K prompt + 128 tok). Reasoning uses 8
+verifiable math/logic/algorithm tasks (`temp=0.6, top_p=0.95, seed=42, max_tokens=6144`):
+
+| Profile | Greedy tok/s | Sampled tok/s | 12.8K prefill → decode | VRAM (MiB) | `high` (8 tasks) | `xhigh` (8 tasks) |
+|---|---:|---:|---:|---:|---:|---:|
+| `base` | 57.78 | 164.24 | 1,490 → 288.5 | 21,896 | 8/8 · 11,936t (48.3 s) | 8/8 · 14,606t (62.4 s) |
+| `thinkingless` (`r2` fused) | 58.99 | 168.84 | 1,513 → 334.2 | 21,912 | 8/8 · 8,431t (**−29.4%**, 30.1 s) | 8/8 · 9,150t (**−37.4%**, 36.4 s) |
+| `control` (orth. `r2` fused) | 59.97 | 176.97 | 1,647 → 422.3 | 21,922 | 8/8 · 12,408t (+4.0%, 45.7 s) | 8/8 · 13,642t (−6.6%, 52.4 s) |
+| `fable5` (`r16` fused) | 54.21 | 136.80 | 2,014 → 177.6 | 22,140 | 8/8 · 9,783t (41.8 s) | 8/8 · 13,691t (60.0 s) |
+| `fable5+thinkingless` (`r16/r18` fused) | 54.66 | 144.76 | 1,999 → 238.0 | 22,140 | 8/8 · 9,460t (−3.3%, 38.4 s) | 8/8 · 9,262t (**−32.3%**, 34.3 s) |
+| `fable5` + `thinkingless` (2 `--lora`, unfused) | 42.47 | 110.55 | 1,369 → 168.4 | 22,250 | — | — |
+
+Composing into one fused adapter preserves full `fable5` speed (+28.7% greedy,
++30.9% sampled, +46.0% 12.8K prefill vs passing two `--lora` flags) with zero
+extra VRAM (2/4 64-token greedy digests matched the generic 2-LoRA path, matching
+the expected quantized-activation LoRA noise floor). On `fable5+thinkingless` at
+`high`, 7 of 8 tasks shrank by 13.5%–43.9% (`7,356 → 5,595` tokens, −23.9%),
+partially offset by one sampled outlier on `physics_logic` (`2,427 → 3,865` at
+`high`, vs `5,404 → 2,189` / −59.5% at `xhigh`).
+
 ## Amuse Glummer 30B v1
 
 Select `local/amuse-glummer-30b-v1` in CLIProxy. The text-only route allows

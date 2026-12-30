@@ -449,6 +449,7 @@ glimmer-turbo:
 # so updates to any transitive llama.cpp header are always included.
 check-glimmer-turbo:
 	$(PYTHON) -B glimmer/turbo/test_bench_amuse.py
+	$(PYTHON) -B glimmer/turbo/test_lora_compose.py
 	@set -eu; src=glimmer/build/llama-turbo; \
 		if ! git -C "$$src" apply --reverse --check --include=common/sampling.cpp \
 			--include=src/llama-kv-state.h "$(CURDIR)/glimmer/turbo/glimmer-serving.patch" || \
