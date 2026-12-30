@@ -2169,7 +2169,7 @@ GenStats QwenEngine::generate_internal(
     for (const auto& s : params.stop_sequences) {
         if (s.size() > max_stop_len) max_stop_len = s.size();
     }
-    StreamUtf8Decoder utf8_dec;
+    engines::Utf8Stream utf8_dec;
     bool in_thinking = params.start_in_thinking;
     int think_tokens = 0;
 
@@ -2186,7 +2186,7 @@ GenStats QwenEngine::generate_internal(
         }
         if (params.stop_on_eos && tok_.is_eos(tok)) return false;
 
-        std::string piece = utf8_dec.push_token(tok_, tok, true);
+        std::string piece = utf8_dec.push(tok_.decode_token_bytes(tok, true));
         if (max_stop_len > 0 && !piece.empty()) {
             accum_text += piece;
             size_t scan_from = (accum_text.size() > max_stop_len + piece.size() + 8)
@@ -3628,7 +3628,7 @@ void QwenEngine::scheduler_loop() {
         int think_tokens = 0;
         int last_ckpt_pos = 0;
         size_t max_stop_len = 0;
-        StreamUtf8Decoder utf8_dec;
+        engines::Utf8Stream utf8_dec;
         std::string accum_text;
         GenStats stats;
         std::chrono::steady_clock::time_point t_prefill;
@@ -3670,7 +3670,7 @@ void QwenEngine::scheduler_loop() {
         }
         if (as.req->params.stop_on_eos && tok_.is_eos(tok)) return false;
 
-        std::string piece = as.utf8_dec.push_token(tok_, tok, true);
+        std::string piece = as.utf8_dec.push(tok_.decode_token_bytes(tok, true));
         if (as.max_stop_len > 0 && !piece.empty()) {
             as.accum_text += piece;
             size_t scan_from = (as.accum_text.size() > as.max_stop_len + piece.size() + 8)

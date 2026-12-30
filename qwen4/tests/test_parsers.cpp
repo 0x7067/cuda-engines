@@ -168,6 +168,36 @@ static void test_response_contract() {
             assert(parse_json(args).at("city").str_val == "Porto");
         }
     }
+    const std::string fn = "<function=lookup><parameter=city>Rome</parameter></function>";
+    for (const auto& option : {R"("tool_choice":"none")", R"("parallel_tool_calls":false)",
+                               R"("parallel_tool_calls":true)"}) {
+        auto request = parse_json(std::string(R"({"tools":[{"function":{"name":"lookup"}}],)") + option + "}");
+        ToolSchemaMap schemas;
+        std::vector<std::string> tools;
+        auto mode = engines::configure_tools(request, tools, schemas);
+        const int expected = request.get("tool_choice") ? 0 : request.at("parallel_tool_calls").as_bool() ? 2 : 1;
+        assert(tools.size() == (expected ? 1 : 0));
+        ChatResponse response({}, false, schemas, "call", mode);
+        int openings = 0, arguments = 0;
+        auto collect = [&](const std::string&, const ToolStreamDelta& delta) {
+            openings += delta.opened_calls.size();
+            arguments += delta.arg_deltas.size();
+        };
+        response.push(fn + fn, collect);
+        response.finish(collect);
+        assert(openings == expected && arguments == expected && int(response.calls().size()) == expected);
+    }
+    for (size_t cut = 1; cut < fn.size(); ++cut) {
+        ChatResponse response({}, false, {}, "call");
+        std::string text;
+        auto collect = [&](const std::string&, const ToolStreamDelta& delta) {
+            assert(delta.opened_calls.empty() && delta.arg_deltas.empty());
+            text += delta.content_delta;
+        };
+        response.push(fn.substr(0, cut), collect);
+        response.finish(collect);
+        assert(response.calls().empty() && text == fn.substr(0, cut));
+    }
     StopSequenceFilter stop({"STOP", "abcdef", "bc"});
     std::string out;
     assert(!stop.push("🙂", out) && out == "🙂");

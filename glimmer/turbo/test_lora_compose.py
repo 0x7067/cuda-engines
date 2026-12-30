@@ -49,6 +49,25 @@ def _matmul_delta(pair: lc.LoraPair):
 
 
 class LoraComposeTests(unittest.TestCase):
+    def test_peft_scaling_options(self):
+        with tempfile.TemporaryDirectory() as td:
+            sf = Path(td) / "adapter.safetensors"
+            cfg = sf.with_name("adapter_config.json")
+            name = "base_model.model.language_model.layers.3.self_attn.o_proj"
+            ones = struct.pack("<4f", 1, 1, 1, 1)
+            _write_safetensors(sf, {
+                name + ".lora_A.weight": ("F32", [4, 1], ones),
+                name + ".lora_B.weight": ("F32", [1, 4], ones),
+            })
+            for rs, alpha, expected in [(False, 2, 2), (True, 2, 4), (False, 0, 0)]:
+                cfg.write_text(json.dumps({"lora_alpha": alpha, "use_rslora": rs}))
+                pairs, _ = lc.load_adapter(sf)
+                self.assertEqual(_matmul_delta(pairs["blk.3.attn_output.weight"]), [expected])
+            for key in ("alpha_pattern", "use_dora", "fan_in_fan_out"):
+                cfg.write_text(json.dumps({key: True}))
+                with self.assertRaisesRegex(ValueError, key):
+                    lc.load_adapter(sf, alpha=2.0)
+
     def test_convert_rank1_bf16_pads_to_rank2_and_preserves_delta(self):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)

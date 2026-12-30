@@ -1,3 +1,4 @@
+#include "../../common/completion.hpp"
 #include "http_server.hpp"
 #include "json.hpp"
 #include "parsers.hpp"
@@ -195,11 +196,7 @@ std::string build_metrics_body(const InklingModel& model, const ServerConfig& cf
 
 void parse_common_params(const qwen::JsonValue& body, GenerateParams& gp, int default_budget) {
     gp.reasoning_budget = default_budget;
-    if (const auto* v = body.get("max_completion_tokens"); v && v->is_number()) {
-        gp.max_tokens = std::max(1, static_cast<int>(v->as_int()));
-    } else if (const auto* v2 = body.get("max_tokens"); v2 && v2->is_number()) {
-        gp.max_tokens = std::max(1, static_cast<int>(v2->as_int()));
-    }
+    gp.max_tokens = engines::requested_tokens(body, gp.max_tokens);
     if (const auto* v = body.get("temperature"); v && v->is_number()) {
         gp.temperature = static_cast<float>(v->as_double());
     }
@@ -237,6 +234,20 @@ std::vector<std::string> parse_stop_sequences(const qwen::JsonValue& body) {
     return stops;
 }
 
+bool validate_prompt(int fd, const InklingModel& model, size_t tokens) {
+    if (tokens > 0 && tokens < static_cast<size_t>(model.max_model_len())) return true;
+    send_json_error(fd, 400, "Bad Request", tokens == 0 ? "Prompt must not be empty"
+        : "Prompt must leave room for generation in context");
+    return false;
+}
+
+void append_chat_usage(std::ostream& out, const GenerateResult& res) {
+    out << "\"usage\":{\"prompt_tokens\":" << res.prompt_tokens
+        << ",\"completion_tokens\":" << res.completion_tokens
+        << ",\"total_tokens\":" << (res.prompt_tokens + res.completion_tokens)
+        << ",\"prompt_tokens_details\":{\"cached_tokens\":" << res.cached_tokens << "}}";
+}
+
 bool generate_for_client(int fd, InklingModel& model, const std::vector<int32_t>& prompt,
                          const GenerateParams& params, GenerateResult& result,
                          const std::vector<PreprocessedImage>* images = nullptr,
@@ -267,8 +278,8 @@ void handle_chat_completions(int fd, InklingModel& model, const ServerConfig& cf
     }
 
     const qwen::JsonValue* msgs_v = body.get("messages");
-    if (!msgs_v || !msgs_v->is_array()) {
-        send_json_error(fd, 400, "Bad Request", "Missing 'messages' array");
+    if (!msgs_v || !msgs_v->is_array() || msgs_v->arr_val.empty()) {
+        send_json_error(fd, 400, "Bad Request", "Expected a non-empty 'messages' array");
         return;
     }
 
@@ -390,10 +401,10 @@ void handle_chat_completions(int fd, InklingModel& model, const ServerConfig& cf
 
     const qwen::JsonValue* tools = body.get("tools");
     std::vector<int32_t> prompt_ids = model.tokenizer().render_chat_messages(msgs, tools, ropts);
+    if (!validate_prompt(fd, model, prompt_ids.size())) return;
 
     GenerateParams gp;
     parse_common_params(body, gp, cfg.default_reasoning_budget);
-    engines::StopSequenceFilter stop_filter(parse_stop_sequences(body));
 
     bool stream = false;
     if (const auto* sv = body.get("stream"); sv && sv->is_bool()) stream = sv->bool_val;
@@ -407,8 +418,9 @@ void handle_chat_completions(int fd, InklingModel& model, const ServerConfig& cf
     std::string call_prefix = "call_" + std::to_string(req_id);
     int64_t created = static_cast<int64_t>(std::time(nullptr));
 
-    bool enable_tools = (tools && tools->is_array() && !tools->arr_val.empty());
-    InklingStreamParser parser(model.tokenizer(), enable_tools, call_prefix);
+    const bool enable_tools = ropts.tool_choice != "none" && tools && tools->is_array() && !tools->arr_val.empty();
+    InklingStreamParser parser(model.tokenizer(), enable_tools, call_prefix,
+                               ropts.parallel_tool_calls, parse_stop_sequences(body));
     parser.seed_from_prompt(prompt_ids);
 
     GenerateResult res;
@@ -423,13 +435,13 @@ void handle_chat_completions(int fd, InklingModel& model, const ServerConfig& cf
             "Access-Control-Allow-Origin: *\r\n\r\n";
         if (!writer.push(hdr)) return;
 
+        const std::string chunk = "data: {\"id\":" + qwen::json_escape(chat_id)
+            + ",\"object\":\"chat.completion.chunk\",\"created\":" + std::to_string(created)
+            + ",\"model\":" + qwen::json_escape(cfg.model_name) + ",\"choices\":";
         // Initial role chunk
         {
             std::ostringstream oss;
-            oss << "data: {\"id\":" << qwen::json_escape(chat_id)
-                << ",\"object\":\"chat.completion.chunk\",\"created\":" << created
-                << ",\"model\":" << qwen::json_escape(cfg.model_name)
-                << ",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\"},\"finish_reason\":null}]}\n\n";
+            oss << chunk << "[{\"index\":0,\"delta\":{\"role\":\"assistant\"},\"finish_reason\":null}]}\n\n";
             if (!writer.push(oss.view())) return;
         }
 
@@ -441,10 +453,7 @@ void handle_chat_completions(int fd, InklingModel& model, const ServerConfig& cf
                 return (++silent_tokens & 15u) != 0 || (!cuda_engines::socket_client_closed(fd) && writer.push({}));
             }
             std::ostringstream oss;
-            oss << "data: {\"id\":" << qwen::json_escape(chat_id)
-                << ",\"object\":\"chat.completion.chunk\",\"created\":" << created
-                << ",\"model\":" << qwen::json_escape(cfg.model_name)
-                << ",\"choices\":[{\"index\":0,\"delta\":{";
+            oss << chunk << "[{\"index\":0,\"delta\":{";
             bool first = true;
             if (!d.reasoning.empty()) {
                 oss << "\"reasoning_content\":" << qwen::json_escape(d.reasoning);
@@ -485,105 +494,55 @@ void handle_chat_completions(int fd, InklingModel& model, const ServerConfig& cf
 
         // The callback holds the model lock. Only wait for socket space after
         // generate returns, and never publish a trailer for a cancelled stream.
-        bool stopped_by_seq = false;
         const bool gen_ok = generate_for_client(fd, model, prompt_ids, gp, res, image_input,
                 [&](int32_t tok) {
-                    StreamDelta d = parser.feed_token(tok);
-                    if (stop_filter.active() && !d.content.empty()) {
-                        std::string safe;
-                        const bool hit = stop_filter.push(d.content, safe);
-                        d.content = std::move(safe);
-                        if (hit) {
-                            stopped_by_seq = true;
-                            if (!d.content.empty() || !d.reasoning.empty() || !d.tool_calls.empty()) {
-                                if (!send_delta(d)) return false;
-                            }
-                            return false;
-                        }
-                    }
-                    return send_delta(d);
+                    return send_delta(parser.feed_token(tok)) && !parser.stopped();
                 });
-        if (!gen_ok && !stopped_by_seq) return;
+        if (!gen_ok && !parser.stopped()) return;
         writer.begin_finish();
         // Finalizing the parser can publish a pending tool call. A failed
         // generation must end with an error after any already queued deltas.
         if (res.finish_reason == "error") return send_inference_error(fd, &writer);
-        if (!stopped_by_seq) {
-            StreamDelta tail = parser.finish();
-            if (stop_filter.active()) {
-                std::string safe;
-                if (!tail.content.empty()) {
-                    if (stop_filter.push(tail.content, safe)) stopped_by_seq = true;
-                }
-                if (!stopped_by_seq) safe += stop_filter.flush();
-                tail.content = std::move(safe);
-            }
-            if (!send_delta(tail)) return;
-        }
+        if (!parser.stopped() && !send_delta(parser.finish())) return;
 
-        std::string fin_reason = (!stopped_by_seq && !parser.tool_calls().empty())
-            ? "tool_calls"
-            : (stopped_by_seq ? "stop" : res.finish_reason);
+        std::string fin_reason = !parser.tool_calls().empty() ? "tool_calls"
+            : (parser.stopped() ? "stop" : res.finish_reason);
         {
             std::ostringstream oss;
-            oss << "data: {\"id\":" << qwen::json_escape(chat_id)
-                << ",\"object\":\"chat.completion.chunk\",\"created\":" << created
-                << ",\"model\":" << qwen::json_escape(cfg.model_name)
-                << ",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":"
-                << qwen::json_escape(fin_reason) << "}]";
+            oss << chunk << "[{\"index\":0,\"delta\":{},\"finish_reason\":"
+                << qwen::json_escape(fin_reason) << "}]}\n\n";
             if (include_usage) {
-                oss << ",\"usage\":{\"prompt_tokens\":" << res.prompt_tokens
-                    << ",\"completion_tokens\":" << res.completion_tokens
-                    << ",\"total_tokens\":" << (res.prompt_tokens + res.completion_tokens)
-                    << ",\"prompt_tokens_details\":{\"cached_tokens\":" << res.cached_tokens << "}}";
+                oss << chunk << "[],";
+                append_chat_usage(oss, res);
+                oss << "}\n\n";
             }
-            oss << "}\n\ndata: [DONE]\n\n";
+            oss << "data: [DONE]\n\n";
             if (!writer.push(oss.view()) || !writer.finish())
                 std::fprintf(stderr, "Inkling stream delivery failed (%s)\n", chat_id.c_str());
         }
         return;
     }
 
-    bool stopped_by_seq = false;
-    std::string filtered_content;
-    if (stop_filter.active()) {
+    if (parser.has_stops()) {
         unsigned tokens = 0;
         const bool gen_ok = generate_for_client(fd, model, prompt_ids, gp, res, image_input,
                 [&](int32_t tok) {
                     if ((++tokens & 15u) == 0 && cuda_engines::socket_client_closed(fd)) return false;
-                    StreamDelta d = parser.feed_token(tok);
-                    if (!d.content.empty()) {
-                        std::string safe;
-                        const bool hit = stop_filter.push(d.content, safe);
-                        filtered_content += safe;
-                        if (hit) {
-                            stopped_by_seq = true;
-                            return false;
-                        }
-                    }
-                    return true;
+                    parser.feed_token(tok);
+                    return !parser.stopped();
                 });
-        if (!gen_ok && !stopped_by_seq) return;
+        if (!gen_ok && !parser.stopped()) return;
         if (res.finish_reason == "error") return send_inference_error(fd);
-        if (!stopped_by_seq) {
-            StreamDelta tail = parser.finish();
-            if (!tail.content.empty()) {
-                std::string safe;
-                if (stop_filter.push(tail.content, safe)) stopped_by_seq = true;
-                filtered_content += safe;
-            }
-            if (!stopped_by_seq) filtered_content += stop_filter.flush();
-        }
     } else {
         if (!generate_for_client(fd, model, prompt_ids, gp, res, image_input)) return;
         if (res.finish_reason == "error") return send_inference_error(fd);
         for (int32_t tok : res.token_ids) parser.feed_token(tok);
-        parser.finish();
     }
+    if (!parser.stopped()) parser.finish();
 
-    const std::string& content_out = stop_filter.active() ? filtered_content : parser.content();
-    const bool has_tcs = !stopped_by_seq && !parser.tool_calls().empty();
-    std::string fin_reason = has_tcs ? "tool_calls" : (stopped_by_seq ? "stop" : res.finish_reason);
+    const std::string& content_out = parser.content();
+    const bool has_tcs = !parser.tool_calls().empty();
+    std::string fin_reason = has_tcs ? "tool_calls" : (parser.stopped() ? "stop" : res.finish_reason);
     std::ostringstream oss;
     oss << "{\"id\":" << qwen::json_escape(chat_id)
         << ",\"object\":\"chat.completion\",\"created\":" << created
@@ -609,11 +568,9 @@ void handle_chat_completions(int fd, InklingModel& model, const ServerConfig& cf
         }
         oss << "]";
     }
-    oss << "},\"finish_reason\":" << qwen::json_escape(fin_reason) << "}],"
-        << "\"usage\":{\"prompt_tokens\":" << res.prompt_tokens
-        << ",\"completion_tokens\":" << res.completion_tokens
-        << ",\"total_tokens\":" << (res.prompt_tokens + res.completion_tokens)
-        << ",\"prompt_tokens_details\":{\"cached_tokens\":" << res.cached_tokens << "}}}";
+    oss << "},\"finish_reason\":" << qwen::json_escape(fin_reason) << "}],";
+    append_chat_usage(oss, res);
+    oss << "}";
     send_http_response(fd, 200, "OK", "application/json", oss.str());
 }
 
@@ -632,6 +589,7 @@ void handle_completions(int fd, InklingModel& model, const ServerConfig& cfg,
         return;
     }
     auto prompt_ids = model.tokenizer().encode(pv->str_val, true);
+    if (!validate_prompt(fd, model, prompt_ids.size())) return;
     GenerateParams gp;
     parse_common_params(body, gp, cfg.default_reasoning_budget);
     engines::StopSequenceFilter stop_filter(parse_stop_sequences(body));
@@ -644,6 +602,7 @@ void handle_completions(int fd, InklingModel& model, const ServerConfig& cfg,
         const bool gen_ok = generate_for_client(fd, model, prompt_ids, gp, res, nullptr,
                 [&](int32_t tok) {
                     if ((++tokens & 15u) == 0 && cuda_engines::socket_client_closed(fd)) return false;
+                    if (model.tokenizer().is_special(tok)) return true;
                     std::string piece = model.tokenizer().decode_piece(tok);
                     if (!piece.empty()) {
                         std::string safe;
@@ -664,6 +623,10 @@ void handle_completions(int fd, InklingModel& model, const ServerConfig& cfg,
         if (res.finish_reason == "error") return send_inference_error(fd);
         text = model.tokenizer().decode(res.token_ids, true);
     }
+    // A byte-level token budget can end in the middle of a character.
+    engines::Utf8Stream utf8;
+    text = utf8.push(text);
+    text += utf8.flush();
     const std::string& fin_reason = stopped_by_seq ? std::string("stop") : res.finish_reason;
     uint64_t req_id = g_req_counter.fetch_add(1) + 1;
     std::ostringstream oss;

@@ -3845,7 +3845,9 @@ __global__ void argmax_stage1_kernel(
     int m = blockIdx.y;
     const __nv_bfloat16* row = logits + static_cast<int64_t>(m) * V;
 
-    float best_v = -1e38f;
+    // Empty chunks must lose to every finite BF16. If all entries are
+    // NaN or -inf, both reduction stages keep the fallback token zero.
+    float best_v = -INFINITY;
     int32_t best_i = 0;
     int stride = gridDim.x * blockDim.x;
     for (int i = c * blockDim.x + threadIdx.x; i < V; i += stride) {
@@ -3875,7 +3877,7 @@ __global__ void argmax_stage1_kernel(
     }
     __syncthreads();
     if (warp == 0) {
-        float v = (lane < 8) ? sv[lane] : -1e38f;
+        float v = (lane < 8) ? sv[lane] : -INFINITY;
         int32_t idx = (lane < 8) ? si[lane] : 0;
 #pragma unroll
         for (int off = 4; off > 0; off >>= 1) {
@@ -3900,7 +3902,7 @@ __global__ void argmax_stage2_kernel(
     int32_t* __restrict__ out_idx) {
     int m = blockIdx.x;
     int tid = threadIdx.x;
-    float best_v = -1e38f;
+    float best_v = -INFINITY;
     int32_t best_i = 0;
     for (int c = tid; c < chunks; c += blockDim.x) {
         float v = part_vals[m * chunks + c];
@@ -3929,7 +3931,7 @@ __global__ void argmax_stage2_kernel(
     }
     __syncthreads();
     if (warp == 0) {
-        float v = (lane < 8) ? sv[lane] : -1e38f;
+        float v = (lane < 8) ? sv[lane] : -INFINITY;
         int32_t idx = (lane < 8) ? si[lane] : 0;
 #pragma unroll
         for (int off = 4; off > 0; off >>= 1) {

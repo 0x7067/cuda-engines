@@ -1,3 +1,5 @@
+#include "../../common/completion.hpp"
+#include "../../common/utf8.hpp"
 #include "../../common/http_clients.hpp"
 #include "../../common/stream_writer.hpp"
 #include "http_server.hpp"
@@ -687,7 +689,7 @@ void handle_chat_completions(int fd, Workers& pool, const std::string& body) {
     }
 
     const JsonValue* msgs_v = req.get("messages");
-    if (!msgs_v || !msgs_v->is_array()) {
+    if (!msgs_v || !msgs_v->is_array() || msgs_v->arr_val.empty()) {
         send_json_response(fd, 400, "Bad Request", "{\"error\":{\"message\":\"missing messages array\"}}");
         return;
     }
@@ -785,12 +787,7 @@ void handle_chat_completions(int fd, Workers& pool, const std::string& body) {
     if (const auto* pt = req.get("preserve_thinking"); pt && pt->is_bool()) fmt.preserve_thinking = pt->bool_val;
 
     ToolSchemaMap tool_schemas;
-    if (const auto* tv = req.get("tools"); tv && tv->is_array()) {
-        for (const auto& item : tv->arr_val) {
-            fmt.tools_json.push_back(json_serialize(item));
-        }
-        tool_schemas = extract_tool_schemas(tv);
-    }
+    const auto tool_mode = engines::configure_tools(req, fmt.tools_json, tool_schemas);
 
     bool stream = false;
     if (const auto* sv = req.get("stream"); sv && sv->is_bool()) stream = sv->bool_val;
@@ -799,10 +796,7 @@ void handle_chat_completions(int fd, Workers& pool, const std::string& body) {
         if (const auto* iu = so->get("include_usage"); iu && iu->is_bool()) include_usage = iu->bool_val;
     }
 
-    int max_tokens = 32768;
-    if (const auto* mt = req.get("max_tokens"); mt && mt->is_number()) max_tokens = static_cast<int>(mt->as_int(32768));
-    if (const auto* mct = req.get("max_completion_tokens"); mct && mct->is_number()) max_tokens = static_cast<int>(mct->as_int(32768));
-    if (max_tokens < 1) max_tokens = 1;
+    int max_tokens = engines::requested_tokens(req, 32768);
 
     // Encode prompt with Qwen4 anti-injection segment encoder (allow_special=true for vision placeholders if images present)
     std::vector<int32_t> prompt_ids;
@@ -1038,9 +1032,9 @@ void handle_chat_completions(int fd, Workers& pool, const std::string& body) {
     }
     if (stream && !stream_started && !start_stream()) return;
 
-    StreamUtf8Decoder utf8;
+    engines::Utf8Stream utf8;
     ChatResponse response(std::move(stops), start_in_thinking, std::move(tool_schemas),
-                          "call_" + std::to_string(req_id_num));
+                          "call_" + std::to_string(req_id_num), tool_mode);
 
     std::string full_reasoning, full_content;
     int completion_tokens = 0;
@@ -1122,7 +1116,7 @@ void handle_chat_completions(int fd, Workers& pool, const std::string& body) {
             return;
         }
         bool was_thinking = response.in_thinking();
-        const std::string piece = utf8.push_token(st.tokenizer, token, /*skip_special=*/false);
+        const std::string piece = utf8.push(st.tokenizer.decode_token_bytes(token, /*skip_special=*/false));
         emit_text_piece(piece);
         if (was_thinking && response.in_thinking()) {
             if (think_tokens > 0 || !trim_ascii_ws(piece).empty()) ++think_tokens;

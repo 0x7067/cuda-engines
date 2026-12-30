@@ -54,10 +54,10 @@ $(BUILD_DIR)/test_qsa_selection $(BUILD_DIR)/test_gdn_m1: $(BUILD_DIR)/%: tests/
 $(BUILD_DIR)/dflash2.o: src/dflash2.cu src/dflash2.hpp src/dflash2_linear.cuh src/mma.cuh src/config.hpp src/weights.hpp src/kernels.cuh src/json.hpp ../common/json.hpp | $(BUILD_DIR)
 	$(NVCC) $(NVCCFLAGS) -c "$<" -o "$@"
 
-$(BUILD_DIR)/http_server.o: src/http_server.cpp ../common/stream_writer.hpp ../common/http_clients.hpp src/generation.hpp src/response.hpp src/http_server.hpp src/model.hpp src/dflash2.hpp src/tokenizer.hpp src/vision.hpp src/parsers.hpp ../common/qwen_parsers.hpp src/json.hpp ../common/json.hpp | $(BUILD_DIR)
+$(BUILD_DIR)/http_server.o: src/http_server.cpp ../common/completion.hpp ../common/stream_writer.hpp ../common/http_clients.hpp src/generation.hpp src/response.hpp src/http_server.hpp src/model.hpp src/dflash2.hpp src/tokenizer.hpp src/vision.hpp src/parsers.hpp ../common/qwen_parsers.hpp src/json.hpp ../common/json.hpp ../common/utf8.hpp | $(BUILD_DIR)
 	$(CXX) $(CXXFLAGS) -I$(CUDA_ROOT)/targets/x86_64-linux/include -c "$<" -o "$@"
 
-$(BUILD_DIR)/main.o: src/main.cpp src/generation.hpp src/http_server.hpp src/model.hpp src/dflash2.hpp src/weights.hpp src/config.hpp src/tokenizer.hpp src/vision.hpp ../common/bench_tokens.hpp | $(BUILD_DIR)
+$(BUILD_DIR)/main.o: src/main.cpp src/generation.hpp src/http_server.hpp src/model.hpp src/dflash2.hpp src/weights.hpp src/config.hpp src/tokenizer.hpp src/vision.hpp ../common/bench_tokens.hpp ../common/utf8.hpp | $(BUILD_DIR)
 	$(CXX) $(CXXFLAGS) -I$(CUDA_ROOT)/targets/x86_64-linux/include -c "$<" -o "$@"
 
 $(BUILD_DIR)/qwen4-cuda: $(BUILD_DIR)/main.o $(BUILD_DIR)/http_server.o $(BUILD_DIR)/model.o $(BUILD_DIR)/dflash2.o $(BUILD_DIR)/weights.o $(BUILD_DIR)/kernels.o $(BUILD_DIR)/vision.o $(BUILD_DIR)/safetensors.o $(BUILD_DIR)/tokenizer.o | $(BUILD_DIR)
@@ -90,7 +90,7 @@ clean:
 $(BUILD_DIR)/test_stream_writer: tests/test_stream_writer.cpp ../common/stream_writer.hpp | $(BUILD_DIR)
 	$(CXX) $(CXXFLAGS) -Isrc $< -o "$@"
 
-$(BUILD_DIR)/test_serving.o: tests/test_serving.cpp $(BUILD_DIR)/http_server.o | $(BUILD_DIR)
+$(BUILD_DIR)/test_serving.o: tests/test_serving.cpp $(BUILD_DIR)/http_server.o ../common/utf8.hpp | $(BUILD_DIR)
 	$(CXX) $(CXXFLAGS) -I$(CUDA_ROOT)/targets/x86_64-linux/include -c "$<" -o "$@"
 
 $(BUILD_DIR)/test_serving: $(BUILD_DIR)/test_serving.o $(BUILD_DIR)/model.o $(BUILD_DIR)/dflash2.o $(BUILD_DIR)/weights.o $(BUILD_DIR)/kernels.o $(BUILD_DIR)/vision.o $(BUILD_DIR)/safetensors.o $(BUILD_DIR)/tokenizer.o | $(BUILD_DIR)

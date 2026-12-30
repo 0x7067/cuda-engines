@@ -1,3 +1,4 @@
+#include "../../common/utf8.hpp"
 #include "generation.hpp"
 #include "http_server.hpp"
 #include "model.hpp"
@@ -585,7 +586,7 @@ int main(int argc, char** argv) {
             auto t_prefill1 = std::chrono::steady_clock::now();
             if (cur < 0) return inference_error("Prompt prefill");
 
-            StreamUtf8Decoder utf8;
+            engines::Utf8Stream utf8;
             int generated = 0;
             int steps = 0;
             DraftSchedule schedule(dflash2.loaded() ? dflash2_drafts : 0);
@@ -595,7 +596,7 @@ int main(int argc, char** argv) {
             if (spec_suffix) suffix_matcher.reset(prompt_ids);
             auto t_gen0 = std::chrono::steady_clock::now();
             auto emit_token = [&](int32_t id) {
-                std::string piece = utf8.push_token(tok, id, /*skip_special=*/false);
+                std::string piece = utf8.push(tok.decode_token_bytes(id, /*skip_special=*/false));
                 if (!piece.empty()) { fwrite(piece.data(), 1, piece.size(), stdout); fflush(stdout); }
                 if (spec_suffix) suffix_matcher.push(id);
                 if (sample) {

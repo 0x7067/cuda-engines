@@ -60,7 +60,7 @@ bool SafetensorsLoader::index_shard(const std::string& fpath, bool skip_visual,
     shards_.push_back(ShardFile{fpath, fd, static_cast<uint64_t>(st.st_size)});
 
     uint64_t hlen = 0;
-    if (!read_exact_at(fd, &hlen, 8, 0)) return false;
+    if (!read_exact_at(fd, &hlen, 8, 0) || hlen > static_cast<uint64_t>(st.st_size) - 8) return false;
     std::string hdr_str(hlen, '\0');
     if (!read_exact_at(fd, hdr_str.data(), hlen, 8)) return false;
 
@@ -82,6 +82,7 @@ bool SafetensorsLoader::index_shard(const std::string& fpath, bool skip_visual,
         const auto& offs = kv.second.at("data_offsets").arr_val;
         uint64_t s = static_cast<uint64_t>(offs.at(0).as_int());
         uint64_t e = static_cast<uint64_t>(offs.at(1).as_int());
+        if (s > e || e > static_cast<uint64_t>(st.st_size) - data_base) return false;
         tm.shard_idx = shard_idx;
         tm.file_offset = data_base + s;
         tm.byte_size = e - s;

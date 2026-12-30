@@ -1,5 +1,6 @@
 #pragma once
 
+#include "../../common/utf8.hpp"
 #include "kernels.cuh"
 #include "tokenizer.hpp"
 #include "weights.hpp"
@@ -279,7 +280,7 @@ private:
         bool in_thinking = false;
         int think_tokens = 0;
         int last_ckpt_pos = 0;
-        StreamUtf8Decoder utf8_dec;
+        engines::Utf8Stream utf8_dec;
         std::string accum_text;
         GenStats stats;
         std::chrono::steady_clock::time_point t_prefill;

@@ -2352,21 +2352,32 @@ void launch_hc_inject_and_gemma_rmsnorm(
 
 __device__ __forceinline__ uint32_t float_to_ordered_u32(float v);
 
+// NaNs rank with -inf. Equal maxima get unit mass even at either infinity,
+// so all-masked rows fall back to uniform weights on the lowest expert IDs.
+__device__ __forceinline__ float router_logit(float x) {
+    return fmaxf(x, -INFINITY);
+}
+
+__device__ __forceinline__ float router_shift(float x, float maximum) {
+    return x == maximum ? 0.0f : x - maximum;
+}
+
 // Normalize just the selected logits in both single-token and batched
 // verification paths. A full softmax followed by renormalization rounds twice.
+template<class Logit>
 __device__ __forceinline__ void decode_topk_256(
-    const float* router_logits, int* router_topk_ids, float* router_topk_weights, int router_top_k) {
+    const Logit* router_logits, int* router_topk_ids, float* router_topk_weights, int router_top_k) {
     const int lane = threadIdx.x & 31;
     float v[8];
 #pragma unroll
-    for (int i = 0; i < 8; ++i) v[i] = router_logits[i * 32 + lane];
+    for (int i = 0; i < 8; ++i) v[i] = router_logit(router_logits[i * 32 + lane]);
     float max_top = -FLT_MAX, w_sum = 0.0f;
     int id = 256;
     float weight = 0.0f;
     for (int k = 0; k < router_top_k; ++k) {
-        // A reverse scan replaces ties with the lower ID. NaN and -inf
-        // cannot beat the (-FLT_MAX, 256) sentinel. -FLT_MAX itself can.
-        float best_l = -FLT_MAX;
+        // Reverse scan breaks ties by ID. Only already selected experts
+        // are NaN, so even -inf can win once all finite logits are gone.
+        float best_l = -INFINITY;
         int best_e = 256;
 #pragma unroll
         for (int i = 7; i >= 0; --i) {
@@ -2376,7 +2387,7 @@ __device__ __forceinline__ void decode_topk_256(
             }
         }
         // The ordered key merges signed zeros. Recover the winning lane's
-        // original float, including its sign. All-invalid rows read lane 0.
+        // original float, including its sign.
         unsigned key = float_to_ordered_u32(best_l);
         unsigned max_key = __reduce_max_sync(0xffffffffu, key);
         best_e = __reduce_min_sync(0xffffffffu, key == max_key ? best_e : 256);
@@ -2385,7 +2396,7 @@ __device__ __forceinline__ void decode_topk_256(
         // Same ordered FP32 accumulation in every lane. Lane k owns the
         // kth result until normalization, avoiding a global read after write.
         if (k == 0) max_top = best_l;
-        float w = __expf(best_l - max_top);
+        float w = __expf(router_shift(best_l, max_top));
         w_sum += w;
         if (k == lane) {
             id = best_e;
@@ -2397,7 +2408,7 @@ __device__ __forceinline__ void decode_topk_256(
         }
 #pragma unroll
         for (int i = 0; i < 8; ++i) {
-            if (i * 32 + lane == best_e) v[i] = -FLT_MAX;
+            if (i * 32 + lane == best_e) v[i] = NAN;
         }
     }
     if (lane < router_top_k) {
@@ -6842,20 +6853,20 @@ __global__ void moe_router_topk8_kernel(
     __shared__ float best_values[32];
     __shared__ int best_indices[32];
     __shared__ float max_l, inv_sum;
-    float my_l = (threadIdx.x < num_experts) ? logits[threadIdx.x] : -FLT_MAX;
+    float my_l = (threadIdx.x < num_experts) ? router_logit(logits[threadIdx.x]) : -INFINITY;
     {
         float wm = my_l;
         for (int off = 16; off > 0; off >>= 1) wm = fmaxf(wm, __shfl_xor_sync(0xffffffffu, wm, off));
         if (lane == 0) best_values[warp] = wm;
         __syncthreads();
         if (warp == 0) {
-            float bm = (lane < blockDim.x / 32) ? best_values[lane] : -FLT_MAX;
+            float bm = (lane < blockDim.x / 32) ? best_values[lane] : -INFINITY;
             for (int off = 16; off > 0; off >>= 1) bm = fmaxf(bm, __shfl_xor_sync(0xffffffffu, bm, off));
             if (lane == 0) max_l = bm;
         }
     }
     __syncthreads();
-    float my_exp = (threadIdx.x < num_experts) ? expf(my_l - max_l) : 0.0f;
+    float my_exp = (threadIdx.x < num_experts) ? expf(router_shift(my_l, max_l)) : 0.0f;
     if (threadIdx.x < num_experts) logits[threadIdx.x] = my_exp;
     {
         float ws = warp_reduce_sum(my_exp);
@@ -6972,10 +6983,10 @@ __global__ void moe_router_topk8_warp256_kernel(
     const float* lr = raw_logits + t * 256;
 
     float v[8];
-    float local_max = -FLT_MAX;
+    float local_max = -INFINITY;
 #pragma unroll
     for (int i = 0; i < 8; ++i) {
-        v[i] = lr[i * 32 + lane];
+        v[i] = router_logit(lr[i * 32 + lane]);
         local_max = fmaxf(local_max, v[i]);
     }
     float max_l = local_max;
@@ -6984,7 +6995,7 @@ __global__ void moe_router_topk8_warp256_kernel(
     float lane_ws = 0.0f;
 #pragma unroll
     for (int i = 0; i < 8; ++i) {
-        v[i] = expf(v[i] - max_l);
+        v[i] = expf(router_shift(v[i], max_l));
         float ws = warp_reduce_sum(v[i]);
         if (lane == i) lane_ws = ws;
     }
@@ -7078,52 +7089,7 @@ __global__ void __launch_bounds__(64, 16) moe_router_fused_m1_256_kernel(
 
     if (lane == 0) *done_counter = 0;
     const volatile float* lr = raw_logits;
-    float v[8];
-#pragma unroll
-    for (int i = 0; i < 8; ++i) v[i] = lr[i * 32 + lane];
-
-    // Softmax is monotonic and its partition function Z cancels in top-k renormalization:
-    // select top-k raw logits directly, then evaluate only top_k expf() values.
-    float max_top = -FLT_MAX;
-    float w_sum = 0.0f;
-    for (int k = 0; k < top_k; ++k) {
-        float best_l = -FLT_MAX;
-        int best_e = 256;
-#pragma unroll
-        for (int i = 0; i < 8; ++i) {
-            int idx_e = i * 32 + lane;
-            if (v[i] > best_l || (v[i] == best_l && idx_e < best_e)) {
-                best_l = v[i];
-                best_e = idx_e;
-            }
-        }
-        for (int off = 16; off > 0; off >>= 1) {
-            float ol = __shfl_xor_sync(0xffffffffu, best_l, off);
-            int oe = __shfl_xor_sync(0xffffffffu, best_e, off);
-            if (ol > best_l || (ol == best_l && oe < best_e)) {
-                best_l = ol;
-                best_e = oe;
-            }
-        }
-        if (lane == 0) {
-            if (k == 0) max_top = best_l;
-            float w = __expf(best_l - max_top);
-            topk_ids[k] = best_e;
-            topk_weights[k] = w;
-            w_sum += w;
-        }
-        if ((best_e & 31) == lane) {
-            int slot = best_e >> 5;
-#pragma unroll
-            for (int i = 0; i < 8; ++i) {
-                if (i == slot) v[i] = -FLT_MAX;
-            }
-        }
-    }
-    if (lane == 0 && w_sum > 0.0f) {
-        float inv_w = 1.0f / w_sum;
-        for (int k = 0; k < top_k; ++k) topk_weights[k] *= inv_w;
-    }
+    decode_topk_256(lr, topk_ids, topk_weights, top_k);
 }
 
 void launch_moe_router_topk8(

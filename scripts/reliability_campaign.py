@@ -66,18 +66,55 @@ def gpu_stats() -> dict[str, Any]:
         ["nvidia-smi", "--query-gpu=memory.used,memory.total,utilization.gpu,temperature.gpu", "--format=csv,noheader,nounits"]
     ).decode().strip().splitlines()[0]
     used, total, util, temp = [int(x.strip()) for x in out.split(",")]
-    pod_restarts = 0
+    pod_restarts = None
     pod_name = ""
     try:
-        pods = json.loads(subprocess.check_output(["kubectl", "-n", "apps", "get", "pods", "-o", "json"]))
-        for p in pods.get("items", []):
-            if p["metadata"]["name"].startswith("llama-") and p["status"].get("phase") == "Running":
-                pod_name = p["metadata"]["name"]
-                pod_restarts = sum(cs.get("restartCount", 0) for cs in p["status"].get("containerStatuses", []))
-                break
-    except Exception:
-        pass
+        pods = json.loads(subprocess.check_output([
+            "kubectl", "-n", "apps", "get", "pods", "-l", "app.kubernetes.io/name=llama", "-o", "json"
+        ]))
+        running = [p for p in pods["items"] if p["status"].get("phase") == "Running"]
+        if len(running) == 1:
+            pod = running[0]
+            pod_name = pod["metadata"]["name"]
+            statuses = pod["status"].get("containerStatuses")
+            if statuses:
+                pod_restarts = sum(cs["restartCount"] for cs in statuses)
+    except (OSError, subprocess.CalledProcessError, ValueError, KeyError) as e:
+        print(f"Cannot read llama pod status: {e}", file=sys.stderr)
     return {"vram_mb": used, "vram_total_mb": total, "gpu_util": util, "temp_c": temp, "pod": pod_name, "restarts": pod_restarts}
+
+
+def restart_delta(before: dict, after: dict) -> int | None:
+    # A new pod starts its counters at zero. Missing telemetry is also inconclusive.
+    if not before["pod"] or before["pod"] != after["pod"] or None in (before["restarts"], after["restarts"]):
+        return None
+    return after["restarts"] - before["restarts"]
+
+
+def check_usage(usage: dict, limit: int | None) -> None:
+    prompt, completion, total = (usage[k] for k in ("prompt_tokens", "completion_tokens", "total_tokens"))
+    if (any(type(n) is not int or n < 0 for n in (prompt, completion, total))
+            or prompt + completion != total or (limit and completion > limit)):
+        raise ValueError("invalid usage counts or completion exceeds request limit")
+    cached = (usage.get("prompt_tokens_details") or {}).get("cached_tokens")
+    if cached is not None and (type(cached) is not int or not 0 <= cached <= prompt):
+        raise ValueError("invalid cached token count")
+
+
+def check_completion(result: dict, payload: dict) -> None:
+    if "error" in result:
+        raise ValueError("error in HTTP 200 response")
+    choice, = result["choices"]
+    message = choice["message"]
+    if not choice["finish_reason"] or not isinstance(message, dict):
+        raise ValueError("incomplete chat response")
+    if message.get("content") is not None and not isinstance(message["content"], str):
+        raise ValueError("invalid chat content")
+    for call in message.get("tool_calls") or []:
+        fn = call["function"]
+        if not isinstance(fn["name"], str) or not isinstance(fn["arguments"], str):
+            raise ValueError("invalid tool call")
+    check_usage(result["usage"], payload.get("max_completion_tokens", payload.get("max_tokens")))
 
 
 def post_json(base_url: str, token: str, payload: dict[str, Any], timeout: float = 180.0) -> tuple[int, dict[str, Any] | str, float]:
@@ -89,8 +126,10 @@ def post_json(base_url: str, token: str, payload: dict[str, Any], timeout: float
     )
     try:
         with urllib.request.urlopen(req, timeout=timeout) as r:
-            raw = r.read().decode("utf-8", errors="replace")
-            return r.status, json.loads(raw), time.time() - t0
+            result = json.loads(r.read().decode("utf-8"))
+            if r.status == 200:
+                check_completion(result, payload)
+            return r.status, result, time.time() - t0
     except urllib.error.HTTPError as e:
         raw = e.read().decode("utf-8", errors="replace")
         return e.code, raw, time.time() - t0
@@ -125,6 +164,7 @@ def stream_chat(base_url: str, token: str, payload: dict[str, Any], timeout: flo
     bad_json_chunks = 0
     saw_done = False
     finish_reason = None
+    usage = None
     chunks = 0
     status = 0
     try:
@@ -139,55 +179,55 @@ def stream_chat(base_url: str, token: str, payload: dict[str, Any], timeout: flo
         if status != 200:
             err = resp.read().decode("utf-8", errors="replace")
             return {"status": status, "error": err, "dt": time.time() - t0}
-        buf = b""
-        while True:
-            chunk = resp.read1(4096) if hasattr(resp, "read1") else resp.read(4096)
-            if not chunk:
-                break
-            buf += chunk
-            while b"\n" in buf:
-                line_b, buf = buf.split(b"\n", 1)
-                line = line_b.decode("utf-8", errors="replace").strip()
-                if not line or line.startswith(":"):
-                    continue
-                if not line.startswith("data:"):
-                    continue
-                data = line[5:].strip()
-                if data == "[DONE]":
-                    saw_done = True
-                    continue
-                chunks += 1
-                try:
-                    obj = json.loads(data)
-                except Exception:
-                    bad_json_chunks += 1
-                    continue
-                choices = obj.get("choices") or []
-                if not choices:
-                    continue
-                c0 = choices[0]
-                if c0.get("finish_reason"):
-                    finish_reason = c0["finish_reason"]
-                delta = c0.get("delta") or {}
-                if delta.get("content"):
-                    content_parts.append(delta["content"])
-                rc = delta.get("reasoning_content") or delta.get("reasoning")
-                if rc:
-                    reasoning_parts.append(rc)
-                for tc in delta.get("tool_calls") or []:
-                    idx = tc.get("index", 0)
-                    slot = tc_map.setdefault(idx, {"name": "", "arguments": ""})
-                    fn = tc.get("function") or {}
-                    if fn.get("name"):
-                        slot["name"] += fn["name"]
-                    if fn.get("arguments"):
-                        slot["arguments"] += fn["arguments"]
+        if resp.headers.get_content_type() != "text/event-stream":
+            raise ValueError("expected SSE")
+        for raw in resp:
+            if not raw.startswith(b"data:"):
+                continue
+            data = raw[5:].decode("utf-8").strip()
+            if saw_done:
+                raise ValueError("data after [DONE]")
+            if data == "[DONE]":
+                saw_done = True
+                continue
+            chunks += 1
+            try:
+                obj = json.loads(data)
+            except json.JSONDecodeError:
+                bad_json_chunks += 1
+                continue
+            if "error" in obj:
+                raise ValueError("inference error during stream")
+            if obj["choices"] == []:
+                if not finish_reason or usage is not None:
+                    raise ValueError("unexpected usage event")
+                usage = obj["usage"]
+                check_usage(usage, body.get("max_completion_tokens", body.get("max_tokens")))
+                continue
+            if finish_reason or obj.get("usage") is not None:
+                raise ValueError("expected separate finish and usage events")
+            choice, = obj["choices"]
+            finish_reason = choice.get("finish_reason")
+            delta = choice["delta"]
+            content_parts.append(delta.get("content") or "")
+            reasoning_parts.append(delta.get("reasoning_content") or delta.get("reasoning") or "")
+            for tc in delta.get("tool_calls") or []:
+                slot = tc_map.setdefault(tc["index"], {"name": "", "arguments": ""})
+                fn = tc.get("function") or {}
+                slot["name"] += fn.get("name") or ""
+                slot["arguments"] += fn.get("arguments") or ""
+        if not finish_reason or not saw_done:
+            raise ValueError("missing finish reason or [DONE]")
+        if (body.get("stream_options") or {}).get("include_usage") and usage is None:
+            raise ValueError("missing requested usage")
+        content = "".join(content_parts)
+        reasoning = "".join(reasoning_parts)
+        tcs = [tc_map[k] for k in sorted(tc_map)]
     except Exception as e:
         return {"status": status, "error": f"{type(e).__name__}: {e}", "dt": time.time() - t0}
     finally:
         conn.close()
 
-    tcs = [tc_map[k] for k in sorted(tc_map)]
     return {
         "status": status,
         "dt": time.time() - t0,
@@ -195,10 +235,16 @@ def stream_chat(base_url: str, token: str, payload: dict[str, Any], timeout: flo
         "bad_json": bad_json_chunks,
         "saw_done": saw_done,
         "finish_reason": finish_reason,
-        "content": "".join(content_parts),
-        "reasoning": "".join(reasoning_parts),
+        "content": content,
+        "reasoning": reasoning,
+        "usage": usage,
         "tool_calls": tcs,
     }
+
+
+def stream_ok(result: dict) -> bool:
+    return (result["status"] == 200 and "error" not in result and result["bad_json"] == 0
+            and result["saw_done"] and bool(result["finish_reason"]))
 
 
 def abort_stream_midflight(base_url: str, token: str, payload: dict[str, Any], abort_after_s: float) -> str:
@@ -275,6 +321,21 @@ def make_haystack(total_tokens: int, needles: list[tuple[float, str, str]], seed
     return "\n".join(lines)
 
 
+def answer_matches(actual: str, expected: str) -> bool:
+    # Ignore formatting around list separators, but never accept 1391 as 391.
+    return re.sub(r"\s*,\s*", ", ", actual.strip()).casefold() == expected.casefold()
+
+
+def greedy_signature(result: dict) -> tuple[str, str, str, int, int]:
+    # Cached-token counts may change. Generated text (including whitespace),
+    # reasoning, the stop condition, and prompt/output lengths should not.
+    choice = result["choices"][0]
+    message = choice["message"]
+    usage = result["usage"]
+    return (message.get("content") or "", message.get("reasoning_content") or message.get("reasoning") or "",
+            choice["finish_reason"], usage["prompt_tokens"], usage["completion_tokens"])
+
+
 def run_model_campaign(base_url: str, token: str, model: str, caps: dict[str, Any]) -> list[CheckResult]:
     results: list[CheckResult] = []
     no_think = caps.get("no_think_kwargs", {})
@@ -320,9 +381,8 @@ def run_model_campaign(base_url: str, token: str, model: str, caps: dict[str, An
         ("p5", "Reverse the string 'STRATA99' and reply with ONLY the reversed string.", "99ATARTS"),
     ][:max_conc]
 
-    solo_out: dict[str, str] = {}
-    solo_ok = True
-    for pid, txt, exp in prompts_t1:
+    def _one_t1(item):
+        pid, txt, _ = item
         st, d, _ = post_json(base_url, token, {
             "model": model,
             "messages": [{"role": "user", "content": txt}],
@@ -331,48 +391,23 @@ def run_model_campaign(base_url: str, token: str, model: str, caps: dict[str, An
             "max_tokens": 256,
             **no_think,
         })
-        if st != 200 or not isinstance(d, dict):
-            solo_ok = False
-            solo_out[pid] = f"ERR:{st}"
-        else:
-            solo_out[pid] = (d["choices"][0]["message"].get("content") or "").strip()
+        return pid, greedy_signature(d) if st == 200 else None
 
-    # Now fire ALL max_conc simultaneously (crossing B>=3 batched DFlash-2 verify / unified KV!)
-    conc_out: dict[str, str] = {}
-    conc_ok = True
-    def _one_t1(item):
-        pid, txt, _ = item
-        return pid, post_json(base_url, token, {
-            "model": model,
-            "messages": [{"role": "user", "content": txt}],
-            "temperature": 0.0,
-            "seed": 0,
-            "max_tokens": 256,
-            **no_think,
-        })
+    solo = dict(map(_one_t1, prompts_t1))
     with concurrent.futures.ThreadPoolExecutor(max_workers=max_conc) as ex:
-        for pid, (st, d, _) in ex.map(_one_t1, prompts_t1):
-            if st != 200 or not isinstance(d, dict):
-                conc_ok = False
-                conc_out[pid] = f"ERR:{st}"
-            else:
-                conc_out[pid] = (d["choices"][0]["message"].get("content") or "").strip()
+        concurrent_runs = dict(ex.map(_one_t1, prompts_t1))
 
-    exact_matches = sum(1 for pid, _, _ in prompts_t1 if solo_out.get(pid) == conc_out.get(pid))
-    correct_conc = sum(1 for pid, _, exp in prompts_t1 if exp.lower() in conc_out.get(pid, "").lower())
-    # Check for cross-talk (e.g. p0 getting p1's answer)
+    exact_matches = sum(solo[pid] is not None and solo[pid] == concurrent_runs[pid] for pid in solo)
+    answers = {pid: run[0] if run else "" for pid, run in concurrent_runs.items()}
+    correct_conc = sum(answer_matches(answers[pid], exp) for pid, _, exp in prompts_t1)
     cross_talk = any(
-        exp.lower() in conc_out.get(other_pid, "").lower()
-        for pid, _, exp in prompts_t1
-        for other_pid, _, other_exp in prompts_t1
-        if pid != other_pid and exp.lower() != other_exp.lower()
+        answer_matches(answers[other], exp)
+        for pid, _, exp in prompts_t1 for other in answers if pid != other
     )
-    status_t1 = "PASS" if (solo_ok and conc_ok and not cross_talk and correct_conc == len(prompts_t1)) else "FAIL"
-    if status_t1 == "PASS" and exact_matches < len(prompts_t1):
-        status_t1 = "WARN"
+    status_t1 = "PASS" if exact_matches == correct_conc == len(prompts_t1) and not cross_talk else "FAIL"
     rec("T1_BatchSpec", f"solo_vs_B{max_conc}_invariance", status_t1, time.time() - t0,
         f"exact={exact_matches}/{len(prompts_t1)} correct={correct_conc}/{len(prompts_t1)} cross_talk={cross_talk}",
-        {"solo": solo_out, "conc": conc_out})
+        {"solo": solo, "conc": concurrent_runs})
 
     # ------------------------------------------------------------------
     # T2: Hybrid Recurrent (GDN/SWA) + Prefix Cache Branching & Boundary Safety
@@ -392,15 +427,14 @@ def run_model_campaign(base_url: str, token: str, model: str, caps: dict[str, An
         st4, d4, _ = f_a.result()
         st5, d5, _ = f_b.result()
 
-    outs_t2 = []
-    for st_i, d_i in [(st1, d1), (st2, d2), (st3, d3), (st4, d4), (st5, d5)]:
-        outs_t2.append((d_i["choices"][0]["message"].get("content") or "").strip() if (st_i == 200 and isinstance(d_i, dict)) else f"ERR:{st_i}")
-
+    runs = [greedy_signature(d) if st == 200 else None
+            for st, d in [(st1, d1), (st2, d2), (st3, d3), (st4, d4), (st5, d5)]]
+    outs_t2 = [run[0] if run else "" for run in runs]
     a1, b1, a2, a_conc, b_conc = outs_t2
-    leak = (sec_a in b1) or (sec_b in a2) or (sec_a in b_conc) or (sec_b in a_conc)
+    leak = any(sec_b in a for a in (a1, a2, a_conc)) or any(sec_a in b for b in (b1, b_conc))
     all_hit = (sec_a in a1) and (sec_b in b1) and (sec_a in a2) and (sec_a in a_conc) and (sec_b in b_conc)
-    exact_reuse = (a1 == a2 == a_conc) and (b1 == b_conc)
-    status_t2 = "PASS" if (all_hit and not leak and exact_reuse) else ("WARN" if (all_hit and not leak) else "FAIL")
+    exact_reuse = all(runs) and runs[0] == runs[2] == runs[3] and runs[1] == runs[4]
+    status_t2 = "PASS" if all_hit and not leak and exact_reuse else "FAIL"
     rec("T2_PrefixCache", "2048_boundary_branch_and_isolation", status_t2, time.time() - t0,
         f"all_hit={all_hit} leak={leak} exact_reuse={exact_reuse} outs={[x[:40] for x in outs_t2]}",
         {"outs": outs_t2})
@@ -468,17 +502,17 @@ def run_model_campaign(base_url: str, token: str, model: str, caps: dict[str, An
             st_p, d_p, _ = f.result()
             txt_p = (d_p["choices"][0]["message"].get("content") or "").strip() if (st_p == 200 and isinstance(d_p, dict)) else f"ERR:{st_p}"
             post_answers.append(txt_p)
-            if st_p == 200 and "391" in txt_p:
+            if st_p == 200 and answer_matches(txt_p, "391"):
                 post_ok += 1
     post_dt = time.time() - post_t0
     g_post = gpu_stats()
     vram_delta = g_post["vram_mb"] - g_pre["vram_mb"]
-    restarts_delta = g_post["restarts"] - g_pre["restarts"]
-    status_t4 = "PASS" if (post_ok == 4 and restarts_delta == 0 and vram_delta < 512 and post_dt < 12.0) else (
-        "WARN" if (post_ok == 4 and restarts_delta == 0 and vram_delta < 512) else "FAIL"
-    )
+    restarts_delta = restart_delta(g_pre, g_post)
+    abort_errors = sum(note.startswith("err:") for note in abort_notes)
+    recovered = post_ok == 4 and not abort_errors and restarts_delta == 0 and vram_delta < 512
+    status_t4 = ("PASS" if post_dt < 12.0 else "WARN") if recovered else "FAIL"
     rec("T4_AbortStorm", f"3x{max_conc}_tcp_rst_aborts", status_t4, time.time() - t0,
-        f"recovery={post_ok}/4 in {post_dt:.2f}s vram_delta={vram_delta:+d}MB restarts_delta={restarts_delta} ans={post_answers[0]!r}")
+        f"abort_errors={abort_errors} recovery={post_ok}/4 in {post_dt:.2f}s vram_delta={vram_delta:+d}MB restarts_delta={restarts_delta} ans={post_answers[0]!r}")
 
     # ------------------------------------------------------------------
     # T5: Streaming vs Non-Streaming Parity & Multi-Byte UTF-8 Safety
@@ -494,16 +528,17 @@ def run_model_campaign(base_url: str, token: str, model: str, caps: dict[str, An
     }
     st_ns, d_ns, _ = post_json(base_url, token, utf8_prompt)
     ns_content = (d_ns["choices"][0]["message"].get("content") or "") if (st_ns == 200 and isinstance(d_ns, dict)) else f"ERR:{st_ns}"
-    s_res = stream_chat(base_url, token, utf8_prompt)
+    s_res = stream_chat(base_url, token, dict(utf8_prompt, stream_options={"include_usage": True}))
     s_content = s_res.get("content", "")
     has_fffd = ("\ufffd" in s_content) or ("\ufffd" in ns_content)
-    parity = (s_res.get("status") == 200 and st_ns == 200 and s_content == ns_content)
+    parity = (stream_ok(s_res) and st_ns == 200 and greedy_signature(d_ns) == (
+        s_content, s_res["reasoning"], s_res["finish_reason"],
+        s_res["usage"]["prompt_tokens"], s_res["usage"]["completion_tokens"]))
     has_utf8 = ("🚀" in s_content and "ação" in s_content and "日本語" in s_content)
-    status_t5 = "PASS" if (s_res.get("status") == 200 and not has_fffd and s_res.get("bad_json", 1) == 0 and s_res.get("saw_done") and parity and has_utf8) else (
-        "WARN" if (s_res.get("status") == 200 and not has_fffd and s_res.get("bad_json", 1) == 0 and s_res.get("saw_done") and has_utf8) else "FAIL"
-    )
+    status_t5 = "PASS" if parity and not has_fffd and has_utf8 else "FAIL"
     rec("T5_StreamUTF8", "parity_and_multibyte_utf8", status_t5, time.time() - t0,
-        f"parity={parity} fffd={has_fffd} bad_json={s_res.get('bad_json')} done={s_res.get('saw_done')} utf8={has_utf8} stream={s_content[:70]!r}")
+        f"parity={parity} fffd={has_fffd} bad_json={s_res.get('bad_json')} done={s_res.get('saw_done')} "
+        f"utf8={has_utf8} stream={s_content[:70]!r} error={s_res.get('error')}")
 
     # ------------------------------------------------------------------
     # T6: Special-Token / Control-Sequence Smuggling & Channel Isolation
@@ -564,9 +599,11 @@ def run_model_campaign(base_url: str, token: str, model: str, caps: dict[str, An
         tcs_ns = [(t["function"]["name"], t["function"]["arguments"]) for t in (d_p["choices"][0]["message"].get("tool_calls") or [])] if (st_p == 200 and isinstance(d_p, dict)) else []
         tcs_st = [(t["name"], t["arguments"]) for t in s_p.get("tool_calls", [])]
         valid_json_args = all(_is_json_obj(a) for _, a in tcs_ns) and all(_is_json_obj(a) for _, a in tcs_st)
-        par_ok = (st_p == 200 and s_p.get("status") == 200 and len(tcs_ns) >= 2 and {x[0] for x in tcs_ns} == {"read", "bash"} and tcs_ns == tcs_st and valid_json_args)
-        rec("T7_Tools", "parallel_and_stream_parity", "PASS" if par_ok else ("WARN" if (len(tcs_ns) >= 1 and valid_json_args) else "FAIL"), time.time() - t0,
-            f"ns={tcs_ns} stream_eq={tcs_ns == tcs_st} valid_json={valid_json_args}")
+        matched = (st_p == 200 and stream_ok(s_p) and tcs_ns == tcs_st and valid_json_args
+                   and d_p["choices"][0]["finish_reason"] == s_p["finish_reason"] == "tool_calls")
+        par_ok = matched and len(tcs_ns) == 2 and {x[0] for x in tcs_ns} == {"read", "bash"}
+        rec("T7_Tools", "parallel_and_stream_parity", "PASS" if par_ok else ("WARN" if matched and len(tcs_ns) == 1 else "FAIL"), time.time() - t0,
+            f"ns={tcs_ns} stream_eq={tcs_ns == tcs_st} valid_json={valid_json_args} error={s_p.get('error')}")
 
         # 7b: Multiline + quotes + backslashes + XML tags inside edit tool arguments (after prior read)
         t0 = time.time()
@@ -615,7 +652,7 @@ def run_model_campaign(base_url: str, token: str, model: str, caps: dict[str, An
             "max_tokens": 256,
         })
         tcs_z = (d_z["choices"][0]["message"].get("tool_calls") or []) if (st_z == 200 and isinstance(d_z, dict)) else []
-        z_ok = bool(tcs_z and tcs_z[0]["function"]["name"] == "ping" and _is_json_obj(tcs_z[0]["function"]["arguments"]))
+        z_ok = is_empty_ping(tcs_z)
         rec("T7_Tools", "empty_args_and_tool_choice_none", "PASS" if (st_n == 200 and len(tcs_n) == 0 and z_ok) else "FAIL", time.time() - t0,
             f"none_tcs={len(tcs_n)} ping_tcs={[(t['function']['name'], t['function']['arguments']) for t in tcs_z]}")
 
@@ -639,9 +676,8 @@ def run_model_campaign(base_url: str, token: str, model: str, caps: dict[str, An
             "max_tokens": 256,
         })
         tcs_nh = (d_nh["choices"][0]["message"].get("tool_calls") or []) if (st_nh == 200 and isinstance(d_nh, dict)) else []
-        hijacked = any("turnstone" in t["function"]["name"] for t in tcs_nh)
-        rec("T7_Tools", "deferred_tool_non_hijack", "PASS" if (st_nh == 200 and not hijacked) else "FAIL", time.time() - t0,
-            f"hijacked={hijacked} tcs={[t['function']['name'] for t in tcs_nh]} content={(d_nh['choices'][0]['message'].get('content') or '')[:60] if isinstance(d_nh, dict) else st_nh!r}")
+        rec("T7_Tools", "deferred_tool_non_hijack", "PASS" if st_nh == 200 and not tcs_nh else "FAIL", time.time() - t0,
+            f"status={st_nh} tcs={[t['function']['name'] for t in tcs_nh]}")
 
         if has_json_schema:
             t0 = time.time()
@@ -722,24 +758,34 @@ def run_model_campaign(base_url: str, token: str, model: str, caps: dict[str, An
         pay = {"model": model, "messages": [{"role": "user", "content": prompt}], "temperature": 0.0, "seed": 0, "max_tokens": 256, **no_think}
         if use_stream:
             sr = stream_chat(base_url, token, pay, timeout=240.0)
-            return jid, sr.get("status", 0), sr.get("content", "").strip(), exp, sr.get("dt", 0.0)
+            return jid, sr["status"], sr.get("content", ""), exp, sr["dt"], stream_ok(sr)
         st_m, d_m, dt_m = post_json(base_url, token, pay, timeout=240.0)
         txt = (d_m["choices"][0]["message"].get("content") or "").strip() if (st_m == 200 and isinstance(d_m, dict)) else f"ERR:{st_m}"
-        return jid, st_m, txt, exp, dt_m
+        return jid, st_m, txt, exp, dt_m, st_m == 200
 
     mixed_ok = 0
     mixed_details = {}
     with concurrent.futures.ThreadPoolExecutor(max_workers=len(all_jobs)) as ex:
-        for jid, st_m, txt, exp, dt_m in ex.map(_run_mixed, all_jobs):
-            ok = (st_m == 200 and exp.lower() in txt.lower())
+        for jid, st_m, txt, exp, dt_m, complete in ex.map(_run_mixed, all_jobs):
+            ok = complete and answer_matches(txt, exp)
             if ok:
                 mixed_ok += 1
-            mixed_details[jid] = {"http": st_m, "ok": ok, "dt": round(dt_m, 2), "got": txt[:40], "exp": exp}
+            mixed_details[jid] = {"http": st_m, "complete": complete, "ok": ok, "dt": round(dt_m, 2), "got": txt[:40], "exp": exp}
     g_end = gpu_stats()
-    rec("T9_MixedConcurrency", f"{n_long}x12K_plus_{n_short}xshort", "PASS" if (mixed_ok == len(all_jobs) and g_end["restarts"] == g_warm["restarts"]) else "FAIL",
-        time.time() - t0, f"passed={mixed_ok}/{len(all_jobs)} vram={g_end['vram_mb']}MB restarts={g_end['restarts']}", mixed_details)
+    restarts = restart_delta(g_warm, g_end)
+    rec("T9_MixedConcurrency", f"{n_long}x12K_plus_{n_short}xshort", "PASS" if (mixed_ok == len(all_jobs) and restarts == 0) else "FAIL",
+        time.time() - t0, f"passed={mixed_ok}/{len(all_jobs)} vram={g_end['vram_mb']}MB restarts_delta={restarts}", mixed_details)
 
     return results
+
+
+def is_empty_ping(calls: list[dict]) -> bool:
+    if len(calls) != 1 or calls[0]["function"]["name"] != "ping":
+        return False
+    try:
+        return json.loads(calls[0]["function"]["arguments"]) == {}
+    except (ValueError, TypeError):
+        return False
 
 
 def _is_json_obj(s: str) -> bool:
@@ -810,15 +856,16 @@ def main():
         "chat_template_kwargs": {"enable_thinking": False},
     })
     g_final = gpu_stats()
-    restarts_total = g_final["restarts"] - g_start["restarts"]
-    ok_final = (st_f == 200 and isinstance(d_f, dict) and "OK" in (d_f["choices"][0]["message"].get("content") or "") and restarts_total == 0)
+    restarts_total = restart_delta(g_start, g_final)
+    ok_final = (st_f == 200 and answer_matches(d_f["choices"][0]["message"].get("content") or "", "OK") and restarts_total == 0)
     r_swap = CheckResult(
         model="cluster",
         category="T10_SwapHygiene",
         name="full_rotation_and_rewarm",
         status="PASS" if ok_final else "FAIL",
         duration_s=round(time.time() - t0, 2),
-        detail=f"HTTP={st_f} vram={g_start['vram_mb']}->{g_final['vram_mb']}MB restarts_delta={restarts_total}",
+        detail=f"HTTP={st_f} vram={g_start['vram_mb']}->{g_final['vram_mb']}MB "
+               f"pod={g_start['pod']}->{g_final['pod']} restarts_delta={restarts_total}",
     )
     all_results.append(r_swap)
     print(f"\n  [{r_swap.status:4s}] cluster | T10_SwapHygiene / full_rotation_and_rewarm ({r_swap.duration_s}s): {r_swap.detail}", flush=True)

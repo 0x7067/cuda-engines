@@ -1,6 +1,6 @@
 # cuda-engines
 
-[28 December RTX 3090 scorecard and paired measurements](PERFORMANCE-2026-12-28.md) · [23 December audit](PERFORMANCE-3090.md)
+[30 December inference reliability audit](INFERENCE-AUDIT-2026-12-30.md) · [28 December RTX 3090 scorecard and paired measurements](PERFORMANCE-2026-12-28.md) · [23 December audit](PERFORMANCE-3090.md)
 
 Custom **SM86 (NVIDIA RTX 3090, 24 GiB)** C++20 / CUDA inference engines for local self-hosted models. Each core engine compiles to a single statically-linked binary (`-cudart static`) with zero Python or PyTorch runtime dependencies and an OpenAI-compatible HTTP/SSE server.
 

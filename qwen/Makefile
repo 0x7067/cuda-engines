@@ -24,7 +24,7 @@ $(BUILD_DIR)/tokenizer.o: src/tokenizer.cpp src/tokenizer.hpp src/json.hpp ../co
 $(BUILD_DIR)/safetensors.o: src/safetensors.cpp src/safetensors.hpp src/json.hpp ../common/json.hpp | $(BUILD_DIR)
 	$(CXX) $(CXXFLAGS) -c $< -o $@
 
-$(BUILD_DIR)/http_server.o: src/http_server.cpp ../common/stream_writer.hpp ../common/http_clients.hpp src/http_server.hpp src/json.hpp ../common/json.hpp src/parsers.hpp ../common/qwen_parsers.hpp src/model.hpp src/dflash2.hpp src/vision.hpp src/tokenizer.hpp | $(BUILD_DIR)
+$(BUILD_DIR)/http_server.o: src/http_server.cpp ../common/completion.hpp ../common/stream_writer.hpp ../common/http_clients.hpp src/http_server.hpp src/json.hpp ../common/json.hpp src/parsers.hpp ../common/qwen_parsers.hpp src/model.hpp src/dflash2.hpp src/vision.hpp src/tokenizer.hpp ../common/utf8.hpp | $(BUILD_DIR)
 	$(CXX) $(CXXFLAGS) -I$(CUDA_ROOT)/targets/x86_64-linux/include -c $< -o $@
 
 $(BUILD_DIR)/kernels.o: src/kernels.cu src/kernels.cuh ../common/wht4.cuh ../common/paired_sum.cuh | $(BUILD_DIR)
@@ -36,10 +36,10 @@ $(BUILD_DIR)/weights.o: src/weights.cu ../common/arena_upload.hpp src/weights.hp
 $(BUILD_DIR)/dflash2.o: src/dflash2.cu src/dflash2.hpp src/weights.hpp src/kernels.cuh src/json.hpp ../common/json.hpp | $(BUILD_DIR)
 	$(NVCC) $(NVCCFLAGS) --ptxas-options=-v -c $< -o $@
 
-$(BUILD_DIR)/model.o: src/model.cu src/model.hpp src/dflash2.hpp src/vision.hpp src/weights.hpp src/kernels.cuh src/tokenizer.hpp ../common/causal_conv.cuh | $(BUILD_DIR)
+$(BUILD_DIR)/model.o: src/model.cu src/model.hpp src/dflash2.hpp src/vision.hpp src/weights.hpp src/kernels.cuh src/tokenizer.hpp ../common/causal_conv.cuh ../common/utf8.hpp | $(BUILD_DIR)
 	$(NVCC) $(NVCCFLAGS) -c $< -o $@
 
-$(BUILD_DIR)/main.o: src/main.cpp src/golden.hpp src/model.hpp src/dflash2.hpp src/vision.hpp src/http_server.hpp src/tokenizer.hpp src/json.hpp ../common/json.hpp ../common/bench_tokens.hpp | $(BUILD_DIR)
+$(BUILD_DIR)/main.o: src/main.cpp src/golden.hpp src/model.hpp src/dflash2.hpp src/vision.hpp src/http_server.hpp src/tokenizer.hpp src/json.hpp ../common/json.hpp ../common/bench_tokens.hpp ../common/utf8.hpp | $(BUILD_DIR)
 	$(CXX) $(CXXFLAGS) -I$(CUDA_ROOT)/targets/x86_64-linux/include -c $< -o $@
 
 $(BUILD_DIR)/marlin_layout.o: src/marlin_layout.cpp src/weights.hpp src/safetensors.hpp | $(BUILD_DIR)
