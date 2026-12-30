@@ -117,15 +117,4 @@ private:
     void pretokenize_and_encode(std::string_view text, std::vector<int32_t>& out) const;
 };
 
-// Streaming UTF-8 decoder helper so multi-byte characters split across tokens
-// are emitted only once complete.
-class StreamUtf8Decoder {
-public:
-    std::string push_token(const Tokenizer& tok, int32_t id, bool skip_special = true);
-    std::string flush();
-
-private:
-    std::string pending_;
-};
-
 }  // namespace qwen

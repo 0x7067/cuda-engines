@@ -130,7 +130,7 @@ def load_safetensors_lora(
     alpha: Optional[float] = None,
     user_scale: float = 1.0,
 ) -> Tuple[Dict[str, LoraPair], str]:
-    """Load a PEFT safetensors LoRA and fold alpha/rank * user_scale into B."""
+    """Fold PEFT scaling (including rank-stabilized LoRA) and user scale into B."""
     data = path.read_bytes()
     if len(data) < 8:
         raise ValueError(f"{path}: truncated safetensors header")
@@ -138,18 +138,18 @@ def load_safetensors_lora(
     header = json.loads(data[8:8 + hlen])
     body = memoryview(data)[8 + hlen:]
 
-    if alpha is None:
-        cfg_path = path.parent / "adapter_config.json"
-        if cfg_path.exists():
-            cfg = json.loads(cfg_path.read_text())
-            if "lora_alpha" in cfg and cfg["lora_alpha"] is not None:
-                alpha = float(cfg["lora_alpha"])
-        else:
-            meta_path = path.parent / "meta.json"
-            if meta_path.exists():
-                meta = json.loads(meta_path.read_text())
-                if "lora_alpha" in meta and meta["lora_alpha"] is not None:
-                    alpha = float(meta["lora_alpha"])
+    cfg_path = path.parent / "adapter_config.json"
+    if not cfg_path.exists():
+        cfg_path = path.parent / "meta.json"
+    cfg = json.loads(cfg_path.read_text()) if cfg_path.exists() else {}
+    for key in ("use_dora", "fan_in_fan_out", "alpha_pattern", "lora_bias", "use_qalora"):
+        if cfg.get(key):
+            raise ValueError(f"{path}: unsupported adapter option {key}")
+    if alpha is None and cfg.get("lora_alpha") is not None:
+        alpha = float(cfg["lora_alpha"])
+    rank_stabilized = cfg.get("use_rslora", False)
+    if rank_stabilized and alpha is None:
+        raise ValueError(f"{path}: rank-stabilized LoRA needs lora_alpha or --alpha")
 
     grouped: Dict[str, Dict[str, Tuple[str, List[int], bytes]]] = {}
     for key, info in header.items():
@@ -177,8 +177,10 @@ def load_safetensors_lora(
             raise ValueError(f"{path}: incompatible shapes for {base}: A={a_sh}, B={b_sh}")
         rank, in_f = a_sh[0], a_sh[1]
         out_f = b_sh[0]
-        eff_alpha = float(rank) if alpha is None else alpha
-        eff_scale = (eff_alpha / rank) * user_scale if eff_alpha != 0.0 else user_scale
+        if rank <= 0:
+            raise ValueError(f"{path}: empty LoRA rank for {base}")
+        divisor = math.sqrt(rank) if rank_stabilized else rank
+        eff_scale = user_scale if alpha is None else (alpha / divisor) * user_scale
         pairs[base] = LoraPair(
             in_features=in_f,
             out_features=out_f,

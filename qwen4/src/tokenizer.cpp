@@ -766,36 +766,4 @@ bool Tokenizer::load_from_binary(const uint8_t* data, size_t size) {
     return true;
 }
 
-std::string StreamUtf8Decoder::push_token(const Tokenizer& tok, int32_t id, bool skip_special) {
-    pending_ += tok.decode_token_bytes(id, skip_special);
-    if (pending_.empty()) return {};
-
-    // Find the longest valid UTF-8 prefix; keep incomplete trailing sequence in pending_
-    size_t valid_end = 0;
-    while (valid_end < pending_.size()) {
-        unsigned char b = static_cast<unsigned char>(pending_[valid_end]);
-        size_t need = 1;
-        if (b < 0x80) need = 1;
-        else if ((b & 0xE0) == 0xC0) need = 2;
-        else if ((b & 0xF0) == 0xE0) need = 3;
-        else if ((b & 0xF8) == 0xF0) need = 4;
-        else {
-            // Invalid leading byte, emit replacement or pass byte through
-            valid_end += 1;
-            continue;
-        }
-        if (valid_end + need > pending_.size()) break;
-        valid_end += need;
-    }
-    std::string out = pending_.substr(0, valid_end);
-    pending_.erase(0, valid_end);
-    return out;
-}
-
-std::string StreamUtf8Decoder::flush() {
-    std::string out;
-    out.swap(pending_);
-    return out;
-}
-
 }  // namespace qwen4

@@ -29,7 +29,31 @@ void check_directory(const IbinHeader& hdr, Directory entries) {
     }
 }
 
+void check_adapter_tensor(int start, int end, bool indexed, bool readable) {
+    std::unique_ptr<FILE, decltype(&std::fclose)> file(std::tmpfile(), &std::fclose);
+    require(bool(file), "Cannot create adapter fixture");
+    const std::string header = R"({"x":{"dtype":"F32","shape":[1],"data_offsets":[)" +
+        std::to_string(start) + "," + std::to_string(end) + "]}}";
+    uint64_t len = header.size();
+    const float value = 1.25f;
+    std::fwrite(&len, sizeof len, 1, file.get());
+    std::fwrite(header.data(), 1, len, file.get());
+    std::fwrite(&value, sizeof value, 1, file.get());
+    require(!std::fflush(file.get()), "Cannot flush adapter fixture");
+    SafetensorsLoader loader;
+    require(loader.open_single_file("/proc/self/fd/" + std::to_string(fileno(file.get()))) == indexed,
+            "Adapter offset validation");
+    if (!indexed) return;
+    std::vector<float> out;
+    require(read_tensor_f32(loader, loader.require("x"), out) == readable, "Adapter size validation");
+    if (readable) require(out.size() == 1 && out.front() == value, "Adapter data mismatch");
+}
+
 void exercise() {
+    check_adapter_tensor(0, 4, true, true);
+    check_adapter_tensor(0, 2, true, false);
+    check_adapter_tensor(2, 1, false, false);
+    check_adapter_tensor(0, 5, false, false);
     InklingWeights layout;
     IbinHeader hdr{};
     std::memcpy(hdr.magic, IBIN_MAGIC, 8);

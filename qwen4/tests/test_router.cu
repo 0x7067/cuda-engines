@@ -7,6 +7,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <numeric>
 #include <random>
 #include <vector>
 
@@ -125,16 +126,51 @@ void inputs(std::vector<float>& logits, int trial) {
     row(15)[32] = row(15)[255] = INFINITY;
 }
 
-template<class T>
-void compare(const char* field, Buffer<T>& expected, Buffer<T>& actual, int k, int trial) {
-    std::vector<uint32_t> a(rows * k), b(rows * k);
-    size_t bytes = a.size() * sizeof(uint32_t);
-    CHECK(cudaMemcpy(a.data(), expected.p, bytes, cudaMemcpyDeviceToHost));
-    CHECK(cudaMemcpy(b.data(), actual.p, bytes, cudaMemcpyDeviceToHost));
-    for (int i = 0; i < rows * k; ++i) {
-        if (a[i] != b[i]) {
-            fprintf(stderr, "%s k=%d trial=%d row=%d rank=%d expected=%08x actual=%08x\n",
-                    field, k, trial, i / k, i % k, a[i], b[i]);
+// The old selector is a bitwise oracle only when neither its -FLT_MAX
+// removal marker nor a nonfinite value can enter the selected set.
+void check_outputs(const std::vector<float>& logits, Outputs& actual, Outputs& reference,
+                   int k, int trial, bool prefill = false) {
+    std::vector<int> ids(rows*k), ref_ids(rows*k);
+    std::vector<float> weights(rows*k), ref_weights(rows*k);
+    CHECK(cudaMemcpy(ids.data(), actual.ids.p, ids.size()*sizeof(int), cudaMemcpyDeviceToHost));
+    CHECK(cudaMemcpy(weights.data(), actual.weights.p, weights.size()*sizeof(float), cudaMemcpyDeviceToHost));
+    CHECK(cudaMemcpy(ref_ids.data(), reference.ids.p, ids.size()*sizeof(int), cudaMemcpyDeviceToHost));
+    CHECK(cudaMemcpy(ref_weights.data(), reference.weights.p, weights.size()*sizeof(float), cudaMemcpyDeviceToHost));
+    for (int r = 0; r < rows; ++r) {
+        const float* v = logits.data() + 256*r;
+        bool exact = prefill || (std::count_if(v, v+256, [](float x) { return x > -FLT_MAX; }) >= k &&
+                                  std::find(v, v+256, INFINITY) == v+256);
+        int order[256];
+        auto score = [&](int id) { return std::isnan(v[id]) ? -INFINITY : v[id]; };
+        if (!exact) {
+            std::iota(order, order+256, 0);
+            std::stable_sort(order, order+256, [&](int a, int b) { return score(a) > score(b); });
+        }
+        bool seen[256] = {};
+        double sum = 0;
+        for (int rank = 0; rank < k; ++rank) {
+            int i = r*k + rank;
+            int id = ids[i];
+            float w = weights[i];
+            bool ok = id >= 0 && id < 256 && !seen[id] && w >= 0 && std::isfinite(w);
+            if (exact) {
+                ok = ok && id == ref_ids[i] && std::bit_cast<unsigned>(w) == std::bit_cast<unsigned>(ref_weights[i]);
+            } else {
+                // Check mass relative to the winning expert before normalization.
+                float peak = score(order[0]);
+                float ratio = score(order[rank]) == peak ? 1.f : std::exp(score(order[rank]) - peak);
+                ok = ok && id == order[rank] && std::abs(w - weights[r*k]*ratio) < 2e-6f;
+            }
+            if (!ok) {
+                fprintf(stderr, "prefill=%d k=%d trial=%d row=%d rank=%d id=%d weight=%g expected ID=%d\n",
+                        prefill, k, trial, r, rank, id, w, exact ? ref_ids[i] : order[rank]);
+                std::exit(1);
+            }
+            seen[id] = true;
+            sum += w;
+        }
+        if (std::abs(sum - 1.) > 2e-5) {
+            fprintf(stderr, "router k=%d trial=%d row=%d weights sum to %g\n", k, trial, r, sum);
             std::exit(1);
         }
     }
@@ -159,11 +195,21 @@ void check_router(cudaStream_t stream) {
             else CHECK(cudaGraphLaunch(exec, stream));
             CHECK(cudaGetLastError());
             CHECK(cudaStreamSynchronize(stream));
-            compare("expert", original.ids, tuned.ids, k, trial);
-            compare("weight", original.weights, tuned.weights, k, trial);
+            check_outputs(v, tuned, original, k, trial);
+            if (k == 8) {
+                // Prefill normalizes twice. Compare its warp and block paths
+                // to each other, including their handling of invalid logits.
+                qwen4::moe_router_topk8_warp256_kernel<<<rows, 32, 0, stream>>>(
+                    logits.p, tuned.ids.p, tuned.weights.p, rows, k);
+                qwen4::moe_router_topk8_kernel<<<rows, 256, 0, stream>>>(
+                    nullptr, nullptr, original.ids.p, original.weights.p, rows, 0, 256, k, logits.p);
+                CHECK(cudaGetLastError());
+                CHECK(cudaStreamSynchronize(stream));
+                check_outputs(v, tuned, original, k, trial, true);
+            }
         }
         CHECK(cudaGraphExecDestroy(exec));
-        printf("router k=%d rows=%d eager + 2 changed-input graph replays IDs and FP32 weights EXACT\n", k, rows);
+        printf("router k=%d rows=%d eager + 2 changed-input graph replays ordinary rows EXACT, exceptional rows checked\n", k, rows);
     }
 }
 

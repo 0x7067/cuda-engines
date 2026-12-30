@@ -213,6 +213,21 @@ inline ToolSchemaMap extract_tool_schemas(const JsonValue* tools_arr) {
     return out;
 }
 
+enum class ToolMode { Disabled, Single, Parallel };
+
+// Use the same policy for the generation prompt and for parsing model output.
+inline ToolMode configure_tools(const JsonValue& request, std::vector<std::string>& tools_json,
+                                ToolSchemaMap& schemas) {
+    const auto* choice = request.get("tool_choice");
+    if (choice && choice->is_string() && choice->str_val == "none") return ToolMode::Disabled;
+    const auto* tools = request.get("tools");
+    schemas = extract_tool_schemas(tools);
+    if (schemas.empty()) return ToolMode::Disabled;
+    for (const auto& tool : tools->arr_val) tools_json.push_back(json_serialize(tool));
+    const auto* parallel = request.get("parallel_tool_calls");
+    return parallel && !parallel->as_bool(true) ? ToolMode::Single : ToolMode::Parallel;
+}
+
 struct ParsedToolCall {
     int index = 0;
     std::string id;
@@ -228,14 +243,18 @@ struct ToolStreamDelta {
 
 class QwenXmlToolParser {
 public:
-    QwenXmlToolParser(ToolSchemaMap schemas, std::string call_id_prefix)
-        : schemas_(std::move(schemas)), id_prefix_(std::move(call_id_prefix)) {}
+    QwenXmlToolParser(ToolSchemaMap schemas, std::string call_id_prefix, ToolMode mode = ToolMode::Parallel)
+        : schemas_(std::move(schemas)), id_prefix_(std::move(call_id_prefix)), mode_(mode) {}
 
     bool has_tool_calls() const { return !completed_calls_.empty(); }
     const std::vector<ParsedToolCall>& completed_calls() const { return completed_calls_; }
 
     ToolStreamDelta push(std::string_view piece) {
         ToolStreamDelta delta;
+        if (mode_ == ToolMode::Disabled) {
+            delta.content_delta.assign(piece);
+            return delta;
+        }
         if (trim_newline_ && !piece.empty()) {
             if (piece.front() == '\n') piece.remove_prefix(1);
             trim_newline_ = false;
@@ -253,9 +272,8 @@ public:
                     buf_.erase(0, pos + kOpen.size());
                     in_tool_call_ = true;
                     bare_fn_mode_ = false;
-                    emitted_open_ = false;
                     cur_block_.clear();
-                    cur_index_ = next_index_++;
+                    cur_index_ = static_cast<int>(completed_calls_.size());
                     continue;
                 }
                 if (fpos != std::string::npos) {
@@ -263,9 +281,8 @@ public:
                     buf_.erase(0, fpos);
                     in_tool_call_ = true;
                     bare_fn_mode_ = true;
-                    emitted_open_ = false;
                     cur_block_.clear();
-                    cur_index_ = next_index_++;
+                    cur_index_ = static_cast<int>(completed_calls_.size());
                     continue;
                 }
                 size_t keep = std::max(partial_tag_suffix_len(buf_, kOpen),
@@ -280,47 +297,15 @@ public:
                 cur_block_.append(buf_);
                 buf_.clear();
 
-                if (!emitted_open_) {
-                    size_t fn_pos = cur_block_.find("<function=");
-                    if (fn_pos != std::string::npos) {
-                        size_t fn_end = cur_block_.find('>', fn_pos + 10);
-                        if (fn_end != std::string::npos) {
-                            cur_name_ = clean_tag_name(cur_block_.substr(fn_pos + 10, fn_end - (fn_pos + 10)));
-                            if (!cur_name_.empty()) {
-                                emitted_open_ = true;
-                                ParsedToolCall opened;
-                                opened.index = cur_index_;
-                                opened.id = id_prefix_ + "_" + std::to_string(cur_index_);
-                                opened.name = cur_name_;
-                                delta.opened_calls.push_back(std::move(opened));
-                            }
-                        }
-                    }
-                }
-
                 std::string_view close_tag = bare_fn_mode_ ? std::string_view("</function>")
                                                            : std::string_view("</tool_call>");
                 size_t close_pos = cur_block_.find(close_tag);
                 if (close_pos != std::string::npos) {
-                    std::string body = cur_block_.substr(0, close_pos);
                     std::string rest = cur_block_.substr(close_pos + close_tag.size());
+                    complete_block(delta, cur_block_.substr(0, close_pos));
                     cur_block_.clear();
                     in_tool_call_ = false;
                     bare_fn_mode_ = false;
-
-                    ParsedToolCall tc = parse_block(cur_index_, body);
-                    if (!tc.name.empty()) {
-                        if (!emitted_open_) {
-                            ParsedToolCall opened = tc;
-                            opened.arguments_json.clear();
-                            delta.opened_calls.push_back(std::move(opened));
-                        }
-                        delta.arg_deltas.emplace_back(tc.index, tc.arguments_json);
-                        completed_calls_.push_back(std::move(tc));
-                    } else if (!emitted_open_) {
-                        // Malformed block with no valid tool name: fall back to text
-                        delta.content_delta += body;
-                    }
 
                     buf_ = std::move(rest);
                     // Trim single leading newline after </tool_call> or </function>
@@ -343,18 +328,7 @@ public:
             return delta;
         }
         // Unclosed <tool_call> / <function=...> at EOS: recover arguments if valid, else emit raw text
-        ParsedToolCall tc = parse_block(cur_index_, cur_block_);
-        if (!tc.name.empty()) {
-            if (!emitted_open_) {
-                ParsedToolCall opened = tc;
-                opened.arguments_json.clear();
-                delta.opened_calls.push_back(std::move(opened));
-            }
-            delta.arg_deltas.emplace_back(tc.index, tc.arguments_json);
-            completed_calls_.push_back(std::move(tc));
-        } else {
-            delta.content_delta = (bare_fn_mode_ ? "" : "<tool_call>") + cur_block_;
-        }
+        complete_block(delta, cur_block_, true);
         cur_block_.clear();
         in_tool_call_ = false;
         bare_fn_mode_ = false;
@@ -364,16 +338,39 @@ public:
 private:
     ToolSchemaMap schemas_;
     std::string id_prefix_;
+    ToolMode mode_;
     bool trim_newline_ = false;
     bool in_tool_call_ = false;
     bool bare_fn_mode_ = false;
-    bool emitted_open_ = false;
-    int next_index_ = 0;
     int cur_index_ = 0;
-    std::string cur_name_;
     std::string buf_;
     std::string cur_block_;
     std::vector<ParsedToolCall> completed_calls_;
+
+    bool can_call() const { return mode_ == ToolMode::Parallel || completed_calls_.empty(); }
+
+    void complete_block(ToolStreamDelta& delta, const std::string& body, bool at_end = false) {
+        if (!can_call()) return;
+        if (at_end && body.find("<function=") != std::string::npos &&
+            body.find("</function>") == std::string::npos) {
+            if (!bare_fn_mode_) delta.content_delta += "<tool_call>";
+            delta.content_delta += body;
+            return;
+        }
+        ParsedToolCall tc = parse_block(cur_index_, body);
+        if (tc.name.empty()) {
+            if (at_end && !bare_fn_mode_) delta.content_delta += "<tool_call>";
+            delta.content_delta += body;
+            return;
+        }
+        // Publish the header only when the arguments are ready. A token
+        // limit or stop marker may cut the function off at any byte.
+        ParsedToolCall opened = tc;
+        opened.arguments_json.clear();
+        delta.opened_calls.push_back(std::move(opened));
+        delta.arg_deltas.emplace_back(tc.index, tc.arguments_json);
+        completed_calls_.push_back(std::move(tc));
+    }
 
     static std::string clean_tag_name(std::string s) {
         size_t b = 0, e = s.size();

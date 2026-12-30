@@ -7,7 +7,7 @@
 int main(int argc, char** argv) {
     std::string tok_path = (argc > 1)
         ? argv[1]
-        : "/data/development/llama-serving/inkling-2-mini/vllm-ed40e7da625f594fc9c4990f5f66be24873c22d7/tokenizer.json";
+        : "/data/development/llama-serving/inkling-cuda/tokenizer.json";
 
     inkling::Tokenizer tok;
     assert(tok.load(tok_path));

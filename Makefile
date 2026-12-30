@@ -20,8 +20,8 @@ tests:
 qwen/build/tokenizer.o qwen4/build/tokenizer.o inkling/build/tokenizer.o: %/build/tokenizer.o: %/src/tokenizer.cpp %/src/tokenizer.hpp %/src/json.hpp common/bpe.hpp common/json.hpp common/tokenizer_json.hpp
 	$(MAKE) -C $* build/tokenizer.o
 
-qwen/build/test_tokenizers: common/test_tokenizers.cpp qwen/build/tokenizer.o qwen4/build/tokenizer.o inkling/build/tokenizer.o
-	$(CXX) -O3 -fno-math-errno -std=c++20 -Wall -Wextra $^ -o $@
+qwen/build/test_tokenizers: common/test_tokenizers.cpp common/utf8.hpp common/completion.hpp qwen/build/tokenizer.o qwen4/build/tokenizer.o inkling/build/tokenizer.o
+	$(CXX) -O3 -fno-math-errno -std=c++20 -Wall -Wextra $(filter %.cpp %.o,$^) -o $@
 
 # Guard against duplicating or directly indexing __constant__ WHT4 LUTs in kernels.
 check-static:
@@ -38,6 +38,7 @@ check: check-static tests
 	python3 -B qwen4/experiments/swift-gptq/test_heretic.py
 	python3 -B scripts/test_with_gpu.py
 	python3 -B scripts/test_compare_inkling.py
+	python3 -B scripts/test_reliability_campaign.py
 	python3 -B proofs/baselines/test_tune_attn_res.py
 	./qwen/build/test_golden
 	./qwen/build/test_parsers
@@ -514,6 +515,7 @@ check-nemochonk-proofs:
 
 check-nemochonk: CUDA_ROOT ?= $(shell awk '/^CUDA_ROOT *:=/{print $$3;exit}' qwen/Makefile)
 check-nemochonk:
+	bash nemochonk/test_fetch.sh
 	@set -eu; temp=$$(mktemp -d); trap 'rm -rf "$$temp"' EXIT; \
 	$(CXX) -std=c++20 -O2 -pthread nemochonk/test_slots.cpp -o "$$temp/slots"; "$$temp/slots"; \
 	for test in gather hc r4 edit; do \

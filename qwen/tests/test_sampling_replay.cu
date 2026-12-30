@@ -1,5 +1,6 @@
 #include "kernels.cuh"
 
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -20,6 +21,59 @@ template<class T> struct Device {
     Device& operator=(const Device&) = delete;
     ~Device() { cudaFree(data); }
 };
+
+void argmax_cases(int vocab) {
+    constexpr int rows = 6;
+    const size_t n = size_t(rows) * vocab;
+    Device<__nv_bfloat16> logits(n);
+    Device<float> values(rows * 256);
+    Device<int32_t> indices(rows * 256), picks(rows);
+    cudaStream_t stream;
+    check(cudaStreamCreate(&stream));
+    auto launch = [&] {
+        qwen::launch_argmax_bf16(logits.data, rows, vocab, picks.data, values.data, indices.data, stream);
+    };
+    cudaGraph_t graph;
+    cudaGraphExec_t exec;
+    check(cudaStreamBeginCapture(stream, cudaStreamCaptureModeGlobal));
+    launch();
+    check(cudaStreamEndCapture(stream, &graph));
+    check(cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0));
+    check(cudaGraphDestroy(graph));
+    for (int trial = 0; trial < 3; ++trial) {
+        std::vector<__nv_bfloat16> input(n, __float2bfloat16(NAN));
+        // A finite BF16 can be smaller than -1e38. Empty chunks must
+        // never beat it. Rows 1 and 2 have no usable logit.
+        const int last = vocab - 1 - trial;
+        input[last] = __float2bfloat16(-3.38e38f);
+        for (int i = 0; i < vocab; ++i) input[vocab + i] = __float2bfloat16(-INFINITY);
+        const float ties[] = {-2e38f, INFINITY, 7.0f};
+        for (int r = 3; r < rows; ++r) {
+            for (int id : {257 + trial, 511, last})
+                input[r * vocab + id] = __float2bfloat16(ties[r - 3]);
+            // Chunk zero wins only if the second reduction compares
+            // chunk order instead of the original vocabulary IDs.
+            if (vocab > 65536) input[r * vocab + 65536] = __float2bfloat16(ties[r - 3]);
+        }
+        check(cudaMemcpyAsync(logits.data, input.data(), n * sizeof(input[0]), cudaMemcpyHostToDevice, stream));
+        if (trial == 0) launch();
+        else check(cudaGraphLaunch(exec, stream));
+        int32_t actual[rows];
+        check(cudaMemcpyAsync(actual, picks.data, sizeof(actual), cudaMemcpyDeviceToHost, stream));
+        check(cudaStreamSynchronize(stream));
+        for (int r = 0; r < rows; ++r) {
+            int expected = r == 0 ? last : r < 3 ? 0 : 257 + trial;
+            if (actual[r] != expected) {
+                std::fprintf(stderr, "Argmax V=%d trial=%d row=%d got=%d expected=%d\n",
+                             vocab, trial, r, actual[r], expected);
+                std::exit(1);
+            }
+        }
+    }
+    check(cudaGraphExecDestroy(exec));
+    check(cudaStreamDestroy(stream));
+    std::printf("Argmax V=%d extreme BF16, ties and nonfinite eager + replay EXACT\n", vocab);
+}
 
 void replay(int rows, int vocab) {
     const size_t n = size_t(rows) * vocab;
@@ -95,6 +149,8 @@ void replay(int rows, int vocab) {
 } // namespace
 
 int main() {
+    argmax_cases(40960);
+    argmax_cases(248320);
     replay(1, 40960);
     replay(8, 248320);
 }

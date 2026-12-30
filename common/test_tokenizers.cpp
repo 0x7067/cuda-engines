@@ -5,6 +5,8 @@
 #include "../inkling/src/tokenizer.hpp"
 #include "bpe.hpp"
 #include "json.hpp"
+#include "completion.hpp"
+#include "utf8.hpp"
 
 #include <algorithm>
 #include <array>
@@ -67,7 +69,32 @@ void check(bool ok, const char* what) {
     if (!ok) throw std::runtime_error(what);
 }
 
+void utf8_cases() {
+    engines::Utf8Stream stream;
+    const std::string sample = "café 中文 👋";
+    for (size_t i = 0; i <= sample.size(); ++i) {
+        auto result = stream.push(sample.substr(0, i));
+        result += stream.push(sample.substr(i));
+        check(result == sample && stream.flush().empty(), "UTF-8 token split");
+    }
+    check(stream.push("x\xf0\x9f") == "x" && stream.flush() == "�" && stream.flush().empty(),
+          "generation ends inside a character");
+    check(stream.push("\xe2\x82").empty() && stream.push("A\x80") == "�A�",
+          "recover after an incomplete character");
+    check(stream.push("\xc0\x80\xe0\x80\x80") == "�����" &&
+          stream.push("\xed\xa0\x80") == "���" &&
+          stream.push("\xf4\x90\x80\x80") == "����", "invalid Unicode scalars");
+    check(stream.push("\xe2").empty(), "buffer leading byte");
+    stream.reset();
+    check(stream.push("hello") == "hello", "no pending bytes across requests");
+}
+
 void json_cases() {
+    auto limit = [](const char* json) { return engines::requested_tokens(engines::parse_json(json), 100); };
+    check(limit("{}") == 100 && limit(R"({"max_tokens":7,"max_completion_tokens":null})") == 7 &&
+          limit(R"({"max_tokens":7,"max_completion_tokens":3})") == 3 &&
+          limit(R"({"max_tokens":4294967296})") == std::numeric_limits<int>::max(),
+          "completion limit precedence and narrowing");
     // The general JSON reader still builds objects in order and retains duplicates.
     const auto root = engines::parse_json(
         R"({"a":[{},[],null,false,1.5,"\ud83d\udc4b"],"\u0061":2})");
@@ -248,6 +275,7 @@ int main(int argc, char** argv) try {
         return 2;
     }
     json_cases();
+    utf8_cases();
     signed_spans();
     test<qwen::Tokenizer>("qwen");
     test<qwen4::Tokenizer>("qwen4");

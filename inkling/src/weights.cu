@@ -846,6 +846,11 @@ __global__ void lora_merge_bf16_kernel(__nv_bfloat16* __restrict__ W,
 bool read_tensor_f32(const SafetensorsLoader& loader, const TensorMeta& meta, std::vector<float>& out) {
     size_t nelems = 1;
     for (int64_t d : meta.shape) nelems *= static_cast<size_t>(d);
+    const size_t width = meta.dtype == DType::F32 ? 4 : 2;
+    if (nelems == 0 || nelems > SIZE_MAX / width || meta.byte_size != nelems * width) {
+        std::fprintf(stderr, "[lora] Invalid tensor size for %s\n", meta.name.c_str());
+        return false;
+    }
     out.resize(nelems);
     if (meta.dtype == DType::F32) {
         return loader.read_tensor_bytes(meta, out.data());
@@ -883,6 +888,7 @@ bool InklingWeights::apply_lora(const std::string& lora_path, float scale_overri
 
     int cfg_r = 0;
     double cfg_alpha = 0.0;
+    bool has_alpha = false;
     bool use_rslora = false;
     if (fs::exists(cfg_path)) {
         std::ifstream ifs(cfg_path);
@@ -891,7 +897,16 @@ bool InklingWeights::apply_lora(const std::string& lora_path, float scale_overri
         try {
             qwen::JsonValue j = qwen::parse_json(ss.str());
             if (const auto* vr = j.get("r")) cfg_r = static_cast<int>(vr->as_int(0));
-            if (const auto* va = j.get("lora_alpha")) cfg_alpha = va->as_double(0.0);
+            if (const auto* va = j.get("lora_alpha"); va && va->is_number()) {
+                cfg_alpha = va->as_double();
+                has_alpha = true;
+            }
+            for (auto key : {"use_dora", "fan_in_fan_out", "lora_bias", "use_qalora", "alpha_pattern"}) {
+                if (const auto* opt = j.get(key); opt && (opt->as_bool(false) || !opt->obj_val.empty())) {
+                    std::fprintf(stderr, "[lora] Unsupported adapter option %s\n", key);
+                    return false;
+                }
+            }
             if (const auto* vrs = j.get("use_rslora")) use_rslora = vrs->as_bool(false);
         } catch (const std::exception& e) {
             std::fprintf(stderr, "[lora] Failed to parse %s: %s\n", cfg_path.c_str(), e.what());
@@ -899,19 +914,14 @@ bool InklingWeights::apply_lora(const std::string& lora_path, float scale_overri
         }
     }
 
-    float scale = scale_override;
-    if (scale <= 0.0f) {
-        if (cfg_r > 0 && cfg_alpha > 0.0) {
-            scale = static_cast<float>(use_rslora ? (cfg_alpha / std::sqrt(static_cast<double>(cfg_r)))
-                                                  : (cfg_alpha / static_cast<double>(cfg_r)));
-        } else {
-            scale = 1.0f;
-        }
-    }
-
     SafetensorsLoader loader;
-    if (!loader.open_single_file(sf_path.string())) {
-        std::fprintf(stderr, "[lora] Failed to open %s\n", sf_path.c_str());
+    try {
+        if (!loader.open_single_file(sf_path.string())) {
+            std::fprintf(stderr, "[lora] Failed to open %s\n", sf_path.c_str());
+            return false;
+        }
+    } catch (const std::exception& e) {
+        std::fprintf(stderr, "[lora] Invalid %s: %s\n", sf_path.c_str(), e.what());
         return false;
     }
 
@@ -929,9 +939,22 @@ bool InklingWeights::apply_lora(const std::string& lora_path, float scale_overri
         {"o_proj", InklingConfig::HIDDEN, InklingConfig::Q_DIM,  0,                                                   true},
     };
 
-    float* d_A = nullptr;
-    float* d_B = nullptr;
-    size_t cap_A = 0, cap_B = 0;
+    struct Buffer {
+        std::unique_ptr<float, decltype(&cudaFree)> data{nullptr, &cudaFree};
+        size_t capacity = 0;
+        bool upload(const std::vector<float>& values) {
+            size_t bytes = values.size() * sizeof(float);
+            if (bytes > capacity) {
+                data.reset();
+                float* ptr = nullptr;
+                if (cudaMalloc(&ptr, bytes) != cudaSuccess) return false;
+                data.reset(ptr);
+                capacity = bytes;
+            }
+            return cudaMemcpy(data.get(), values.data(), bytes, cudaMemcpyHostToDevice) == cudaSuccess;
+        }
+    };
+    Buffer d_A, d_B;
     std::vector<float> h_A, h_B;
     int merged_count = 0;
 
@@ -963,6 +986,7 @@ bool InklingWeights::apply_lora(const std::string& lora_path, float scale_overri
             const TensorMeta* mB = nullptr;
             if (!find_pair(i, pt.name, mA, mB)) continue;
             if (mA->shape.size() != 2 || mB->shape.size() != 2 ||
+                mA->shape[0] <= 0 || mA->shape[0] > INT32_MAX ||
                 mA->shape[1] != pt.K || mB->shape[0] != pt.M || mA->shape[0] != mB->shape[1]) {
                 std::fprintf(stderr, "[lora] Shape mismatch for L%d.%s: A=[%lld,%lld] B=[%lld,%lld] expected M=%d K=%d\n",
                              i, pt.name,
@@ -971,53 +995,43 @@ bool InklingWeights::apply_lora(const std::string& lora_path, float scale_overri
                              mB->shape.size() > 0 ? (long long)mB->shape[0] : -1LL,
                              mB->shape.size() > 1 ? (long long)mB->shape[1] : -1LL,
                              pt.M, pt.K);
-                if (d_A) cudaFree(d_A);
-                if (d_B) cudaFree(d_B);
                 return false;
             }
             int R = static_cast<int>(mA->shape[0]);
             if (!read_tensor_f32(loader, *mA, h_A) || !read_tensor_f32(loader, *mB, h_B)) {
-                if (d_A) cudaFree(d_A);
-                if (d_B) cudaFree(d_B);
                 return false;
             }
-            size_t bytes_A = h_A.size() * sizeof(float);
-            size_t bytes_B = h_B.size() * sizeof(float);
-            if (bytes_A > cap_A) {
-                if (d_A) cudaFree(d_A);
-                if (cudaMalloc(&d_A, bytes_A) != cudaSuccess) { if (d_B) cudaFree(d_B); return false; }
-                cap_A = bytes_A;
+            if (!d_A.upload(h_A) || !d_B.upload(h_B)) {
+                std::fprintf(stderr, "[lora] Upload failed for L%d.%s\n", i, pt.name);
+                return false;
             }
-            if (bytes_B > cap_B) {
-                if (d_B) cudaFree(d_B);
-                if (cudaMalloc(&d_B, bytes_B) != cudaSuccess) { if (d_A) cudaFree(d_A); return false; }
-                cap_B = bytes_B;
-            }
-            cudaMemcpy(d_A, h_A.data(), bytes_A, cudaMemcpyHostToDevice);
-            cudaMemcpy(d_B, h_B.data(), bytes_B, cudaMemcpyHostToDevice);
+            // PEFT may use different ranks per projection.
+            const double divisor = use_rslora ? std::sqrt(double(R)) : double(R);
+            const float scale = scale_override > 0 ? scale_override :
+                                has_alpha ? static_cast<float>(cfg_alpha / divisor) : 1.f;
+            if (!std::isfinite(scale)) return false;
 
             __nv_bfloat16* W_dst = pt.is_wo
                 ? layers[i].wo_ud
                 : (layers[i].qkvr_weight + pt.row_off * static_cast<size_t>(pt.K));
             size_t total = static_cast<size_t>(pt.M) * pt.K;
             int blocks = static_cast<int>((total + 255) / 256);
-            lora_merge_bf16_kernel<<<blocks, 256>>>(W_dst, d_B, d_A, pt.M, pt.K, R, scale);
+            lora_merge_bf16_kernel<<<blocks, 256>>>(W_dst, d_B.data.get(), d_A.data.get(), pt.M, pt.K, R, scale);
+            if (cudaGetLastError() != cudaSuccess) return false;
             ++merged_count;
         }
     }
 
-    cudaDeviceSynchronize();
-    if (d_A) cudaFree(d_A);
-    if (d_B) cudaFree(d_B);
-
-    if (merged_count == 0) {
-        std::fprintf(stderr, "[lora] No matching LoRA attention tensors found in %s\n", sf_path.c_str());
+    if (cudaDeviceSynchronize() != cudaSuccess) return false;
+    if (merged_count == 0 || 2 * size_t(merged_count) != loader.num_tensors()) {
+        std::fprintf(stderr, "[lora] Matched %d complete attention pairs among %zu tensors in %s\n",
+                     merged_count, loader.num_tensors(), sf_path.c_str());
         return false;
     }
 
     double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
-    std::fprintf(stderr, "[lora] Merged %d attention projections from %s (r=%d, alpha=%.1f, scale=%.4f) in %.1f ms\n",
-                 merged_count, sf_path.c_str(), cfg_r, cfg_alpha, scale, ms);
+    std::fprintf(stderr, "[lora] Merged %d attention projections from %s (r=%d, alpha=%.1f, scale_override=%.4f) in %.1f ms\n",
+                 merged_count, sf_path.c_str(), cfg_r, cfg_alpha, scale_override, ms);
     return true;
 }
 

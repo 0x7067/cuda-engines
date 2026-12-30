@@ -26,7 +26,7 @@ $(BUILD_DIR)/tokenizer.o: src/tokenizer.cpp src/tokenizer.hpp src/json.hpp ../co
 $(BUILD_DIR)/safetensors.o: src/safetensors.cpp src/safetensors.hpp src/json.hpp ../common/json.hpp | $(BUILD_DIR)
 	$(CXX) $(CXXFLAGS) -c $< -o $@
 
-$(BUILD_DIR)/http_server.o: src/http_server.cpp ../common/stream_writer.hpp ../common/http_clients.hpp src/http_server.hpp src/json.hpp ../common/json.hpp src/parsers.hpp src/model.hpp src/tokenizer.hpp src/vision.hpp | $(BUILD_DIR)
+$(BUILD_DIR)/http_server.o: src/http_server.cpp ../common/completion.hpp ../common/stream_writer.hpp ../common/http_clients.hpp src/http_server.hpp src/json.hpp ../common/json.hpp src/parsers.hpp ../common/qwen_parsers.hpp src/model.hpp src/tokenizer.hpp src/vision.hpp ../common/utf8.hpp | $(BUILD_DIR)
 	$(CXX) $(CXXFLAGS) -I$(CUDA_ROOT)/targets/x86_64-linux/include -c $< -o $@
 
 KERNEL_DEPS := src/kernels.cu src/kernels.cuh src/bf16_gemm.cuh ../common/bf16_tile.cuh src/weights.hpp src/gumbel.cuh src/nvfp4.cuh ../common/wht4.cuh ../common/paired_sum.cuh
@@ -46,7 +46,7 @@ $(BUILD_DIR)/weights.o: src/weights.cu ../common/arena_upload.hpp src/weights.hp
 $(BUILD_DIR)/model.o: src/model.cu src/model.hpp src/weights.hpp src/kernels.cuh src/dspark_verify.hpp src/tokenizer.hpp src/vision.hpp | $(BUILD_DIR)
 	$(NVCC) $(NVCCFLAGS) -c $< -o $@
 
-$(BUILD_DIR)/main.o: src/main.cpp src/model.hpp src/http_server.hpp src/tokenizer.hpp src/json.hpp ../common/json.hpp src/vision.hpp | $(BUILD_DIR)
+$(BUILD_DIR)/main.o: src/main.cpp src/parsers.hpp ../common/qwen_parsers.hpp ../common/utf8.hpp src/model.hpp src/http_server.hpp src/tokenizer.hpp src/json.hpp ../common/json.hpp src/vision.hpp | $(BUILD_DIR)
 	$(CXX) $(CXXFLAGS) -I$(CUDA_ROOT)/targets/x86_64-linux/include -c $< -o $@
 
 $(BUILD_DIR)/inkling-cuda: $(BUILD_DIR)/main.o $(BUILD_DIR)/model.o $(BUILD_DIR)/weights.o $(BUILD_DIR)/kernels.o $(BUILD_DIR)/vision.o $(BUILD_DIR)/safetensors.o $(BUILD_DIR)/tokenizer.o $(BUILD_DIR)/http_server.o | $(BUILD_DIR)
@@ -55,7 +55,7 @@ $(BUILD_DIR)/inkling-cuda: $(BUILD_DIR)/main.o $(BUILD_DIR)/model.o $(BUILD_DIR)
 $(BUILD_DIR)/test_tokenizer: tests/test_tokenizer.cpp $(BUILD_DIR)/tokenizer.o | $(BUILD_DIR)
 	$(CXX) $(CXXFLAGS) -Isrc $^ -o $@
 
-$(BUILD_DIR)/test_parsers: tests/test_parsers.cpp $(BUILD_DIR)/tokenizer.o src/parsers.hpp src/json.hpp ../common/json.hpp | $(BUILD_DIR)
+$(BUILD_DIR)/test_parsers: tests/test_parsers.cpp $(BUILD_DIR)/tokenizer.o src/parsers.hpp ../common/qwen_parsers.hpp src/json.hpp ../common/json.hpp ../common/utf8.hpp | $(BUILD_DIR)
 	$(CXX) $(CXXFLAGS) -Isrc $(filter %.cpp %.o,$^) -o $@
 
 $(BUILD_DIR)/test_loader: tests/test_loader.cpp $(BUILD_DIR)/safetensors.o | $(BUILD_DIR)
@@ -81,7 +81,7 @@ $(BUILD_DIR)/test_ibin: tests/test_ibin.cu src/weights.cu ../common/arena_upload
 
 # Exercise the real handlers with a stub model. The object tracks the
 # server's transitive headers and is intentionally excluded from linkage.
-$(BUILD_DIR)/test_http_errors: tests/test_http_errors.cpp ../common/http_clients.hpp $(BUILD_DIR)/http_server.o $(BUILD_DIR)/tokenizer.o
+$(BUILD_DIR)/test_http_errors: tests/test_http_errors.cpp ../common/http_clients.hpp $(BUILD_DIR)/http_server.o $(BUILD_DIR)/tokenizer.o ../common/utf8.hpp
 	$(CXX) $(CXXFLAGS) -I$(CUDA_ROOT)/targets/x86_64-linux/include $< $(BUILD_DIR)/tokenizer.o -o $@
 
 $(BUILD_DIR)/test_kernels: src/nvfp4.cuh

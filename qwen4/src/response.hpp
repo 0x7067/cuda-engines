@@ -8,8 +8,9 @@ namespace qwen4 {
 // and end-of-stream recovery. It chooses whether to accumulate or send them.
 class ChatResponse {
 public:
-    ChatResponse(std::vector<std::string> stops, bool thinking, ToolSchemaMap schemas, std::string id)
-        : stops_(std::move(stops)), reasoning_(thinking), tools_(std::move(schemas), std::move(id)) {}
+    ChatResponse(std::vector<std::string> stops, bool thinking, ToolSchemaMap schemas, std::string id,
+                 engines::ToolMode mode = engines::ToolMode::Parallel)
+        : stops_(std::move(stops)), reasoning_(thinking), tools_(std::move(schemas), std::move(id), mode) {}
 
     bool in_thinking() const { return reasoning_.in_thinking(); }
     const auto& calls() const { return tools_.completed_calls(); }

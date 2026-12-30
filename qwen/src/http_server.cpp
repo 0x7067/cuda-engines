@@ -1,3 +1,4 @@
+#include "../../common/completion.hpp"
 #include "http_server.hpp"
 #include "json.hpp"
 #include "parsers.hpp"
@@ -644,20 +645,9 @@ int run_http_server(QwenEngine& engine, const ServerConfig& cfg) {
                 }
             }
 
-            std::string tool_choice_mode = "auto";
-            if (const auto* tc_v = body.get("tool_choice")) {
-                if (tc_v->is_string()) tool_choice_mode = tc_v->str_val;
-            }
             ToolSchemaMap tool_schemas;
-            if (tool_choice_mode != "none") {
-                if (const auto* tools_v = body.get("tools"); tools_v && tools_v->is_array() && !tools_v->arr_val.empty()) {
-                    tool_schemas = extract_tool_schemas(tools_v);
-                    for (const auto& tj : tools_v->arr_val) {
-                        cf_opts.tools_json.push_back(json_serialize(tj));
-                    }
-                }
-            }
-            bool parse_tools = is_chat && !cf_opts.tools_json.empty();
+            const auto tool_mode = engines::configure_tools(body, cf_opts.tools_json, tool_schemas);
+            const bool parse_tools = is_chat && tool_mode != engines::ToolMode::Disabled;
 
             int remaining_image_tokens = engine.max_ctx();
             std::vector<PreprocessedImage> images;
@@ -665,8 +655,8 @@ int run_http_server(QwenEngine& engine, const ServerConfig& cfg) {
             if (is_chat) {
                 std::vector<ChatMessage> msgs;
                 const JsonValue& jmsgs = body.at("messages");
-                if (!jmsgs.is_array()) {
-                    throw std::runtime_error("Expected 'messages' to be an array");
+                if (!jmsgs.is_array() || jmsgs.arr_val.empty()) {
+                    throw std::runtime_error("Expected a non-empty 'messages' array");
                 }
                 for (const auto& jm : jmsgs.arr_val) {
                     if (!jm.is_object()) {
@@ -713,22 +703,20 @@ int run_http_server(QwenEngine& engine, const ServerConfig& cfg) {
             }
 
             if (!images.empty()) gp.images = &images;
-            int req_max_tok = cfg.default_max_tokens;
-            if (const auto* mt = body.get("max_tokens")) req_max_tok = static_cast<int>(mt->as_int(cfg.default_max_tokens));
-            else if (const auto* mct = body.get("max_completion_tokens")) req_max_tok = static_cast<int>(mct->as_int(cfg.default_max_tokens));
-
+            const int req_max_tok = engines::requested_tokens(body, cfg.default_max_tokens);
             std::vector<int32_t> prompt_toks = engine.tokenizer().encode(prompt_str, true);
-            if (static_cast<int>(prompt_toks.size()) >= engine.max_ctx()) {
+            if (prompt_toks.empty()) throw std::runtime_error("Prompt must not be empty");
+            if (prompt_toks.size() >= static_cast<size_t>(engine.max_ctx())) {
                 throw std::runtime_error("Prompt length exceeds max_model_len");
             }
-            gp.max_tokens = std::max(1, std::min(req_max_tok, engine.max_ctx() - static_cast<int>(prompt_toks.size()) - 1));
+            gp.max_tokens = std::max(1, std::min(req_max_tok, engine.max_ctx() - static_cast<int>(prompt_toks.size())));
 
             uint64_t rid = ++req_counter;
             long created = static_cast<long>(std::time(nullptr));
 
             StopSequenceFilter stop_filter(gp.stop_sequences);
             ReasoningStreamParser reason_parser(is_chat && cf_opts.enable_thinking);
-            QwenXmlToolParser tool_parser(std::move(tool_schemas), "call_" + std::to_string(rid));
+            QwenXmlToolParser tool_parser(std::move(tool_schemas), "call_" + std::to_string(rid), tool_mode);
 
             if (cancelled()) return;
             metrics.requests_waiting.fetch_add(1);
