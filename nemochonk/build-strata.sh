@@ -14,7 +14,7 @@ fi
 [[ $(git -C "$src" rev-parse HEAD) == "$rev" ]] || { echo 'Unexpected Strata revision' >&2; exit 1; }
 # Validate earlier patches without the packed overlay, whose hunks overlap
 # slots and SM86. Work on copies so a no-op build keeps Ninja timestamps.
-patches=(strata-r4 strata-serial strata-load strata-sm86-iq strata-slots strata-dsa strata-verify strata-packed strata-tc-trunk strata-packed-fast strata-packed-batch-mtp strata-edit)
+patches=(strata-r4 strata-serial strata-load strata-sm86-iq strata-slots strata-dsa strata-verify strata-packed strata-tc-trunk strata-packed-fast strata-packed-batch-mtp strata-edit strata-round strata-draft-fuse strata-mixer strata-proxy)
 (
     tmp=$(mktemp -d)
     trap 'find "$tmp" -depth -delete' EXIT

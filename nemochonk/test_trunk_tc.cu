@@ -172,7 +172,7 @@ static void check_gdp_in(uint64_t& seed) {
     CK(cudaDeviceSynchronize());
     std::vector<__nv_bfloat16> href((size_t)MAXM * ld_y), hgot((size_t)MAXM * ld_y);
     CK(cudaMemcpy(href.data(), dy1, href.size() * 2, cudaMemcpyDeviceToHost));
-    for (int M : {2, 3, 6, 8, 12, 16}) {
+    for (int M = 2; M <= MAXM; ++M) {
         CK(cudaMemset(dym, 0, (size_t)M * ld_y * 2));
         iqtrunk::try_launch_gdp_in_r4_tc(codes, raws, ns, dwd, nd, dwb, nb, dx, dxq, dxd, M, K, dym, nullptr);
         CK(cudaDeviceSynchronize());

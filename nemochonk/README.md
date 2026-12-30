@@ -38,10 +38,222 @@ full router width. The larger and pruned alternatives were not tested.
 
 ## RTX 3090 results
 
-Tested on 28–29 December 2026 on denguinho-server, one 24 GiB RTX 3090 at 300 W, PCIe 3.0 x16,
+Tested on 28–30 December 2026 on denguinho-server, one 24 GiB RTX 3090 at 300 W, PCIe 3.0 x16,
 Core i9-10850K, 61 GiB usable RAM and CUDA 13.2. The tests cover text
 with one request at a time unless marked as overlapping. They do not
 establish a quality ranking.
+
+### 30 December NCX measurements
+
+These tests used GSQ-RCO IQ2_XXS, elastic BF16 KV, 262,144 context,
+GPU-only experts, 11,611 hot slots and 128 scratch slots. The native server
+ran without prefix reuse or packed scheduling. Each comparison alternated
+the two paths in ABBA and BAAB order on one resident model.
+
+**Contended prefill.** A 32,768-token prompt and a short prompt generated
+8 and 32 greedy tokens respectively. All eight runs produced identical
+IDs for both clients. The scheduler already yielded after 16,384 rows.
+Sizing the workspace for that round kept more expert weights resident.
+
+| Median of four runs per path | Previous allocation | Round-sized allocation |
+|---|---:|---:|
+| Expert bytes restored at first yield | 2,600,681,472 | 1,869,127,680 |
+| Completed reload at first yield | 247 ms | 153 ms |
+| Short client first token | 4.583 s | 4.446 s |
+| Both requests complete | 9.298 s | 9.150 s |
+
+The timing build drained the copy stream after the reload on both paths.
+Normal serving only queues the dependency. Host compilation overlapped
+some rounds, so the byte counts are more reliable than the time difference.
+
+**Long retrieval.** With DMTP5 enabled, the native server returned both
+labels in order from a 260,259-token prompt. It yielded at 16,384 rows
+to one short request, then resumed with 32,768-row rounds. The short
+request received its first token at 4.67 s and matched all 64 serial
+greedy IDs. Both finished in 81.15 s. This was a single validation run
+with a different client mix from the HTTP retrieval with two concurrent
+code streams below.
+
+**Kernel measurements.** Fully unrolling the four W1 row pairs kept all
+six codecs at 40 registers per thread with zero spills. Summing synthetic
+graph replay times weighted by the GGUF layer counts gave 716 → 688 µs
+for one row and 2,547 → 2,488 µs for four rows. Explicit lookahead was
+slower and spilled for IQ1_M and IQ3_XXS.
+
+Combining the draft K/V projections and the residual addition with RMSNorm
+saved 5.9–6.7 µs per non-reused draft graph in matched replays. The
+anchor-reuse graph was flat. The first comparison with draft fusion alone
+showed no clear end-to-end gain.
+
+**Full-model decode.** The timing build used separate CUDA graph handles
+for the original and combined W1 and draft paths. Four prompts generated
+128 tokens four times per path and mode. All 96 outputs matched serial
+token IDs, including temperature 1 with seed 4242. The kernel improvements
+did not translate into higher end-to-end throughput.
+
+| Mode | Original tok/s | Combined tok/s |
+|---|---:|---:|
+| Serial greedy | 144.99 | 144.73 |
+| DMTP5 greedy | 222.22 | 222.03 |
+| DMTP5 temperature 1 | 205.05 | 205.02 |
+
+### Stage 5 verification on the RTX 3090
+
+Single-session speculative verification now shares decoded IQ weights
+when multiple rows select the same expert. The staged SM86 path uses the
+existing W1 and W2 kernels from packed verification. The R4 GDP grid
+also computes decay and beta in its first 24 blocks, saving one launch
+per GDP layer while preserving the BF16 projection's reduction order.
+
+In a new balanced comparison with the same settings as above, each
+variant generated 2,048 tokens per mode. The baseline includes the
+Stage 4 W1 and draft changes. All 96 outputs matched serial token IDs.
+
+| Mode | Baseline tok/s | Stage 5 tok/s | Change |
+|---|---:|---:|---:|
+| Serial greedy | 144.45 | 148.90 | +3.1% |
+| DMTP5 greedy | 223.20 | 234.07 | +4.9% |
+| DMTP5 temperature 1, seed 4242 | 206.59 | 218.94 | +6.0% |
+
+Median greedy verification times include the target forward pass,
+logits and token selection. The adaptive policy chose different windows
+on each path, so the per-width samples are descriptive.
+
+| Rows | Baseline ms | Stage 5 ms | Windows per path |
+|---:|---:|---:|---:|
+| 2 | 8.38 | 7.96 | 237 / 211 |
+| 3 | 9.52 | 8.95 | 257 / 271 |
+| 4 | 10.70 | 9.88 | 152 / 216 |
+| 5 | 12.00 | 10.74 | 68 / 46 |
+
+In separate greedy trials, sharing both IQ projections improved
+throughput by 5.4% and the GDP change alone improved it by 2.1%.
+These gains did not add linearly. Sharing only W1 fell 1.0% and
+coalescing BF16 activation loads fell 0.1%, so both trials were omitted.
+Some host compilation overlapped the comparisons.
+
+An instrumented run isolated IQ sharing with the original GDP grid.
+CUDA events measured elapsed time across the 28 routed layers with
+graphs and overlap enabled. At four rows, median W1 time including input
+preparation and grouping went from 2.48 to 2.33 ms. W2 went from 2.47 to
+2.16 ms. With sharing enabled the mixer branch totaled 7.78 ms at the
+median and the routed branch 7.20 ms. The two branches overlap, so
+their times cannot be added to predict throughput.
+
+The production binary measured 149.23 tok/s serial greedy, 233.69 tok/s
+DMTP5 greedy and 215.13 tok/s DMTP5 sampled in a separate run. All
+64 generations matched by prompt and sampling mode. Two- and three-client
+checks passed with and without cancellation. Packed verification matched
+all 262,144 logits for 768 rows at each of widths 1, 2 and 3.
+
+To repeat the production checks on the 3090 after building NCX, run
+`scripts/with-gpu bash nemochonk/bench-strata.sh gsq --paired` and then
+`scripts/with-gpu bash nemochonk/bench-strata.sh gsq --logits`.
+
+### Stage 6 GDP verification on the RTX 3090
+
+The GDP verifier now assigns one warp to each of the three keys and one
+to the query. Each block computes 24 of the 192 value channels, exactly
+the channels its eight output rows use. The R4 input projection for up to
+eight rows shares activation scales with warp shuffles. BF16 rounding,
+reduction order and committed state updates are unchanged.
+
+The matched test used the Stage 5 settings above, CUDA 13.2, a 300 W
+limit and one resident model. All 22.54 GiB of expert backing memory
+were pinned. Check for `GPU expert staging enabled` in the startup log.
+An earlier screening run had 0.36 GiB of pageable experts and used a
+different execution path. Its rates are excluded from this comparison.
+
+| Decode mode | Tokens per path | Stage 5 tok/s | Stage 6 tok/s | Change |
+|---|---:|---:|---:|---:|
+| Serial greedy | 2,048 | 148.31 | 148.66 | +0.23% |
+| DMTP5 greedy | 4,096 | 238.54 | 242.47 | +1.65% |
+| DMTP5 temperature 1, seed 4242 | 4,096 | 215.63 | 217.20 | +0.73% |
+
+All 160 generations matched the serial reference. Both speculative modes
+ran twice in opposite order around the serial comparison. Greedy gains
+were 2.59% and 0.72%. A slow baseline request affected the first pass.
+Using the median of the four timings per prompt and path in each pass
+gave **0.83%** greedy and **0.62%** sampled. Median greedy four-row
+verification fell from 9.821 to 9.782 ms across 291 and 290 windows.
+The adaptive policy can choose different windows on the same prompt.
+
+The separate production `--paired` run measured **150.05 tok/s** serial
+greedy, **235.16 tok/s** DMTP5 greedy and **214.99 tok/s** DMTP5 sampled.
+All eight prompt and sampling hashes matched the Stage 5 binary. These
+standalone runs do not establish a sampled speedup.
+Two- and three-client runs passed with and without cancellation.
+The separate packed `--logits` check used 11,455 hot slots and compared
+all 262,144 FP32 scores for each of 768 rows at widths 1, 2 and 3.
+Every score matched serial execution.
+
+CUDA 13.2 compiled the single-window verifier at 72 registers per thread
+and 2,176 bytes of shared memory per block, compared with 102 and 1,408.
+The packed verifier went from 108 to 77 registers. The R4 input kernel
+uses 94 registers through eight rows and 96 through sixteen. All four
+kernels compiled without spills. Whole-kernel disassembly of the single
+verifier counted 528 instruction slots including padding, down from 672,
+and 21 global loads, down from 43. These are static counts.
+
+### Stage 7 DMTP5 on the RTX 3090
+
+Each draft step returns a token and confidence to the CPU. The CPU
+chooses whether to continue and gathers the next embedding from host
+memory. Capturing the uploads and writing the result directly into
+pinned host memory saved 26 µs at the median for four-step drafts
+with a reused anchor. In two balanced passes the change measured
+−0.15% greedy and +0.03% sampled, so the transfer path stays unchanged.
+
+For sampled requests with GPU expert staging, the draft loop now uses
+the previous token's confidence bin to cap its estimate of the next
+step's acceptance probability. It still probes unseen window sizes.
+The target sampler, RNG and committed KV updates are unchanged.
+Each executed draft step still synchronizes after copying back the result.
+
+The matched measurements used GSQ-RCO IQ2_XXS, CUDA 13.2, a 300 W limit,
+elastic BF16 KV, a 262,144-token context, 11,611 hot slots and 128 scratch
+slots. All 22.54 GiB of expert backing memory were pinned. With packing
+and prefix reuse off, each run alternated ABBA and BAAB on one resident
+model for three passes over four prompts. Each path generated 6,144
+tokens per run at temperature 1 with seed 4242. All 192 generations
+matched serial token IDs.
+
+| Run | Stage 6 tok/s | Stage 7 tok/s | Draft steps before → after |
+|---|---:|---:|---:|
+| Host compilation in progress | 215.50 | 216.40 | 6,785 → 5,747 |
+| After compilation | 218.02 | 218.09 | 6,726 → 5,956 |
+
+Combined, the policy avoided **1,808 of 13,511 draft waits (13.4%)**.
+Draft time fell by 571 ms, but 229 extra verification cycles added
+264 ms of verification time. Total decode went from 216.75 to 217.24
+tok/s (+0.23%). Individual passes ranged from −1.77% to +1.44%.
+The edit prompt gained 4.90%, code gained 0.49%, JSON lost 1.52% and
+prose lost 2.20%. This demonstrates fewer host waits with no clear
+overall throughput gain.
+
+The separate production `--paired` run measured **150.04 tok/s** serial
+greedy, **235.37 tok/s** DMTP5 greedy and **217.78 tok/s** DMTP5 sampled
+over 2,048 tokens per path. All eight token hashes matched Stage 6.
+Two- and three-client checks passed with and without cancellation.
+With 11,455 hot slots, the packed check matched all 262,144 FP32 logits
+on each of 768 rows at widths 1, 2 and 3.
+
+**Rejected variants.** A specialized R4 rescorer scanned up to nine
+candidates per lane, used two warp ballots to find the valid prefix and
+computed softmax corrections in parallel with the original summation
+order. The full proxy head took 87.95 → 72.06 µs in synthetic graph
+replays. Token ID, row, logit and probability matched byte for byte
+in 96 cases. CUDA 13.2 compiled the rescorer at 40 versus 128 registers
+per thread and 13,952 versus 13,696 bytes of shared memory. Both had
+zero spills. Static instruction slots fell from 17,832 to 2,032, including
+paths that an R4 request never executes.
+
+Over 4,096 greedy tokens per path the rescorer saved 137 ms of drafting,
+but verification took 354 ms longer across 52 additional cycles. Both
+passes slowed down, from 240.00 to 238.11 tok/s overall. Combining it
+with the new stopping rule gave 214.52 → 219.18 tok/s sampled (+2.18%)
+and 240.54 → 239.14 tok/s greedy (−0.58%). The production build keeps
+the original rescorer and greedy policy.
 
 ### 256K and three active requests
 
@@ -457,7 +669,7 @@ fit in pinned RAM. The loader reads pinned experts in GGUF file order
 after assigning cache slots by routing prior. The measured native
 load time was 23.2 s before DMTP5 and frontend startup.
 
-Five patches handle SM86 execution and concurrency.
+These patches handle SM86 execution and concurrency.
 
 - `strata-packed.patch` adds continuous short-request batching. The
   fused GDP kernel reuses the single-row device function with the
@@ -483,8 +695,10 @@ Five patches handle SM86 execution and concurrency.
   selections share one copy. Overflow reads the mapped source directly.
   The CPU updates the LRU once per forward pass after all 28 routed
   layers finish. A two-kernel argmax covers the entire greedy verification
-  window. The BF16 RMS normalization and up projection fuse at widths
-  one through three. Over 28 layers the fused pair took 197, 211 and
+  window. With BF16 Tensor Cores enabled, multi-row verification
+  uses separate RMS normalization and up projection kernels. The earlier
+  path without Tensor Cores fuses widths one through three. Over 28
+  layers that fused pair took 197, 211 and
   236 µs versus 258, 243 and 250 µs separately on the 3090. Widths four
   and five regressed 4% and 10% in the same ABBA/BAAB graph test, so
   they keep the separate operations.
@@ -497,6 +711,22 @@ Five patches handle SM86 execution and concurrency.
   preceding tokens, up to 64 rows can use parallel radix selection
   across the key sequence when the existing scratch allocation fits.
   No additional GPU memory or launch settings are required.
+- `strata-round.patch` limits borrowed layer-major scratch when another
+  client is waiting. KV capacity and chunk boundaries stay unchanged.
+  The scheduler still checks for new arrivals before each round.
+- `strata-draft-fuse.patch` pairs K and V in one grid on the SM86 BF16
+  Tensor Core path. The fused residual kernel writes the BF16 sum and
+  uses that rounded value in the original 256-thread RMS reduction.
+  `test_draft_fuse.cu` checks all four outputs bitwise across 64 graph
+  replays, including cancellation and halfway rounding cases.
+- `strata-mixer.patch` shares normalized Q and K across the GDP verifier
+  block. `test_packed_gdp.cu` checks single and packed windows against
+  sequential decode and checks that verification leaves the convolution
+  history and recurrent state intact.
+- `strata-proxy.patch` adjusts the continuation estimate for sampled
+  requests with GPU expert staging. `test_batch_mtp.cu` compares the R4
+  result with the independent batched rescorer for full, tied and
+  masked inputs.
 
 When `nemochonk/build/strata-src` is present, `make check-nemochonk` also
 builds and runs `nemochonk/test_iq_sm86.cu` to verify bitwise parity

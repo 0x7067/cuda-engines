@@ -1,0 +1,64 @@
+diff --git a/engine/src/nemochonk/ncx/ncx_main.cu b/engine/src/nemochonk/ncx/ncx_main.cu
+--- a/engine/src/nemochonk/ncx/ncx_main.cu
++++ b/engine/src/nemochonk/ncx/ncx_main.cu
+@@ -811,7 +811,7 @@
+         return IDX_TILE;
+     }
+     void alloc_row_scratch(size_t T);
+-    int pp_begin(int n_tokens, int tmax, bool allow_super = false);  // returns the chunk size the caller should use for a prefill of n_tokens rows (Tmax when the borrow is not possible / not useful)
++    int pp_begin(int n_tokens, int tmax, bool allow_super = false, int round_cap = 0);  // returns the chunk size the caller should use for a prefill of n_tokens rows (Tmax when the borrow is not possible / not useful)
+     void pp_end();
+     void fetch_experts_batch(const int* gs, const int* slots, int count, cudaStream_t cs);
+     void fetch_prefill_readahead_gs(const int* gs, const int* slots, int count, cudaStream_t cs);
+@@ -3567,7 +3567,7 @@
+ 
+ // sp-pp-pool + Milestone 1 + P07/P15: borrow the row scratch + layer-major super-batch buffers + static ExpDesc staging plan
+ // from the coldest hot expert slots. Returns the per-chunk size C (Tmax when borrow is not possible / not useful).
+-int Engine::pp_begin(int n_tokens, int tmax, bool allow_super) {
++int Engine::pp_begin(int n_tokens, int tmax, bool allow_super, int round_cap) {
+     if (pp_on) return pp_T;
+     tmax = ncx::clamp_prefill_tmax(tmax, Tmax);
+     if (kv_elastic && pos + n_tokens <= max_ctx) {
+@@ -3636,6 +3636,9 @@
+             cand = std::max(T, ((cand / T) - 1) * T);
+         }
+     }
++    // A queued client limits this round. Keep the full KV reservation and
++    // chunk boundaries, but avoid evicting experts for unused staging rows.
++    if (round_cap > 0) super_T = std::max(T, std::min(super_T, round_cap));
+     const bool use_multi = (super_T > T);
+     const size_t lm_need = use_multi ? ((size_t)super_T * per_tok_lm + 4096) : (allow_super && lm_env ? zacc_s1_need : 0);
+     const size_t need = row_need + extra + (allow_super && lm_env ? tab_need : 0) + lm_need;
+diff --git a/engine/src/nemochonk/ncx/ncx_serve.inc b/engine/src/nemochonk/ncx/ncx_serve.inc
+--- a/engine/src/nemochonk/ncx/ncx_serve.inc
++++ b/engine/src/nemochonk/ncx/ncx_serve.inc
+@@ -1132,7 +1132,10 @@
+ #endif
+         const bool allow_super_serve = serve_super_env && !has_new_img_tokens && (pp_main_end - o) > tmax;
+         // P07/P15: pass allow_super=true ONLY when server super-batching can actually run (never waste ~1.96 GiB of hot experts on unused buffers).
+-        const int ppc = has_new_img_tokens ? tmax : e.pp_begin(pp_main_end - o, tmax, allow_super_serve);
++        constexpr int slice_rows = 16384;
++        auto contended = [&] { return multi && !job->rid.empty() && q.contended(); };
++        const int ppc = has_new_img_tokens ? tmax : e.pp_begin(pp_main_end - o, tmax, allow_super_serve,
++                                                               allow_super_serve && contended() ? slice_rows : 0);
+         auto publish_super_ckpt = [&](int pos_len, std::vector<uint8_t>&& blob, bool ck_mtp_ok, std::vector<uint16_t>&& ck_hprev) {
+             if (!prefix_cache || pos_len < 16 || live.size() < (size_t)pos_len) return;
+             std::vector<NcxImgSig> c_imgs;
+@@ -1165,7 +1168,7 @@
+                 std::vector<Engine::SuperChunk> rchunks;
+                 int cur = o;
+                 int round_tot = 0;
+-                const int round_cap = (multi && !job->rid.empty() && q.contended()) ? std::min(e.pp_super_T, 16384) : e.pp_super_T;
++                const int round_cap = contended() ? std::min(e.pp_super_T, slice_rows) : e.pp_super_T;
+                 while (cur < pp_main_end) {
+                     const int Tc = ncx::next_serve_prefill_chunk(cur, n, pre_tail, ppc, tmax, e.pp_on, e.Tcap, e.Tmax);
+                     if (Tc <= 0 || round_tot + Tc > round_cap || cur + Tc > pp_main_end) break;
+@@ -1284,7 +1287,7 @@
+                         report_prefill(o, nw);
+                     }
+                     if (stop_req()) { stopped = true; break; }
+-                    if (o < n && multi && !job->rid.empty() && q.contended()) { prefill_preempted = true; break; }
++                    if (o < n && contended()) { prefill_preempted = true; break; }
+                     continue;
+                 }
+             }

@@ -13,6 +13,20 @@ Native single-request decode with BF16 KV measured **207.21 tok/s** greedy
 and **189.56 tok/s** sampled. Three mixed native requests delivered
 **174.83 tok/s** combined. A 260,259-token retrieval completed in 87.18 s
 while two code streams finished in 14.43 s and 14.33 s from retrieval start.
+A [separate 32K contention test](nemochonk/README.md#30-december-ncx-measurements)
+reduced median expert reload time at the first yield from 247 to 153 ms
+by sizing prefill scratch for the scheduled round.
+[Stage 5 verification](nemochonk/README.md#stage-5-verification-on-the-rtx-3090)
+then raised single-request DMTP5 throughput from 223.20 to **234.07 tok/s**
+greedy and 206.59 to **218.94 tok/s** sampled in a matched comparison.
+In a [separate Stage 6 comparison](nemochonk/README.md#stage-6-gdp-verification-on-the-rtx-3090),
+sharing GDP verifier work raised greedy throughput from 238.54 to
+**242.47 tok/s** and sampled throughput from 215.63 to **217.20 tok/s**.
+All 160 generations matched serial decoding.
+[Stage 7](nemochonk/README.md#stage-7-dmtp5-on-the-rtx-3090) cut sampled
+draft waits by **13.4%**. Throughput was effectively flat at 216.75 versus
+217.24 tok/s across 12,288 tokens per path.
+
 For short requests, [opt-in continuous batching](nemochonk/THREE-SESSIONS.md)
 with the SM86 `cp.async` INT8/BF16 Tensor Core trunk, unified 40-layer CUDA
 graph, and batched DMTP5 reached **334.52 tok/s aggregate** (**368.77 tok/s**

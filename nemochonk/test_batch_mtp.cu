@@ -11,6 +11,7 @@
 #include <vector>
 
 #include "ncx_kernels.hpp"
+#include "ncx_iq_codec.cuh"
 
 #define CK(x) do { cudaError_t e = (x); if (e != cudaSuccess) { \
     std::fprintf(stderr, "CUDA error %s at %s:%d: %s\n", #x, __FILE__, __LINE__, cudaGetErrorString(e)); \
@@ -193,10 +194,12 @@ int main() {
     CK(cudaMalloc(&d_x, 3 * H * sizeof(__nv_bfloat16)));
     CK(cudaMalloc(&d_xrot, 3 * H * sizeof(float)));
     CK(cudaMalloc(&d_act, 3 * 96 * sizeof(ncx::MtpActBlk32)));
-    CK(cudaMalloc(&d_tm, 3 * TOT_TILES * sizeof(float)));
-    CK(cudaMalloc(&d_tz, 3 * TOT_TILES * sizeof(float)));
-    CK(cudaMalloc(&d_cval, 3 * TOT_TILES * 4 * sizeof(float)));
-    CK(cudaMalloc(&d_crow, 3 * TOT_TILES * 4 * sizeof(int32_t)));
+    constexpr int full_tiles = (32768 + 512) / 32;
+    static_assert(full_tiles >= 3 * TOT_TILES);
+    CK(cudaMalloc(&d_tm, full_tiles * sizeof(float)));
+    CK(cudaMalloc(&d_tz, full_tiles * sizeof(float)));
+    CK(cudaMalloc(&d_cval, full_tiles * 4 * sizeof(float)));
+    CK(cudaMalloc(&d_crow, full_tiles * 4 * sizeof(int32_t)));
     CK(cudaMalloc(&d_res_ref, 3 * sizeof(ncx::MtpProxyResult)));
     CK(cudaMalloc(&d_res_bat, 3 * sizeof(ncx::MtpProxyResult)));
     CK(cudaMalloc(&d_pb, sizeof(ncx::MtpProxyBatch)));
@@ -241,6 +244,54 @@ int main() {
         }
     }
 
+    // Compare all four result fields of the full R4 head with the independent
+    // batched rescorer. Repeated vocabulary IDs also exercise exact ties.
+    constexpr int rows = full_tiles * 32;
+    std::vector<uint8_t> weights(VOCAB * 12 * 144);
+    for (auto& byte : weights) byte = uint8_t(int(hrand(rng) * 256) + 128);
+    for (size_t off = 0; off < weights.size(); off += 144) {
+        const float scale = hrand(rng) * 0.002f;
+        std::memcpy(weights.data() + off, &scale, sizeof(scale));
+        for (int g = 0; g < 8; ++g) weights[off + 4 + g] = 1 + 2 * (weights[off + 4 + g] % 16);
+    }
+    uint8_t* raw;
+    int32_t *ids, *vocab;
+    uint4* codes;
+    __half2* scales;
+    CK(cudaMalloc(&raw, weights.size()));
+    CK(cudaMemcpy(raw, weights.data(), weights.size(), cudaMemcpyHostToDevice));
+    CK(cudaMalloc(&ids, rows * sizeof(int32_t)));
+    CK(cudaMalloc(&vocab, rows * sizeof(int32_t)));
+    CK(cudaMalloc(&codes, rows * 48 * sizeof(uint4)));
+    CK(cudaMalloc(&scales, rows * 48 * sizeof(__half2)));
+    std::vector<int32_t> tokens(rows);
+    for (int i = 0; i < rows; ++i) tokens[i] = i % VOCAB;
+    CK(cudaMemcpy(ids, tokens.data(), rows * sizeof(int32_t), cudaMemcpyHostToDevice));
+    ncx::MtpLmHeadView r4{};
+    r4.code = ncx::DC_R4_IQ3S_32;
+    r4.raw = raw;
+    ncx::launch_mtp_proxy_pack_rows(r4, nullptr, ids, rows, vocab, codes, scales, st);
+    ncx::MtpProxyBatch split{};
+    split.ctx_vocab[0] = vocab + 32768;
+    split.ctx_codes[0] = codes + 32768 * 48;
+    split.ctx_scales[0] = scales + 32768 * 48;
+    CK(cudaMemcpyAsync(d_pb, &split, sizeof(split), cudaMemcpyHostToDevice, st));
+    for (int active : {rows, 257, 17, 0}) {
+        if (active < rows) CK(cudaMemsetAsync(vocab + active, 0xff, (rows - active) * sizeof(int32_t), st));
+        ncx::launch_mtp_proxy_head(d_x, false, r4, vocab, codes, scales, full_tiles,
+                                   d_xrot, d_act, d_tm, d_tz, d_cval, d_crow, d_res_ref, st);
+        ncx::launch_mtp_proxy_head_batch(d_x, 1, false, r4, vocab, codes, scales, 1024, 16, d_pb,
+                                         d_xrot, d_act, d_tm, d_tz, d_cval, d_crow, d_res_bat, st);
+        CK(cudaStreamSynchronize(st));
+        ncx::MtpProxyResult single, batched;
+        CK(cudaMemcpy(&single, d_res_ref, sizeof(single), cudaMemcpyDeviceToHost));
+        CK(cudaMemcpy(&batched, d_res_bat, sizeof(batched), cudaMemcpyDeviceToHost));
+        if (std::memcmp(&single, &batched, sizeof(single)) != 0) {
+            std::fprintf(stderr, "FAIL: R4 proxy with %d active rows\n", active);
+            return 1;
+        }
+    }
+    std::puts("R4 draft token, row, logit and confidence EXACT across full, tied and masked rows");
     std::printf("Batched MTP (KV ring append, MQA ring, shared-base 2-bit proxy head N=1..3) EXACT\n");
     return 0;
 }

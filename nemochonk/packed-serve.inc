@@ -346,13 +346,11 @@ struct PackedServe {
         rows.upload_dsa(e);
         e.packed = &rows;
         e.record_hist = true;
-        ncx::set_iq_dedup(true);
         wait_commit();
         if (prof_step) CK(cudaEventRecord(pev[0], e.st));
         e.forward(input, n);
         if (prof_step) CK(cudaEventRecord(pev[1], e.st));
         const double t2 = prof_step ? now_s() : 0.0;
-        ncx::set_iq_dedup(false);
         e.record_hist = false;
         e.packed = nullptr;
         e.logits(0, n);

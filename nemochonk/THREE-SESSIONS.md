@@ -20,7 +20,7 @@ state, KV cache, draft history and sampling RNG.
 
 On SM86 (RTX 3090), the packed path combines:
 - Coalesced `cp.async.cg` SM86 INT8 Tensor Core trunk GEMM (`k_trunk_tc_sk`,
-  `k_trunk_tc_w4`, `k_gdp_in_r4_tc`, `k_gdp_db_strided` in [trunk-tc.cuh](trunk-tc.cuh))
+  `k_trunk_tc_w4`, `k_gdp_in_r4_tc`, `gdp_db_strided` in [trunk-tc.cuh](trunk-tc.cuh))
   and SM86 BF16 Tensor Core linear + fused latent RMSNorm-up (`k_bf16_tc`,
   `k_rmsnorm_up_fused_tc`), all with fixed `(N, K)` schedules so every row in
   `M = 1..16` is bit-identical to serial `M = 1`.
@@ -156,11 +156,12 @@ Enabling IQ expert deduplication within each speculative window improved
 aggregate throughput by **1.45%**. Both variants used
 the original [time-slicing scheduler](slots.hpp).
 Even the faster configuration would need another **2.82×** to reach 500.
-I left the serving defaults unchanged.
+This trial kept the defaults unchanged. The later [Stage 5 comparison](README.md#stage-5-verification-on-the-rtx-3090)
+led to enabling both IQ projections' deduplication for staged verification.
 
 | Native generation, three clients | Output tokens | Elapsed | End to end, tok/s | All three streaming, tok/s |
 |---|---:|---:|---:|---:|
-| A · current default | 6,144 | 35.139 s | 174.85 | 178.46 |
+| A · original default | 6,144 | 35.139 s | 174.85 | 178.46 |
 | B · deduplicate within each window | 6,144 | 34.638 s | 177.38 | 181.09 |
 
 Both paths used one resident model with separate CUDA graph caches and

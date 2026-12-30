@@ -155,7 +155,7 @@ index a52e4e6..3bac0ed 100644
 +// 4. SM86 Template-Specialized IQ Experts (shared-mem LUT, coalesced warp loads, pre-quantized z)
 +// ============================================================================
 +template <int CODE>
-+__global__ void __launch_bounds__(256) k_iq_w1_spec(
++__global__ void __launch_bounds__(256, 6) k_iq_w1_spec(
 +    const ExpDesc* __restrict__ tab, const int* __restrict__ ids, const int* __restrict__ pl,
 +    const int8_t* __restrict__ zq, const float2* __restrict__ zd,
 +    int K10, float clamp_scale, int8_t* __restrict__ aq) {
@@ -182,7 +182,7 @@ index a52e4e6..3bac0ed 100644
 +    __syncthreads();
 +
 +    const int r0 = chunk * 64 + warp * 8;
-+    #pragma unroll 1
++    #pragma unroll 4
 +    for (int r = 0; r < 8; r += 2) {
 +        const uint8_t* row0 = d.base + (size_t)(r0 + r + 0) * (size_t)(3 * SBB);
 +        const uint8_t* row1 = row0 + (size_t)(3 * SBB);

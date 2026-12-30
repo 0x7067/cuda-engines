@@ -1,0 +1,33 @@
+--- a/engine/src/nemochonk/ncx/ncx_spec2.inc
++++ b/engine/src/nemochonk/ncx/ncx_spec2.inc
+@@ -485,7 +485,7 @@
+ 
+ // Chained autoregressive Fast Partial-MTP drafting (depth 1..7) using CUDA Graphs, anchor reuse, and adaptive miss/cost gating.
+ // Commits Pass 1 cell (mpos advances by 1 if !anchor_ready); Depth 2..7 write tentative ring slots at mpos..mpos+5 without advancing mpos.
+-static void mtp_chain(Spec2& S, int y_cur, int rem, std::vector<int>& chain, std::vector<float>& probs) {
++static void mtp_chain(Spec2& S, int y_cur, int rem, bool sampled, std::vector<int>& chain, std::vector<float>& probs) {
+     Engine& e = S.e;
+     Engine::Mtp& m = e.mtp;
+     const int EOS = 2;
+@@ -517,7 +517,11 @@
+         // under-draft when marginal verify + step cost is small relative to total cycle time.
+         const double spent_ms = 1e3 * (now_s() - t_chain0);
+         const double r_cur = E_cur / (S.cost(d + 1) + spent_ms);
+-        const double r_next = (E_cur + run_cur * q_hi) / (S.cost(d + 2) + spent_ms + S.mtp_step_ms);
++        // Sampled matches benefit from a more conservative depth forecast.
++        // Use the previous bin as a forecast, retaining the fresh-width probe.
++        const double q_next = (sampled && e.cold)
++                              ? std::min(q_hi, S.mp_q(d, Spec2::prob_bin(probs.back()))) : q_hi;
++        const double r_next = (E_cur + run_cur * q_next) / (S.cost(d + 2) + spent_ms + S.mtp_step_ms);
+         const bool probe_sz = !S.fresh(d + 2) && (run_cur >= 0.45);
+         if (r_next <= r_cur && !probe_sz) break;
+         const double ts = now_s();
+@@ -577,7 +581,7 @@
+             std::vector<int> ch;
+             std::vector<float> pr;
+             const double t0 = now_s();
+-            mtp_chain(S, y_cur, budget, ch, pr);
++            mtp_chain(S, y_cur, budget, bool(sampler), ch, pr);
+             const double dt = 1e3 * (now_s() - t0);
+             S.mtp_draft_ms = 0.8 * S.mtp_draft_ms + 0.2 * dt;
+             mtp_cell_done = true;

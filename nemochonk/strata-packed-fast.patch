@@ -640,7 +640,7 @@
          if (!skip_wo) qlin(d.wo, d_dsa_o, T, d_mixer);
          return;
      }
-@@ -5272,14 +5304,19 @@
+@@ -5272,14 +5304,23 @@
      };
      auto moe_tail = [&](Layer& l, bool fr_) {
 -        // GGUF shortcut weights are prebaked. Only fuse the latent up
@@ -662,8 +662,12 @@
 +    }
      const bool stage = cold && dbgp == 0 && use_graph && acfg.graphs && T <= acfg.graph_max_t && T <= HIST_SLOTS &&
                         !prof && !tap_cb && !sub_cb && taps_dir.empty() && !pp_on;
++    // Both verification paths can share decoded IQ weights across rows.
++    // Width, history and packed layout already distinguish their graphs.
++    const bool reuse_iq = packed || (stage && record_hist && T >= 2);
++    if (reuse_iq) ncx::set_iq_dedup(true);
      if (stage) {
-@@ -5544,9 +5581,9 @@
+@@ -5544,9 +5585,9 @@
      const bool graphs = use_graph && acfg.graphs && T <= acfg.graph_max_t && (tier.full || direct_pin_ok) && (!peer || peer->use_direct(T)) && taps_dir.empty() && !prof;
      const int nl = (int)L.size();
      for (int i = 0; i < nl;) {
@@ -675,11 +679,12 @@
              const uint64_t key = (packed ? packed->key() : 0) + ((uint64_t)i * 1000 + (uint64_t)j) * 64 + (uint64_t)T * 2 + (record_hist ? 1u : 0u);
              cudaGraphExec_t ge = nullptr;
              for (auto& g : seg_graphs) if (g.first == key) ge = g.second;
-@@ -5674,7 +5711,10 @@
+@@ -5674,7 +5715,11 @@
      if (pf_pending) { CK(cudaStreamWaitEvent(st, ev_pfj, 0)); pf_pending = false; }
      if (use_wstep) flush_wstep(readout, final_norm, d_final_h, nullptr, nullptr, nullptr);
      else nc_wide_read_rmsnorm(d_streams, readout, final_norm, d_final_h, T, H, R, EPS, st, pack.is_gguf, nullptr);
 -    if (stage) finish_plans(T * TOPK);
++    if (reuse_iq) ncx::set_iq_dedup(false);
 +    if (stage) {
 +        if (packed) begin_plans(T * TOPK);
 +        else finish_plans(T * TOPK);

@@ -1,5 +1,5 @@
 // nemo-trunk-tc.cuh - SM86 coalesced-load cp.async INT8 Tensor Core trunk kernels (M=1..16)
-// for R4 (all 6 modes) and Q8_0 matrices, plus fused 6-way R4 GDP input with BF16 TC decay/beta.
+// for R4 (all 6 modes) and Q8_0 matrices, plus fused 6-way R4 GDP input with BF16 decay/beta.
 // Included inside namespace ncx::iqtrunk from ncx_iq_trunk.cuh.
 //
 // Invariants:
@@ -106,7 +106,7 @@ __device__ __forceinline__ void tc_load_16rows_sb_async(
 
 // Compute 16 weight rows x (8*NT) activation rows for 1 superblock (256 elems), reading
 // L1-resident xq and xd directly via __ldg (zero shared memory spent on activations!).
-template <int CODE, int NT>
+template <int CODE, int NT, bool Broadcast = false>
 __device__ __forceinline__ void tc_mma_sb_ldg(
     const uint8_t* sw, int g, int tig,
     const int8_t* __restrict__ xq, const float2* __restrict__ xd,
@@ -121,6 +121,25 @@ __device__ __forceinline__ void tc_mma_sb_ldg(
     const int k_base = sbi * 256;
     const int d_base = sbi * 8;
 
+    // For a single GDP tile, group g owns the two scales for subblock g.
+    // The eight subblocks share those registers across the warp.
+    float x0 = 0.f, x1 = 0.f;
+    if constexpr (Broadcast) {
+        static_assert(NT == 1 && (IS_R4_32 || IS_R4_16));
+        const int m = 2 * tig;
+        if (m < M) x0 = __ldg(&xd[(size_t)m * nb32 + d_base + g].x);
+        if (m + 1 < M) x1 = __ldg(&xd[(size_t)(m + 1) * nb32 + d_base + g].x);
+    }
+    auto scales = [&](int nt, int ib) {
+        if constexpr (Broadcast) {
+            const int src = 4 * ib + tig;
+            return make_float2(__shfl_sync(0xffffffffu, x0, src), __shfl_sync(0xffffffffu, x1, src));
+        } else {
+            const int m = nt * 8 + 2 * tig;
+            return make_float2(m < M ? __ldg(&xd[(size_t)m * nb32 + d_base + ib].x) : 0.f,
+                               m + 1 < M ? __ldg(&xd[(size_t)(m + 1) * nb32 + d_base + ib].x) : 0.f);
+        }
+    };
     if constexpr (IS_R4_32) {
         const float dA = *reinterpret_cast<const float*>(sbA);
         const float dB = *reinterpret_cast<const float*>(sbB);
@@ -128,7 +147,7 @@ __device__ __forceinline__ void tc_mma_sb_ldg(
         const uint32_t scA1 = *reinterpret_cast<const uint32_t*>(sbA + 8);
         const uint32_t scB0 = *reinterpret_cast<const uint32_t*>(sbB + 4);
         const uint32_t scB1 = *reinterpret_cast<const uint32_t*>(sbB + 8);
-        #pragma unroll 2
+        #pragma unroll (Broadcast ? 4 : 2)
         for (int ib = 0; ib < 8; ++ib) {
             const float dsA = dA * static_cast<float>(((ib < 4 ? scA0 : scA1) >> (8 * (ib & 3))) & 0xFFu);
             const float dsB = dB * static_cast<float>(((ib < 4 ? scB0 : scB1) >> (8 * (ib & 3))) & 0xFFu);
@@ -146,9 +165,7 @@ __device__ __forceinline__ void tc_mma_sb_ldg(
                 const uint32_t b1 = (mg < M) ? __ldg(reinterpret_cast<const uint32_t*>(xq + (size_t)mg * K + kb + 16)) : 0u;
                 int c[4] = {0, 0, 0, 0};
                 tc_mma_s8_m16n8k32(c, a0, a1, a2, a3, b0, b1);
-                const int m0 = nt * 8 + 2 * tig, m1 = m0 + 1;
-                const float dx0 = (m0 < M) ? __ldg(&xd[(size_t)m0 * nb32 + d_base + ib].x) : 0.0f;
-                const float dx1 = (m1 < M) ? __ldg(&xd[(size_t)m1 * nb32 + d_base + ib].x) : 0.0f;
+                const auto [dx0, dx1] = scales(nt, ib);
                 acc[nt][0] = fmaf(dsA * dx0, iq_i2f_fast(c[0]), acc[nt][0]);
                 acc[nt][1] = fmaf(dsA * dx1, iq_i2f_fast(c[1]), acc[nt][1]);
                 acc[nt][2] = fmaf(dsB * dx0, iq_i2f_fast(c[2]), acc[nt][2]);
@@ -162,7 +179,7 @@ __device__ __forceinline__ void tc_mma_sb_ldg(
         const uint32_t scA1 = *reinterpret_cast<const uint32_t*>(sbA + 8);
         const uint32_t scB0 = *reinterpret_cast<const uint32_t*>(sbB + 4);
         const uint32_t scB1 = *reinterpret_cast<const uint32_t*>(sbB + 8);
-        #pragma unroll 2
+        #pragma unroll (Broadcast ? 4 : 2)
         for (int ib = 0; ib < 8; ++ib) {
             const uint32_t scAb = ((ib < 4 ? scA0 : scA1) >> (8 * (ib & 3))) & 0xFFu;
             const uint32_t scBb = ((ib < 4 ? scB0 : scB1) >> (8 * (ib & 3))) & 0xFFu;
@@ -183,9 +200,7 @@ __device__ __forceinline__ void tc_mma_sb_ldg(
                 int cl[4] = {0, 0, 0, 0}, ch[4] = {0, 0, 0, 0};
                 tc_mma_s8_m16n8k16(cl, a0, a1, b0);
                 tc_mma_s8_m16n8k16(ch, a2, a3, b1);
-                const int m0 = nt * 8 + 2 * tig, m1 = m0 + 1;
-                const float dx0 = (m0 < M) ? __ldg(&xd[(size_t)m0 * nb32 + d_base + ib].x) : 0.0f;
-                const float dx1 = (m1 < M) ? __ldg(&xd[(size_t)m1 * nb32 + d_base + ib].x) : 0.0f;
+                const auto [dx0, dx1] = scales(nt, ib);
                 acc[nt][0] = fmaf(dA * dx0, iq_i2f_fast(sAlo * cl[0] + sAhi * ch[0]), acc[nt][0]);
                 acc[nt][1] = fmaf(dA * dx1, iq_i2f_fast(sAlo * cl[1] + sAhi * ch[1]), acc[nt][1]);
                 acc[nt][2] = fmaf(dB * dx0, iq_i2f_fast(sBlo * cl[2] + sBhi * ch[2]), acc[nt][2]);
@@ -211,9 +226,7 @@ __device__ __forceinline__ void tc_mma_sb_ldg(
                 const uint32_t b1 = (mg < M) ? __ldg(reinterpret_cast<const uint32_t*>(xq + (size_t)mg * K + kb + 16)) : 0u;
                 int c[4] = {0, 0, 0, 0};
                 tc_mma_s8_m16n8k32(c, a0, a1, a2, a3, b0, b1);
-                const int m0 = nt * 8 + 2 * tig, m1 = m0 + 1;
-                const float dx0 = (m0 < M) ? __ldg(&xd[(size_t)m0 * nb32 + d_base + ib].x) : 0.0f;
-                const float dx1 = (m1 < M) ? __ldg(&xd[(size_t)m1 * nb32 + d_base + ib].x) : 0.0f;
+                const auto [dx0, dx1] = scales(nt, ib);
                 acc[nt][0] = fmaf(dsA * dx0, iq_i2f_fast(c[0]), acc[nt][0]);
                 acc[nt][1] = fmaf(dsA * dx1, iq_i2f_fast(c[1]), acc[nt][1]);
                 acc[nt][2] = fmaf(dsB * dx0, iq_i2f_fast(c[2]), acc[nt][2]);
@@ -499,21 +512,67 @@ __device__ __forceinline__ void gdp_r4_sk_loop(
             tc_load_16rows_sb_async<CODE>(base, row_bytes, (size_t)nxt * 144u, lrow_base, lN, lane, s_w[wk][(step + 1) & 1]);
         if (nxt < nsb) tc_cp_async_wait<1>(); else tc_cp_async_wait<0>();
         __syncwarp();
-        tc_mma_sb_ldg<CODE, NT>(s_w[wk][step & 1], g, tig, xq, xd, M, K, nb32, sbi, acc);
+        tc_mma_sb_ldg<CODE, NT, NT == 1>(s_w[wk][step & 1], g, tig, xq, xd, M, K, nb32, sbi, acc);
         __syncwarp();
     }
 }
 
-// Fused 4-way R4 GDP input (Q, K, V, Gate = 18,432 rows -> 1,152 CTAs of 16 rows x WK=4):
-// - Zero straggler tail (decay + beta launch as a tiny 6-CTA BF16 TC kernel right behind via PDL!)
-// - switch(code) lifted completely outside the K loop (~76 regs, 0 spills, 3.2x faster!)
+// Each warp computes one BF16 decay or beta row in the original FFMA order.
+__device__ __forceinline__ void gdp_db_strided(
+    const __nv_bfloat16* __restrict__ wd, int nd,
+    const __nv_bfloat16* __restrict__ wb, int nb,
+    const __nv_bfloat16* __restrict__ x,
+    int M, int K, int col_off, int ld_y, __nv_bfloat16* __restrict__ dst) {
+    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+    const int idx = blockIdx.x * 4 + warp;
+    if (idx >= nd + nb) return;
+    const bool is_b = (idx >= nd);
+    const int r = is_b ? (idx - nd) : idx;
+    const __nv_bfloat16* wr = (is_b ? wb : wd) + (size_t)r * K;
+    const int g_row = col_off + idx;
+    for (int m_base = 0; m_base < M; m_base += 4) {
+        float acc_t[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        for (int c = lane * 4; c < K; c += 128) {
+            const uint2 wb4 = *reinterpret_cast<const uint2*>(wr + c);
+            const __nv_bfloat16* wp = reinterpret_cast<const __nv_bfloat16*>(&wb4);
+            const float wv0 = __bfloat162float(wp[0]), wv1 = __bfloat162float(wp[1]);
+            const float wv2 = __bfloat162float(wp[2]), wv3 = __bfloat162float(wp[3]);
+            #pragma unroll
+            for (int dm = 0; dm < 4; ++dm) {
+                const int m = m_base + dm;
+                if (m < M) {
+                    const uint2 xb = *reinterpret_cast<const uint2*>(x + (size_t)m * K + c);
+                    const __nv_bfloat16* xp = reinterpret_cast<const __nv_bfloat16*>(&xb);
+                    acc_t[dm] = fmaf(wv0, __bfloat162float(xp[0]), acc_t[dm]);
+                    acc_t[dm] = fmaf(wv1, __bfloat162float(xp[1]), acc_t[dm]);
+                    acc_t[dm] = fmaf(wv2, __bfloat162float(xp[2]), acc_t[dm]);
+                    acc_t[dm] = fmaf(wv3, __bfloat162float(xp[3]), acc_t[dm]);
+                }
+            }
+        }
+        #pragma unroll
+        for (int dm = 0; dm < 4; ++dm) {
+            const int m = m_base + dm;
+            if (m < M) {
+                float v = acc_t[dm];
+                #pragma unroll
+                for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
+                if (lane == 0) dst[(size_t)m * ld_y + g_row] = __float2bfloat16_rn(v);
+            }
+        }
+    }
+}
+
+// GDP input projection, four warps per CTA for all six matrices.
 template <int NT>
-__global__ void __launch_bounds__(128) k_gdp_in_r4_tc(
+__global__ void __launch_bounds__(128, 5) k_gdp_in_r4_tc(
     int c0, const uint8_t* __restrict__ r0, int n0,
     int c1, const uint8_t* __restrict__ r1, int n1,
     int c2, const uint8_t* __restrict__ r2, int n2,
     int c3, const uint8_t* __restrict__ r3, int n3,
-    int ld_y,
+    const __nv_bfloat16* __restrict__ wd, int nd,
+    const __nv_bfloat16* __restrict__ wb, int nb,
+    const __nv_bfloat16* __restrict__ x, int ld_y,
     const int8_t* __restrict__ xq, const float2* __restrict__ xd,
     int M, int K, __nv_bfloat16* __restrict__ dst) {
     ncpdl::trigger();
@@ -524,7 +583,13 @@ __global__ void __launch_bounds__(128) k_gdp_in_r4_tc(
     const int lane = tid & 31;
     const int g    = lane >> 2;
     const int tig  = lane & 3;
-    const int row_base = blockIdx.x * 16;
+    // Put the small BF16 projection first so it can overlap the R4 tiles.
+    const int db_blocks = (nd + nb + WK - 1) / WK;
+    if (blockIdx.x < db_blocks) {
+        gdp_db_strided(wd, nd, wb, nb, x, M, K, n0 + n1 + n2 + n3, ld_y, dst);
+        return;
+    }
+    const int row_base = (blockIdx.x - db_blocks) * 16;
     const int n01   = n0 + n1;
     const int n012  = n01 + n2;
 
@@ -590,54 +655,6 @@ __global__ void __launch_bounds__(128) k_gdp_in_r4_tc(
             if (m1 < M) {
                 dst[(size_t)m1 * ld_y + rowA] = __float2bfloat16_rn(v1);
                 dst[(size_t)m1 * ld_y + rowB] = __float2bfloat16_rn(v3);
-            }
-        }
-    }
-}
-
-// Fast 12-CTA BF16 decay + beta strided projection (1 row/warp, 100% bit-exact with M=1 across M=1..16).
-__global__ void __launch_bounds__(256) k_gdp_db_strided(
-    const __nv_bfloat16* __restrict__ wd, int nd,
-    const __nv_bfloat16* __restrict__ wb, int nb,
-    const __nv_bfloat16* __restrict__ x,
-    int M, int K, int col_off, int ld_y, __nv_bfloat16* __restrict__ dst) {
-    ncpdl::trigger();
-    ncpdl::wait();
-    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
-    const int idx = blockIdx.x * 8 + warp;
-    if (idx >= nd + nb) return;
-    const bool is_b = (idx >= nd);
-    const int r = is_b ? (idx - nd) : idx;
-    const __nv_bfloat16* wr = (is_b ? wb : wd) + (size_t)r * K;
-    const int g_row = col_off + idx;
-    for (int m_base = 0; m_base < M; m_base += 4) {
-        float acc_t[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-        for (int c = lane * 4; c < K; c += 128) {
-            const uint2 wb4 = *reinterpret_cast<const uint2*>(wr + c);
-            const __nv_bfloat16* wp = reinterpret_cast<const __nv_bfloat16*>(&wb4);
-            const float wv0 = __bfloat162float(wp[0]), wv1 = __bfloat162float(wp[1]);
-            const float wv2 = __bfloat162float(wp[2]), wv3 = __bfloat162float(wp[3]);
-            #pragma unroll
-            for (int dm = 0; dm < 4; ++dm) {
-                const int m = m_base + dm;
-                if (m < M) {
-                    const uint2 xb = *reinterpret_cast<const uint2*>(x + (size_t)m * K + c);
-                    const __nv_bfloat16* xp = reinterpret_cast<const __nv_bfloat16*>(&xb);
-                    acc_t[dm] = fmaf(wv0, __bfloat162float(xp[0]), acc_t[dm]);
-                    acc_t[dm] = fmaf(wv1, __bfloat162float(xp[1]), acc_t[dm]);
-                    acc_t[dm] = fmaf(wv2, __bfloat162float(xp[2]), acc_t[dm]);
-                    acc_t[dm] = fmaf(wv3, __bfloat162float(xp[3]), acc_t[dm]);
-                }
-            }
-        }
-        #pragma unroll
-        for (int dm = 0; dm < 4; ++dm) {
-            const int m = m_base + dm;
-            if (m < M) {
-                float v = acc_t[dm];
-                #pragma unroll
-                for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
-                if (lane == 0) dst[(size_t)m * ld_y + g_row] = __float2bfloat16_rn(v);
             }
         }
     }
@@ -712,19 +729,16 @@ inline bool try_launch_gdp_in_r4_tc(
     if (((ns[0] | ns[1] | ns[2] | ns[3]) & 15) != 0) return false;
     const int n0123 = ns[0] + ns[1] + ns[2] + ns[3];
     const int ld_y = n0123 + n_decay + n_beta;
-    const dim3 grid(n0123 / 16);
+    const dim3 grid(n0123 / 16 + (n_decay + n_beta + 3) / 4);
     if (M <= 8)
         ncpdl::launch(k_gdp_in_r4_tc<1>, grid, dim3(128), 0, st,
                       codes[0], raws[0], ns[0], codes[1], raws[1], ns[1],
                       codes[2], raws[2], ns[2], codes[3], raws[3], ns[3],
-                      ld_y, xq, xd, M, K, dst);
+                      w_decay, n_decay, w_beta, n_beta, x, ld_y, xq, xd, M, K, dst);
     else
         ncpdl::launch(k_gdp_in_r4_tc<2>, grid, dim3(128), 0, st,
                       codes[0], raws[0], ns[0], codes[1], raws[1], ns[1],
                       codes[2], raws[2], ns[2], codes[3], raws[3], ns[3],
-                      ld_y, xq, xd, M, K, dst);
-    const dim3 g_db((n_decay + n_beta + 7) / 8);
-    ncpdl::launch(k_gdp_db_strided, g_db, dim3(256), 0, st,
-                  w_decay, n_decay, w_beta, n_beta, x, M, K, n0123, ld_y, dst);
+                      w_decay, n_decay, w_beta, n_beta, x, ld_y, xq, xd, M, K, dst);
     return true;
 }

@@ -1,0 +1,165 @@
+diff --git a/engine/src/nemochonk/nc_kernels.cuh b/engine/src/nemochonk/nc_kernels.cuh
+--- a/engine/src/nemochonk/nc_kernels.cuh
++++ b/engine/src/nemochonk/nc_kernels.cuh
+@@ -52,6 +52,12 @@
+                    bool prebaked = false);
+ 
+ // ---- Norms, Activations, Elementwise & Fused Projection Splitters ----
++// Single-row DMTP5. Keep the rounded residual for the final three-way sum.
++void nc_add_rmsnorm_bf16(const __nv_bfloat16* a, const __nv_bfloat16* b, const __nv_bfloat16* w,
++                         __nv_bfloat16* residual, __nv_bfloat16* out, float eps, cudaStream_t stream);
++void nc_draft_kv_bf16(const __nv_bfloat16* in, const __nv_bfloat16* wk, const __nv_bfloat16* wv,
++                      __nv_bfloat16* k, __nv_bfloat16* v, cudaStream_t stream);
++
+ void nc_rmsnorm_bf16(const __nv_bfloat16* in, const __nv_bfloat16* w,
+                      __nv_bfloat16* out, int T, int H, float eps, cudaStream_t stream);
+ 
+diff --git a/engine/src/nemochonk/nc_kernels.cu b/engine/src/nemochonk/nc_kernels.cu
+--- a/engine/src/nemochonk/nc_kernels.cu
++++ b/engine/src/nemochonk/nc_kernels.cu
+@@ -473,6 +473,48 @@
+ // ============================================================================
+ // 2. RMSNorm, LayerNorm, ClampedReLU2, Elementwise & Fused Projection Splitters
+ // ============================================================================
++__device__ __forceinline__ float nc_rms_inv_256(float sumsq, int H, float eps, float* s_warp) {
++    const int tid = threadIdx.x;
++    sumsq = warp_reduce_sum(sumsq);
++    int lane = tid & 31;
++    int wid  = tid >> 5;
++    if (lane == 0) s_warp[wid] = sumsq;
++    __syncthreads();
++    float tot = (tid < 8) ? s_warp[tid] : 0.0f;
++    if (wid == 0) tot = warp_reduce_sum(tot);
++    if (tid == 0) s_warp[0] = rsqrtf(tot / (float)H + eps);
++    __syncthreads();
++    return s_warp[0];
++}
++
++__global__ void k_add_rmsnorm_bf16(const __nv_bfloat16* a, const __nv_bfloat16* b, const __nv_bfloat16* w,
++                                   __nv_bfloat16* residual, __nv_bfloat16* out, int width, float eps) {
++    constexpr int H = 3072;
++    __shared__ float s_warp[8];
++    float x[H / 256], sumsq = 0.f;
++    #pragma unroll
++    for (int j = 0; j < H / 256; ++j) {
++        const int h = threadIdx.x + 256 * j;
++        // Round as in k_add_bf16 before accumulating the norm.
++        const auto r = nc_f32_to_bf16_dev(nc_bf16_to_f32_dev(a[h]) + nc_bf16_to_f32_dev(b[h]));
++        residual[h] = r;
++        x[j] = nc_bf16_to_f32_dev(r);
++        sumsq = fmaf(x[j], x[j], sumsq);
++    }
++    // Keep the same runtime divisor as k_rmsnorm_tmpl under --use_fast_math.
++    const float inv = nc_rms_inv_256(sumsq, width, eps, s_warp);
++    #pragma unroll
++    for (int j = 0; j < H / 256; ++j) {
++        const int h = threadIdx.x + 256 * j;
++        out[h] = nc_f32_to_bf16_dev(x[j] * inv * nc_bf16_to_f32_dev(w[h]));
++    }
++}
++
++void nc_add_rmsnorm_bf16(const __nv_bfloat16* a, const __nv_bfloat16* b, const __nv_bfloat16* w,
++                         __nv_bfloat16* residual, __nv_bfloat16* out, float eps, cudaStream_t stream) {
++    k_add_rmsnorm_bf16<<<1, 256, 0, stream>>>(a, b, w, residual, out, 3072, eps);
++}
++
+ template <typename InT>
+ __global__ void k_rmsnorm_tmpl(const InT* __restrict__ in,
+                                const __nv_bfloat16* __restrict__ w,
+@@ -492,16 +534,7 @@
+         else x = row[h];
+         sumsq = fmaf(x, x, sumsq);
+     }
+-    sumsq = warp_reduce_sum(sumsq);
+-    int lane = tid & 31;
+-    int wid  = tid >> 5;
+-    if (lane == 0) s_warp[wid] = sumsq;
+-    __syncthreads();
+-    float tot = (tid < 8) ? s_warp[tid] : 0.0f;
+-    if (wid == 0) tot = warp_reduce_sum(tot);
+-    if (tid == 0) s_warp[0] = rsqrtf(tot / (float)H + eps);
+-    __syncthreads();
+-    float inv_rms = s_warp[0];
++    const float inv_rms = nc_rms_inv_256(sumsq, H, eps, s_warp);
+ 
+     __nv_bfloat16* dst = out + (int64_t)t * H;
+     for (int h = tid; h < H; h += blockDim.x) {
+@@ -1034,8 +1067,7 @@
+ // Coalesced SM86 BF16 Tensor Core linear (M=1..16): C[M, N] = A[M, K] * W[N, K]^T.
+ // Fixed WK per (N, K) guarantees 100% bit-exact row-invariance across M=1..16.
+ template <typename OutT, int NT, int WK>
+-__global__ void __launch_bounds__(32 * WK, 4)
+-k_bf16_tc(const __nv_bfloat16* __restrict__ A,
++__device__ __forceinline__ void bf16_tc_tile(const __nv_bfloat16* __restrict__ A,
+           const __nv_bfloat16* __restrict__ W,
+           OutT* __restrict__ C, int M, int N, int K) {
+     constexpr int KT = 64;
+@@ -1134,6 +1166,26 @@
+             }
+         }
+     }
++}
++
++template <typename OutT, int NT, int WK>
++__global__ void __launch_bounds__(32 * WK, 4)
++k_bf16_tc(const __nv_bfloat16* __restrict__ A,
++          const __nv_bfloat16* __restrict__ W,
++          OutT* __restrict__ C, int M, int N, int K) {
++    bf16_tc_tile<OutT, NT, WK>(A, W, C, M, N, K);
++}
++
++// K and V have the same shape and split-K reduction. Run both grids in one launch.
++__global__ void __launch_bounds__(256, 4)
++k_draft_kv_bf16(const __nv_bfloat16* in, const __nv_bfloat16* wk, const __nv_bfloat16* wv,
++                __nv_bfloat16* k, __nv_bfloat16* v) {
++    bf16_tc_tile<__nv_bfloat16, 1, 8>(in, blockIdx.y ? wv : wk, blockIdx.y ? v : k, 1, 256, 3072);
++}
++
++void nc_draft_kv_bf16(const __nv_bfloat16* in, const __nv_bfloat16* wk, const __nv_bfloat16* wv,
++                      __nv_bfloat16* k, __nv_bfloat16* v, cudaStream_t stream) {
++    k_draft_kv_bf16<<<dim3(16, 2), 256, 0, stream>>>(in, wk, wv, k, v);
+ }
+ 
+ template <typename OutT>
+diff --git a/engine/src/nemochonk/ncx/ncx_dmtp.inc b/engine/src/nemochonk/ncx/ncx_dmtp.inc
+--- a/engine/src/nemochonk/ncx/ncx_dmtp.inc
++++ b/engine/src/nemochonk/ncx/ncx_dmtp.inc
+@@ -408,6 +408,8 @@
+     const bool dual = m.mtp_dual_stream && (st2 != nullptr);
+     const bool qlin_dual_ok = dual && (ncx::gemv_dm_supported(H) || (use_fused && ncx::gemv_fused_supported(H)));
+ 
++    static_assert(H == 3072 && ATT_HD == 256);
++    const bool fuse = arch.sm == 86 && nc_bf16_tc_enabled();
+     if (!reuse_row) {
+         if (qlin_dual_ok) {
+             CK(cudaEventRecord(ev_fork, st));
+@@ -452,8 +454,12 @@
+ 
+     if (!reuse_row) {
+         nc_rmsnorm_bf16(u0_ptr, l.attn_norm, d_normed, 1, H, EPS, st);
+-        nc_bf16_linear(cb, d_normed, d.wk, d_dsa_k, 1, ATT_HD, H, st);
+-        nc_bf16_linear(cb, d_normed, d.wv, d_dsa_v, 1, ATT_HD, H, st);
++        if (fuse) {
++            nc_draft_kv_bf16(d_normed, d.wk, d.wv, d_dsa_k, d_dsa_v, st);
++        } else {
++            nc_bf16_linear(cb, d_normed, d.wk, d_dsa_k, 1, ATT_HD, H, st);
++            nc_bf16_linear(cb, d_normed, d.wv, d_dsa_v, 1, ATT_HD, H, st);
++        }
+         ncx::launch_mtp_kv_ring_append(d_dsa_k, d_dsa_v, m.kc_i8, m.vc_i8, m.ks_f32, m.vs_f32,
+                                        m.d_ring_meta, 0, 1, m.W_mtp, st);
+     }
+@@ -461,8 +467,12 @@
+     ncx::launch_mtp_mqa_ring(d_dsa_q, m.kc_i8, m.vc_i8, m.ks_f32, m.vs_f32,
+                              m.d_ring_meta, 0, 0, 1, m.W_mtp, 16, d_split_o, d_split_ml, d_dsa_o, st);
+     qlin(d.wo, d_dsa_o, 1, d_mixer);
+-    nc_add_bf16(u0_ptr, d_mixer, m.u1, H, st);
+-    nc_rmsnorm_bf16(m.u1, l.ffn_norm, d_ffn_in, 1, H, EPS, st);
++    if (fuse) {
++        nc_add_rmsnorm_bf16(u0_ptr, d_mixer, l.ffn_norm, m.u1, d_ffn_in, EPS, st);
++    } else {
++        nc_add_bf16(u0_ptr, d_mixer, m.u1, H, st);
++        nc_rmsnorm_bf16(m.u1, l.ffn_norm, d_ffn_in, 1, H, EPS, st);
++    }
+     qlin(l.sh_w1, d_ffn_in, 1, d_shared_inter);
+     qlin_act(l.sh_w2, d_shared_inter, 1, d_shared_out);
+ 

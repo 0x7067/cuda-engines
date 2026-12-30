@@ -539,17 +539,22 @@ check-nemochonk:
 	        "$$@" --use_fast_math -c "$$src/nc_kquant_kernels.cu" -o "$$temp/quant.o"; \
 	        quant_obj="$$temp/quant.o"; \
 	    fi; \
-	    for test in dsa argmax rms_up stage packed_gdp packed_fast; do \
+	    for test in dsa argmax rms_up draft_fuse stage packed_fast; do \
 	        "$$@" nemochonk/test_$$test.cu "$$core_obj" "$$quant_obj" -lcublas -o "$$temp/$$test"; \
 	        "$$temp/$$test"; \
 	    done; \
 	    ncx_kobj=nemochonk/build/strata-86/CMakeFiles/ncx.dir/ncx/ncx_kernels.cu.o; \
-	    if [ ! -f "$$ncx_kobj" ] || [ "$$src/ncx/ncx_kernels.cu" -nt "$$ncx_kobj" ] || [ "$$src/ncx/ncx_kernels.hpp" -nt "$$ncx_kobj" ]; then \
-	        "$$@" --use_fast_math -c "$$src/ncx/ncx_kernels.cu" -o "$$temp/ncx_kernels.o"; \
-	        ncx_kobj="$$temp/ncx_kernels.o"; \
-	    fi; \
-	    "$$@" nemochonk/test_batch_mtp.cu "$$ncx_kobj" "$$core_obj" "$$quant_obj" -lcublas -o "$$temp/batch_mtp"; \
-	    "$$temp/batch_mtp"; \
+	    for dep in ncx_kernels.cu ncx_kernels.hpp ncx_gdp_prefill.cuh nemo-trunk-tc.cuh ncx_mtp_kernels.cuh; do \
+	        if [ ! -f "$$ncx_kobj" ] || [ "$$src/ncx/$$dep" -nt "$$ncx_kobj" ]; then \
+	            "$$@" -c "$$src/ncx/ncx_kernels.cu" -o "$$temp/ncx_kernels.o"; \
+	            ncx_kobj="$$temp/ncx_kernels.o"; \
+	            break; \
+	        fi; \
+	    done; \
+	    for test in packed_gdp batch_mtp; do \
+	        "$$@" nemochonk/test_$$test.cu "$$ncx_kobj" "$$core_obj" "$$quant_obj" -lcublas -o "$$temp/$$test"; \
+	        "$$temp/$$test"; \
+	    done; \
 	fi
 
 .PHONY: nemochonk-strata

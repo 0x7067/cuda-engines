@@ -1,0 +1,142 @@
+--- a/engine/src/nemochonk/ncx/ncx_gdp_prefill.cuh
++++ b/engine/src/nemochonk/ncx/ncx_gdp_prefill.cuh
+@@ -1159,35 +1159,32 @@
+     const int lane = tid & 31;
+     const int dv0 = by * 8 + wid * 2;
+ 
+-    __shared__ __align__(16) __nv_bfloat16 s_q[128];
+-    __shared__ __align__(16) __nv_bfloat16 s_k[384];
+-    __shared__ __align__(16) __nv_bfloat16 s_v[192];
+-
+-    const int qc = h * 128 + tid;
+-    const float4 qw = ld_bf16x4(desc.conv_w + (size_t)qc * 4);
+-    const __nv_bfloat16* qst = desc.q_conv + (size_t)qc * 3;
+-    float qs0 = bf2f_u(qst[0]), qs1 = bf2f_u(qst[1]), qs2 = bf2f_u(qst[2]);
+-
+-    float4 kw[3];
+-    float ks0[3], ks1[3], ks2[3];
++    // Each warp prepares a different 128-wide vector. K0, K1, K2 and Q
++    // are all rounded to BF16 before the 32-lane normalization.
++    __shared__ float4 vec[4][32];
++    __shared__ __nv_bfloat16 s_v[24];
++    const bool query = wid == 3;
++    const int first = (query ? h : h * 3 + wid) * 128 + lane * 4;
++    const int col = (query ? Q_OFF : K_OFF) + first;
++    const __nv_bfloat16* hist = (query ? desc.q_conv : desc.k_conv) + first * 3;
++    const float4 a = ld_bf16x4(hist), b = ld_bf16x4(hist + 4), c = ld_bf16x4(hist + 8);
++    // Four channels, three consecutive history samples per channel.
++    float hist0[4] = {a.x, a.w, b.z, c.y};
++    float hist1[4] = {a.y, b.x, b.w, c.z};
++    float hist2[4] = {a.z, b.y, c.x, c.w};
++    float4 weight[4];
+     #pragma unroll
+-    for (int u = 0; u < 3; ++u) {
+-        const int kc = (h * 3 + u) * 128 + tid;
+-        kw[u] = ld_bf16x4(desc.conv_w + (size_t)(K_OFF + kc) * 4);
+-        const __nv_bfloat16* kst = desc.k_conv + (size_t)kc * 3;
+-        ks0[u] = bf2f_u(kst[0]); ks1[u] = bf2f_u(kst[1]); ks2[u] = bf2f_u(kst[2]);
+-    }
+-
+-    float4 vw[3];
+-    float vs0[3], vs1[3], vs2[3];
+-    if (tid < 64) {
+-        #pragma unroll
+-        for (int u = 0; u < 3; ++u) {
+-            const int vc = (h * 3 + u) * 64 + tid;
+-            vw[u] = ld_bf16x4(desc.conv_w + (size_t)(V_OFF + vc) * 4);
+-            const __nv_bfloat16* vst = desc.v_conv + (size_t)vc * 3;
+-            vs0[u] = bf2f_u(vst[0]); vs1[u] = bf2f_u(vst[1]); vs2[u] = bf2f_u(vst[2]);
+-        }
++    for (int i = 0; i < 4; ++i)
++        weight[i] = ld_bf16x4(desc.conv_w + (col + i) * 4);
++
++    // This CTA owns eight V rows for each of the three sub-heads.
++    const int vc = (h * 3 + (tid >> 3)) * 64 + by * 8 + (tid & 7);
++    float4 vw;
++    float vs0, vs1, vs2;
++    if (tid < 24) {
++        vw = ld_bf16x4(desc.conv_w + (V_OFF + vc) * 4);
++        const __nv_bfloat16* vst = desc.v_conv + vc * 3;
++        vs0 = bf2f_u(vst[0]); vs1 = bf2f_u(vst[1]); vs2 = bf2f_u(vst[2]);
+     }
+ 
+     const float4* head_state4 = reinterpret_cast<const float4*>(desc.ssm + (size_t)h * 64 * 128);
+@@ -1201,28 +1198,24 @@
+     for (int t = 0; t < T; ++t) {
+         const __nv_bfloat16* row = desc.ver_fused + (size_t)t * FUSED_STRIDE;
+ 
+-        const float qx = bf2f_u(row[Q_OFF + qc]);
+-        const float qy = fmaf(qs0, qw.x, fmaf(qs1, qw.y, fmaf(qs2, qw.z, qx * qw.w)));
+-        s_q[tid] = f2bf_u(fm_silu(qy));
+-        qs0 = qs1; qs1 = qs2; qs2 = qx;
+-
+-        #pragma unroll
+-        for (int u = 0; u < 3; ++u) {
+-            const int kc = (h * 3 + u) * 128 + tid;
+-            const float kx = bf2f_u(row[K_OFF + kc]);
+-            const float ky = fmaf(ks0[u], kw[u].x, fmaf(ks1[u], kw[u].y, fmaf(ks2[u], kw[u].z, kx * kw[u].w)));
+-            s_k[u * 128 + tid] = f2bf_u(fm_silu(ky));
+-            ks0[u] = ks1[u]; ks1[u] = ks2[u]; ks2[u] = kx;
+-        }
+-        if (tid < 64) {
+-            #pragma unroll
+-            for (int u = 0; u < 3; ++u) {
+-                const int vc = (h * 3 + u) * 64 + tid;
+-                const float vx = bf2f_u(row[V_OFF + vc]);
+-                const float vy = fmaf(vs0[u], vw[u].x, fmaf(vs1[u], vw[u].y, fmaf(vs2[u], vw[u].z, vx * vw[u].w)));
+-                s_v[u * 64 + tid] = f2bf_u(fm_silu(vy));
+-                vs0[u] = vs1[u]; vs1[u] = vs2[u]; vs2[u] = vx;
+-            }
++        const float4 input = ld_bf16x4(row + col);
++        const float x[4] = {input.x, input.y, input.z, input.w};
++        float y[4];
++        #pragma unroll
++        for (int i = 0; i < 4; ++i) {
++            const float4 w = weight[i];
++            const float conv = fmaf(hist0[i], w.x, fmaf(hist1[i], w.y, fmaf(hist2[i], w.z, x[i] * w.w)));
++            y[i] = bf2f_u(f2bf_u(fm_silu(conv)));
++            hist0[i] = hist1[i]; hist1[i] = hist2[i]; hist2[i] = x[i];
++        }
++        const float inv = fm_rsqrtf(wsum32(y[0] * y[0] + y[1] * y[1] + y[2] * y[2] + y[3] * y[3]) + 1e-6f);
++        const float mul = query ? inv * q_scale : inv;
++        vec[wid][lane] = make_float4(y[0] * mul, y[1] * mul, y[2] * mul, y[3] * mul);
++        if (tid < 24) {
++            const float vx = bf2f_u(row[V_OFF + vc]);
++            const float vy = fmaf(vs0, vw.x, fmaf(vs1, vw.y, fmaf(vs2, vw.z, vx * vw.w)));
++            s_v[tid] = f2bf_u(fm_silu(vy));
++            vs0 = vs1; vs1 = vs2; vs2 = vx;
+         }
+         __syncthreads();
+ 
+@@ -1233,15 +1226,14 @@
+ 
+         #pragma unroll
+         for (int u = 0; u < 3; ++u) {
+-            const float4 kv = ld_bf16x4(s_k + u * 128 + lane * 4);
+-            const float kinv = fm_rsqrtf(wsum32(kv.x * kv.x + kv.y * kv.y + kv.z * kv.z + kv.w * kv.w) + 1e-6f);
+-            const float kx = kv.x * kinv, ky = kv.y * kinv, kz = kv.z * kinv, kw_ = kv.w * kinv;
++            const float4 kv = vec[u][lane];
++            const float kx = kv.x, ky = kv.y, kz = kv.z, kw_ = kv.w;
+ 
+             const float kv0 = wsum32(s0.x * kx + s0.y * ky + s0.z * kz + s0.w * kw_);
+             const float kv1 = wsum32(s1.x * kx + s1.y * ky + s1.z * kz + s1.w * kw_);
+             const float beta_f = fm_sigmoid(bf2f_u(row[B_OFF + h * 3 + u]));
+-            const float v0 = bf2f_u(s_v[u * 64 + dv0]);
+-            const float v1 = bf2f_u(s_v[u * 64 + dv0 + 1]);
++            const float v0 = bf2f_u(s_v[u * 8 + wid * 2]);
++            const float v1 = bf2f_u(s_v[u * 8 + wid * 2 + 1]);
+             const float d0 = (v0 - kv0) * beta_f;
+             const float d1 = (v1 - kv1) * beta_f;
+ 
+@@ -1249,9 +1241,8 @@
+             s1.x = fmaf(d1, kx, s1.x); s1.y = fmaf(d1, ky, s1.y); s1.z = fmaf(d1, kz, s1.z); s1.w = fmaf(d1, kw_, s1.w);
+         }
+ 
+-        const float4 qv = ld_bf16x4(s_q + lane * 4);
+-        const float qinv = fm_rsqrtf(wsum32(qv.x * qv.x + qv.y * qv.y + qv.z * qv.z + qv.w * qv.w) + 1e-6f) * q_scale;
+-        const float qx_ = qv.x * qinv, qy_ = qv.y * qinv, qz_ = qv.z * qinv, qw_ = qv.w * qinv;
++        const float4 qv = vec[3][lane];
++        const float qx_ = qv.x, qy_ = qv.y, qz_ = qv.z, qw_ = qv.w;
+         const float o0 = wsum32(s0.x * qx_ + s0.y * qy_ + s0.z * qz_ + s0.w * qw_);
+         const float o1 = wsum32(s1.x * qx_ + s1.y * qy_ + s1.z * qz_ + s1.w * qw_);
+         if (lane == 0) {
