@@ -17,10 +17,24 @@ namespace qwen4 {
 // GPU compaction may deliver candidates in any order or overflow and
 // fall back to all V scores. Both cases must use the same tie order,
 // filtering, and RNG consumption. The ordinary path uses stack scratch.
+static inline int sample_top_k(const SamplingParams& p, int V) {
+    return (p.temperature <= 1e-5f)
+        ? 1
+        : ((p.top_k > 0 && p.top_k < V) ? p.top_k : std::min(V, 256));
+}
+
+static inline int sample_top_k_fetch(const SamplingParams& p, int V) {
+    int k = sample_top_k(p, V);
+    if (p.ban_token >= 0 && k < V) ++k;
+    return k;
+}
+
 static int32_t finish_candidates(const SamplingParams& p, uint64_t& rng_state, int n, int k,
                                  const float* logits, const int32_t* ids, int* order, float* probs) {
     auto id = [&](int i) { return ids ? ids[i] : i; };
-    auto value = [&](int i) { return std::isnan(logits[i]) ? -INFINITY : logits[i]; };
+    auto value = [&](int i) {
+        return (std::isnan(logits[i]) || (p.ban_token >= 0 && id(i) == p.ban_token)) ? -INFINITY : logits[i];
+    };
     auto better = [&](int a, int b) {
         float va = value(a), vb = value(b);
         return va != vb ? va > vb : id(a) < id(b);
@@ -31,6 +45,8 @@ static int32_t finish_candidates(const SamplingParams& p, uint64_t& rng_state, i
         for (int i = 1; i < n; ++i) if (better(i, best)) best = i;
         return value(best) == -INFINITY ? 0 : id(best);
     }
+
+    if (k > n) k = n;
 
     std::iota(order, order + n, 0);
     if (k < n) std::nth_element(order, order + k, order + n, better);
@@ -1227,7 +1243,8 @@ int32_t Qwen4Model::finish_sample_from_host_buf(
     const std::vector<int32_t>& gen_history, uint64_t& rng_state, int row) {
     const auto& buf = h_sample_buf_[row];
     const int V = w_->vocab_size;
-    if (buf.total_cand > GpuSampleCandBuf::MAX_CAND || buf.cand_count < k) {
+    const int min_cand = (p.ban_token >= 0 && k < V) ? (k + 1) : k;
+    if (buf.total_cand > GpuSampleCandBuf::MAX_CAND || buf.cand_count < min_cand) {
         std::vector<uint16_t> tmp(V);
         const auto read = cudaMemcpyAsync(tmp.data(), d_logits_ + size_t(row) * V,
                                           tmp.size() * sizeof(uint16_t), cudaMemcpyDeviceToHost, stream_);
@@ -1247,10 +1264,9 @@ int32_t Qwen4Model::sample_last_logits_gpu(
     const int V = w_->vocab_size;
     const bool use_pen = !gen_history.empty() &&
         ((p.repetition_penalty != 1.0f && p.repetition_penalty > 0.0f) || p.presence_penalty != 0.0f);
-    const int k = (p.temperature <= 1e-5f)
-        ? 1
-        : ((p.top_k > 0 && p.top_k < V) ? p.top_k : std::min(V, 256));
-    if (k > 256) {
+    const int k = sample_top_k(p, V);
+    const int k_fetch = sample_top_k_fetch(p, V);
+    if (k_fetch > 256) {
         std::vector<uint16_t> tmp(V);
         cudaMemcpyAsync(tmp.data(), d_logits_, static_cast<size_t>(V) * 2, cudaMemcpyDeviceToHost, stream_);
         cudaStreamSynchronize(stream_);
@@ -1260,7 +1276,7 @@ int32_t Qwen4Model::sample_last_logits_gpu(
     }
 
     launch_sample_candidates_bf16(
-        d_logits_, use_pen ? d_seen_mask_ : nullptr, V, k,
+        d_logits_, use_pen ? d_seen_mask_ : nullptr, V, k_fetch,
         p.repetition_penalty, p.presence_penalty,
         d_sample_hist_, d_sample_meta_, d_sample_buf_, stream_);
     cudaMemcpyAsync(h_sample_buf_, d_sample_buf_, sizeof(GpuSampleCandBuf), cudaMemcpyDeviceToHost, stream_);
@@ -1272,10 +1288,9 @@ int32_t Qwen4Model::forward_token_and_sample(
     int32_t token, const SamplingParams& sp,
     const std::vector<int32_t>& gen_history, uint64_t& rng_state) {
     const int V = w_->vocab_size;
-    const int k = (sp.temperature <= 1e-5f)
-        ? 1
-        : ((sp.top_k > 0 && sp.top_k < V) ? sp.top_k : std::min(V, 256));
-    if (k > 256) {
+    const int k = sample_top_k(sp, V);
+    const int k_fetch = sample_top_k_fetch(sp, V);
+    if (k_fetch > 256) {
         if (forward_tokens(&token, 1, nullptr) < 0) return -1;
         return sample_last_logits_gpu(sp, gen_history, rng_state);
     }
@@ -1283,7 +1298,7 @@ int32_t Qwen4Model::forward_token_and_sample(
     if (!ensure_paged_blocks(state_.cur_pos + 1)) return -1;
     const bool use_pen = !gen_history.empty() &&
         ((sp.repetition_penalty != 1.0f && sp.repetition_penalty > 0.0f) || sp.presence_penalty != 0.0f);
-    GpuSampleParams gsp{k, use_pen ? 1 : 0, sp.repetition_penalty, sp.presence_penalty};
+    GpuSampleParams gsp{k_fetch, use_pen ? 1 : 0, sp.repetition_penalty, sp.presence_penalty};
     cudaMemcpyAsync(d_tok_ids_, &token, sizeof(int32_t), cudaMemcpyHostToDevice, stream_);
     int32_t cur_pos_val = state_.cur_pos;
     cudaMemcpyAsync(d_cur_pos_, &cur_pos_val, sizeof(int32_t), cudaMemcpyHostToDevice, stream_);
@@ -2031,14 +2046,14 @@ std::vector<int32_t> Qwen4Model::verify_draft_tokens_impl(
             launch_argmax_bf16(d_logits_ + size_t(j) * V, V, d_argmax_batch_ + j, stream_);
         read = cudaMemcpyAsync(greedy, d_argmax_batch_, T * sizeof(int32_t), cudaMemcpyDeviceToHost, stream_);
     } else {
-        k = sp->temperature <= 1e-5f ? 1 :
-            (sp->top_k > 0 && sp->top_k < V ? sp->top_k : std::min(V, 256));
+        k = sample_top_k(*sp, V);
+        const int k_fetch = sample_top_k_fetch(*sp, V);
         penalties = (sp->repetition_penalty != 1.0f && sp->repetition_penalty > 0.0f) ||
                     sp->presence_penalty != 0.0f;
         // Only the CPU fallback for requests with penalties needs the history.
         if (penalties && gen_history) history = *gen_history;
-        if (k <= 256) {
-            params = {k, int(penalties), sp->repetition_penalty, sp->presence_penalty};
+        if (k_fetch <= 256) {
+            params = {k_fetch, int(penalties), sp->repetition_penalty, sp->presence_penalty};
             if (cudaMemcpyAsync(d_sample_params_, &params, sizeof(params), cudaMemcpyHostToDevice, stream_) != cudaSuccess ||
                 (penalties && cudaMemcpyAsync(d_verify_seen_, d_seen_mask_, V, cudaMemcpyDeviceToDevice, stream_) != cudaSuccess))
                 return failed();
@@ -2065,7 +2080,7 @@ std::vector<int32_t> Qwen4Model::verify_draft_tokens_impl(
     for (int j = 0; j < T; ++j) {
         int32_t pred;
         if (!sp) pred = greedy[j];
-        else if (k <= 256) pred = finish_sample_from_host_buf(*sp, k, history, step_rng, j);
+        else if (sample_top_k_fetch(*sp, V) <= 256) pred = finish_sample_from_host_buf(*sp, k, history, step_rng, j);
         else {
             std::vector<float> row(V);
             for (int v = 0; v < V; ++v)
@@ -2588,15 +2603,15 @@ bool Qwen4Model::forward_batch_verify(BatchVerifyRequest* reqs, int B) {
             }
         } else {
             const SamplingParams& sp = *r.sp;
-            int k = sp.temperature <= 1e-5f ? 1 :
-                    (sp.top_k > 0 && sp.top_k < V ? sp.top_k : std::min(V, 256));
+            int k = sample_top_k(sp, V);
+            int k_fetch = sample_top_k_fetch(sp, V);
             bool penalties = (sp.repetition_penalty != 1.0f && sp.repetition_penalty > 0.0f) ||
                              sp.presence_penalty != 0.0f;
             k_arr[b] = k;
             pen_arr[b] = penalties;
             if (penalties && r.gen_history) histories[b] = *r.gen_history;
-            if (k <= 256) {
-                GpuSampleParams params{k, int(penalties), sp.repetition_penalty, sp.presence_penalty};
+            if (k_fetch <= 256) {
+                GpuSampleParams params{k_fetch, int(penalties), sp.repetition_penalty, sp.presence_penalty};
                 if (cudaMemcpyAsync(m->d_sample_params_, &params, sizeof(params), cudaMemcpyHostToDevice, s) != cudaSuccess ||
                     (penalties && cudaMemcpyAsync(m->d_verify_seen_, m->d_seen_mask_, V, cudaMemcpyDeviceToDevice, s) != cudaSuccess)) {
                     cudaStreamSynchronize(s);
@@ -2637,7 +2652,7 @@ bool Qwen4Model::forward_batch_verify(BatchVerifyRequest* reqs, int B) {
             int32_t pred;
             if (!r.sp) {
                 pred = greedy_host[b][j];
-            } else if (k_arr[b] <= 256) {
+            } else if (sample_top_k_fetch(*r.sp, V) <= 256) {
                 pred = m->finish_sample_from_host_buf(*r.sp, k_arr[b], histories[b], step_rng, j);
             } else {
                 std::vector<float> row(V);

@@ -553,6 +553,124 @@ private:
     bool discard_ = false;
 };
 
+struct ConversationTail {
+    bool last_assistant_empty_think = false;
+    int repeat_streak = 0;
+    const ChatMessage* repeated_assistant = nullptr;
+};
+
+std::string_view trim_ascii_ws(std::string_view s) {
+    while (!s.empty() && std::isspace(static_cast<unsigned char>(s.front()))) s.remove_prefix(1);
+    while (!s.empty() && std::isspace(static_cast<unsigned char>(s.back()))) s.remove_suffix(1);
+    return s;
+}
+
+bool same_assistant_action(const ChatMessage& a, const ChatMessage& b) {
+    if (trim_ascii_ws(a.content) != trim_ascii_ws(b.content)) return false;
+    if (a.tool_calls.size() != b.tool_calls.size()) return false;
+    for (size_t i = 0; i < a.tool_calls.size(); ++i) {
+        if (a.tool_calls[i].name != b.tool_calls[i].name ||
+            a.tool_calls[i].arguments_json != b.tool_calls[i].arguments_json) {
+            return false;
+        }
+    }
+    return true;
+}
+
+// Inspect the conversation tail for two loop triggers:
+// 1. Empty <think></think> history on the latest assistant turn (which drags
+//    adaptive-thinking checkpoints into emitting </think> at token 0).
+// 2. Consecutive identical assistant turns separated only by tool results
+//    (cross-turn tool-call loops that per-turn penalties cannot see).
+ConversationTail analyze_conversation_tail(const std::vector<ChatMessage>& messages) {
+    ConversationTail out;
+    for (size_t i = messages.size(); i-- > 0;) {
+        if (messages[i].role == "assistant") {
+            out.last_assistant_empty_think = trim_ascii_ws(messages[i].reasoning_content).empty();
+            break;
+        }
+    }
+    const ChatMessage* latest = nullptr;
+    for (size_t i = messages.size(); i-- > 0;) {
+        const auto& m = messages[i];
+        if (m.role == "tool") continue;
+        if (m.role != "assistant") break;
+        if (trim_ascii_ws(m.content).empty() && m.tool_calls.empty()) continue;
+        if (!latest) {
+            latest = &m;
+            out.repeat_streak = 1;
+        } else if (same_assistant_action(*latest, m)) {
+            ++out.repeat_streak;
+        } else {
+            break;
+        }
+    }
+    if (out.repeat_streak >= 2) out.repeated_assistant = latest;
+    return out;
+}
+
+// Encode the visible body (content + tool_calls) of a repeated assistant turn
+// and return a safe token index inside the body/argument where banning the
+// exact repeated token breaks verbatim copying without corrupting XML tags.
+std::vector<int32_t> encode_repeated_body(const Tokenizer& tok, const ChatMessage& m, size_t& ban_pos) {
+    ban_pos = std::string::npos;
+    std::vector<int32_t> out;
+    auto append = [&](const std::string& text, bool allow_special) {
+        if (text.empty()) return;
+        auto ids = tok.encode(text, allow_special);
+        out.insert(out.end(), ids.begin(), ids.end());
+    };
+    const std::string trimmed = std::string(trim_ascii_ws(m.content));
+    append(trimmed, false);
+    if (!trimmed.empty() && m.tool_calls.empty() && out.size() >= 8) {
+        ban_pos = std::min<size_t>(out.size() / 2, 12);
+    }
+    for (const auto& tc : m.tool_calls) {
+        append("<tool_call>\n", true);
+        std::string body = "<function=" + tc.name + ">\n";
+        size_t first_val_byte = std::string::npos;
+        size_t first_val_end = std::string::npos;
+        if (!tc.arguments_json.empty()) {
+            try {
+                JsonValue args = parse_json(tc.arguments_json);
+                if (args.is_object()) {
+                    for (const auto& kv : args.obj_val) {
+                        body += "<parameter=" + kv.first + ">\n";
+                        size_t vs = body.size();
+                        if (kv.second.is_string()) body += kv.second.str_val;
+                        else body += json_serialize(kv.second);
+                        size_t ve = body.size();
+                        if (first_val_byte == std::string::npos && ve > vs) {
+                            first_val_byte = vs;
+                            first_val_end = ve;
+                        }
+                        body += "\n</parameter>\n";
+                    }
+                } else {
+                    body += "<parameter=>\n" + tc.arguments_json + "\n</parameter>\n";
+                }
+            } catch (...) {
+                body += "<parameter=>\n" + tc.arguments_json + "\n</parameter>\n";
+            }
+        }
+        body += "</function>\n";
+        const size_t body_start_tok = out.size();
+        append(body, false);
+        if (ban_pos == std::string::npos && first_val_byte != std::string::npos) {
+            const size_t hdr_toks = tok.encode(body.substr(0, first_val_byte), false).size();
+            const size_t val_end_toks = tok.encode(body.substr(0, first_val_end), false).size();
+            if (val_end_toks > hdr_toks + 4) {
+                const size_t candidate = body_start_tok + hdr_toks + std::min<size_t>(4, (val_end_toks - hdr_toks) / 2);
+                if (candidate < out.size() && out[candidate] < ModelConfig::EOS_TOKEN_ID) {
+                    ban_pos = candidate;
+                }
+            }
+        }
+        append("</tool_call>", true);
+    }
+    return out;
+}
+
 void handle_chat_completions(int fd, Workers& pool, const std::string& body) {
     struct LoggedRequest : RequestMetrics { ~LoggedRequest() { log(); } } metrics;
     JsonValue req;
@@ -897,6 +1015,23 @@ void handle_chat_completions(int fd, Workers& pool, const std::string& body) {
         : static_cast<uint64_t>(std::chrono::steady_clock::now().time_since_epoch().count());
     uint64_t rng = has_seed ? seed_base : (seed_base ^ (req_id_num * 0x9E3779B97F4A7C15ULL));
     std::vector<int32_t> gen_history;
+    const ConversationTail tail = analyze_conversation_tail(messages);
+    int min_think_tokens = 0;
+    if (needs_sampling && start_in_thinking && st.think_close_id >= 0) {
+        if (tail.repeat_streak >= 2) {
+            min_think_tokens = 16;
+        } else if ((eff == "high" || eff == "xhigh") && tail.last_assistant_empty_think) {
+            min_think_tokens = 1;
+        }
+    }
+    size_t body_ban_pos = std::string::npos;
+    std::vector<int32_t> repeated_body;
+    bool body_ban_active = false;
+    if (needs_sampling && tail.repeat_streak >= 2 && tail.repeated_assistant) {
+        repeated_body = encode_repeated_body(st.tokenizer, *tail.repeated_assistant, body_ban_pos);
+        body_ban_active = (body_ban_pos != std::string::npos && body_ban_pos < repeated_body.size());
+    }
+    if (min_think_tokens > 0) sp.ban_token = st.think_close_id;
     if (needs_sampling) {
         cur_tok = st.model.sample_last_logits_gpu(sp, gen_history, rng);
         if (cur_tok < 0) return model_failed();
@@ -967,6 +1102,7 @@ void handle_chat_completions(int fd, Workers& pool, const std::string& body) {
     static const int suffix_min = getenv("Q4_SUFFIX_MIN") ? atoi(getenv("Q4_SUFFIX_MIN")) : 4;
     if (use_suffix) suffix_matcher.reset(prompt_ids);
 
+    std::vector<int32_t> post_think_tokens;
     auto emit_token = [&](int32_t token) {
         if (st.tokenizer.is_eos(token)) {
             finish_reason = "stop";
@@ -986,9 +1122,18 @@ void handle_chat_completions(int fd, Workers& pool, const std::string& body) {
             return;
         }
         bool was_thinking = response.in_thinking();
-        emit_text_piece(utf8.push_token(st.tokenizer, token, /*skip_special=*/false));
+        const std::string piece = utf8.push_token(st.tokenizer, token, /*skip_special=*/false);
+        emit_text_piece(piece);
         if (was_thinking && response.in_thinking()) {
-            ++think_tokens;
+            if (think_tokens > 0 || !trim_ascii_ws(piece).empty()) ++think_tokens;
+        } else if (!was_thinking && !response.in_thinking() && body_ban_active) {
+            if (!post_think_tokens.empty() || !trim_ascii_ws(piece).empty()) {
+                const size_t pos = post_think_tokens.size();
+                post_think_tokens.push_back(token);
+                if (pos >= repeated_body.size() || token != repeated_body[pos]) {
+                    body_ban_active = false;
+                }
+            }
         }
     };
 
@@ -998,10 +1143,25 @@ void handle_chat_completions(int fd, Workers& pool, const std::string& body) {
         emit_token(cur_tok);
         if (stopped || completion_tokens >= max_tokens) break;
 
-        // Optional explicit reasoning_budget (0 = unlimited).
-        if (reasoning_budget > 0 && !budget_closed_think &&
-            response.in_thinking() && think_tokens >= reasoning_budget && st.think_close_id >= 0) {
+        const bool rep_loop = needs_sampling && detect_repetition_loop(gen_history);
+        if (rep_loop && !response.in_thinking()) {
+            fprintf(stderr, "[qwen4] broke output repetition loop at %d tokens (%s)\n",
+                    completion_tokens, req_id.c_str());
+            finish_reason = "stop";
+            stopped = true;
+            break;
+        }
+
+        // Optional explicit reasoning_budget (0 = unlimited) or within-turn thinking loop.
+        const bool budget_hit = (reasoning_budget > 0 && think_tokens >= reasoning_budget);
+        if ((budget_hit || rep_loop) && !budget_closed_think &&
+            response.in_thinking() && st.think_close_id >= 0) {
+            if (rep_loop) {
+                fprintf(stderr, "[qwen4] broke thinking repetition loop at %d tokens (%s)\n",
+                        completion_tokens, req_id.c_str());
+            }
             budget_closed_think = true;
+            sp.ban_token = -1;
             int32_t close_seq[2] = {cur_tok, st.think_close_id};
             emit_token(st.think_close_id);
             if (stopped || completion_tokens >= max_tokens) break;
@@ -1014,9 +1174,23 @@ void handle_chat_completions(int fd, Workers& pool, const std::string& body) {
             continue;
         }
 
-        const int depth = draft_limit(max_tokens - completion_tokens,
+        sp.ban_token = -1;
+        int depth = draft_limit(max_tokens - completion_tokens,
             response.in_thinking() && !budget_closed_think && st.think_close_id >= 0,
             reasoning_budget, think_tokens);
+        if (response.in_thinking() && think_tokens < min_think_tokens) {
+            sp.ban_token = st.think_close_id;
+            depth = std::min(depth, std::max(0, min_think_tokens - think_tokens - 1));
+        } else if (!response.in_thinking() && body_ban_active) {
+            if (post_think_tokens.size() == body_ban_pos) {
+                sp.ban_token = repeated_body[body_ban_pos];
+                depth = 0;
+                fprintf(stderr, "[qwen4] broke cross-turn repeat at pos %zu (%s, streak=%d)\n",
+                        body_ban_pos, req_id.c_str(), tail.repeat_streak);
+            } else if (post_think_tokens.size() < body_ban_pos) {
+                depth = std::min(depth, static_cast<int>(body_ban_pos - post_think_tokens.size() - 1));
+            }
+        }
         std::vector<int32_t> emitted;
         if (use_suffix && suffix_cooldown == 0 &&
             suffix_matcher.propose(cur_tok, depth, depth, suffix_drafts, suffix_min)) {

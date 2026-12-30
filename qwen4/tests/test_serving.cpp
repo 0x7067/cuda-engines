@@ -496,6 +496,62 @@ static void check_metrics(Workers& pool) {
     assert(queued.ttft_ms == 7.0);
 }
 
+static void check_loop_tail_analysis(const Tokenizer& tokenizer) {
+    auto mk_call = [](const std::string& cmd, const std::string& think = "") {
+        ChatMessage m;
+        m.role = "assistant";
+        m.reasoning_content = think;
+        m.tool_calls.push_back({"call_1", "bash", std::string("{\"command\":\"") + cmd + "\"}"});
+        return m;
+    };
+    ChatMessage user{"user", "continue"};
+    ChatMessage tool{"tool", "FileNotFoundError"};
+
+    // Model-switch case: prior assistant turn had empty thinking before a user "continue".
+    {
+        std::vector<ChatMessage> msgs = {mk_call("ls", ""), tool, user};
+        auto tail = analyze_conversation_tail(msgs);
+        assert(tail.last_assistant_empty_think);
+        assert(tail.repeat_streak == 0 && tail.repeated_assistant == nullptr);
+    }
+    // Non-empty thinking clears empty-think flag.
+    {
+        std::vector<ChatMessage> msgs = {mk_call("ls", "Checking files."), tool, user};
+        auto tail = analyze_conversation_tail(msgs);
+        assert(!tail.last_assistant_empty_think);
+        assert(tail.repeat_streak == 0);
+    }
+    // Cross-turn identical tool-call loop separated by tool results.
+    {
+        std::vector<ChatMessage> msgs = {
+            user,
+            mk_call("cd /tmp && cat a.html", ""), tool,
+            mk_call("cd /tmp && cat b.html", ""), tool,
+            mk_call("cd /tmp && cat b.html", ""), tool,
+            mk_call("cd /tmp && cat b.html", ""), tool,
+        };
+        auto tail = analyze_conversation_tail(msgs);
+        assert(tail.last_assistant_empty_think);
+        assert(tail.repeat_streak == 3);
+        assert(tail.repeated_assistant == &msgs[7]);
+        size_t ban_pos = std::string::npos;
+        auto body = encode_repeated_body(tokenizer, *tail.repeated_assistant, ban_pos);
+        assert(ban_pos != std::string::npos && ban_pos < body.size());
+        assert(body[ban_pos] < ModelConfig::EOS_TOKEN_ID);
+    }
+    // Intervening user turn resets repeat_streak.
+    {
+        std::vector<ChatMessage> msgs = {
+            mk_call("cd /tmp && cat b.html", ""), tool,
+            user,
+            mk_call("cd /tmp && cat b.html", ""), tool,
+        };
+        auto tail = analyze_conversation_tail(msgs);
+        assert(tail.repeat_streak == 1 && tail.repeated_assistant == nullptr);
+    }
+    puts("PASS [conversation tail empty-think & cross-turn repeat analysis]");
+}
+
 int main() {
     alarm(60);
     check_admission();
@@ -515,6 +571,7 @@ int main() {
     }
     Tokenizer tokenizer;
     assert(tokenizer.load_from_json_bytes(vocab + "}}}"));
+    check_loop_tail_analysis(tokenizer);
     check_paged_requests(weights, tokenizer);
     ServerConfig cfg;
     cfg.default_mtp_steps = 0;

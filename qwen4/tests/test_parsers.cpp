@@ -212,6 +212,18 @@ static void test_generation_limits() {
         assert(draft_limit(left, true, 12, 11) == 0);
         assert(draft_limit(left, true, 12, 9) == std::min(2, left - 1));
     }
+    // Repetition-loop detector catches exact P-token cycles without firing on short/normal text.
+    assert(!detect_repetition_loop(std::vector<int32_t>(63, 7)));
+    assert(detect_repetition_loop(std::vector<int32_t>(64, 7)));
+    {
+        std::vector<int32_t> cyc;
+        for (int r = 0; r < 3; ++r) for (int j = 0; j < 20; ++j) cyc.push_back(100 + j);
+        assert(!detect_repetition_loop(cyc));
+        for (int j = 0; j < 20; ++j) cyc.push_back(100 + j);
+        assert(detect_repetition_loop(cyc));
+        cyc.push_back(999);
+        assert(!detect_repetition_loop(cyc));
+    }
     printf("PASS [generation_limits]\n");
 }
 

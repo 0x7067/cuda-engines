@@ -38,12 +38,13 @@ struct VerifierTest {
         check(cudaMallocHost(&m.h_sample_buf_, sizeof(GpuSampleCandBuf)));
 
         int failures = 0;
-        auto test = [&](const char* name, const std::vector<float>& row, int k, int winner) {
+        auto test = [&](const char* name, const std::vector<float>& row, int k, int winner, int32_t ban = -1) {
             const int n = weights.vocab_size = int(row.size());
             SamplingParams p;
             p.temperature = k > 0 ? 1.0f : 0.0f;
             p.top_k = k > 0 ? k : 1;
             p.top_p = 1.0f;
+            p.ban_token = ban;
             auto input = row;
             uint64_t after = 42;
             int cpu = sample_logits_cpu(input, p, {}, after);
@@ -54,7 +55,8 @@ struct VerifierTest {
                                   cudaMemcpyHostToDevice, m.stream_));
             uint64_t seed = 42;
             int fixed = m.sample_last_logits_gpu(p, {}, seed);
-            GpuSampleParams params{p.top_k, 0, 1.f, 0.f};
+            const int k_fetch = (ban >= 0 && p.top_k < n) ? (p.top_k + 1) : p.top_k;
+            GpuSampleParams params{k_fetch, 0, 1.f, 0.f};
             check(cudaMemcpyAsync(m.d_sample_params_, &params, sizeof(params),
                                   cudaMemcpyHostToDevice, m.stream_));
             launch_sample_candidates_bf16_dyn(m.d_logits_, nullptr, n, m.d_sample_params_,
@@ -83,6 +85,10 @@ struct VerifierTest {
         test("tied top-4 fallback", std::vector<float>(size, 1.f), 4, 1);
         test("tied top-4 candidates", std::vector<float>(64, 1.f), 4, 1);
         test("infinite tie", std::vector<float>(64, INFINITY), 4, 1);
+        test("ban top-1 greedy", {5.f, 3.f, 1.f}, 0, 1, 0);
+        test("ban top-1 sampled k=1", {5.f, 3.f, 1.f}, 1, 1, 0);
+        test("ban tied top-4", std::vector<float>(64, 1.f), 4, 2, 1);
+        test("ban top-1 fallback", std::vector<float>(size, 1.f), 4, 2, 0);
         std::printf("Qwen4 host sampling, fixed and dynamic candidates, fallback: %d failures\n", failures);
         return failures != 0;
     }

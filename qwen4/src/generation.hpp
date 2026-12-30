@@ -2,8 +2,36 @@
 
 #include <algorithm>
 #include <cstddef>
+#include <cstdint>
+#include <vector>
 
 namespace qwen4 {
+
+// Detect exact P-token repetition cycles (P in 1..128) repeated at least
+// max(4, 64 / P) consecutive times at the tail of `history`.
+inline bool detect_repetition_loop(const std::vector<int32_t>& history) {
+    const size_t n = history.size();
+    if (n < 64) return false;
+    const size_t max_p = std::min<size_t>(128, n / 4);
+    for (size_t p = 1; p <= max_p; ++p) {
+        const size_t reps = std::max<size_t>(4, 64 / p);
+        const size_t need = p * reps;
+        if (n < need) continue;
+        const int32_t* tail = history.data() + (n - p);
+        bool match = true;
+        for (size_t r = 1; r < reps && match; ++r) {
+            const int32_t* prev = history.data() + (n - (r + 1) * p);
+            for (size_t j = 0; j < p; ++j) {
+                if (prev[j] != tail[j]) {
+                    match = false;
+                    break;
+                }
+            }
+        }
+        if (match) return true;
+    }
+    return false;
+}
 
 // Reserve room for at least one generated token before starting prefill.
 inline int completion_limit(int context, size_t prompt, int requested) {

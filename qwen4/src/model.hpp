@@ -27,6 +27,7 @@ struct SamplingParams {
     float repetition_penalty = 1.0f;
     float presence_penalty = 0.0f;
     uint64_t seed = 42;
+    int32_t ban_token = -1;
 };
 
 // Qwen4 and Swift chat defaults. Greedy callers still use SamplingParams{}.
