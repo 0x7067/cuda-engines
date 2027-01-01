@@ -78,7 +78,7 @@ static void check_paged_requests(const ModelWeights& weights, const Tokenizer& t
     cfg.default_mtp_steps = 0;
     cfg.reuse_prefix = false;
     ServerState st{model, tokenizer, nullptr, cfg, {1}};
-    Workers pool{st, nullptr, {}, {}, {}, 1, {}, {}, 0, {}, {}, 0, {}, {}, 0, 0, {}};
+    Workers pool{st};
     auto dispatch = [&](Workers& workers, int extra, int limit, int top_k, bool stream, char fill = 'q') {
         const auto body = R"({"messages":[{"role":"user","content":)" +
             engines::json_escape(std::string(text.size() + extra, fill)) +
@@ -143,7 +143,44 @@ static void check_paged_requests(const ModelWeights& weights, const Tokenizer& t
     assert(other.init(weights, capacity + 64, chunk, KvCacheMode::WHT4, false, false, &pages));
     ServerState primary{model, tokenizer, nullptr, st.cfg, {1}};
     ServerState secondary{other, tokenizer, nullptr, st.cfg, {1}};
-    Workers shared{primary, &secondary, {}, {}, {}, 1, {}, {}, 0, {}, {&secondary}, 0, {}, {}, 0, 0, {}};
+    // The two profiles share all pages, but never a host prefix or a batch.
+    // Even a single worker in each profile must return its pages immediately.
+    {
+        primary.cfg.model_name = "stock";
+        secondary.cfg.model_name = "peer";
+        Workers stock{primary, {}, true}, peer{secondary, {}, true};
+        auto route = [&](std::string field) {
+            int fd[2];
+            assert(socketpair(AF_UNIX, SOCK_STREAM, 0, fd) == 0);
+            handle_chat_completions(fd[0], stock, "{" + field +
+                R"("messages":[{"role":"user","content":)" + engines::json_escape(text) +
+                R"(}],"temperature":0,"reasoning_effort":"off","max_tokens":1})", &peer);
+            close(fd[0]);
+            auto reply = drain(fd[1]);
+            assert(int(pages.free_blocks.size()) == pages.total_blocks);
+            return reply;
+        };
+        for (auto field : {"", "\"model\":null,", "\"model\":3,", "\"model\":\"wrong\","})
+            assert(route(field).starts_with("HTTP/1.1 400 "));
+        assert(stock.prefix_pool.empty() && peer.prefix_pool.empty());
+        auto hit = [&](const std::string& name, int cached) {
+            auto response = route("\"model\":" + engines::json_escape(name) + ",");
+            assert(response.starts_with("HTTP/1.1 200 "));
+            auto body = parse_json(response.substr(response.find("\r\n\r\n") + 4));
+            assert(body.at("model").str_val == name);
+            assert(body.at("usage").at("prompt_tokens_details").at("cached_tokens").as_int() == cached);
+            return body.at("id").str_val;
+        };
+        auto first = hit("stock", 0);
+        assert(!stock.prefix_pool.empty() && peer.prefix_pool.empty());
+        auto second = hit("peer", 0);
+        assert(first != second && !peer.prefix_pool.empty());
+        hit("stock", capacity - chunk);
+        hit("peer", capacity - chunk);
+        puts("PASS [strict peer routing, disjoint prefix caches, shared page release, unique IDs]");
+    }
+    secondary.cfg = primary.cfg;
+    Workers shared{primary, {&secondary}};
     auto success = [&](int cached, char fill = 'q') {
         auto reply = dispatch(shared, 0, 1, 0, false, fill);
         assert(reply.starts_with("HTTP/1.1 200 OK\r\n"));
@@ -196,7 +233,7 @@ static void check_paged_requests(const ModelWeights& weights, const Tokenizer& t
 
 static void check_chunk_replay(Workers& pool) {
     auto& a = pool.primary.model;
-    auto& b = pool.secondary->model;
+    auto& b = pool.worker_at(1).model;
     a.reset_state();
     b.reset_state();
     std::vector<int32_t> x(83, 301), y(83, 302);
@@ -579,7 +616,7 @@ int main() {
     cfg.prefix_cache_slots = 2;
     ServerState primary{a, tokenizer, nullptr, cfg, {1}};
     ServerState secondary{b, tokenizer, nullptr, cfg, {1}};
-    Workers pool{primary, &secondary, {}, {}, {}, 1, {}, {}, 0, {}, {}, 0, {}, {}, 0, 0, {}};
+    Workers pool{primary, {&secondary}};
     check_metrics(pool);
     VerifierTest::check_failures(a);
     check_greedy_verification(a);

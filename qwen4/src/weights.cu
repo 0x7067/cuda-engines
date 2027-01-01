@@ -649,6 +649,67 @@ static bool plan_swift_dense(int fd, std::unordered_map<std::string, QbinEntry>&
     return ::lseek(fd, 0, SEEK_END) == static_cast<off_t>(offset);
 }
 
+bool ModelWeights::load_swift_peer(const ModelWeights& base, const std::string& path) {
+    if (this == &base || base.mtp.loaded || base.layers.size() != ModelConfig::NUM_LAYERS) return false;
+    std::unique_ptr<FILE, decltype(&fclose)> file(std::fopen(path.c_str(), "rb"), fclose);
+    std::unordered_map<std::string, QbinEntry> spans;
+    if (!file || !plan_swift_dense(fileno(file.get()), spans)) return false;
+
+    // Copy descriptors only. Do not copy the allocation or host registration lists.
+    free_all();
+    num_layers = base.num_layers;
+    num_experts = base.num_experts;
+    vocab_size = base.vocab_size;
+    ple_layer_idx = base.ple_layer_idx;
+    layers = base.layers;
+    embed_tokens = base.embed_tokens;
+    hc_mixer = base.hc_mixer;
+    lm_head = base.lm_head;
+    mtp = {};
+
+    // Compare against the actual resident bytes. An overlay name alone cannot
+    // establish which projections (including scales) need to be replaced.
+    std::vector<uint8_t> resident, candidate;
+    int changed = 0;
+    for (int i = 0; i < num_layers; ++i) {
+        auto& layer = layers[i];
+        if (!layer.attention_w8 || !layer.shared_w8) return false;
+        auto overlay = [&](const char* key, QuantLinear& q) {
+            const std::string name = "L" + std::to_string(i) + "." + key;
+            const auto& p = spans.at(name + ".p");
+            const auto& s = spans.at(name + ".s");
+            const size_t bytes = p.size + s.size;
+            resident.resize(bytes);
+            candidate.resize(bytes);
+            if (size_t(q.N) * q.K != p.size || s.offset != p.offset + p.size ||
+                !pread_all(fileno(file.get()), candidate.data(), bytes, p.offset) ||
+                cudaMemcpy(resident.data(), q.packed, p.size, cudaMemcpyDeviceToHost) != cudaSuccess ||
+                cudaMemcpy(resident.data() + p.size, q.scale, s.size, cudaMemcpyDeviceToHost) != cudaSuccess)
+                return false;
+            if (candidate == resident) return true;
+            auto* data = static_cast<uint8_t*>(alloc_device(bytes));
+            if (!data || cudaMemcpy(data, candidate.data(), bytes, cudaMemcpyHostToDevice) != cudaSuccess)
+                return false;
+            q.packed = reinterpret_cast<const uint32_t*>(data);
+            q.scale = reinterpret_cast<const uint16_t*>(data + p.size);
+            ++changed;
+            return true;
+        };
+        if (layer.is_full) {
+            if (!overlay("qp", layer.full.q_proj) || !overlay("kp", layer.full.k_proj) ||
+                !overlay("vp", layer.full.v_proj) || !overlay("op", layer.full.o_proj)) return false;
+        } else {
+            if (!overlay("iqkv", layer.lin.in_proj_qkv) || !overlay("iz", layer.lin.in_proj_z) ||
+                !overlay("op", layer.lin.out_proj)) return false;
+        }
+        if (!overlay("sg", layer.moe.shared_gate_proj) || !overlay("sd", layer.moe.shared_down_proj))
+            return false;
+    }
+    fprintf(stderr, "Swift peer: %d differing W8 projections, %zu additional device bytes\n",
+            changed, vram_bytes);
+    return changed > 0;
+}
+
 bool ModelWeights::load_from_qbin(const std::string& qbin_path, bool load_mtp,
                                   const std::string& swift_dense_path, const std::string& table_path) {
     if (table_path.empty()) return load_qbin(qbin_path, load_mtp, swift_dense_path, nullptr);

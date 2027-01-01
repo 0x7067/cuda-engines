@@ -43,6 +43,8 @@ def headroom(proc=Path("/proc"), root=Path("/sys/fs/cgroup")):
 if __name__ == "__main__":
     # Leave room for staging, CUDA and the drafter, plus the server's host LRU and BF16 vision weights.
     required = 27 if "--serve" in sys.argv[1:] else 24
+    if "--both" in sys.argv[1:]:
+        required += 4  # The two 3 GiB prefix caches replace a single 2 GiB cache.
     free, source = headroom()
     if free < required * GIB:
         sys.exit(

@@ -265,18 +265,51 @@ passed 23/24 in 153 seconds.
 
 ### Selecting Swift or Swift Heretic
 
-Run `make all && make check` before loading either model. Reserve the GPU
-for one process at a time. Omit the profile name for original Swift.
+Run `make all && make check` on the AX GPU before loading the full model.
+Use `scripts/with-gpu` for private runs on the RTX 3090. It suspends the
+production worker for the lifetime of the command and restores it on exit.
+
+For a single resident process with both profiles, run
+`scripts/with-gpu qwen4/swift.sh both serve --port 18749` with the tested
+binary installed in `qwen4/build/`. The launcher verifies both W8 files.
+Use the exact HTTP model IDs `swift-qwen4-35b-a3b` for unmodified
+[UkisAI Swift](https://huggingface.co/ukisai/Swift-Qwen4-35B-A3B)
+and `swift-qwen4-35b-a3b-heretic` for the
+[OS-Software edit](https://huggingface.co/OS-Software/Swift-Qwen4-35B-A3B-Uncensored-Heretic).
+Here Stock means the published Swift fine-tune, with no extra adapter.
+A missing or unknown ID gets HTTP 400 before tokenization or worker selection.
+
+The two immutable weight views share the W4 experts, W8 PLE, token and
+head weights, and every identical dense projection. Comparing packed bytes
+and scales at startup leaves 44 of 210 dense projections private to Heretic.
+That costs 210,862,080 additional device bytes (201.09 MiB), saving
+1,216,184,320 bytes compared with two dense copies. Each profile owns its
+workers, CUDA graphs, recurrent state, decode queue and host prefix cache.
+The six workers (three per profile) return KV pages to one common allocator
+when a request finishes. Each request can use 307,200 positions. All active
+requests share 327,680 positions, leaving room for 20,480 more tokens during
+one full-window request. The 6 GiB host prefix budget splits equally so that
+each profile can retain a full-length aligned checkpoint. Image prefill is
+serialized across profiles to bound scratch memory.
+
+Exact DFlash verification uses each worker's own CUDA stream. Previously,
+three or more simultaneous requests could silently enter the packed Tensor
+Core verifier, changing rounding and greedy output. The packed path now
+requires `--fast-verify`. Normal one-token decode batching stays enabled.
+Run `python3 qwen4/tests/check_swift_peer.py --port 18749` against a fresh
+dual server to compare both IDs with their separate controls under load,
+check prefix isolation and test concurrent red and blue images.
+
+For single-profile controls, omit the profile name for original Swift.
 
 ```sh
 qwen4/swift.sh heretic prepare  # prepares and verifies both overlays
-qwen4/swift.sh swift generate "Explain warp divergence" --seed 42
-qwen4/swift.sh heretic generate "Explain warp divergence" --effort off --seed 42
-qwen4/swift.sh heretic serve --port 18749
+scripts/with-gpu qwen4/swift.sh swift generate "Explain warp divergence" --seed 42
+scripts/with-gpu qwen4/swift.sh heretic generate "Explain warp divergence" --effort off --seed 42
+scripts/with-gpu qwen4/swift.sh heretic serve --port 18749
 ```
 
-Restart with `swift serve` to return to original Swift. The server advertises
-the selected Hugging Face model ID. Each launch verifies its overlay's SHA-256.
+In single-profile mode the server advertises the selected Hugging Face model ID. Each launch verifies its overlay's SHA-256.
 Preparation also verifies the shared pack, tokenizer and DFlash 2 files.
 The [Heretic edit list](https://huggingface.co/OS-Software/Swift-Qwen4-35B-A3B-Uncensored-Heretic/blob/957ef262b83d3512d6b193741c1046c667105d21/NOTICE.txt)
 covers attention output and shared expert down projections in layers 18–39.
@@ -298,6 +331,49 @@ gives separate settings for direct answers. Use `--effort off` or HTTP
 The launcher samples up to 32,768 new tokens by default. Override with
 `--max-tokens`. Raw `qwen4-cuda --prompt` remains greedy unless given
 `--sample`. The launcher keeps `bench` greedy.
+
+#### Resident profile selection on 2027-01-01
+
+On the RTX 3090 (24 GiB, 300 W, SM86) both published Swift overlays
+scored 23/36 in the seeded short-answer fixture from
+[`quality_swift.py`](tests/quality_swift.py), versus 22/36 for the
+original upstream W4 pack. Thinking was disabled and penalties were zero.
+At temperature zero with `xhigh` and a 2,048-token limit, both Swift profiles
+solved the 12 Python expressions that all three missed with thinking off.
+Upstream Qwen4 solved 9/12. This is a small task-specific sample.
+
+With four resident workers and a 307,200-token paged pool, both K8V5 and
+INT8 gave 23/36 on both profiles. Median end-to-end throughput on six
+257-token counting streams was 527.33 versus 526.92 tokens/s respectively.
+K8V5 left 562 MiB more free at startup. See the
+[forced-token comparisons](experiments/swift-gptq/README.md#weight-and-kv-sweep-on-2026-12-12)
+for the choice of dense W8 over W4. Both independent Swift benchmark
+suites (8,192 context, K8V5, radix QSA, DFlash 2 shortlist) passed the sparse
+replay test and all 21 serial and speculative rows per profile.
+
+The table measures total reply tokens divided by wall time for six
+simultaneous 64-token LRU-cache requests, split evenly across profiles.
+Each burst used a barrier, seed 42, temperature zero, thinking off and the
+default presence penalty. Values are medians of repeated bursts in one
+reservation, including queue time. Cold first token uses two 8,240-token
+prompts. The resident trials have a 307,200-token shared pool.
+
+| Workers per profile | Prefill chunk | Adaptive draft ceiling | Six requests, tokens/s | Last first token, ms | Cold 8K, ms |
+|---:|---:|---:|---:|---:|---:|
+| 3 | 1,024 | 5 | 370.8 | 118 | 1,567 |
+| 4 | 512 | 5 | 347.9 | 123 | 1,706 |
+| 3 | 512 | 5 | 357.5 | 122 | 1,679 |
+| 3 | 1,024 | 3 | 354.6 | 120 | 1,579 |
+| 3 | 1,024 | 7 | 352.2 | 118 | 1,574 |
+
+At eight simultaneous requests the four-worker pools returned the last
+first token in 163 ms instead of 1,099 ms. Three per profile gave the
+better six-request result and faster prefill. An eight-worker trial with
+1,024-token chunks and the old packed verifier left just 133 MiB before
+image encoding and failed the 1,024-pixel test. The dual launcher reserves
+extra KV space for concurrent use as described above. Use the checks in
+[`check_swift_peer.py`](tests/check_swift_peer.py) on a fresh server to
+recheck identity, both verification paths and images.
 
 #### Swift pair verification on 2026-12-19
 

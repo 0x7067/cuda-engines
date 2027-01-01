@@ -110,6 +110,9 @@ struct HostTable;
 
 class ModelWeights {
 public:
+    ModelWeights() = default;
+    ModelWeights(const ModelWeights&) = delete;
+    ModelWeights& operator=(const ModelWeights&) = delete;
     ~ModelWeights();
 
     // Pack official BF16 Qwen/Qwen4-35B-A3B safetensors -> .qbin v1
@@ -122,6 +125,10 @@ public:
     // table_path: memory-backed file that keeps the host-resident table for the next process.
     bool load_from_qbin(const std::string& qbin_path, bool load_mtp = true,
                         const std::string& swift_dense_path = {}, const std::string& table_path = {});
+
+    // Borrow the immutable base, which must outlive this view. Only differing
+    // Swift W8 projections have their own device allocations.
+    bool load_swift_peer(const ModelWeights& base, const std::string& path);
 
     // Initialize deterministic synthetic weights for end-to-end --self-test (< 256 MiB VRAM)
     bool init_synthetic(

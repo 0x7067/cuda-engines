@@ -29,7 +29,7 @@ def chat(port, prompt, limit, **options):
     finally:
         conn.close()
     assert response.status == 200, data
-    assert data["model"] == "ukisai/Swift-Qwen4-35B-A3B"
+    assert data["model"] == options.get("model", "ukisai/Swift-Qwen4-35B-A3B")
     choice = data["choices"][0]
     usage = data["usage"]
     return choice, usage, elapsed

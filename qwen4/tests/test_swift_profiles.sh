@@ -14,7 +14,14 @@ cat > "$tmp/python3" <<'STUB'
 #!/bin/sh
 case "$1" in
     */swift_memory.py) exit 0 ;;
-    */"$EXPECTED".py) test "$3" = --check && test -z "${CORRUPT:-}" ;;
+    */dense.py|*/heretic.py)
+        [ "$3" = --check ] && [ -z "${CORRUPT:-}" ] || exit 1
+        if [ "$EXPECTED" = both ]; then
+            echo "$1" >> "$CHECK_LOG"
+            [ "$1" != "${BAD_PEER:-}" ]
+        else
+            case "$1" in */"$EXPECTED".py) exit 0 ;; *) exit 1 ;; esac
+        fi ;;
     *) exit 1 ;;
 esac
 STUB
@@ -34,4 +41,13 @@ bench=$(bash "$launcher" heretic bench)
 [[ $bench == *'--bench 128' && $bench != *--sample* ]]
 if CORRUPT=1 bash "$launcher" heretic serve 2>/dev/null; then exit 1; fi
 if bash "$launcher" heretic serve --swift-dense-w8 other 2>/dev/null; then exit 1; fi
+export EXPECTED=both CHECK_LOG=$tmp/checks
+dual=$(bash "$launcher" both serve)
+[[ $dual == *'/dense.w8 '*'--served-model-name swift-qwen4-35b-a3b --peer-model-name swift-qwen4-35b-a3b-heretic --swift-peer-w8 '*'/heretic.w8 '* ]]
+[[ $dual == *'--ctx 307200 '*'--parallel-workers 6 --paged-kv-tokens 327680 --prefill-chunk 1024 --prefix-cache-mb 6144' ]]
+mapfile -t verified < "$CHECK_LOG"
+[[ ${#verified[@]} == 2 && ${verified[0]} == */dense.py && ${verified[1]} == */heretic.py ]]
+if BAD_PEER="${verified[1]}" bash "$launcher" both serve 2>/dev/null; then exit 1; fi
+if bash "$launcher" both generate test 2>/dev/null; then exit 1; fi
+if bash "$launcher" both serve --peer-model-name other 2>/dev/null; then exit 1; fi
 echo 'Swift launcher profiles PASS'

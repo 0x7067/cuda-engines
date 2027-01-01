@@ -15,9 +15,13 @@ draft=$cache/qwen4-dflash2
 draft_revision=cb9d9b21871526620506c9a6fb4d3f5ffff1bdc7
 
 profile=swift
-if [[ ${1:-} == heretic || ${1:-} == swift ]]; then
+if [[ ${1:-} == heretic || ${1:-} == swift || ${1:-} == both ]]; then
     profile=$1
     shift
+fi
+if [[ $profile == both && ${1:-} != serve ]]; then
+    echo 'For two resident profiles use swift.sh both serve.' >&2
+    exit 2
 fi
 builder=$dense
 served=$model
@@ -100,14 +104,27 @@ SHA256
             { echo "Missing or incorrect overlay. Run swift.sh $profile prepare." >&2; exit 1; }
         [[ -s $draft/config.json && -s $draft/model.safetensors ]] ||
             { echo "Missing DFlash 2. Run swift.sh prepare." >&2; exit 1; }
-        python3 "$root/qwen4/swift_memory.py" "--$1"
+        python3 "$root/qwen4/swift_memory.py" "--$1" "--$profile"
+        ctx=262144
+        if [[ $profile == both ]]; then ctx=307200; fi
         args=(--qbin "$pack" --tokenizer "$tokenizer" --swift-dense-w8 "$overlay"
               --dflash2 "$draft" --dflash2-drafts 5 --dflash2-shortlist
-              --kv-cache k8v5 --ctx 262144 --mtp 0 --effort xhigh --radix-qsa)
+              --kv-cache k8v5 --ctx "$ctx" --mtp 0 --effort xhigh --radix-qsa)
         if [[ $1 == serve ]]; then
-            args+=(--serve --host 127.0.0.1 --served-model-name "$served"
+            args+=(--serve --host 127.0.0.1
                    --vision-host /data/development/llama-serving/qwen4-cuda/qwen4-35b-a3b-vision.vbin
-                   --parallel-text --reuse-prefix)
+                   --reuse-prefix)
+            if [[ $profile == both ]]; then
+                python3 "${dense%/*}/heretic.py" "${overlay%/*}" --check ||
+                    { echo 'Missing or incorrect peer. Run swift.sh heretic prepare.' >&2; exit 1; }
+                args+=(--served-model-name swift-qwen4-35b-a3b
+                       --peer-model-name swift-qwen4-35b-a3b-heretic
+                       --swift-peer-w8 "${overlay%/*}/heretic.w8"
+                       --parallel-workers 6 --paged-kv-tokens 327680 --prefill-chunk 1024
+                       --prefix-cache-mb 6144)
+            else
+                args+=(--served-model-name "$served" --parallel-text)
+            fi
         elif [[ $1 == generate ]]; then
             args+=(--prompt "$2" --sample --max-tokens 32768)
             shift
@@ -117,12 +134,12 @@ SHA256
         shift
         for option in "$@"; do
             case $option in
-                --qbin|--model|--tokenizer|--swift-dense-w8|--served-model-name)
+                --qbin|--model|--tokenizer|--swift-dense-w8|--served-model-name|--swift-peer-w8|--peer-model-name)
                     echo "Use the raw engine to override profile assets ($option)." >&2
                     exit 2 ;;
             esac
         done
         exec "$engine" "${args[@]}" "$@"
         ;;
-    *) echo "Usage: $0 [swift|heretic] prepare | bench | generate PROMPT [options] | serve [--port PORT]" >&2; exit 2 ;;
+    *) echo "Usage: $0 [swift|heretic] prepare | bench | generate PROMPT [options] | serve [--port PORT] | both serve" >&2; exit 2 ;;
 esac

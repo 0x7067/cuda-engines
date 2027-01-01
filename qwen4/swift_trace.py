@@ -5,9 +5,12 @@ import json
 import sys
 from http.client import HTTPConnection
 
+STOCK = "swift-qwen4-35b-a3b"
 
-def sample(port, prompt, seed, limit):
+
+def sample(port, prompt, seed, limit, model=STOCK):
     body = json.dumps({
+        "model": model,
         "messages": [{"role": "user", "content": prompt}],
         "seed": seed, "max_tokens": limit, "reasoning_effort": "xhigh",
     })
@@ -40,8 +43,9 @@ if __name__ == "__main__":
     parser.add_argument("port", type=int)
     parser.add_argument("expression")
     parser.add_argument("--max-tokens", type=int, default=2048)
+    parser.add_argument("--model", default=STOCK, choices=[STOCK, STOCK + "-heretic"])
     args = parser.parse_args()
-    result = sample(args.port, trace_prompt(args.expression), 42, args.max_tokens)
+    result = sample(args.port, trace_prompt(args.expression), 42, args.max_tokens, args.model)
     if not result:
         sys.exit("No complete answer within the token limit.")
     print(result)

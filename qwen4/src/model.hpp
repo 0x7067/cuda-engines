@@ -230,9 +230,10 @@ public:
         bool ok = false;
     };
 
-    // Lockstep batched multi-request DFlash-2 verification (1 <= B <= MAX_BATCH_DECODE).
-    // Overlaps per-slot drafting, packs all B*(1+K_b) target rows into one batched
-    // target pass (sharing weight reads across all workers), and commits accepted prefixes.
+    // Packing multiple DFlash proposal blocks changes rounding. Only the
+    // explicitly approximate mode can use that path. Ordinary one-token
+    // decode batching above preserves the serial reductions.
+    bool fast_verify() const { return fast_verify_; }
     static bool forward_batch_verify(BatchVerifyRequest* reqs, int B);
 
     // Multimodal prefill: encodes `images` with `vision`, splices image embeddings at TOK_IMAGE_PAD

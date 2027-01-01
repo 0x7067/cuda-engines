@@ -239,6 +239,8 @@ static void print_usage(const char* prog) {
            "  --max-tokens <N>            Max generated tokens (default: 512)\n"
            "  --ctx <N>                   Max context length (default: 32768)\n"
            "  --swift-dense-w8 <path>     Swift W8 projection overlay for the matching W4 pack\n"
+           "  --swift-peer-w8 <path>      Second resident Swift overlay, with half the workers\n"
+           "  --peer-model-name <name>    Second HTTP model ID. Both IDs must be explicit and distinct\n"
            "  --host-table <path>         Keep the PLE table in this /dev/shm file for the next start\n"
            "  --kv-cache <bf16|int8|wht4|k8v4|k8v5> KV cache format (default: int8)\n"
            "  --bench <N>                 Run N decode steps benchmark on loaded model\n"
@@ -270,7 +272,7 @@ int main(int argc, char** argv) {
     bool do_bench_suite = false;
     bool vision_host = false;
     std::string dense_path, table_path, model_dir, pack_out, pack_vision_out, qbin_path, vision_path, tokenizer_path, prompt_text, dflash2_dir;
-    std::string effort = "high", served_name;
+    std::string effort = "high", served_name, peer_path, peer_name;
     std::string host = "0.0.0.0";
     int port = 8080;
     int max_inflight = ServerConfig{}.max_inflight;
@@ -293,6 +295,10 @@ int main(int argc, char** argv) {
             serve = true;
         } else if (arg == "--swift-dense-w8" && i + 1 < argc) {
             dense_path = argv[++i];
+        } else if (arg == "--swift-peer-w8" && i + 1 < argc) {
+            peer_path = argv[++i];
+        } else if (arg == "--peer-model-name" && i + 1 < argc) {
+            peer_name = argv[++i];
         } else if (arg == "--host-table" && i + 1 < argc) {
             table_path = argv[++i];
         } else if (arg == "--parallel-text") {
@@ -428,6 +434,17 @@ int main(int argc, char** argv) {
         fprintf(stderr, "--parallel-workers must be between 1 and %d\n", Qwen4Model::MAX_BATCH_DECODE);
         return 1;
     }
+    if ((!peer_path.empty() || !peer_name.empty()) &&
+        (!serve || peer_path.empty() || dense_path.empty() || served_name.empty() ||
+         peer_name.empty() || served_name == peer_name || parallel_workers % 2 || paged_kv_tokens <= 0)) {
+        fprintf(stderr, "Swift peer requires --serve, both W8 overlays, two distinct model IDs, "
+                        "even --parallel-workers and positive --paged-kv-tokens\n");
+        return 1;
+    }
+    if (!peer_path.empty() && reuse_prefix && (prefix_cache_slots < 2 || prefix_cache_max_mb < 2)) {
+        fprintf(stderr, "Swift peer splits --reuse-prefix across both profiles. Provide at least two slots and 2 MiB.\n");
+        return 1;
+    }
     if (prefill_chunk < 64 || prefill_chunk > 2048 || (prefill_chunk % 64) != 0) {
         fprintf(stderr, "--prefill-chunk must be between 64 and 2048 and a multiple of 64\n");
         return 1;
@@ -474,6 +491,11 @@ int main(int argc, char** argv) {
         if (serve && !tokenizer_path.empty())
             tok_ready = std::async(std::launch::async, [&] { return tok.load_from_json_file(tokenizer_path); });
         if (!w.load_from_qbin(qbin_path, load_mtp, dense_path, table_path)) return 1;
+        ModelWeights peer;
+        if (!peer_path.empty() && !peer.load_swift_peer(w, peer_path)) {
+            fprintf(stderr, "Failed to load a distinct Swift peer from %s\n", peer_path.c_str());
+            return 1;
+        }
         PagedKvPool kv_pool;
         PagedKvPool* kv_pool_ptr = nullptr;
         if (paged_kv_tokens > 0) {
@@ -532,10 +554,11 @@ int main(int argc, char** argv) {
             scfg.default_reasoning_budget = reasoning_budget;
             std::vector<std::unique_ptr<Qwen4Model>> extra_models;
             std::vector<std::unique_ptr<DFlash2Drafter>> extra_drafts;
-            std::vector<Qwen4Model*> extra_ptrs;
+            std::vector<Qwen4Model*> workers{&model}, peer_workers;
             for (int wi = 1; wi < parallel_workers; ++wi) {
                 auto wm = std::make_unique<Qwen4Model>();
-                if (!wm->init(w, ctx, prefill_chunk, kv_mode, radix_qsa, tensor_prefill, kv_pool_ptr, fast_verify) ||
+                const bool is_peer = !peer_name.empty() && wi >= parallel_workers / 2;
+                if (!wm->init(is_peer ? peer : w, ctx, prefill_chunk, kv_mode, radix_qsa, tensor_prefill, kv_pool_ptr, fast_verify) ||
                     cudaGetLastError() != cudaSuccess) {
                     fprintf(stderr, "Failed to allocate text worker %d/%d at context %d\n", wi + 1, parallel_workers, ctx);
                     return 1;
@@ -548,10 +571,10 @@ int main(int argc, char** argv) {
                     }
                     extra_drafts.push_back(std::move(wd));
                 }
-                extra_ptrs.push_back(wm.get());
+                (is_peer ? peer_workers : workers).push_back(wm.get());
                 extra_models.push_back(std::move(wm));
             }
-            return run_http_server(model, tok, vision_ptr, scfg, extra_ptrs) ? 0 : 1;
+            return run_http_server(tok, vision_ptr, scfg, workers, peer_name, peer_workers) ? 0 : 1;
         }
 
         if (!prompt_text.empty()) {

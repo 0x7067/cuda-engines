@@ -170,8 +170,13 @@ struct BatchSlot {
 };
 
 struct Workers {
+    explicit Workers(ServerState& first, std::vector<ServerState*> others = {}, bool shared = false)
+        : primary(first), extra(std::move(others)), shared_pages(shared) {}
+
     ServerState& primary;
-    ServerState* secondary;
+    const std::vector<ServerState*> extra;
+    const bool shared_pages;
+    std::mutex vision_mu;
     std::mutex mutex;
     std::condition_variable available;
     bool busy[Qwen4Model::MAX_BATCH_DECODE] = {};
@@ -182,7 +187,6 @@ struct Workers {
     std::condition_variable batch_cv;
     int active_decoders = 0;
     std::vector<BatchSlot*> pending;
-    std::vector<ServerState*> extra;  // optional workers 1..N-1 (when >1 extra worker)
 
     int waiting = 0;  // protected by mutex
 
@@ -251,19 +255,17 @@ struct Workers {
     }
 
     int num_workers() const {
-        if (!extra.empty()) return std::min(1 + static_cast<int>(extra.size()), Qwen4Model::MAX_BATCH_DECODE);
-        return secondary ? 2 : 1;
+        return 1 + static_cast<int>(extra.size());
     }
     ServerState& worker_at(int idx) {
-        if (idx == 0) return primary;
-        if (!extra.empty()) return *extra[idx - 1];
-        return *secondary;
+        return idx == 0 ? primary : *extra[idx - 1];
     }
 
     // An idle worker must never strand the pages another request needs.
     // The server creates one common pool. Read only immutable capacities,
     // since another worker may be advancing its cursor at the same time.
     bool can_keep_pages(const Qwen4Model& model) {
+        if (shared_pages && model.uses_paged_kv()) return false;
         if (!model.uses_paged_kv() || num_workers() == 1) return true;
         constexpr size_t page = ModelConfig::KV_BLOCK_SIZE;
         size_t total = 0;
@@ -357,15 +359,16 @@ struct Workers {
         Qwen4Model& model, int32_t cur_tok, int num_draft,
         const SamplingParams* sp, const std::vector<int32_t>* gen_history,
         uint64_t* rng, DraftSchedule* schedule) {
-        if (num_workers() <= 1) {
+        // Exact verification uses the worker's own graph and stream. Sending
+        // three or more through the packed verifier changes reduction order.
+        if (num_workers() <= 1 || !model.fast_verify()) {
             return (sp && gen_history && rng)
                 ? model.decode_step_dflash2_sampled(cur_tok, num_draft, *sp, *gen_history, *rng, schedule)
                 : model.decode_step_dflash2_greedy(cur_tok, num_draft, schedule);
         }
         VerifySlot my_slot{{&model, cur_tok, num_draft, sp, gen_history, rng, schedule, {}, false}, false};
         std::unique_lock<std::mutex> lk(verify.mu);
-        // Batching pays off once T_tot >= 16 (B >= 3) engages Tensor Core MMA and grouped MoE;
-        // at B <= 2, single-slot CUDA graphs are faster and stay bit-exact.
+        // For one or two active workers the individual graphs are faster.
         if (verify.active <= 2 && !verify.in_flight && verify.pending.empty()) {
             lk.unlock();
             return (sp && gen_history && rng)
@@ -673,7 +676,7 @@ std::vector<int32_t> encode_repeated_body(const Tokenizer& tok, const ChatMessag
     return out;
 }
 
-void handle_chat_completions(int fd, Workers& pool, const std::string& body) {
+void handle_chat_completions(int fd, Workers& base, const std::string& body, Workers* peer = nullptr) {
     struct LoggedRequest : RequestMetrics { ~LoggedRequest() { log(); } } metrics;
     JsonValue req;
     try {
@@ -687,6 +690,16 @@ void handle_chat_completions(int fd, Workers& pool, const std::string& body) {
         send_json_response(fd, 400, "Bad Request", "{\"error\":{\"message\":\"request must be JSON object\"}}");
         return;
     }
+
+    // Select the immutable worker, batch and prefix-cache domain before
+    // acquiring a worker or processing any content (including images).
+    const auto* id = req.get("model");
+    if (peer && (!id || !id->is_string() ||
+                 (id->str_val != base.primary.cfg.model_name && id->str_val != peer->primary.cfg.model_name))) {
+        send_json_response(fd, 400, "Bad Request", R"({"error":{"message":"missing or unknown model"}})");
+        return;
+    }
+    Workers& pool = peer && id->str_val == peer->primary.cfg.model_name ? *peer : base;
 
     const JsonValue* msgs_v = req.get("messages");
     if (!msgs_v || !msgs_v->is_array() || msgs_v->arr_val.empty()) {
@@ -849,7 +862,7 @@ void handle_chat_completions(int fd, Workers& pool, const std::string& body) {
         return;
     }
 
-    const uint64_t req_id_num = pool.primary.req_counter.fetch_add(1);
+    const uint64_t req_id_num = base.primary.req_counter.fetch_add(1);
     auto& req_id = metrics.id;
     req_id = "chatcmpl-qwen4-" + std::to_string(req_id_num);
     const int64_t created = std::chrono::duration_cast<std::chrono::seconds>(
@@ -940,9 +953,13 @@ void handle_chat_completions(int fd, Workers& pool, const std::string& body) {
         std::unordered_map<uint64_t, int32_t> img_ids;
         layout.layout(prompt_ids.data(), static_cast<int>(prompt_ids.size()), 0, 0, &images, img_ids);
         int decode_delta = layout.next_position - static_cast<int>(prompt_ids.size());
-        cur_tok = st.model.forward_multimodal(
-            prompt_ids.data(), static_cast<int>(prompt_ids.size()),
-            layout.positions.data(), &images, &layout.starts, st.vision, decode_delta, nullptr);
+        // Bound temporary encoder memory to one image prefill across profiles.
+        {
+            std::lock_guard lock(base.vision_mu);
+            cur_tok = st.model.forward_multimodal(
+                prompt_ids.data(), static_cast<int>(prompt_ids.size()),
+                layout.positions.data(), &images, &layout.starts, st.vision, decode_delta, nullptr);
+        }
         if (cur_tok < 0) return model_failed(paged ? nullptr : "Image encoding failed");
     } else if (!replay) {
         // Only checkpoint whole prefill chunks. Reusing a partial chunk or
@@ -1132,7 +1149,7 @@ void handle_chat_completions(int fd, Workers& pool, const std::string& body) {
     };
 
     decode_guard.emplace(pool, !use_dflash2 && !use_mtp);
-    verify_guard.emplace(pool, use_dflash2);
+    verify_guard.emplace(pool, use_dflash2 && st.model.fast_verify());
     while (completion_tokens < max_tokens && !stopped) {
         emit_token(cur_tok);
         if (stopped || completion_tokens >= max_tokens) break;
@@ -1327,7 +1344,7 @@ std::optional<AdmissionGate::Permit> admit_client(int fd, AdmissionGate& gate) {
     return permit;
 }
 
-void handle_client(int fd, Workers* pool, AdmissionGate::Permit) {
+void handle_client(int fd, Workers* pool, Workers* peer, AdmissionGate::Permit) {
     const timeval timeout{30, 0};
     if (::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout)) != 0) {
         ::close(fd);
@@ -1341,11 +1358,14 @@ void handle_client(int fd, Workers* pool, AdmissionGate::Permit) {
         } else if (method == "GET" && (path == "/" || path == "/health" || path == "/v1/health")) {
             send_json_response(fd, 200, "OK", "{\"status\":\"ok\"}");
         } else if (method == "GET" && path == "/v1/models") {
-            std::string resp = "{\"object\":\"list\",\"data\":[{\"id\":" +
-                               json_escape(st->cfg.model_name) + ",\"object\":\"model\"}]}";
-            send_json_response(fd, 200, "OK", resp);
+            auto entry = [](const ServerState& state) {
+                return "{\"id\":" + json_escape(state.cfg.model_name) + ",\"object\":\"model\"}";
+            };
+            std::string resp = "{\"object\":\"list\",\"data\":[" + entry(*st);
+            if (peer) resp += "," + entry(peer->primary);
+            send_json_response(fd, 200, "OK", resp + "]}");
         } else if (method == "POST" && path == "/v1/chat/completions") {
-            handle_chat_completions(fd, *pool, body);
+            handle_chat_completions(fd, *pool, body, peer);
         } else {
             send_json_response(fd, 404, "Not Found", "{\"error\":{\"message\":\"not found\"}}");
         }
@@ -1355,9 +1375,13 @@ void handle_client(int fd, Workers* pool, AdmissionGate::Permit) {
 
 }  // namespace
 
-bool run_http_server(Qwen4Model& model, const Tokenizer& tokenizer,
-                     const VisionEncoder* vision, const ServerConfig& cfg,
-                     const std::vector<Qwen4Model*>& extra_workers) {
+bool run_http_server(const Tokenizer& tokenizer, const VisionEncoder* vision, const ServerConfig& cfg,
+                     const std::vector<Qwen4Model*>& workers, const std::string& peer_name,
+                     const std::vector<Qwen4Model*>& peer_workers) {
+    const bool dual = !peer_workers.empty();
+    if (workers.empty() || workers.size() > Qwen4Model::MAX_BATCH_DECODE ||
+        (dual && (peer_name.empty() || peer_name == cfg.model_name || peer_workers.size() != workers.size())))
+        return false;
     int srv = ::socket(AF_INET, SOCK_STREAM, 0);
     if (srv < 0) {
         perror("socket");
@@ -1384,15 +1408,6 @@ bool run_http_server(Qwen4Model& model, const Tokenizer& tokenizer,
         return false;
     }
 
-    printf("Qwen4 OpenAI server listening on http://%s:%d (model=%s, mtp=%d, vision=%s, prefix_cache=%s[%d slots/%zu MiB], reasoning_budget=%d)\n",
-           cfg.host.c_str(), cfg.port, cfg.model_name.c_str(), cfg.default_mtp_steps,
-           (vision && vision->loaded()) ? "enabled" : "off",
-           cfg.reuse_prefix ? "on" : "off",
-           cfg.reuse_prefix ? cfg.prefix_cache_slots : 0,
-           cfg.reuse_prefix ? cfg.prefix_cache_max_mb : 0,
-           cfg.default_reasoning_budget);
-    fflush(stdout);
-
     int32_t im_end_id = -1;
     int32_t think_close_id = -1;
     {
@@ -1401,17 +1416,32 @@ bool run_http_server(Qwen4Model& model, const Tokenizer& tokenizer,
         auto tids = tokenizer.encode("</think>", /*parse_special=*/true);
         if (tids.size() == 1) think_close_id = tids[0];
     }
-    ServerState st{model, tokenizer, vision, cfg, {1}, im_end_id, think_close_id};
-    std::vector<std::unique_ptr<ServerState>> extra_states;
-    std::vector<ServerState*> extra_ptrs;
-    for (Qwen4Model* wptr : extra_workers) {
-        if (!wptr) continue;
-        std::unique_ptr<ServerState> sptr(new ServerState{*wptr, tokenizer, nullptr, cfg, {1}, im_end_id, think_close_id});
-        extra_ptrs.push_back(sptr.get());
-        extra_states.push_back(std::move(sptr));
-    }
-    ServerState* sec = extra_ptrs.empty() ? nullptr : extra_ptrs[0];
-    Workers pool{st, sec, {}, {}, {}, 1, {}, {}, 0, {}, extra_ptrs, 0, {}, {}, 0, 0, {}};
+    std::vector<std::unique_ptr<ServerState>> states;
+    auto make_pool = [&](const std::vector<Qwen4Model*>& models, const std::string& name) {
+        ServerConfig local = cfg;
+        local.model_name = name;
+        if (dual) {
+            local.prefix_cache_max_mb /= 2;
+            local.prefix_cache_slots /= 2;
+        }
+        printf("Qwen4 OpenAI server listening on http://%s:%d (model=%s, workers=%zu, mtp=%d, vision=%s, "
+               "prefix_cache=%d slots/%zu MiB, reasoning_budget=%d)\n",
+               local.host.c_str(), local.port, name.c_str(), models.size(), local.default_mtp_steps,
+               (vision && vision->loaded()) ? "enabled" : "off",
+               local.reuse_prefix ? local.prefix_cache_slots : 0,
+               local.reuse_prefix ? local.prefix_cache_max_mb : 0, local.default_reasoning_budget);
+        auto add = [&](Qwen4Model* m, const VisionEncoder* encoder) {
+            states.emplace_back(new ServerState{*m, tokenizer, encoder, local, {1}, im_end_id, think_close_id});
+            return states.back().get();
+        };
+        auto* first = add(models.front(), vision);
+        std::vector<ServerState*> others;
+        for (size_t i = 1; i < models.size(); ++i) others.push_back(add(models[i], nullptr));
+        return std::make_unique<Workers>(*first, std::move(others), dual);
+    };
+    auto pool = make_pool(workers, cfg.model_name);
+    auto peer = dual ? make_pool(peer_workers, peer_name) : nullptr;
+    fflush(stdout);
     AdmissionGate gate(cfg.max_inflight);
     while (true) {
         int cli = ::accept(srv, nullptr, nullptr);
@@ -1419,7 +1449,7 @@ bool run_http_server(Qwen4Model& model, const Tokenizer& tokenizer,
         auto permit = admit_client(cli, gate);
         if (!permit) continue;
         try {
-            std::thread(handle_client, cli, &pool, std::move(*permit)).detach();
+            std::thread(handle_client, cli, pool.get(), peer.get(), std::move(*permit)).detach();
         } catch (const std::system_error&) {
             ::close(cli);
         }

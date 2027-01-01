@@ -2145,6 +2145,7 @@ std::vector<int32_t> Qwen4Model::verify_draft_tokens_impl(
 
 bool Qwen4Model::forward_batch_verify(BatchVerifyRequest* reqs, int B) {
     if (!reqs || B <= 0 || B > MAX_BATCH_DECODE) return false;
+    bool pack = B >= 3;
     for (int b = 0; b < B; ++b) {
         reqs[b].ok = false;
         reqs[b].emitted.clear();
@@ -2154,11 +2155,12 @@ bool Qwen4Model::forward_batch_verify(BatchVerifyRequest* reqs, int B) {
             reqs[b].cur_token < 0 || reqs[b].cur_token >= reqs[0].model->w_->vocab_size) {
             return false;
         }
+        pack = pack && reqs[b].model->fast_verify_;
         for (int p = 0; p < b; ++p) {
             if (reqs[p].model == reqs[b].model) return false;
         }
     }
-    if (B <= 2) {
+    if (!pack) {
         for (int b = 0; b < B; ++b) {
             auto& r = reqs[b];
             r.emitted = (r.sp && r.gen_history && r.rng)
@@ -2261,9 +2263,7 @@ bool Qwen4Model::forward_batch_verify(BatchVerifyRequest* reqs, int B) {
         ++gentry->seen;
     }
 
-    // Multi-slot batched verification (B >= 2, T_tot = 12..36): use Tensor Core MMA so
-    // weights (HC, GDN, QSA, shared MoE, lm_head) are read ONCE across all slots instead of
-    // repeating 8-row serial kernels 2-5x. Single-slot (B == 1) stays on the bit-exact path.
+    // All slots opted into --fast-verify. Share the weight reads via Tensor Core MMA.
     const bool match_decode = false;
     auto enqueue_body = [&]() -> bool {
         for (int b = 0; b < B; ++b) {
