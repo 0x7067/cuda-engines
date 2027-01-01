@@ -33,6 +33,12 @@ case "$server" in
         spec="draft-dflash"
         cmd+=(--no-spec-mb-mtp --cache-ram "${CACHE_MIB:-0}" --cache-disk-limit 0)
         if [[ $draft != none ]]; then cmd+=(--spec-tree); fi
+        if [[ ${MUSE_SERVING:-0} == 1 ]]; then
+            export LLAMA_CKPT_TAIL=1 LLAMA_CKPT_TAIL_TOKENS=32 LLAMA_SPEC_XTREE_MU=1
+            export LLAMA_ARG_CHAT_TEMPLATE_KWARGS='{"current_date":""}'
+            cmd+=(--fit off --no-context-shift --cont-batching --temp 1 --top-p 0.95
+                  --top-k 64 --min-p 0 --jinja --sse-ping-interval 10)
+        fi
         ;;
 esac
 cmd+=(-m "$target")
@@ -67,6 +73,10 @@ if json.load(sys.stdin)["data"][0]["meta"]["n_ctx"] != int(sys.argv[1]):
     sys.exit("Unexpected context size")' "$ctx" < "$out/models.json"
 nvidia-smi --query-gpu=memory.used,power.limit --format=csv | tee "$out/loaded.csv"
 status=0
+if [[ -n ${MIXED_CONTROL:-} && $draft != none ]]; then
+    python3 -B glimmer/ampere/mixed.py "$inputs/speed.json" "$MIXED_CONTROL" --port "$port" |
+        tee "$out/mixed.jsonl" || status=1
+fi
 if [[ ( " $* " == *" --speed "* || " $* " == *" --parallel "* ) && $draft != none ]]; then
     python3 -B glimmer/check_live.py "$url" glimmer --require-draft | tee "$out/live.jsonl" || status=1
 fi

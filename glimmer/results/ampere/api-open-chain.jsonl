@@ -1,0 +1,4 @@
+{"case": "sample_stream", "passed": true, "prompt": 1701, "generated": 46, "cached": 0, "seconds": 1.629, "draft_n": 54, "draft_n_accepted": 37, "prompt_ms": 1331.783, "decode_tps": 160.5560233484137, "first_delta_s": 1.4004}
+{"case": "followup", "passed": true, "prompt": 1701, "generated": 47, "cached": 1668, "seconds": 0.4185, "draft_n": 55, "draft_n_accepted": 37, "prompt_ms": 93.986, "decode_tps": 148.83985801971804, "first_delta_s": 0.1466}
+{"case": "strict_schema", "passed": true, "prompt": 150, "generated": 44, "cached": 0, "seconds": 0.9064, "draft_n": 64, "draft_n_accepted": 32, "prompt_ms": 379.917, "decode_tps": 96.61944297767641, "first_delta_s": null}
+{"case": "auto_tool", "passed": true, "prompt": 659, "generated": 81, "cached": 0, "seconds": 1.1478, "draft_n": 111, "draft_n_accepted": 63, "prompt_ms": 582.148, "decode_tps": 147.23583131190807, "first_delta_s": null}

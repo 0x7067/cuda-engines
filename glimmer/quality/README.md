@@ -2,8 +2,8 @@
 
 January 1, 2027. These are isolated experiments on denguinho-server at 300 W.
 The stock arm has no adapter. The uncensored arm uses the AtomicChat
-rank-1 edit. Neither uses Fable. The deployed Muse profiles use different
-adapters, so these numbers describe candidates for a future decision.
+rank-1 edit. Neither uses Fable. The [serving follow-up](../ampere/README.md)
+tests the selected pair with a greedy guard and four slots.
 
 ## Recommendation for these workloads
 
@@ -20,7 +20,7 @@ Six clients gained only 3–5% in median aggregate throughput over four
 and increased the slowest first-token wait by 39–51%. These are limits
 per loaded model on one GPU. No run served both profiles simultaneously.
 Keep DFlash 2 for sampling only. The [greedy mismatch](#greedy-control)
-needs a verified guard before a rollout that promises deterministic replies.
+motivated the guard in the serving build.
 
 ## Fidelity to BF16
 

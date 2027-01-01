@@ -51,7 +51,7 @@ with four cached slots. Single-slot results were flat.
 In a separate [Swift model load test](qwen4/PERFORMANCE-3090.md#swift-weight-loading-on-28-december),
 the same 3090 loaded the weights in **13.76 s**, down from **32.16 s**.
 
-The [Glimmer turbo profiles](glimmer/turbo/README.md) serve Muse Glimmer, OpenUncensored and Amuse Glummer on demand. Each deployed profile shares a 1,048,576-token hybrid KV cache across six slots and uses matched DFlash-2 drafts for sampled requests.
+The [Muse Glimmer profiles](glimmer/ampere/README.md) share one 5.0 bpw ATX base. Stock runs without adapters and Uncensored adds the AtomicChat LoRA. Each has a 307,200-token pool and four slots. [Amuse Glummer](glimmer/turbo/README.md) uses Turbo with 1,048,576 tokens across six slots.
 
 The [Muse Glimmer 300K trials](glimmer/quality/README.md) compare stock and AtomicChat-edited models with BF16 on the RTX 3090. They cover quantization, DFlash, context retrieval and concurrent requests.
 

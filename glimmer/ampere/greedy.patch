@@ -1,0 +1,92 @@
+--- a/tools/server/server-context.cpp
++++ b/tools/server/server-context.cpp
+@@ -2643,6 +2643,11 @@
+     bool can_batch_with(server_slot & other_slot) const {
+         GGML_ASSERT(task);
+
++        // Keep greedy decode out of mixed batches, whose GEMM shape can change token IDs.
++        if (task->params.sampling.temp <= 0.0f || other_slot.task->params.sampling.temp <= 0.0f) {
++            return false;
++        }
++
+         // a joint decision head reads the whole batch
+         if (!task->decision.order.empty() || !other_slot.task->decision.order.empty()) {
+             return false;
+@@ -2697,7 +2702,7 @@
+     int get_n_draft_max() const {
+         GGML_ASSERT(task);
+
+-        if (!can_speculate()) {
++        if (!can_speculate() || !use_spec_rejection()) {
+             return 0;
+         }
+
+@@ -8391,7 +8396,9 @@
+             // Multi-row backend verify exports post-truncation target probabilities (sampled_backend_has_probs),
+             // so both exact and mode-biased (spec_lossy / --spec-mb-mtp) p/q verification run on CPU while
+             // supplying GPU verify IDs and distributions to LLAMA_MTP_DRAFT_AHEAD.
+-            if (slot.can_speculate() && (!slot_has_pen || pen_linear_ok) &&
++            // The incoming task is assigned to the slot only after sampler setup.
++            const bool draft_this_request = slot.can_speculate() && task.params.sampling.temp > 0.0f;
++            if (draft_this_request && (!slot_has_pen || pen_linear_ok) &&
+                     (gpu_verify_ok || (tool_gpu && server_mtp_topk_verify_enabled()))) {
+                 speculative_sampler = common_sampler_get_greedy_backend(slot.smpl.get(), model_tgt);
+                 if (!speculative_sampler && gpu_verify_ok && server_mtp_gpu_verify_sampled_enabled()) {
+@@ -8408,7 +8415,7 @@
+             // zero 8 MB VRAM copy; works across plain T>0 decode, chain verify, tree verify, and -np 4).
+             bool use_blf = false;
+             llama_logit_filter_config blf_cfg{};
+-            const bool blf_mode_allowed = slot.can_speculate()
++            const bool blf_mode_allowed = draft_this_request
+                 ? (!speculative_sampler && server_mtp_topk_verify_enabled() && (!slot_has_pen || pen_linear_ok))
+                 : (!speculative_sampler && !use_backend_sampling);
+             if (blf_mode_allowed && !need_pre_sample_logits && task.type != SERVER_TASK_TYPE_TTS &&
+@@ -8423,14 +8430,14 @@
+             }
+
+             bool speculative_topk = false;
+-            if (!use_blf && slot.can_speculate() && !speculative_sampler && server_mtp_topk_verify_enabled() &&
++            if (!use_blf && draft_this_request && !speculative_sampler && server_mtp_topk_verify_enabled() &&
+                     (!slot_has_pen || pen_linear_ok)) {
+                 speculative_sampler = common_sampler_get_topk_backend(slot.smpl.get(), model_tgt);
+                 speculative_topk = speculative_sampler != nullptr;
+             }
+             // [TOPK-PLAIN] + [V082-TOOLSAMP]: no draft -> card-side greedy / top-K candidate download for plain steps
+             // when LLAMA_TOPK_PLAIN=1 OR when tool-GPU features (grammar / rbudget / penalties) or multi-user are active.
+-            if (!use_blf && !slot.can_speculate() && !use_backend_sampling && !need_pre_sample_logits &&
++            if (!use_blf && !draft_this_request && !use_backend_sampling && !need_pre_sample_logits &&
+                     (server_topk_plain_enabled() ||
+                      (tool_gpu && (common_sampler_has_tool_gpu_features(slot.smpl.get()) || params_base.n_parallel > 1)))) {
+                 if (tool_gpu) {
+@@ -8441,7 +8448,7 @@
+                     speculative_topk = speculative_sampler != nullptr;
+                 }
+             }
+-            use_backend_sampling &= !slot.can_speculate();
++            use_backend_sampling &= !draft_this_request;
+             use_backend_sampling |= speculative_sampler != nullptr;
+
+             // TODO: getting pre sampling logits is not yet supported with backend sampling
+@@ -8481,7 +8488,7 @@
+                 // sched_need_reserve=true and destroys active MoE cache tables (missjoin final).
+                 slot.spec_topk_rearm_eligible = enabled && speculative_topk && (llama_moe_cache_decode_capacity(ctx_tgt) == 0);
+                 if (speculative_sampler) {
+-                    if (!slot.can_speculate()) {
++                    if (!draft_this_request) {
+                         SLT_INF(slot, "TOPK-PLAIN: top-K candidate download %s\n", enabled ? "enabled" : "unavailable; using full rows");
+                     } else
+                     SLT_INF(slot, "GPU %s verification %s\n", speculative_topk ? "top-K candidate" : speculative_sampled ? "sampled" : "greedy",
+--- a/tools/server/server-schema.cpp
++++ b/tools/server/server-schema.cpp
+@@ -550,6 +550,11 @@
+         f->eval(ctx, data);
+     }
+
++    // Keep deterministic requests independent of prior sampled prefixes.
++    if (params.sampling.temp <= 0.0f) {
++        params.cache_prompt = false;
++    }
++
+     // debugging
+     {
+         auto budget = params.sampling.reasoning_budget_tokens;
