@@ -1,6 +1,8 @@
 # Muse Glimmer 1.5 30B on the RTX 3090
 
 See [Glimmer turbo](turbo/README.md) for the current 1M profiles and Amuse benchmarks.
+The [300K comparison](quality/README.md) measures stock and uncensored
+Glimmer against BF16 and tests single-client and concurrent serving.
 
 ## 384K serving
 
